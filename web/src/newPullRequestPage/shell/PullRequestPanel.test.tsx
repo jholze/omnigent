@@ -9804,6 +9804,8 @@ describe("pull requests while the session's machine comes back", () => {
     expect(screen.getByText("Reconnecting to this session’s machine…")).toBeVisible();
     await wait(45_000);
     expect(hostReads).toBe(7);
+    // React 19 commits the last failed read on a later timer turn.
+    await wait(10);
     expect(screen.getByText("Can’t reach this session’s machine")).toBeVisible();
     expect(screen.getByText("It didn’t answer. Check again in a moment.")).toBeVisible();
     expect(blamesAccess()).toBeNull();
@@ -9824,6 +9826,8 @@ describe("pull requests while the session's machine comes back", () => {
     });
     renderPanel();
     await wait(45_000);
+    // React 19 commits the last failed read on a later timer turn.
+    await wait(10);
     expect(
       screen.getByText("It came back online but isn’t answering yet. Check again in a moment."),
     ).toBeVisible();

@@ -783,6 +783,8 @@ describe("useScheduledTaskRunStats", () => {
       await tick(TICK_MS);
       expect(api.getScheduledTaskRunStats).toHaveBeenCalledTimes(3);
       await tick(0);
+      // React 19 commits the refetched counts on a later timer turn than React 18 did.
+      await tick(10);
       expect(result.current.data).toEqual(stats(2, "2026-06-11"));
 
       // The counts end on the viewer's day again, so the clock stops asking.

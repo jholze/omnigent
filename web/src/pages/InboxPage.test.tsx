@@ -2525,7 +2525,8 @@ describe("InboxPage mark all as read", () => {
 
 describe("the Inbox in ⌘K", () => {
   /** Markup without React's generated ids, which count every `useId` call in the tree. */
-  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+  const markup = (element: HTMLElement) =>
+    element.innerHTML.replace(/:r[0-9a-z]+:|«r[0-9a-z]+»|_r_[0-9a-z]+_/g, ":id:");
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label);
 

@@ -79,7 +79,8 @@ function openSessionPicker(paletteSettingsSource?: string) {
 }
 
 /** Markup without React's generated ids, which count every `useId` call in the tree. */
-const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+const markup = (element: HTMLElement) =>
+  element.innerHTML.replace(/:r[0-9a-z]+:|«r[0-9a-z]+»|_r_[0-9a-z]+_/g, ":id:");
 
 it("without a ⌘K source, mounts none of the settings and renders the same picker", () => {
   useChatStore.setState({ conversationId: "active", llmModel: "opus" });

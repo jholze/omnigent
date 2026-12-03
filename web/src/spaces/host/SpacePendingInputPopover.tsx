@@ -36,6 +36,27 @@ function controlOf(target: EventTarget | null): Element | null {
 const CARD_LAYERS =
   '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
 
+/**
+ * Whether a batch of DOM records changed anything besides the cards' armed marker. React 19
+ * rewrites a radio's name and type (dropping, then restoring them) on every render; an
+ * attribute that ends the batch with the value it started with is no change.
+ */
+function changedSomething(records: MutationRecord[], cards: Element | null): boolean {
+  const first = new Map<Node, Map<string, string | null>>();
+  for (const record of records) {
+    if (record.type !== "attributes" || !record.attributeName) return true;
+    if (record.target === cards) continue;
+    const seen = first.get(record.target) ?? new Map<string, string | null>();
+    if (!seen.has(record.attributeName)) seen.set(record.attributeName, record.oldValue);
+    first.set(record.target, seen);
+  }
+  for (const [target, seen] of first) {
+    if (!(target instanceof Element)) return true;
+    for (const [name, oldValue] of seen) if (target.getAttribute(name) !== oldValue) return true;
+  }
+  return false;
+}
+
 /** Host-owned approval UI for a space's pending session, beside the element the space named. */
 export function SpacePendingInputPopover({
   title,
@@ -133,7 +154,8 @@ export function SpacePendingInputPopover({
             if (
               records.some(
                 (record) => record.type !== "attributes" || record.target !== cardsRef.current,
-              )
+              ) &&
+              changedSomething(records, cardsRef.current)
             )
               rearm();
           });
@@ -142,6 +164,7 @@ export function SpacePendingInputPopover({
       childList: true,
       characterData: true,
       attributes: true,
+      attributeOldValue: true,
     });
     const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(rearm);
     resizes?.observe(frame);

@@ -1183,7 +1183,8 @@ describe("the list's actions in ⌘K", () => {
     features: { ...TRIGGER_INFO.features, quick_pick_palette: on },
   });
   /** Markup without React's generated ids, which count every `useId` call in the tree. */
-  const markup = (element: HTMLElement) => element.innerHTML.replace(/:r[0-9a-z]+:/g, ":id:");
+  const markup = (element: HTMLElement) =>
+    element.innerHTML.replace(/:r[0-9a-z]+:|«r[0-9a-z]+»|_r_[0-9a-z]+_/g, ":id:");
   const command = (label: string) =>
     registeredPaletteCommands().find((candidate) => candidate.label === label);
 
