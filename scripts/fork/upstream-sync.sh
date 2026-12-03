@@ -11,9 +11,15 @@
 #
 # Every run writes a JSON status file (default
 # ~/.omnigent/upstream-sync-status.json, override UPSTREAM_SYNC_STATUS_FILE)
-# that a crash-report routine can read. A blocked PR (exit 4) and a merge
-# conflict (exit 2) also log a WARNING line and, when configured, POST a
-# notice to a webhook back channel. The webhook is read from
+# that a crash-report routine can read. A merge conflict (exit 2) prints an
+# ERROR block to stderr (upstream sha, commit count, conflicting files, next
+# step). A merge conflict, a blocked PR (exit 4) and any other error (exit 1)
+# also notify the owner, except under --dry-run:
+#   - a macOS notification through osascript. UPSTREAM_SYNC_DESKTOP_NOTIFY is
+#     auto (default: only on macOS), 1 (always) or 0 (never);
+#     UPSTREAM_SYNC_OSASCRIPT overrides the osascript command (tests use a
+#     fake). It needs no secret.
+#   - when configured, a POST to a webhook back channel. The webhook is read from
 # UPSTREAM_SYNC_ENV_FILE (default ~/.config/omnigent/upstream-sync.env, mode
 # 600) with UPSTREAM_SYNC_WEBHOOK_URL and UPSTREAM_SYNC_WEBHOOK_KEY. Values are
 # never printed. UPSTREAM_SYNC_STALE_DAYS sets the stale limit (default 7).
@@ -35,6 +41,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STATUS_FILE="${UPSTREAM_SYNC_STATUS_FILE:-${HOME}/.omnigent/upstream-sync-status.json}"
 ENV_FILE="${UPSTREAM_SYNC_ENV_FILE:-${HOME}/.config/omnigent/upstream-sync.env}"
 STALE_DAYS="${UPSTREAM_SYNC_STALE_DAYS:-7}"
+DESKTOP_NOTIFY="${UPSTREAM_SYNC_DESKTOP_NOTIFY:-auto}"
+OSASCRIPT="${UPSTREAM_SYNC_OSASCRIPT:-osascript}"
+NOTIFY_TITLE="Omnigent upstream sync"
 case "${STALE_DAYS}" in
   ''|*[!0-9.]*) echo "UPSTREAM_SYNC_STALE_DAYS must be a number, got '${STALE_DAYS}'; using 7" >&2; STALE_DAYS=7 ;;
 esac
@@ -59,9 +68,37 @@ os.replace(tmp, path)
 PY
 }
 
-# notify MESSAGE: POST to the webhook back channel when one is configured.
-# Prints only whether it was sent and the HTTP status, never the URL or key.
+# desktop_notify MESSAGE: show a macOS notification. Never fails the run.
+desktop_notify() {
+  case "${DESKTOP_NOTIFY}" in
+    0|off|false|no) return 0 ;;
+    1|on|true|yes) ;;
+    *) [ "$(uname -s)" = "Darwin" ] || return 0 ;;
+  esac
+  # The message goes in as argv, not spliced into the AppleScript source.
+  if "${OSASCRIPT}" -e 'on run argv' \
+      -e 'display notification (item 1 of argv) with title (item 2 of argv)' \
+      -e 'end run' "$1" "${NOTIFY_TITLE}" >/dev/null 2>&1; then
+    echo "notify: desktop notification shown"
+  else
+    echo "notify: desktop notification failed"
+  fi
+}
+
+# notify MESSAGE: tell the owner through every configured channel (a macOS
+# notification, and the webhook back channel when one is configured). Skipped
+# under --dry-run. Prints only whether a webhook was sent and the HTTP status,
+# never the URL or key.
 notify() {
+  if [ "${DRY_RUN}" = 1 ]; then
+    echo "notify: dry-run, no notification sent"
+    return 0
+  fi
+  desktop_notify "$1"
+  webhook_notify "$1"
+}
+
+webhook_notify() {
   local url="" key=""
   if [ -r "${ENV_FILE}" ]; then
     url="$(sed -n 's/^UPSTREAM_SYNC_WEBHOOK_URL=//p' "${ENV_FILE}" | tail -n 1)"
@@ -83,6 +120,34 @@ notify() {
   fi
   echo "notify: webhook HTTP ${code:-error}"
 }
+
+# Any other failure (exit 1, including set -e aborts) prints an ERROR line and
+# notifies, so a broken job does not fail only into the log.
+wt=""
+pushed=0
+branch=""
+finished=0
+on_exit() {
+  local rc=$?
+  set +e
+  if [ -n "${wt}" ]; then
+    cd "${REPO}" || true
+    git worktree remove --force "${wt}" >/dev/null 2>&1 || true
+    git worktree prune
+    # The local branch is only a scratch ref unless it reached origin.
+    if [ "${pushed}" = 0 ] && [ -n "${branch}" ]; then git branch -D "${branch}" >/dev/null 2>&1 || true; fi
+  fi
+  if [ "${rc}" != 0 ] && [ "${finished}" = 0 ]; then
+    msg="ERROR: upstream sync failed (exit ${rc}) in ${REPO}; see the job log."
+    echo "${msg}" >&2
+    if [ "${DRY_RUN}" = 0 ]; then
+      write_status error "${msg}" || true
+    fi
+    notify "${msg}"
+  fi
+  exit "${rc}"
+}
+trap on_exit EXIT
 
 cd "${REPO}"
 
@@ -109,10 +174,12 @@ if [ -n "${open_pr}" ]; then
     echo "${msg}"
     write_status blocked "${msg}" "${pr_json}"
     notify "${msg}"
+    finished=1
     exit 4
   fi
   echo "open sync PR exists: ${pr_summary}; finish it first"
   write_status open_pr "open sync PR exists: ${pr_summary}" "${pr_json}"
+  finished=1
   exit 3
 fi
 
@@ -121,34 +188,40 @@ git fetch -q upstream main
 if git merge-base --is-ancestor upstream/main origin/main; then
   echo "fork main already contains upstream/main ($(git rev-parse --short upstream/main))"
   write_status current "fork main already contains upstream/main"
+  finished=1
   exit 0
 fi
 behind="$(git rev-list --count origin/main..upstream/main)"
 branch="sync/upstream-$(date +%Y%m%d)"
 up_sha="$(git rev-parse --short upstream/main)"
+fork_sha="$(git rev-parse --short origin/main)"
 wt="$(mktemp -d /tmp/upstream-sync.XXXXXX)"
-pushed=0
-cleanup() {
-  cd "${REPO}"
-  git worktree remove --force "${wt}" >/dev/null 2>&1 || true
-  git worktree prune
-  # The local branch is only a scratch ref unless it reached origin.
-  if [ "${pushed}" = 0 ]; then git branch -D "${branch}" >/dev/null 2>&1 || true; fi
-}
-trap cleanup EXIT
 git worktree add -q -B "${branch}" "${wt}" origin/main
 cd "${wt}"
 if ! git merge --no-ff --no-edit -m "Merge upstream omnigent-ai/omnigent@${up_sha} into main" upstream/main >/dev/null 2>&1; then
-  echo "CONFLICT merging upstream/main (${up_sha}, ${behind} commits) into origin/main:"
-  git diff --name-only --diff-filter=U | sed 's/^/  /'
+  conflicts="$(git diff --name-only --diff-filter=U)"
+  n_conflicts="$(printf '%s\n' "${conflicts}" | grep -c . || true)"
   git merge --abort || true
-  echo "resolve on a sync/upstream-* branch (keep fork alembic chain and feature flags), then open the PR"
+  {
+    echo "ERROR: upstream sync hit merge conflicts; no PR was opened."
+    echo "  upstream:  omnigent-ai/omnigent@${up_sha} (${behind} commits not in fork main)"
+    echo "  fork main: jholze/omnigent@${fork_sha}"
+    echo "  conflicting files (${n_conflicts}):"
+    printf '%s\n' "${conflicts}" | sed 's/^/    /'
+    echo "  next step: resolve by hand in a new worktree, keeping the fork alembic chain"
+    echo "    (add a merge migration if heads diverge) and fork feature flags:"
+    echo "      git -C ${REPO} fetch origin && git -C ${REPO} fetch upstream"
+    echo "      git -C ${REPO} worktree add -b ${branch} <dir> origin/main"
+    echo "      cd <dir> && git merge upstream/main   # resolve, test, commit"
+    echo "      git push origin ${branch} && gh pr create -R ${FORK} --base main --head ${branch}"
+  } >&2
   if [ "${DRY_RUN}" = 0 ]; then
-    msg="WARNING: upstream sync hit merge conflicts (${up_sha}, ${behind} commits); a sync/upstream-* branch must be resolved by hand."
+    msg="WARNING: upstream sync hit merge conflicts (${up_sha}, ${behind} commits, ${n_conflicts} files); a sync/upstream-* branch must be resolved by hand."
     echo "${msg}"
     write_status conflict "${msg}"
-    notify "${msg}"
   fi
+  notify "upstream sync hit merge conflicts (${up_sha}, ${behind} commits, ${n_conflicts} files); resolve by hand."
+  finished=1
   exit 2
 fi
 heads="$(python3 - <<'PY'
@@ -167,6 +240,7 @@ echo "alembic heads after merge: ${heads}"
 case "${heads}" in *" "*) echo "WARNING: multiple alembic heads, the PR needs a merge migration" ;; esac
 if [ "${DRY_RUN}" = 1 ]; then
   echo "dry-run: clean merge of ${behind} upstream commits, not pushed"
+  finished=1
   exit 0
 fi
 git push -q origin "HEAD:refs/heads/${branch}"
@@ -176,3 +250,4 @@ pr_url="$(gh pr create -R "${FORK}" --base main --head "${branch}" \
   --body "Merges ${behind} upstream commits (omnigent-ai/omnigent main @ ${up_sha}) into the fork. Opened by scripts/fork/upstream-sync.sh. Alembic heads: ${heads}. Merge only after Omnigent review and green Fork CI (see docs/fork-workflow.md).")"
 echo "${pr_url}"
 write_status pr_opened "opened ${pr_url} (${behind} upstream commits)"
+finished=1

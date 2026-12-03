@@ -120,13 +120,67 @@ def _fake_env(tmp_path: Path, pr_list: list[dict[str, Any]]) -> tuple[Path, dict
     gh = bin_dir / "gh"
     gh.write_text(f"#!/bin/sh\ncat <<'JSON'\n{json.dumps(pr_list)}\nJSON\n")
     gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
+    # A fake osascript records each notification; the real one must never
+    # pop up on the CI Mac.
+    osascript = bin_dir / "fake-osascript"
+    osascript.write_text(
+        "#!/bin/sh\n"
+        'for a in "$@"; do printf "%s\\037" "$a"; done >> "$NOTIFY_LOG"\n'
+        'echo >> "$NOTIFY_LOG"\n'
+    )
+    osascript.chmod(osascript.stat().st_mode | stat.S_IEXEC)
     env = {
         "HOME": str(home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "UPSTREAM_SYNC_STATUS_FILE": str(tmp_path / "status.json"),
         "UPSTREAM_SYNC_ENV_FILE": str(tmp_path / "upstream-sync.env"),
+        "UPSTREAM_SYNC_DESKTOP_NOTIFY": "1",
+        "UPSTREAM_SYNC_OSASCRIPT": str(osascript),
+        "NOTIFY_LOG": str(tmp_path / "notifications.log"),
     }
     return repo, env
+
+
+def _notifications(env: dict[str, str]) -> list[list[str]]:
+    """Return each fake osascript call as its argv."""
+    log = Path(env["NOTIFY_LOG"])
+    if not log.exists():
+        return []
+    return [line.split("\x1f")[:-1] for line in log.read_text().splitlines() if line]
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _conflicting_remotes(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Build local origin and upstream repos whose mains conflict in one file."""
+    base = tmp_path / "base"
+    base.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(base)], check=True)
+    (base / "app.py").write_text("value = 0\n")
+    _git(base, "add", "app.py")
+    _git(base, "commit", "-q", "-m", "base")
+    origin = tmp_path / "origin.git"
+    upstream = tmp_path / "upstream.git"
+    for bare in (origin, upstream):
+        subprocess.run(["git", "clone", "-q", "--bare", str(base), str(bare)], check=True)
+    for bare, value in ((origin, "1"), (upstream, "2")):
+        work = tmp_path / f"work-{value}"
+        subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True)
+        (work / "app.py").write_text(f"value = {value}\n")
+        _git(work, "commit", "-q", "-am", f"change {value}")
+        _git(work, "push", "-q", "origin", "HEAD:main")
+    repo = tmp_path / "sync-repo"
+    subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True)
+    # Fetch from the local bare repo, while the push URL passes the fork guard.
+    _git(repo, "remote", "set-url", "--push", "origin", "https://github.com/jholze/omnigent.git")
+    _git(repo, "remote", "add", "upstream", str(upstream))
+    return repo, origin, upstream
 
 
 @pytest.mark.skipif(shutil.which("curl") is None, reason="curl is required")
@@ -165,6 +219,10 @@ def test_blocked_sync_pr_logs_writes_status_and_notifies(tmp_path: Path) -> None
     assert auth == f"Bearer {secret}"
     assert payload["source"] == "omnigent-upstream-sync"
     assert "#149" in payload["text"]
+    [call] = _notifications(env)
+    assert call[-2].startswith("WARNING: upstream sync is blocked: #149")
+    assert call[-1] == "Omnigent upstream sync"
+    assert secret not in " ".join(call)
 
 
 def test_healthy_open_sync_pr_exits_3_without_notifying(tmp_path: Path) -> None:
@@ -180,6 +238,7 @@ def test_healthy_open_sync_pr_exits_3_without_notifying(tmp_path: Path) -> None:
     assert proc.returncode == 3, proc.stderr
     assert "open sync PR exists: #149 sync/upstream-20261031" in proc.stdout
     assert "notify:" not in proc.stdout
+    assert _notifications(env) == []
     assert json.loads(Path(env["UPSTREAM_SYNC_STATUS_FILE"]).read_text())["state"] == "open_pr"
 
 
@@ -196,3 +255,101 @@ def test_blocked_sync_pr_without_webhook_still_writes_status(tmp_path: Path) -> 
     assert proc.returncode == 4, proc.stderr
     assert "notify: no webhook configured" in proc.stdout
     assert json.loads(Path(env["UPSTREAM_SYNC_STATUS_FILE"]).read_text())["state"] == "blocked"
+
+
+def test_merge_conflict_prints_error_block_writes_status_and_notifies(tmp_path: Path) -> None:
+    _, env = _fake_env(tmp_path, [])
+    repo, _, _ = _conflicting_remotes(tmp_path)
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(repo)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "ERROR: upstream sync hit merge conflicts; no PR was opened." in proc.stderr
+    assert "(1 commits not in fork main)" in proc.stderr
+    assert "conflicting files (1):\n    app.py\n" in proc.stderr
+    assert "next step:" in proc.stderr
+    status = json.loads(Path(env["UPSTREAM_SYNC_STATUS_FILE"]).read_text())
+    assert status["state"] == "conflict"
+    assert "1 files" in status["message"]
+    [call] = _notifications(env)
+    assert "merge conflicts" in call[-2]
+    # The scratch branch and worktree are cleaned up.
+    branches = subprocess.run(
+        ["git", "-C", str(repo), "branch", "--list", "sync/*"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert branches.strip() == ""
+
+
+def test_merge_conflict_dry_run_reports_without_notifying(tmp_path: Path) -> None:
+    _, env = _fake_env(tmp_path, [])
+    repo, _, _ = _conflicting_remotes(tmp_path)
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(repo), "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert "ERROR: upstream sync hit merge conflicts" in proc.stderr
+    assert "notify: dry-run, no notification sent" in proc.stdout
+    assert _notifications(env) == []
+    assert not Path(env["UPSTREAM_SYNC_STATUS_FILE"]).exists()
+
+
+def test_blocked_sync_pr_dry_run_does_not_notify(tmp_path: Path) -> None:
+    created = (dt.datetime.now(dt.UTC) - dt.timedelta(days=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repo, env = _fake_env(tmp_path, [_pr(createdAt=created)])
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(repo), "--dry-run"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 4, proc.stderr
+    assert "notify: dry-run, no notification sent" in proc.stdout
+    assert _notifications(env) == []
+
+
+def test_other_error_exits_1_and_notifies(tmp_path: Path) -> None:
+    repo, env = _fake_env(tmp_path, [])
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "set-url", "origin", "https://example.com/x.git"],
+        check=True,
+    )
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(repo)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert "origin is not jholze/omnigent; refusing" in proc.stderr
+    assert "ERROR: upstream sync failed (exit 1)" in proc.stderr
+    assert json.loads(Path(env["UPSTREAM_SYNC_STATUS_FILE"]).read_text())["state"] == "error"
+    [call] = _notifications(env)
+    assert call[-2].startswith("ERROR: upstream sync failed (exit 1)")
+
+
+def test_desktop_notify_off_skips_osascript(tmp_path: Path) -> None:
+    created = (dt.datetime.now(dt.UTC) - dt.timedelta(days=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    repo, env = _fake_env(tmp_path, [_pr(createdAt=created)])
+    env["UPSTREAM_SYNC_DESKTOP_NOTIFY"] = "0"
+    proc = subprocess.run(
+        ["bash", str(SCRIPT), "--repo", str(repo)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 4, proc.stderr
+    assert _notifications(env) == []
