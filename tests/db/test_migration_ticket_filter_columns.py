@@ -24,6 +24,7 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import _build_alembic_config, _run_migrations
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from tests.db._fork_alembic import upstream_version_num
 
 _PREVIOUS = "e65ac7910b42"
 _REVISION = "7a1d9c4e82b6"
@@ -549,9 +550,7 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _ticket_schema_and_rows(engine) == upgraded
     with engine.connect() as conn:
-        assert (
-            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _PREVIOUS
-        )
+        # Fork: the downgrade keeps the fork's alembic branch at its head.
+        assert upstream_version_num(conn) == _PREVIOUS
     _migrate(engine, "upgrade", _REVISION)
     assert _ticket_schema_and_rows(engine) == upgraded

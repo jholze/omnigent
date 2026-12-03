@@ -14,7 +14,7 @@ from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import SqlProjectTicketSession
-from omnigent.db.utils import _get_current_db_revision
+from tests.db._fork_alembic import upstream_db_revision as _get_current_db_revision
 from tests.db.test_migration_beta_events_purge_index import _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
 

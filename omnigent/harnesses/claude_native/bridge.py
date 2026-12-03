@@ -10539,16 +10539,6 @@ def _transcript_items_from_entry(
     """
     if not include_sidechains and entry.get("isSidechain") is True:
         return current_response_id, []
-    # Claude 2.x writes nested ``message.role=user`` on metadata records
-    # (``api-request-blob``, prompt snapshots). Those are not chat turns;
-    # parsing them as user bubbles FIFO-drains a stale pending input.
-    entry_type = entry.get("type")
-    if (
-        entry_type is not None
-        and entry_type not in {"user", "assistant", "attachment"}
-        and entry.get("subtype") != "local_command"
-    ):
-        return current_response_id, []
     if entry.get("type") == "attachment":
         response_id, items = _attachment_transcript_items_from_entry(
             entry,
