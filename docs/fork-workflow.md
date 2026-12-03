@@ -14,28 +14,34 @@ upstream.
 | Exit | Meaning |
 |---|---|
 | 0 | PR opened, or `main` already contains `upstream/main` |
-| 2 | Merge conflict. Files are listed; nothing is pushed |
+| 2 | Merge conflict. An `ERROR:` block on stderr names the upstream sha, the commit count, the conflicting files and the next step; nothing is pushed |
 | 3 | An open `sync/upstream-*` PR exists and is healthy. Finish it first |
 | 4 | The open sync PR is blocked: older than 7 days (`UPSTREAM_SYNC_STALE_DAYS`), conflicting, or a required check failed |
+| 1 | Any other error. An `ERROR:` line goes to stderr |
 
 `--dry-run` does the merge locally and reports conflicts and alembic heads
-without pushing.
+without pushing and without notifying.
 
-A stuck sync PR must not block the job silently. Every non-dry run writes
+A stuck sync PR must not block the job silently. Every run writes
 `~/.omnigent/upstream-sync-status.json` (`state`: `current`, `pr_opened`,
-`open_pr`, `blocked`, `conflict`; plus the PR number, age, mergeability and
-failing required checks) for the crash-report routine to read. A blocked PR
-(exit 4) and a merge conflict (exit 2, non-dry runs) also log a `WARNING:` line and POST a
-short notice to the webhook back channel configured in
-`~/.config/omnigent/upstream-sync.env` (mode 600, never committed):
+`open_pr`, `blocked`, `conflict`, `error`; plus the PR number, age,
+mergeability and failing required checks) for the crash-report routine to
+read. A dry run skips the status file for a conflict and an error. A merge
+conflict (exit 2), a blocked PR (exit 4) and any other error (exit 1) also
+notify the owner, except under `--dry-run`:
+
+- A macOS notification through `osascript`, which needs no secret.
+  `UPSTREAM_SYNC_DESKTOP_NOTIFY` is `auto` (default, macOS only), `1` or `0`.
+- When configured, a short POST to the webhook back channel in
+  `~/.config/omnigent/upstream-sync.env` (mode 600, never committed):
 
 ```sh
 UPSTREAM_SYNC_WEBHOOK_URL=<webhook url>
 UPSTREAM_SYNC_WEBHOOK_KEY=<bearer key>
 ```
 
-Without that file the job only logs and writes the status file. The script
-never prints either value.
+Without that file there is no webhook notice. The script never prints either
+value.
 
 Conflicts are resolved by hand (or by a PM HUB coder) on a
 `sync/upstream-*` branch, then the PR is opened. Rules for a resolution:
