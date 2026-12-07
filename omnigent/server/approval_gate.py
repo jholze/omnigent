@@ -325,8 +325,22 @@ _SECRET_VALUE_OPTIONS = frozenset(
 # Short options that carry credentials for HTTP and database clients only
 # (``git push -u`` and ``git checkout -b`` stay readable).
 _CLIENT_SECRET_SHORT_OPTIONS = frozenset({"-u", "-U", "-H", "-b", "-E"})
+# Per-client options whose separate next word is a password (``-p`` is a port elsewhere).
+_CLIENT_PASSWORD_OPTIONS = {"sshpass": frozenset({"-p"}), "redis-cli": frozenset({"-a"})}
 _CREDENTIAL_CLIENTS = frozenset(
-    {"curl", "wget", "http", "https", "xh", "mysql", "psql", "redis-cli", "lftp", "ftp"}
+    {
+        "curl",
+        "wget",
+        "http",
+        "https",
+        "xh",
+        "mysql",
+        "psql",
+        "redis-cli",
+        "lftp",
+        "ftp",
+        "sshpass",
+    }
 )
 _SECRET_WORD_RE = re.compile(r"(?i)token|secret|passw|pwd|api[_-]?key|auth|cred|cookie|bearer")
 # httpie-style header words, e.g. ``Authorization:Bearer x`` or ``X-Api-Key:...``.
@@ -373,10 +387,13 @@ def redact_command(command: str) -> str:
     except ValueError:
         head = command.strip().split(maxsplit=1)
         return f"{head[0]} {_REDACTED}" if head else ""
-    client = any(word.rsplit("/", 1)[-1] in _CREDENTIAL_CLIENTS for word in words)
+    names = {word.rsplit("/", 1)[-1] for word in words}
+    client = bool(names & _CREDENTIAL_CLIENTS)
     secret_options = (
         _SECRET_VALUE_OPTIONS | _CLIENT_SECRET_SHORT_OPTIONS if client else _SECRET_VALUE_OPTIONS
     )
+    for name in names & set(_CLIENT_PASSWORD_OPTIONS):
+        secret_options = secret_options | _CLIENT_PASSWORD_OPTIONS[name]
     redacted: list[str] = []
     hide_next = False
     for word in words:

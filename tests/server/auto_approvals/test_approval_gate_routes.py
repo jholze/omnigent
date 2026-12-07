@@ -676,6 +676,9 @@ async def test_ac_aap_013_answer_to_an_overdue_row_is_already_resolved(world: Wo
         "export DB_PASS=hunter2",
         "http GET example.com Authorization:hunter2",
         "mysql -phunter2 appdb",
+        "sshpass -p hunter2 ssh host.example.com",
+        "sshpass -phunter2 ssh host.example.com",
+        "redis-cli -a hunter2 ping",
         "echo 'unterminated hunter2",
     ],
 )
@@ -691,3 +694,5 @@ async def test_ac_aap_009_args_summary_redacts_url_userinfo_and_keeps_plain_comm
     git = approval_gate.args_summary({"command": "git push -u origin feature"})
     assert "hunter2" not in json.dumps(url)
     assert git["command"] == "git push -u origin feature"
+    port = approval_gate.args_summary({"command": "psql -p 5432 appdb"})
+    assert port["command"] == "psql -p 5432 appdb"
