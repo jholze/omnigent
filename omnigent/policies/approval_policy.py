@@ -632,12 +632,30 @@ class ShellWord:
     :param expands: Holds an unquoted or double-quoted ``$`` expansion or backtick.
     :param tilde: Starts with an unquoted ``~`` (also right after a redirect).
     :param glob: Holds an unquoted ``*``, ``?`` or ``[``.
+    :param brace: Holds an unquoted brace expansion (``{a,b}`` or ``{1..3}``).
     """
 
     text: str
     expands: bool = False
     tilde: bool = False
     glob: bool = False
+    brace: bool = False
+
+
+_NO_FLAGS = {"expands": False, "tilde": False, "glob": False, "brace": False}
+
+
+def _starts_brace_expansion(text: str, index: int) -> bool:
+    """An unquoted ``{`` whose word holds ``,`` or ``..`` before the closing ``}``."""
+    body: list[str] = []
+    for char in text[index + 1 :]:
+        if char.isspace() or char in "'\"":
+            return False
+        if char == "}":
+            inner = "".join(body)
+            return "," in inner or ".." in inner
+        body.append(char)
+    return False
 
 
 def _starts_expansion(text: str, index: int) -> bool:
@@ -656,7 +674,7 @@ def shell_words(segment: str) -> list[ShellWord]:
     """
     words: list[ShellWord] = []
     buf: list[str] = []
-    flags = {"expands": False, "tilde": False, "glob": False}
+    flags = dict(_NO_FLAGS)
     in_word = False
     quote: str | None = None
     index = 0
@@ -680,7 +698,7 @@ def shell_words(segment: str) -> list[ShellWord]:
             if in_word:
                 words.append(ShellWord("".join(buf), **flags))
                 buf, in_word = [], False
-                flags = {"expands": False, "tilde": False, "glob": False}
+                flags = dict(_NO_FLAGS)
         else:
             in_word = True
             if char == "\\":
@@ -693,6 +711,8 @@ def shell_words(segment: str) -> list[ShellWord]:
             else:
                 flags["expands"] = flags["expands"] or _starts_expansion(segment, index)
                 flags["glob"] = flags["glob"] or char in _GLOB_CHARS
+                if char == "{" and _starts_brace_expansion(segment, index):
+                    flags["brace"] = True
                 if char == "~" and _REDIRECT_PREFIX_RE.match("".join(buf)):
                     flags["tilde"] = True
                 buf.append(char)
@@ -723,11 +743,11 @@ def _word_target(word: ShellWord) -> str:
 def _unresolved_expansion(words: Iterable[ShellWord]) -> bool:
     """Whether a word's value is only known after shell expansion.
 
-    Any ``$``/backtick expansion, a ``~`` that does not resolve here, or a glob
-    that is not workspace-relative (absolute, ``..``, ``~``) counts.
+    Any ``$``/backtick or brace expansion, a ``~`` that does not resolve here,
+    or a glob that is not workspace-relative (absolute, ``..``, ``~``) counts.
     """
     for word in words:
-        if word.expands:
+        if word.expands or word.brace:
             return True
         target = _word_target(word)
         if word.tilde and os.path.expanduser(target) == target:
@@ -736,6 +756,27 @@ def _unresolved_expansion(words: Iterable[ShellWord]) -> bool:
             os.path.isabs(target) or target.startswith("~") or ".." in target.split("/")
         ):
             return True
+    return False
+
+
+def _glob_may_hit_secret(policy: ApprovalPolicy, words: Iterable[ShellWord]) -> bool:
+    """Whether a glob word could expand to a secret file.
+
+    A glob basename starting with ``.`` reaches dotfiles such as ``.env``; any
+    other basename is matched against the secret patterns in both directions.
+    A non-dot glob never matches a dotfile, as in the shell.
+    """
+    for word in words:
+        if not word.glob:
+            continue
+        basename = _word_target(word).rstrip("/").rsplit("/", 1)[-1]
+        if basename.startswith("."):
+            return True
+        for pattern in policy.secret_path_patterns:
+            if pattern.startswith("."):
+                continue
+            if fnmatch.fnmatchcase(pattern, basename) or fnmatch.fnmatchcase(basename, pattern):
+                return True
     return False
 
 
@@ -840,6 +881,8 @@ def _classify_segment(
             if _mentions_destructive(segment)
             else Classification(RiskClass.R2, "r2.unresolved_expansion")
         )
+    if _glob_may_hit_secret(policy, words):
+        result = riskier(result, Classification(RiskClass.R2, "r2.glob_secret"))
     for kind, target in redirects:
         result = riskier(result, _classify_path(policy, target, roots, write=kind == "write"))
     privileged = any(
@@ -900,6 +943,12 @@ def _classify_read_command(
     policy: ApprovalPolicy, head: str, args: list[str], roots: Sequence[str]
 ) -> Classification:
     base = Classification(RiskClass.R0, "r0.read_command")
+    if head == "cd":
+        operands = [arg for arg in args if arg == "-" or not arg.startswith("-")]
+        # ``cd`` alone or ``cd -`` moves to a directory the policy cannot see.
+        if not operands or "-" in operands:
+            return Classification(RiskClass.R2, "r2.cd_unknown_target")
+        return _paths_class(policy, operands, roots, write=False, base=base)
     if head == "find" and any(
         arg in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or arg.startswith("-fprint")
         for arg in args
@@ -934,6 +983,17 @@ def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) 
         return Classification(RiskClass.R1, "r1.workspace_write")
     result = Classification(RiskClass.R1, "r1.workspace_write")
     for target in targets:
+        directory, slash, basename = target.rpartition("/")
+        directory = directory or (slash or ".")
+        if (
+            recursive
+            and basename
+            and not basename.strip("*")
+            and resolve_path(directory, roots) in roots
+        ):
+            # ``rm -rf *`` / ``rm -rf ./*`` empties the workspace root, like ``rm -rf .``.
+            result = riskier(result, Classification(RiskClass.R3, "r3.rm_workspace_root"))
+            continue
         if any(char in target for char in "*?[") and not _looks_like_path(target):
             target_class = _classify_path(policy, ".", roots, write=True)
         else:

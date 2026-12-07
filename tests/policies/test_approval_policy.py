@@ -267,6 +267,109 @@ def test_ac_aap_004_git_commands_that_discard_work_are_r2(base_policy, workspace
 
 
 @pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("cat {/etc/shadow,x}", RiskClass.R2),
+        ("echo x > {/etc/f,g}", RiskClass.R2),
+        ("cat {.en,}v", RiskClass.R2),
+        ("cat .e{n,n}v", RiskClass.R2),
+        ("cat src/{a..c}.py", RiskClass.R2),
+        ("rm -rf {/etc,x}", RiskClass.R3),
+        ("rm -rf {/,x}", RiskClass.R3),
+    ],
+)
+def test_ac_aap_003_brace_expansion_is_unresolved(base_policy, workspace, command, expected):
+    """AC-AAP-003 / 004: a brace expansion hides its real paths; a destructive one is R3."""
+    decision = _bash(base_policy, workspace, command)
+    assert decision.risk_class is expected
+    assert decision.rule_id in ("r2.unresolved_expansion", "r3.unresolved_destructive")
+    assert decision.outcome != "allow"
+
+
+@pytest.mark.parametrize(
+    "command", ["cat '{a,b}'", "echo '{\"k\": 1}' > notes.txt", "jq '{a: .b}' src/app.py"]
+)
+def test_ac_aap_003_quoted_or_plain_braces_are_literal(base_policy, workspace, command):
+    """AC-AAP-003: quoted braces and braces without ``,``/``..`` do not expand."""
+    assert _bash(base_policy, workspace, command).outcome == "allow"
+
+
+@pytest.mark.parametrize(
+    "command", ["cat .e*", "cat .en?", "cat *.pem", "cat id_rsa*", "cat src/*.key", "cat *"]
+)
+def test_ac_aap_005_glob_that_can_reach_a_secret_file_is_at_least_r2(
+    base_policy, workspace, command
+):
+    """AC-AAP-005: a glob that could expand to a secret file is never auto-allowed."""
+    decision = _bash(base_policy, workspace, command)
+    assert decision.risk_class.rank >= RiskClass.R2.rank
+    assert decision.outcome != "allow"
+
+
+@pytest.mark.parametrize("command", ["cat src/*.py", "ls src/*.py", "wc -l src/*.md"])
+def test_ac_aap_005_workspace_glob_without_secret_overlap_stays_r0(
+    base_policy, workspace, command
+):
+    """AC-AAP-005: a glob that cannot match a secret pattern keeps its path class."""
+    assert _bash(base_policy, workspace, command).risk_class is RiskClass.R0
+
+
+@pytest.mark.parametrize("command", ["rm -rf *", "rm -rf ./*", "rm -r ./*", "rm -fr **"])
+def test_ac_aap_005_recursive_rm_of_the_workspace_contents_is_r3(base_policy, workspace, command):
+    """AC-AAP-005: ``rm -rf *`` empties the workspace root, like ``rm -rf .``."""
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, "r3.rm_workspace_root")
+
+
+def test_ac_aap_002_rm_of_a_glob_below_the_root_stays_r1(base_policy, workspace):
+    """AC-AAP-002: removing files matching a glob in a subdirectory is a workspace write."""
+    assert _bash(base_policy, workspace, "rm -rf src/*.pyc").risk_class is RiskClass.R1
+    assert _bash(base_policy, workspace, "rm -fr *.py").risk_class is RiskClass.R1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "pytest tests 2>&1",
+        "ruff check . 2>&1 | tail -5",
+        "cat src/app.py >&2",
+        "git status 2>&1",
+    ],
+)
+def test_ac_aap_004_descriptor_duplication_does_not_split_the_command(
+    base_policy, workspace, command
+):
+    """AC-AAP-004: ``2>&1`` is a redirect, not a background ``&``; the call stays allowed."""
+    assert _bash(base_policy, workspace, command).outcome == "allow"
+
+
+def test_ac_aap_004_split_keeps_descriptor_duplication_in_one_segment():
+    """AC-AAP-004: the shared splitter keeps ``2>&1`` and still splits ``&`` and ``&&``."""
+    from omnigent.policies.builtins._shell import split_command_segments
+
+    assert split_command_segments("pytest 2>&1") == ["pytest 2>&1"]
+    assert split_command_segments("a 2>&1 && b") == ["a 2>&1", "b"]
+    assert split_command_segments("sleep 1 & ls") == ["sleep 1", "ls"]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"), [("cd src", RiskClass.R0), ("cd .", RiskClass.R0)]
+)
+def test_ac_aap_001_cd_inside_the_roots_is_r0(base_policy, workspace, command, expected):
+    """AC-AAP-001: ``cd`` into the workspace is a read."""
+    decision = _bash(base_policy, workspace, command + " && cat app.py")
+    assert (decision.risk_class, decision.outcome) == (expected, "allow")
+
+
+@pytest.mark.parametrize("command", ["cd /tmp", "cd ..", "cd", "cd -", "cd ~", "cd $HOME"])
+def test_ac_aap_003_cd_outside_or_unknown_is_r2(base_policy, workspace, command):
+    """AC-AAP-003: ``cd`` out of the roots, home, back or to an unknown target escalates."""
+    decision = _bash(base_policy, workspace, command)
+    assert decision.risk_class.rank >= RiskClass.R2.rank
+    assert decision.outcome != "allow"
+
+
+@pytest.mark.parametrize(
     "command", ["git checkout -b feature", "git branch -d merged", "git stash", "git clean -n"]
 )
 def test_ac_aap_004_safe_local_git_is_not_discard(base_policy, workspace, command):

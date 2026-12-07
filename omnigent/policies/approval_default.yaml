@@ -37,7 +37,7 @@ tools:
 
 shell:
   read_commands:
-    [cat, head, tail, less, rg, grep, find, ls, wc, pwd, echo, printf, "true", which,
+    [cat, cd, head, tail, less, rg, grep, find, ls, wc, pwd, echo, printf, "true", which,
      stat, file, tree, diff, jq, sed, sort, uniq, cut, tr, basename, dirname, realpath]
   git_read_subcommands:
     [status, log, diff, show, rev-parse, ls-files, blame, describe, shortlog]

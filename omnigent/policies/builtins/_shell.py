@@ -389,6 +389,9 @@ def _split_unquoted_operators(command: str) -> list[str]:
             at_word_start = False
             i = match.end()
             continue
+        elif ch == "&" and buf and buf[-1] in "<>" and command[i : i + 2] != "&&":
+            # ``2>&1`` / ``<&3`` duplicate a descriptor; the ``&`` is not a separator.
+            buf.append(ch)
         elif command[i : i + 2] in ("&&", "||"):
             if not unsupported_segment:
                 segments.append("".join(buf))
