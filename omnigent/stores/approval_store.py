@@ -72,6 +72,7 @@ class Escalation:
     created_at: int
     deadline_at: int
     decided_at: int | None
+    call_fingerprint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,7 @@ class ApprovalStore:
                 status=PENDING_BOT,
                 created_at=escalation.created_at,
                 deadline_at=escalation.deadline_at,
+                call_fingerprint=escalation.call_fingerprint,
             )
             session.add(row)
             session.flush()
@@ -143,6 +145,44 @@ class ApprovalStore:
             if found is None:
                 raise
             return found, False
+
+    def reopen_escalation(
+        self, escalation: Escalation, *, previous_fingerprint: str | None
+    ) -> Escalation | None:
+        """Reuse a final row whose id came back for a different call.
+
+        Compare-and-set on session, a final status and *previous_fingerprint*;
+        the row becomes ``pending_bot`` with the new call's fields. The old
+        decision stays in ``approval_audit``.
+
+        :returns: The reopened row, or ``None`` when the row changed meanwhile.
+        """
+
+        def _write(session: Session) -> Escalation | None:
+            row = _escalation_row(session, escalation.id)
+            if (
+                row is None
+                or str(row.session_id) != str(escalation.session_id)
+                or row.status == PENDING_BOT
+                or row.call_fingerprint != previous_fingerprint
+            ):
+                return None
+            row.project_id = escalation.project_id
+            row.tool_name = escalation.tool_name[:128]
+            row.args_summary = escalation.args_summary
+            row.risk_class = escalation.risk_class
+            row.rule_id = escalation.rule_id[:160]
+            row.policy_hash = escalation.policy_hash
+            row.status = PENDING_BOT
+            row.decided_by = None
+            row.decided_at = None
+            row.created_at = escalation.created_at
+            row.deadline_at = escalation.deadline_at
+            row.call_fingerprint = escalation.call_fingerprint
+            session.flush()
+            return _to_escalation(row)
+
+        return run_write_transaction(self._session_immediate, "reopen_escalation", _write)
 
     def get_escalation(self, escalation_id: str) -> Escalation | None:
         """Return one escalation by elicitation id."""
@@ -384,6 +424,7 @@ def _to_escalation(row: SqlApprovalEscalation) -> Escalation:
         created_at=row.created_at,
         deadline_at=row.deadline_at,
         decided_at=row.decided_at,
+        call_fingerprint=row.call_fingerprint,
     )
 
 

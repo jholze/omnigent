@@ -192,13 +192,19 @@ class World:
         return derive_push_secret(bot.account_id, version)
 
     # ── sessions ──
-    def new_session(self, *, parent: str | None = None, project_id: str | None = ...) -> str:  # type: ignore[assignment]
+    def new_session(
+        self,
+        *,
+        parent: str | None = None,
+        project_id: str | None = ...,  # type: ignore[assignment]
+        with_workspace: bool = True,
+    ) -> str:
         store = SqlAlchemyConversationStore(self.db_uri)
         conversation = store.create_conversation(
             kind="sub_agent" if parent else "default",
             agent_id=self.agent_id,
             parent_conversation_id=parent,
-            workspace=str(self.workspace),
+            workspace=str(self.workspace) if with_workspace else None,
             project_id=self.project_id if project_id is ... else project_id,
         )
         permissions = SqlAlchemyPermissionStore(self.db_uri)

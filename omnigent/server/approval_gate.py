@@ -19,6 +19,7 @@ webhook is enabled, a ``session.decision_resolved`` lifecycle event.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -62,6 +63,8 @@ _SETTINGS_TTL_SECONDS = 5.0
 _ESCALATION_POLL_SECONDS = 2.0
 _SUMMARY_KEYS = ("file_path", "path", "notebook_path", "command", "url", "pattern", "glob")
 _SUMMARY_MAX_CHARS = 500
+# R3 rules that only mean something relative to workspace roots.
+_ROOT_DEPENDENT_RULES = frozenset({"r3.rm_outside_roots", "r3.rm_workspace_root"})
 _OWNER_CARD_TTL_SECONDS = 86_400.0
 
 
@@ -273,15 +276,22 @@ def evaluate(
 ) -> tuple[ApprovalPolicy, ApprovalDecision, str | None] | None:
     """Decide one call for *session_id*.
 
-    :returns: ``None`` when the session is unknown or records no workspace.
-        Without a workspace there is no root to judge "inside the workspace"
-        against, so the caller keeps the existing card.
+    :returns: ``None`` when the session is unknown, or records no workspace
+        and the call is not R3. Without a workspace there is no root to judge
+        "inside the workspace" against, so only R3 denial applies; R3 rules
+        that depend on the roots themselves are skipped.
     """
     context = _session_context(conversation_store, session_id)
-    if context is None or not context[1]:
+    if context is None:
         return None
     project_id, roots = context
     store = store_for(conversation_store)
+    if not roots:
+        policy, _roots = _effective_policy(store, project_id, [])
+        decision = decide(policy, tool_name, tool_input, [])
+        if decision.outcome != "deny" or decision.rule_id in _ROOT_DEPENDENT_RULES:
+            return None
+        return policy, decision, project_id
     policy, roots = _effective_policy(store, project_id, roots)
     return policy, decide(policy, tool_name, tool_input, roots), project_id
 
@@ -688,6 +698,29 @@ async def expire_overdue(
     return live
 
 
+def call_fingerprint(
+    tool_name: str, tool_input: Mapping[str, Any] | None, params: ElicitationRequestParams
+) -> str:
+    """sha256 of the tool name and canonical input (the card preview without input).
+
+    Harness elicitation ids can repeat for a different call (per-process
+    counters, hashed request ids), so an escalation is resumed only for the
+    same fingerprint.
+    """
+    if tool_input is not None:
+        body = json.dumps(tool_input, sort_keys=True, separators=(",", ":"), default=str)
+    else:
+        body = "preview:" + str(getattr(params, "content_preview", "") or "")
+    return hashlib.sha256(f"{tool_name}\0{body}".encode()).hexdigest()
+
+
+def _foreign_id() -> OmnigentError:
+    return OmnigentError(
+        "This elicitation id belongs to another session's approval request.",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
 async def gate_harness_elicitation(
     request: Any,
     *,
@@ -701,20 +734,64 @@ async def gate_harness_elicitation(
 ) -> Any:
     """Decide a harness permission card before it is published.
 
+    Fails to the normal card: an unexpected error returns :data:`NOT_GATED`,
+    never an approval. Request errors (an id owned by another session) still
+    reach the hook as 400.
+
     :returns: :data:`NOT_GATED` to publish the normal card; an
         :class:`ElicitationResult` verdict; or ``None`` when the hook
         disconnected while bots were deciding (a retry with the same id
-        resumes the wait).
+        and the same call resumes the wait).
     """
+    try:
+        return await _gate(
+            request,
+            session_id=session_id,
+            params=params,
+            elicitation_id=elicitation_id,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            conversation_store=conversation_store,
+            timeout_s=timeout_s,
+        )
+    except OmnigentError:
+        raise
+    except Exception:
+        _logger.exception("approval gate failed for %s; showing the normal card", elicitation_id)
+        return NOT_GATED
+
+
+async def _gate(
+    request: Any,
+    *,
+    session_id: str,
+    params: ElicitationRequestParams,
+    elicitation_id: str,
+    tool_name: str | None,
+    tool_input: Mapping[str, Any] | None,
+    conversation_store: Any | None,
+    timeout_s: float,
+) -> Any:
     if not is_permission_card(params, tool_name) or tool_name is None:
         return NOT_GATED
     if not approval_settings().enabled:
         return NOT_GATED
     store = store_for(conversation_store)
+    fingerprint = call_fingerprint(tool_name, tool_input, params)
+    owner_session = _normal_id(session_id)
+    reopen: Escalation | None = None
     if store is not None:
         existing = await asyncio.to_thread(store.get_escalation, elicitation_id)
-        if existing is not None and existing.session_id == _normal_id(session_id):
-            return await _wait_for_bots(request, store, existing, timeout_s)
+        if existing is not None:
+            if existing.session_id != owner_session:
+                raise _foreign_id()
+            if existing.call_fingerprint == fingerprint:
+                # The same call again (a hook retry): resume or return its verdict.
+                return await _wait_for_bots(request, store, existing, timeout_s)
+            if existing.status == PENDING_BOT:
+                await finalize(store, existing, status="cancel", decided_by="system:superseded")
+                existing = await asyncio.to_thread(store.get_escalation, elicitation_id)
+            reopen = existing
     if conversation_store is None:
         from omnigent.runtime import get_conversation_store
 
@@ -770,24 +847,44 @@ async def gate_harness_elicitation(
         _remember_owner_card(elicitation_id, context)
         return NOT_GATED
     now = int(time.time())
-    escalation, created = await asyncio.to_thread(
-        store.create_escalation,
-        Escalation(
-            id=elicitation_id,
-            session_id=session_id,
-            project_id=project_id,
-            tool_name=tool_name,
-            args_summary=json.dumps(args_summary(tool_input), separators=(",", ":")),
-            risk_class=decision.risk_class.value,
-            rule_id=decision.rule_id,
-            policy_hash=decision.policy_hash,
-            status=PENDING_BOT,
-            decided_by=None,
-            created_at=now,
-            deadline_at=now + policy.escalation_timeout_seconds,
-            decided_at=None,
-        ),
+    candidate = Escalation(
+        id=elicitation_id,
+        session_id=owner_session,
+        project_id=project_id,
+        tool_name=tool_name,
+        args_summary=json.dumps(args_summary(tool_input), separators=(",", ":")),
+        risk_class=decision.risk_class.value,
+        rule_id=decision.rule_id,
+        policy_hash=decision.policy_hash,
+        status=PENDING_BOT,
+        decided_by=None,
+        created_at=now,
+        deadline_at=now + policy.escalation_timeout_seconds,
+        decided_at=None,
+        call_fingerprint=fingerprint,
     )
+    if reopen is not None:
+        reopened = await asyncio.to_thread(
+            store.reopen_escalation, candidate, previous_fingerprint=reopen.call_fingerprint
+        )
+        escalation = reopened or await asyncio.to_thread(store.get_escalation, elicitation_id)
+        created = reopened is not None
+    else:
+        escalation, created = await asyncio.to_thread(store.create_escalation, candidate)
+    if escalation is None or escalation.session_id != owner_session:
+        raise _foreign_id()
+    if escalation.call_fingerprint != fingerprint:
+        # A concurrent different call holds this id; let the owner decide this one.
+        await asyncio.to_thread(
+            _audit,
+            store,
+            context,
+            elicitation_id=elicitation_id,
+            outcome="escalated_owner",
+            decided_by=decided_by,
+        )
+        _remember_owner_card(elicitation_id, context)
+        return NOT_GATED
     if created:
         await asyncio.to_thread(
             _audit,

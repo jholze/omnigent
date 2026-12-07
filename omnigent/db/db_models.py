@@ -3472,6 +3472,8 @@ class SqlApprovalEscalation(OmnigentBase):
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     deadline_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     decided_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # sha256 of the tool name and canonical input; a reused id with another call reopens.
+    call_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     __table_args__ = (
         Index(

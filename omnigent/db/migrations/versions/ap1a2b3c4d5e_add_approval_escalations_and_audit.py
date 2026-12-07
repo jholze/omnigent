@@ -56,6 +56,7 @@ def upgrade() -> None:
         sa.Column("created_at", sa.BigInteger(), nullable=False),
         sa.Column("deadline_at", sa.BigInteger(), nullable=False),
         sa.Column("decided_at", sa.BigInteger(), nullable=True),
+        sa.Column("call_fingerprint", sa.String(length=64), nullable=True),
         sa.PrimaryKeyConstraint("workspace_id", "id"),
     )
     op.create_index(

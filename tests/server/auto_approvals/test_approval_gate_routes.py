@@ -157,7 +157,7 @@ async def test_ac_aap_008_r2_with_members_is_pending_bot_and_not_a_human_card(
 async def test_ac_aap_009_every_member_bot_is_notified_by_pull_and_push(world: World) -> None:
     """AC-AAP-009: all members see it via approvals_pending and get a push at their URL."""
     first = world.make_bot("push-bot-a")
-    second = world.make_bot("push-bot-b", owner="anna@bloopark.de")
+    second = world.make_bot("push-bot-b", owner=ANNA)
     eid, task = world.post_hook("Bash", CURL)
     try:
         await world.wait_pending(first, eid)
@@ -184,7 +184,7 @@ async def test_ac_aap_010_membership_needs_scope_active_onboarding_and_no_revoca
     from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
 
     mine = world.make_bot("scope-bot")
-    other_owner = world.make_bot("anna-bot", owner="anna@bloopark.de")
+    other_owner = world.make_bot("anna-bot", owner=ANNA)
     outside = world.make_bot("outside-bot", project_ids=("11111111111111111111111111111111",))
     revoked = world.make_bot("revoked-bot")
     SqlAlchemyChatStore(world.db_uri).revoke_agent_account(revoked.account_id, JENS)
@@ -200,7 +200,7 @@ async def test_ac_aap_011_first_answer_wins_second_gets_409_and_all_get_resolved
 ) -> None:
     """AC-AAP-011: first answer wins; second is 409 already_resolved; all get resolved."""
     first = world.make_bot("race-bot-a")
-    second = world.make_bot("race-bot-b", owner="anna@bloopark.de")
+    second = world.make_bot("race-bot-b", owner=ANNA)
     eid, task = world.post_hook("Bash", CURL)
     await world.wait_pending(first, eid)
 
@@ -696,3 +696,109 @@ async def test_ac_aap_009_args_summary_redacts_url_userinfo_and_keeps_plain_comm
     assert git["command"] == "git push -u origin feature"
     port = approval_gate.args_summary({"command": "psql -p 5432 appdb"})
     assert port["command"] == "psql -p 5432 appdb"
+
+
+# ── AC-AAP-008 / 011: a reused elicitation id is bound to its call ───
+
+
+async def test_ac_aap_008_reused_id_with_different_input_escalates_again(world: World) -> None:
+    """AC-AAP-008: the same id and session with another input never reuses an accept."""
+    bot = world.make_bot("reuse-bot")
+    eid, first = world.post_hook("Bash", CURL)
+    await world.wait_pending(bot, eid)
+    assert (await world.resolve(bot, eid, "accept")).ok
+    assert _behavior(await asyncio.wait_for(first, 20)) == "allow"
+
+    other = {"command": "curl https://example.com/other"}
+    _eid, second = world.post_hook("Bash", other, elicitation_id=eid)
+    try:
+        row = await world.wait_pending(bot, eid)
+        assert not second.done()
+    finally:
+        await _finish(second)
+
+    assert row["status"] == PENDING_BOT
+    stored = world.escalation(eid)
+    assert stored.call_fingerprint == approval_gate.call_fingerprint("Bash", other, None)
+    assert [r.outcome for r in world.audit(eid)].count("escalated") == 2
+
+
+async def test_ac_aap_012_reused_id_from_another_session_is_refused(world: World) -> None:
+    """AC-AAP-012: an id owned by another session's escalation gets 400, not its verdict."""
+    bot = world.make_bot("foreign-id-bot")
+    eid, first = world.post_hook("Bash", CURL)
+    await world.wait_pending(bot, eid)
+    assert (await world.resolve(bot, eid, "accept")).ok
+    await asyncio.wait_for(first, 20)
+    other_session = world.new_session()
+
+    response = await world.hook("Bash", CURL, session_id=other_session, elicitation_id=eid)
+
+    assert response.status_code == 400, response.text
+    stored = world.escalation(eid)
+    assert (stored.status, stored.decided_by) == ("accept", bot.decider)
+    assert world.audit(eid, session_id=other_session) == []
+
+
+async def test_ac_aap_011_hook_retry_with_same_id_and_input_gets_the_verdict(
+    world: World,
+) -> None:
+    """AC-AAP-011: a retry of the same call joins the escalation and gets the bot's answer."""
+    bot = world.make_bot("retry-bot")
+    eid, first = world.post_hook("Bash", CURL)
+    await world.wait_pending(bot, eid)
+    _eid, retry = world.post_hook("Bash", CURL, elicitation_id=eid)
+
+    assert (await world.resolve(bot, eid, "accept")).ok
+    responses = await asyncio.wait_for(asyncio.gather(first, retry), 20)
+    again = await world.hook("Bash", CURL, elicitation_id=eid)
+
+    assert [_behavior(r) for r in (*responses, again)] == ["allow"] * 3
+    assert [r.outcome for r in world.audit(eid)].count("escalated") == 1
+
+
+# ── AC-AAP-005: sessions without a workspace ────────────────────────
+
+
+async def test_ac_aap_005_r3_is_denied_in_a_session_without_workspace(world: World) -> None:
+    """AC-AAP-005: R3 is denied and audited without roots; R2 still shows the owner card."""
+    world.make_bot("no-roots-bot")
+    session_id = world.new_session(with_workspace=False)
+
+    denied = await world.hook("Bash", FORCE_PUSH, session_id=session_id)
+    eid, card = world.post_hook("Bash", CURL, session_id=session_id)
+    try:
+        deadline = time.monotonic() + 15
+        while eid not in await world.owner_pending_ids(session_id) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        owner_cards = await world.owner_pending_ids(session_id)
+    finally:
+        await _finish(card)
+
+    assert _behavior(denied) == "deny"
+    (row,) = world.audit(session_id=session_id)
+    assert (row.risk_class, row.outcome, row.rule_id) == ("R3", "deny", "r3.force_push")
+    assert eid in owner_cards
+    assert world.escalation(eid) is None
+
+
+# ── AC-AAP-013: the gate fails to a card, never to allow ────────────
+
+
+async def test_ac_aap_013_gate_error_shows_the_owner_card(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-AAP-013: an exception inside the gate publishes the normal card, no approval."""
+
+    def _broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("policy store unavailable")
+
+    monkeypatch.setattr(approval_gate, "evaluate", _broken)
+    eid, task = world.post_hook("Read", {"file_path": "README.md"})
+    try:
+        await _wait_owner_card(world, eid)
+        assert not task.done()
+    finally:
+        await _finish(task)
+
+    assert world.audit(eid) == []
