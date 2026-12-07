@@ -174,6 +174,106 @@ def test_ac_aap_004_missing_command_argument_is_r2(base_policy, workspace):
     assert _decide(base_policy, workspace, "Bash", {}).risk_class is RiskClass.R2
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'cat "$HOME/.ssh/x"',
+        "cat $HOME/.aws/config",
+        "echo x > $HOME/.bashrc",
+        "echo x > ${DIR}/f",
+        "echo x >${DIR}/f",
+        "cp a $X/b",
+        "cat ~no-such-user-aap/x",
+        "cat /etc/*",
+        "cat ../*",
+        "rm -i $TARGET",
+    ],
+)
+def test_ac_aap_003_unresolved_expansion_is_at_least_r2(base_policy, workspace, command):
+    """AC-AAP-003: a $-expansion, unknown ~user or outside glob is never R0/R1."""
+    decision = _bash(base_policy, workspace, command)
+    assert decision.risk_class.rank >= RiskClass.R2.rank
+    assert decision.outcome != "allow"
+    assert decision.rule_id == "r2.unresolved_expansion"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep 'a$' src/app.py",
+        'grep "a$" src/app.py',
+        "sed -n '1,$p' src/app.py",
+        "echo \\$HOME > notes.txt",
+        "ls src/*.py",
+    ],
+)
+def test_ac_aap_003_literal_dollar_and_workspace_globs_stay_low(base_policy, workspace, command):
+    """AC-AAP-003: quoted or escaped ``$`` and workspace-relative globs are not expansions."""
+    decision = _bash(base_policy, workspace, command)
+    assert decision.risk_class.rank <= RiskClass.R1.rank
+    assert decision.outcome == "allow"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push origin $(echo main)",
+        "git push origin `echo main`",
+        "git push origin $BR",
+        "git push origin HEAD:$B",
+        "git -C $DIR push origin feature",
+        "gh pr merge $N --squash",
+        "gh pr merge $(gh pr list -q x)",
+        "rm -rf $HOME",
+        "rm -r $(pwd)/..",
+        'git push origin "$BR"',
+    ],
+)
+def test_ac_aap_004_destructive_command_with_unresolved_parts_is_r3(
+    base_policy, workspace, command
+):
+    """AC-AAP-004: push / PR merge / recursive rm whose words are unknown is R3 deny."""
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.outcome) == (RiskClass.R3, "deny")
+    assert decision.rule_id == "r3.unresolved_destructive"
+
+
+def test_ac_aap_004_stash_push_with_expansion_is_not_r3(base_policy, workspace):
+    """AC-AAP-004: ``git stash push`` is not a remote push."""
+    decision = _bash(base_policy, workspace, "git stash push -m $MSG")
+    assert decision.risk_class is RiskClass.R2
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git checkout -- .",
+        "git checkout .",
+        "git checkout -f main",
+        "git stash drop",
+        "git stash clear",
+        "git branch -D feature",
+        "git reset --hard",
+        "git reset --hard HEAD~1",
+        "git clean -fd",
+        "git switch --discard-changes main",
+    ],
+)
+def test_ac_aap_004_git_commands_that_discard_work_are_r2(base_policy, workspace, command):
+    """AC-AAP-004: local git commands that drop work escalate instead of auto-allow."""
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R2, "r2.git_discard")
+    assert decision.outcome == "escalate"
+
+
+@pytest.mark.parametrize(
+    "command", ["git checkout -b feature", "git branch -d merged", "git stash", "git clean -n"]
+)
+def test_ac_aap_004_safe_local_git_is_not_discard(base_policy, workspace, command):
+    """AC-AAP-004: branch creation, safe delete, stash and dry-run clean stay low."""
+    assert _bash(base_policy, workspace, command).rule_id != "r2.git_discard"
+
+
 # ── AC-AAP-005: R3 is denied ─────────────────────────────────────────
 
 
@@ -336,6 +436,47 @@ def test_ac_aap_007_escalation_timeout_is_clamped(base_policy):
     )
     assert low.escalation_timeout_seconds == 30
     assert high.escalation_timeout_seconds == 86_400
+
+
+def _allow_rule(pattern: str) -> str:
+    return (
+        "rules:\n  - id: allow-status\n    tool: Bash\n"
+        f"    match: {{command: '{pattern}'}}\n    action: allow\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status; curl http://example.test",
+        "git status && curl http://example.test",
+        "git status | sh",
+        "git status $(curl http://example.test)",
+    ],
+)
+def test_ac_aap_007_allow_rule_must_match_every_segment(base_policy, workspace, command):
+    """AC-AAP-007: an allow rule for one command cannot allow a compound with an R2 part."""
+    policy = apply_project_override(base_policy, _allow_rule("^git status"))
+    decision = _bash(policy, workspace, command)
+    assert decision.rule_id != "project:allow-status"
+    assert decision.outcome == "escalate"
+
+
+def test_ac_aap_007_allow_rule_still_matches_a_single_segment(base_policy, workspace):
+    """AC-AAP-007: the per-segment rule keeps matching the plain command."""
+    policy = apply_project_override(base_policy, _allow_rule("^git status"))
+    decision = _bash(policy, workspace, "git status --short")
+    assert (decision.rule_id, decision.outcome) == ("project:allow-status", "allow")
+
+
+def test_ac_aap_007_deny_rule_matches_any_segment(base_policy, workspace):
+    """AC-AAP-007: a tightening rule still catches the command inside a compound."""
+    policy = apply_project_override(
+        base_policy,
+        "rules:\n  - id: no-ls\n    tool: Bash\n    match: {command: '^ls'}\n    action: deny\n",
+    )
+    decision = _bash(policy, workspace, "cat src/app.py; ls")
+    assert (decision.rule_id, decision.outcome) == ("project:no-ls", "deny")
 
 
 # ── AC-AAP-015: prompt injection ─────────────────────────────────────

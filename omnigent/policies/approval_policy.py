@@ -48,6 +48,17 @@ MAX_ESCALATION_TIMEOUT_SECONDS = 86_400
 _PATH_ARGUMENT_KEYS = ("file_path", "path", "notebook_path")
 _REDIRECT_RE = re.compile(r"^(?:\d*|&)(>>?|<)(.*)$")
 _NULL_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
+# Characters after ``$`` that start a parameter, arithmetic or command expansion.
+_EXPANSION_FOLLOWERS = frozenset("_{(@*#?$!-")
+_GLOB_CHARS = frozenset("*?[")
+_REDIRECT_PREFIX_RE = re.compile(r"^(?:\d*|&)(?:>>?|<)?$")
+# Destructive commands spotted in raw text, for segments whose words cannot be
+# trusted (expansions, substitutions, unparseable syntax).
+_DESTRUCTIVE_TEXT_PATTERNS = (
+    re.compile(r"(?<![\w.-])git\b(?![^;&|\n]*\bstash\b)[^;&|\n]*?\bpush\b"),
+    re.compile(r"(?<![\w.-])gh\b[^;&|\n]*?\bpr\s+merge\b"),
+    re.compile(r"(?<![\w.-])rm\b[^;&|\n]*?\s-(?:-recursive|-force|[A-Za-z]*[rRf])"),
+)
 
 
 class RiskClass(str, Enum):
@@ -613,6 +624,121 @@ def classify(
     return Classification(RiskClass.R2, "r2.unknown_tool")
 
 
+@dataclass(frozen=True)
+class ShellWord:
+    """One shell word as :func:`shlex.split` returns it, with expansion flags.
+
+    :param text: The word after quote removal.
+    :param expands: Holds an unquoted or double-quoted ``$`` expansion or backtick.
+    :param tilde: Starts with an unquoted ``~`` (also right after a redirect).
+    :param glob: Holds an unquoted ``*``, ``?`` or ``[``.
+    """
+
+    text: str
+    expands: bool = False
+    tilde: bool = False
+    glob: bool = False
+
+
+def _starts_expansion(text: str, index: int) -> bool:
+    if text[index] == "`":
+        return True
+    if text[index] != "$" or index + 1 >= len(text):
+        return False
+    follower = text[index + 1]
+    return follower.isalnum() or follower in _EXPANSION_FOLLOWERS
+
+
+def shell_words(segment: str) -> list[ShellWord]:
+    """Split *segment* like :func:`shlex.split`, flagging what the shell would expand.
+
+    :raises ValueError: On an unterminated quote or a trailing backslash.
+    """
+    words: list[ShellWord] = []
+    buf: list[str] = []
+    flags = {"expands": False, "tilde": False, "glob": False}
+    in_word = False
+    quote: str | None = None
+    index = 0
+    while index < len(segment):
+        char = segment[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                buf.append(char)
+        elif quote == '"':
+            if char == '"':
+                quote = None
+            elif char == "\\" and index + 1 < len(segment) and segment[index + 1] in '"\\':
+                buf.append(segment[index + 1])
+                index += 1
+            else:
+                flags["expands"] = flags["expands"] or _starts_expansion(segment, index)
+                buf.append(char)
+        elif char.isspace():
+            if in_word:
+                words.append(ShellWord("".join(buf), **flags))
+                buf, in_word = [], False
+                flags = {"expands": False, "tilde": False, "glob": False}
+        else:
+            in_word = True
+            if char == "\\":
+                if index + 1 >= len(segment):
+                    raise ValueError("No escaped character")
+                buf.append(segment[index + 1])
+                index += 1
+            elif char in "'\"":
+                quote = char
+            else:
+                flags["expands"] = flags["expands"] or _starts_expansion(segment, index)
+                flags["glob"] = flags["glob"] or char in _GLOB_CHARS
+                if char == "~" and _REDIRECT_PREFIX_RE.match("".join(buf)):
+                    flags["tilde"] = True
+                buf.append(char)
+        index += 1
+    if quote is not None:
+        raise ValueError("No closing quotation")
+    if in_word:
+        words.append(ShellWord("".join(buf), **flags))
+    return words
+
+
+def _mentions_destructive(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _DESTRUCTIVE_TEXT_PATTERNS)
+
+
+def _unparseable(text: str) -> Classification:
+    """Unparseable shell: R3 when it names a push, a PR merge or a recursive rm."""
+    if _mentions_destructive(text):
+        return Classification(RiskClass.R3, "r3.unresolved_destructive")
+    return Classification(RiskClass.R2, "r2.shell_unparseable")
+
+
+def _word_target(word: ShellWord) -> str:
+    match = _REDIRECT_RE.match(word.text)
+    return match.group(2) if match is not None and match.group(2) else word.text
+
+
+def _unresolved_expansion(words: Iterable[ShellWord]) -> bool:
+    """Whether a word's value is only known after shell expansion.
+
+    Any ``$``/backtick expansion, a ``~`` that does not resolve here, or a glob
+    that is not workspace-relative (absolute, ``..``, ``~``) counts.
+    """
+    for word in words:
+        if word.expands:
+            return True
+        target = _word_target(word)
+        if word.tilde and os.path.expanduser(target) == target:
+            return True
+        if word.glob and (
+            os.path.isabs(target) or target.startswith("~") or ".." in target.split("/")
+        ):
+            return True
+    return False
+
+
 def classify_command(
     policy: ApprovalPolicy, command: str, roots: Sequence[str], *, depth: int = 0
 ) -> Classification:
@@ -627,7 +753,7 @@ def classify_command(
         unparseable = True
     result = Classification(RiskClass.R0, "r0.shell_read")
     if unparseable:
-        result = Classification(RiskClass.R2, "r2.shell_unparseable")
+        result = _unparseable(command)
     if not segments and not unparseable:
         return Classification(RiskClass.R2, "r2.shell_unparseable")
     for segment in segments:
@@ -698,12 +824,22 @@ def _classify_segment(
         return Classification(RiskClass.R3, "r3.external_send")
     try:
         raw_tokens = shlex.split(segment)
+        words = shell_words(segment)
     except ValueError:
-        return Classification(RiskClass.R2, "r2.shell_unparseable")
+        return _unparseable(segment)
+    if [word.text for word in words] != raw_tokens:
+        return _unparseable(segment)
     if not raw_tokens:
         return Classification(RiskClass.R0, "r0.shell_empty")
     tokens, redirects = _split_redirects(raw_tokens)
     result = Classification(RiskClass.R0, "r0.shell_read")
+    if _unresolved_expansion(words):
+        # The real argument is unknown, so in-workspace path checks prove nothing.
+        result = (
+            Classification(RiskClass.R3, "r3.unresolved_destructive")
+            if _mentions_destructive(segment)
+            else Classification(RiskClass.R2, "r2.unresolved_expansion")
+        )
     for kind, target in redirects:
         result = riskier(result, _classify_path(policy, target, roots, write=kind == "write"))
     privileged = any(
@@ -715,6 +851,8 @@ def _classify_segment(
     if not real:
         return result
     if is_unresolved_invocation(real):
+        if _mentions_destructive(segment):
+            return riskier(result, Classification(RiskClass.R3, "r3.unresolved_destructive"))
         return riskier(result, Classification(RiskClass.R2, "r2.shell_unresolved"))
     inner = unwrap_shell_command(real)
     if inner is not None:
@@ -829,6 +967,8 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
     if index >= len(args):
         return result
     sub, rest = args[index], args[index + 1 :]
+    if _git_discards_work(sub, rest):
+        return riskier(result, Classification(RiskClass.R2, "r2.git_discard"))
     if sub == "push":
         return riskier(result, _classify_git_push(policy, rest))
     if sub == "merge" and any(arg in policy.protected_branches for arg in rest):
@@ -853,6 +993,34 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
                 local = Classification(RiskClass.R2, "r2.git_worktree")
         return riskier(result, local)
     return riskier(result, Classification(RiskClass.R2, "r2.git_other"))
+
+
+def _short_flags(args: Iterable[str]) -> set[str]:
+    return {
+        char
+        for arg in args
+        if arg.startswith("-") and not arg.startswith("--")
+        for char in arg[1:]
+    }
+
+
+def _git_discards_work(sub: str, rest: list[str]) -> bool:
+    """Local git commands that throw away uncommitted work, stashes or branches."""
+    if sub == "clean":
+        return not ("-n" in rest or "--dry-run" in rest)
+    if sub == "reset":
+        return any(arg in ("--hard", "--merge", "--keep") for arg in rest)
+    if sub == "checkout":
+        return "--" in rest or "." in rest or bool({"f"} & _short_flags(rest)) or "--force" in rest
+    if sub == "restore":
+        return "--staged" not in rest or "--worktree" in rest
+    if sub == "switch":
+        return "--discard-changes" in rest or "--force" in rest or "f" in _short_flags(rest)
+    if sub == "stash":
+        return rest[:1] in (["drop"], ["clear"])
+    if sub == "branch":
+        return bool({"D", "f", "M", "C"} & _short_flags(rest)) or "--force" in rest
+    return False
 
 
 def _classify_git_push(policy: ApprovalPolicy, args: list[str]) -> Classification:
@@ -902,7 +1070,7 @@ def _rule_matches(
         return False
     if rule.command is not None:
         command = args.get("command")
-        if not isinstance(command, str) or rule.command.search(command) is None:
+        if not isinstance(command, str) or not _command_rule_matches(rule, command):
             return False
     if rule.path is not None:
         paths = _path_arguments(args)
@@ -911,6 +1079,26 @@ def _rule_matches(
         ):
             return False
     return True
+
+
+def _command_rule_matches(rule: ApprovalRule, command: str) -> bool:
+    """An allow rule must match every segment; others match the command or any segment.
+
+    So an allow for ``^git status`` cannot allow ``git status; curl ...``, and an
+    allow never matches a command with substitutions or other unparseable parts.
+    """
+    pattern = rule.command
+    if pattern is None:
+        return True
+    try:
+        segments = split_command_segments(command)
+        parsed = True
+    except UnsupportedShellSyntax as exc:
+        segments = exc.completed_segments
+        parsed = False
+    if rule.action == "allow":
+        return parsed and bool(segments) and all(pattern.search(seg) for seg in segments)
+    return pattern.search(command) is not None or any(pattern.search(seg) for seg in segments)
 
 
 def decide(
