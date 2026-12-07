@@ -384,7 +384,7 @@ def start_live_server(
             resp = httpx.get(f"{base_url}/health", timeout=2)
             if resp.status_code == 200:
                 return proc, base_url
-        except (httpx.ConnectError, httpx.TimeoutException):
+        except httpx.TransportError:
             # A loaded CI worker can stall a single 2s probe (ConnectTimeout);
             # keep polling until the 30s startup deadline instead of erroring.
             pass
