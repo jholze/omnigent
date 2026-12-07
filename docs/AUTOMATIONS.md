@@ -303,7 +303,9 @@ tools: `automation_create`, `automation_list`, `automation_get`,
 below with the caller's credentials, so ownership, sharing, and validation are
 exactly the REST behavior. Writes return the planned request unless `confirm`
 is boolean `true`; the delete preview names the task and its run history in
-`will_lose`. The tools are absent when automations are disabled. A
+`will_lose`. A preview first reads the task (or, for create, the task list)
+through REST, so it is refused wherever the write would be, and a shared
+viewer gets 404 as on the owner-only routes. The tools are absent when automations are disabled. A
 project-scoped agent account is refused with 403 `out_of_scope`. See
 [MCP tools](mcp.md#tools) for arguments.
 

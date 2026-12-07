@@ -145,6 +145,13 @@ with its status in `structuredContent.http_status`. An argument outside the
 tool schema is refused with `invalid_arguments` before any request. A
 project-scoped agent account is refused with 403 `out_of_scope`.
 
+A write preview first reads through REST, so it is refused exactly where the
+write would be: `automation_create` reads `GET /v1/scheduled-tasks`, and
+`automation_update`, `automation_delete`, and `automation_run_now` read
+`GET /v1/scheduled-tasks/{id}`. A task you only view (`viewer_role` `viewer`)
+answers 404 `not_found` on these previews, as the owner-only write routes do.
+The preview read changes no task.
+
 ### Stall detection
 
 A running turn that emits no progress for `OMNIGENT_STALL_AFTER_S` seconds

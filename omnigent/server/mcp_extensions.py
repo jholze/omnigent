@@ -1457,8 +1457,25 @@ async def _automation_agent(api: _Api, args: Mapping[str, Any], tool: str) -> st
     return await _resolve_agent_id(api, picked)
 
 
+async def _automation_probe(api: _Api, args: Mapping[str, Any], path: str | None) -> Any:
+    """Before a preview, read through REST so it meets the write's scope refusal and owner check.
+
+    ``path`` names the task to read; ``None`` reads the caller's list instead.
+    A task the caller only views answers like the owner-only write route: 404.
+    """
+    if args.get("confirm") is True:
+        return None
+    if path is None:
+        return await _read(api, "GET", "/v1/scheduled-tasks")
+    task = await _read(api, "GET", path)
+    if not isinstance(task, dict) or task.get("viewer_role") != "owner":
+        raise ToolFailure("Scheduled task not found", code="not_found", http_status=404)
+    return task
+
+
 async def _automation_create(api: _Api, args: dict[str, Any]) -> Any:
     _automation_args("automation_create", args)
+    await _automation_probe(api, args, None)
     agent_id = await _automation_agent(api, args, "automation_create")
     if agent_id is None:
         raise ToolFailure("automation_create needs agent_id or agent_name")
@@ -1513,6 +1530,7 @@ async def _automation_update(api: _Api, args: dict[str, Any]) -> Any:
         if "state" in body and body["state"] != toggled:
             raise ToolFailure(f"state {body['state']!r} disagrees with pause/resume")
         body["state"] = toggled
+    await _automation_probe(api, args, path)
     agent_id = await _automation_agent(api, args, "automation_update")
     if agent_id is not None:
         body["agent_id"] = agent_id
@@ -1532,18 +1550,18 @@ async def _automation_delete(api: _Api, args: dict[str, Any]) -> Any:
     _automation_args("automation_delete", args)
     path = _automation_path(args)
     loss: str | None = None
-    if args.get("confirm") is not True:
-        task = await _read(api, "GET", path)
-        name = task.get("name") if isinstance(task, dict) else None
+    task = await _automation_probe(api, args, path)
+    if task is not None:
         loss = (
-            f"Deletes automation {name!r} ({args['automation_id']}) and its run history. "
-            "Sessions created by its runs stay."
+            f"Deletes automation {task.get('name')!r} ({args['automation_id']}) and its run "
+            "history. Sessions created by its runs stay."
         )
     return await _write(api, args, "DELETE", path, {}, loss=loss)
 
 
 async def _automation_run_now(api: _Api, args: dict[str, Any]) -> Any:
     _automation_args("automation_run_now", args)
+    await _automation_probe(api, args, _automation_path(args))
     return await _write(
         api,
         args,
