@@ -133,6 +133,10 @@ class OnboardingService:
         payload = guide_payload(guide, project_id, delta=delta)
         if record is not None:
             payload["status"] = record.status
+        # Outside the guide file, so it does not change guide_hash.
+        from omnigent.server.bot_push import CALLBACK_GUIDE
+
+        payload["bot_push"] = CALLBACK_GUIDE
         return payload
 
     def status(

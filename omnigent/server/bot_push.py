@@ -76,6 +76,25 @@ REPLAY_WINDOW_SECONDS = 300
 #: Test-only: lets a callback use ``http://localhost`` or ``127.0.0.1``.
 ALLOW_LOCALHOST_ENV = "OMNIGENT_BOT_PUSH_ALLOW_LOCALHOST"
 
+#: Callback setup shown with the onboarding guide (``onboarding_get_guide``).
+CALLBACK_GUIDE: dict[str, Any] = {
+    "doc": "docs/APPROVAL_POLICY.md#bot-push",
+    "steps": [
+        "Pass callback_url (https, public host) to onboarding_submit_answers. "
+        "Optional: callback_type (omnigent_signed or grokbot_routine), callback_auth "
+        "(Bearer value for grokbot_routine, stored encrypted), events (default: all).",
+        "The first omnigent_signed callback returns signing_secret once. Store it; "
+        "rotate it with bot_push_rotate_secret.",
+        "Verify every delivery: X-Omnigent-Signature is v1=HMAC_SHA256(secret, "
+        "X-Omnigent-Timestamp + '.' + raw body); reject timestamps more than 300 s "
+        "from your clock; drop a repeated X-Omnigent-Event-Id.",
+        "When the owner approves onboarding, one bot_push.test ping is sent to your "
+        "callback; the approve response and bot_push_deliveries show the result.",
+        "Answer approvals with answer_elicitation; approvals_pending is the pull fallback.",
+    ],
+    "events": list(EVENT_TYPES),
+}
+
 _EVENT_ID_NAMESPACE = uuid.UUID("0b6c2f61-6a43-4f6e-9a55-1d3a4c2f7e10")
 _SETTINGS_TTL_SECONDS = 5.0
 _IDLE_POLL_SECONDS = 2.0
@@ -477,16 +496,6 @@ def publish_session_event(
         dedupe_key=f"{session_id}:{dedupe_key}",
         message=message,
     )
-
-
-def publish_in_background(**kwargs: Any) -> None:
-    """Schedule :func:`publish` on the ordered outbox writer thread."""
-    from omnigent.server.session_outbox import schedule_outbox_write
-
-    def _write() -> None:
-        publish(**kwargs)
-
-    schedule_outbox_write(_write)
 
 
 def has_result_block(text: str | None) -> bool:
