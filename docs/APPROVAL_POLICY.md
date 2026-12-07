@@ -35,17 +35,43 @@ A compound shell command (`a && b | c`) takes the riskiest class of its parts;
 shell syntax the parser cannot follow is R2.
 
 A word whose value is only known after shell expansion cannot be checked against
-the roots: `$VAR`, `${VAR}`, `$(...)`, backticks, a `~user` that does not
-resolve, and a glob that is absolute or uses `..`. Such a command is at least
+the roots: `$VAR`, `${VAR}`, `$(...)`, backticks, an unquoted brace expansion
+(`{a,b}`, `{1..3}`), a `~user` that does not resolve, and a glob that is
+absolute or uses `..`. Such a command is at least
 R2 (`r2.unresolved_expansion`), so `cat "$HOME/.ssh/x"` or `echo x > $DIR/f`
 escalates. A push, `gh pr merge` or recursive `rm` with such a word, or inside
 unparseable syntax, is R3 (`r3.unresolved_destructive`), for example
 `git push origin $BR` or `rm -rf $HOME`. A `$` in single quotes, an escaped `\$`
 and a workspace-relative glob such as `src/*.py` stay literal.
 
+A glob that could expand to a secret file is at least R2 (`r2.glob_secret`): a
+glob basename starting with `.` (`.e*`), or one that overlaps a secret pattern
+(`*.pem`, `id_rsa*`, and also `*` or `*.json`). `rm -rf *` and `rm -rf ./*` in
+the workspace root are R3 like `rm -rf .`. `cd` inside the roots is R0; `cd`
+alone, `cd -`, `cd ~` and `cd` out of the roots are R2. A descriptor
+duplication such as `2>&1` is part of the redirect, not a `&` separator.
+
 Local git commands that throw work away are R2 (`r2.git_discard`):
 `git checkout -- .`, `git checkout -f`, `git restore`, `git reset --hard`,
 `git clean` (not `-n`), `git stash drop`/`clear`, `git branch -D`.
+
+### Known limitations
+
+The classifier errs towards escalation. These cases escalate (R2) although they
+are often harmless:
+
+- Here-documents and here-strings, e.g. a commit message passed with
+  `git commit -F - <<EOF`, are unparseable shell.
+- Any `$` expansion, including `$?`, `$$`, `$1` and `$PWD`, even in an argument
+  that is not a path.
+- Commands run through wrappers the parser does not model, such as `xargs`,
+  `parallel` or `find -exec`, and any command outside the built-in lists.
+- After `cd dir`, later relative paths are still checked against the workspace
+  root, so `cd src && cat ../x` escalates.
+
+The R3 check for a push, PR merge or recursive `rm` inside unparseable shell
+looks at the text, so a command that only mentions `git push` inside a
+substitution or here-document is denied.
 
 ## Policy files
 
