@@ -95,6 +95,17 @@ _store_override: ApprovalStore | None = None
 _stores_lock = threading.Lock()
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by unguessable elicitation_id
 _owner_cards: dict[str, tuple[float, _DecisionContext]] = {}
+# Escalations this process is waiting on, by session; read by the session snapshot.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by session id; readers access-checked
+_waiting_by_session: dict[str, dict[str, Escalation]] = {}
+
+
+def pending_approvals_for(session_id: str) -> list[dict[str, Any]]:
+    """Escalations of *session_id* still waiting on project bots (``pending_bot``)."""
+    waiting = _waiting_by_session.get(_normal_id(session_id))
+    if not waiting:
+        return []
+    return [escalation_payload(escalation) for escalation in list(waiting.values())]
 
 
 def approval_settings() -> ApprovalSettings:
@@ -163,6 +174,7 @@ def reset_for_tests() -> None:
     _policy_cache.clear()
     _stores.clear()
     _owner_cards.clear()
+    _waiting_by_session.clear()
     _store_override = None
 
 
@@ -672,6 +684,8 @@ async def _wait_for_bots(
     _harness_elicitation_owners[elicitation_id] = _owner_session_id(escalation, request)
     disconnect = asyncio.create_task(_poll_request_disconnect(request))
     wait_until = time.monotonic() + max(0.0, timeout_s)
+    waiting_key = _normal_id(escalation.session_id)
+    _waiting_by_session.setdefault(waiting_key, {})[elicitation_id] = escalation
     try:
         while True:
             remaining_deadline = escalation.deadline_at - time.time()
@@ -701,6 +715,11 @@ async def _wait_for_bots(
     finally:
         if not disconnect.done():
             disconnect.cancel()
+        waiting = _waiting_by_session.get(waiting_key)
+        if waiting is not None:
+            waiting.pop(elicitation_id, None)
+            if not waiting:
+                _waiting_by_session.pop(waiting_key, None)
         if _harness_elicitation_registry.get(elicitation_id) is future:
             _harness_elicitation_registry.pop(elicitation_id, None)
             _harness_elicitation_owners.pop(elicitation_id, None)

@@ -6833,6 +6833,8 @@ async def _session_get_info_via_rest(
     snap: _JsonObject = resp.json()
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
+    approvals_value = snap.get("pending_approvals")
+    approvals = approvals_value if isinstance(approvals_value, list) else []
     snap_agent_name = _optional_string(snap.get("agent_name"))
     snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
@@ -6889,6 +6891,9 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            # Tool calls escalated to project bots: no card, state pending_bot.
+            "pending_approvals": approvals,
+            "pending_bot_count": len(approvals),
             **usage,
         }
     )

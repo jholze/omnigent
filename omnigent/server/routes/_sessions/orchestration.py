@@ -1731,6 +1731,13 @@ class _UnresolvedHarness:
 _UNRESOLVED_HARNESS = _UnresolvedHarness()
 
 
+def _pending_bot_approvals(session_id: str) -> list[dict[str, Any]]:
+    """Escalations of *session_id* waiting on project bots (``pending_bot``)."""
+    from omnigent.server import approval_gate
+
+    return approval_gate.pending_approvals_for(session_id)
+
+
 def _build_session_response(
     conv: Conversation,
     items: list[ConversationItem],
@@ -1933,6 +1940,8 @@ def _build_session_response(
             if pending_elicitation_events is not None
             else pending_elicitations.snapshot_for(conv.id)
         ),
+        # Escalations waiting on project bots render no card; expose them here.
+        pending_approvals=_pending_bot_approvals(conv.id),
         # Replay un-consumed web messages on native-terminal sessions
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions
