@@ -591,3 +591,87 @@ async def test_ac_aap_031_a_row_leased_by_a_dead_process_is_reclaimed_with_its_e
     assert [r.event_id for r in first] == [event_id]
     assert during == []
     assert [r.event_id for r in after] == [event_id]
+
+
+# ── DNS rebinding: deliveries pin the validated address (AC-AAP-026) ─
+
+PUBLIC_IP = "93.184.216.34"
+
+
+def _resolver(*addresses: str):
+    def resolve(host: str, port: int, **_kwargs: Any) -> list[Any]:
+        return [(2, 1, 6, "", (address, port)) for address in addresses]
+
+    return resolve
+
+
+def _plain_request(url: str) -> Any:
+    return bot_push._Request(url=url, body="{}", headers={"Content-Type": "application/json"})
+
+
+async def test_ac_aap_026_pin_request_connects_to_the_checked_ip_with_host_and_sni() -> None:
+    """AC-AAP-026: the request goes to the resolved public IP; Host and SNI keep the name."""
+    pinned = bot_push.pin_request(
+        _plain_request("https://bot.example.com:8443/hook?x=1"), resolve=_resolver(PUBLIC_IP)
+    )
+    assert not isinstance(pinned, str)
+    assert pinned.url == f"https://{PUBLIC_IP}:8443/hook?x=1"
+    assert pinned.headers["Host"] == "bot.example.com:8443"
+    assert pinned.sni_hostname == "bot.example.com"
+
+
+@pytest.mark.parametrize(
+    ("addresses", "expected"),
+    [((PUBLIC_IP, "10.0.0.5"), "callback_rejected"), (("169.254.169.254",), "callback_rejected")],
+)
+async def test_ac_aap_026_pin_request_rejects_a_name_that_now_resolves_internal(
+    addresses: tuple[str, ...], expected: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-AAP-026: a rebinding answer with any internal address is refused at delivery."""
+    monkeypatch.delenv(bot_push.ALLOW_LOCALHOST_ENV, raising=False)
+    result = bot_push.pin_request(
+        _plain_request("https://bot.example.com/hook"), resolve=_resolver(*addresses)
+    )
+    assert result == expected
+
+
+async def test_ac_aap_026_pin_request_reports_an_unresolvable_name() -> None:
+    """AC-AAP-026: no address means no delivery (retried later)."""
+
+    def fail(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise OSError("no such host")
+
+    result = bot_push.pin_request(_plain_request("https://bot.example.com/hook"), resolve=fail)
+    assert result == "callback_unresolvable"
+
+
+async def test_ac_aap_026_ip_literal_callbacks_are_not_re_resolved() -> None:
+    """AC-AAP-026: an IP literal was judged directly and is sent unchanged."""
+    request = _plain_request(f"https://{PUBLIC_IP}/hook")
+    assert bot_push.pin_request(request) is request
+
+
+async def test_ac_aap_026_delivery_uses_the_pinned_address(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-AAP-026: the dispatcher sends to the pinned IP with Host and SNI of the callback."""
+    bot = world.make_bot("pinned-bot", callback=False)
+    store = world.push_store
+    assert store.set_callback(
+        bot.account_id,
+        webhook_url="https://bot.example.com:8443/hook",
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        push_events=None,
+    )
+    store.issue_push_secret(bot.account_id)
+    monkeypatch.setattr(bot_push, "callback_url_rejected", lambda _url: False)
+    monkeypatch.setattr(bot_push.socket, "getaddrinfo", _resolver(PUBLIC_IP))
+    _publish(world, "approval.requested", "pin-1")
+
+    await world.deliver()
+
+    [request] = world.receivers.requests[8443]
+    assert request.url.host == PUBLIC_IP
+    assert request.headers["host"] == "bot.example.com:8443"
+    assert request.extensions.get("sni_hostname") == "bot.example.com"

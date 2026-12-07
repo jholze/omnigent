@@ -24,18 +24,21 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import random
 import re
+import socket
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -512,19 +515,20 @@ def backoff_seconds(attempt: int, active: BotPushSettings) -> float:
     return capped * random.uniform(0.5, 1.0)
 
 
+_LOCALHOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
 def _localhost_allowed() -> bool:
     return os.environ.get(ALLOW_LOCALHOST_ENV, "").strip().lower() in {"1", "true", "yes"}
 
 
 def callback_url_rejected(url: str) -> bool:
     """FR-065 check; ``http(s)://localhost`` passes only with the test flag."""
-    from urllib.parse import urlsplit
-
     from omnigent.server.agent_account_tokens import webhook_url_rejected
 
     if _localhost_allowed():
         host = urlsplit(url.strip()).hostname
-        if host in {"localhost", "127.0.0.1", "::1"}:
+        if host in _LOCALHOST_NAMES:
             return False
     return webhook_url_rejected(url)
 
@@ -534,6 +538,57 @@ class _Request:
     url: str
     body: str
     headers: dict[str, str]
+    # Set when the URL host was replaced by its validated IP; TLS still uses the name.
+    sni_hostname: str | None = None
+
+
+Resolver = Callable[..., list[Any]]
+
+
+def pin_request(request: _Request, *, resolve: Resolver | None = None) -> _Request | str:
+    """Resolve the callback host once, check every address, and connect to that IP.
+
+    Closes the DNS-rebinding gap between the FR-065 check and the connect: the
+    request goes to the validated address, with the original ``Host`` header and
+    TLS server name, so certificate checks still use the hostname. IP literals
+    and the localhost test hosts are returned unchanged.
+
+    :returns: The pinned request, or an error code (``callback_unresolvable``,
+        ``callback_rejected``).
+    """
+    from omnigent.util.ssrf import host_is_internal
+
+    parsed = urlsplit(request.url)
+    host = parsed.hostname
+    if not host:
+        return "callback_rejected"
+    if _localhost_allowed() and host in _LOCALHOST_NAMES:
+        return request
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return request
+    resolver = resolve or socket.getaddrinfo
+    try:
+        infos = resolver(host, parsed.port or 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return "callback_unresolvable"
+    addresses = [str(info[4][0]) for info in infos]
+    if not addresses or any(host_is_internal(address) for address in addresses):
+        return "callback_rejected"
+    address = addresses[0]
+    netloc = f"[{address}]" if ":" in address else address
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    host_header = parsed.netloc.rsplit("@", 1)[-1]
+    return _Request(
+        url=urlunsplit(parsed._replace(netloc=netloc)),
+        body=request.body,
+        headers={**request.headers, "Host": host_header},
+        sni_hostname=host,
+    )
 
 
 def _signed_request(
@@ -647,6 +702,8 @@ async def deliver_row(
     active = settings()
     limit = max_attempts if max_attempts is not None else active.max_attempts
     built = await asyncio.to_thread(_build_request, store, row, active)
+    if isinstance(built, _Request):
+        built = await asyncio.to_thread(pin_request, built)
     http_code: int | None = None
     if isinstance(built, str):
         error_code = built
@@ -657,6 +714,7 @@ async def deliver_row(
                 content=built.body,
                 headers=built.headers,
                 timeout=active.timeout_seconds,
+                extensions={"sni_hostname": built.sni_hostname} if built.sni_hostname else None,
             )
         except httpx.HTTPError as exc:
             error_code = type(exc).__name__
