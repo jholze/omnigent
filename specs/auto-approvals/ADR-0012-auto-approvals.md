@@ -5,9 +5,9 @@ Scope: jholze/omnigent fork, global for every Omnigent project. Per-project file
 
 ## 1. Problem
 
-Autonomous sessions (lead/coder/tester trees, bot-driven projects such as EQUent) stop on
+Autonomous sessions (lead/coder/tester trees, bot-driven projects) stop on
 approval cards. All sessions run under Jens' account, so every card waits for Jens.
-Example: EQUent child session 15806cea… (PR #302) waited on a `claude_native_permission`
+Example: a bot-driven child session waited on a `claude_native_permission`
 pre_tool_use card for a plain `Read` of a worktree file.
 Goal: Jens answers no cards. Low-risk actions are decided by policy; the rest goes to the
 bots that work in the project; nobody answering means deny-safe, never a card for Jens.
@@ -100,17 +100,17 @@ Never tokens, secrets or file contents.
 
 ### 3.7 Session→bot push (server side, replaces the agent-instruction Rückkanal)
 
-What existed before (verified 07.12.): only an agent-instruction Rückkanal. Leads call
-`~/.config/grokbot/notify-spec.sh "<session>" "approval" "<elicitation>"` (AGENTS.md
-"Approvals", agents/lead/config.yaml), which POSTs `{session, ticket, message}` with a Bearer
-key to a Grok Bot routine webhook. The server never pushes to bots: `chat_agent_outbox`
-exists since the team-chat migration but nothing writes or dispatches it; account
-`webhook_url` is stored but unused; manager webhook is not configured on prod.
+What existed before (verified 07.12.): only an agent-instruction Rückkanal. Leads call a
+local notify script (AGENTS.md "Approvals", agents/lead/config.yaml), which POSTs
+`{session, ticket, message}` with a Bearer key to a bot routine webhook. The server never
+pushes to bots: `chat_agent_outbox` exists since the team-chat migration but nothing writes
+or dispatches it; account `webhook_url` is stored but unused.
 
 Decision: one durable, server-side delivery path for every project member bot.
 - Outbox: reuse/complete `chat_agent_outbox` (one row per event × account): pending →
   delivered | dead_letter; lease-based claim; retries with exponential backoff + jitter
   (default 10 attempts, cap 1 h), dead-letter after the last attempt; `retry` via CLI/MCP.
+  Like escalation rows, the dispatcher serves only the default workspace.
 - Events: `approval.requested`, `approval.resolved` (= decision_resolved), `session.awaiting_decision`,
   `session.completed`, `session.failed`, `session.result_ready` (final assistant message of a
   top-level/orchestrator session contains a `RESULT` block). Recipients: all member bots of the
@@ -127,7 +127,7 @@ Decision: one durable, server-side delivery path for every project member bot.
     model text. Makes notify-spec.sh optional.
   - `callback_auth` is stored encrypted at rest with a server key, never returned, never logged.
 - Server-level extra target (optional, off unless env is set): `bot_push.targets` in server
-  config with `type: grokbot_routine`, `url_env`, `key_env` (e.g. GROKBOT_WEBHOOK_URL/KEY), and a
+  config with `type: grokbot_routine`, `url_env`, `key_env` (e.g. ROUTINE_WEBHOOK_URL/KEY), and a
   project filter — the old Rückkanal as a supported target without the shell script.
 - SSRF guard as FR-065 (HTTPS only, no internal addresses; localhost only with the test flag).
 - Delivery log per account: MCP tool `bot_push_deliveries` (own account; owner/admin sees all) and
@@ -181,10 +181,9 @@ Decision: one durable, server-side delivery path for every project member bot.
 
 ## 5. Known gaps (found 07.12.)
 
-- Prod has no `manager_webhook` block and no onboarding rows; the three EQUent bot accounts
-  (`equent-simon`, `equent-standin-bot`, `penpot-router-bot`) have project scope but an empty
+- Bot accounts created before this change can have project scope but an empty
   `webhook_url`. Until a callback URL is set through onboarding, they get escalations by pull
-  (MCP) only. Omnigent has no push path to the other Grok account today; nothing is invented.
+  (MCP) only. No push path to external bot accounts is invented beyond onboarding callbacks.
 - Account-level webhook delivery (ADR-0004 R1.1) was never implemented; this change adds it
   only for approval events.
 
@@ -192,7 +191,7 @@ Decision: one durable, server-side delivery path for every project member bot.
 
 | Version | Date | AC | Change | Reason | Approved by |
 | --- | --- | --- | --- | --- | --- |
-| 0.1 | 2026-12-07 | all | First version: policy engine, risk classes, lead escalation, Simon notifier off | Jens voice 18:06 | Spec |
+| 0.1 | 2026-12-07 | all | First version: policy engine, risk classes, lead escalation, [redacted] notifier off | Jens voice 18:06 | Spec |
 | 0.2 | 2026-12-07 | 008–011 | Notifier uses existing bot paths, on by default | Jens correction 18:08 | Jens |
 | 0.3 | 2026-12-07 | 008–013, 016 | No single lead: all project member bots, first answer wins, timeout deny-safe, lead tool optional | Jens correction 18:09 | Jens |
 | 0.4 | 2026-12-07 | 006, 007, 010, 019 | Global default policy; membership from MCP onboarding; callback URL via onboarding | Jens input 18:11 | Jens |
@@ -226,3 +225,11 @@ Decision: one durable, server-side delivery path for every project member bot.
 | 0.31 | 2026-12-07 | 004 | Known escalations kept: here-documents, every `$` expansion (`$?`, `$1`), unmodelled wrappers (`xargs`, `find -exec`), and relative paths after `cd` checked against the root; listed in docs/APPROVAL_POLICY.md | The classifier errs towards escalation; precision here needs a full shell parser | Spec |
 | 0.32 | 2026-12-07 | 003, 004, 005 | Redirect parsing covers `>&word`/`<&word` (a file unless `word` is digits or `-`), `>|`, `<>`, `&>`, `&>>`, `{fd}>`; quoted brace members and history/zsh `=cmd` expansions are unresolved; unparseable shell is raised to the class of the redirect targets and secret files in its loose words; a table-driven test keeps each form at least as strict as its spaced equivalent | `>&/etc/passwd` and `{"/etc",x}` were R0; review asked for one systematic grammar pass | Spec |
 | 0.33 | 2026-12-07 | 002, 005 | The shell tokenizer splits an unquoted `<`/`>` into its own operator word even inside a word (fd prefix only when the word so far is an fd); only operator words are redirects, so quoted `>` is literal. `git add` operands and `REV:path` of read subcommands get path and secret checks | `echo x>/etc/f` and `echo hi>.env` were R0/R1 | Spec |
+| 0.34 | 2026-12-07 | 008, 011, 012 | An escalation row stores a call fingerprint (sha256 of the tool name and canonical-JSON input, or the card preview without input). A reused id resumes the row only for the same session and fingerprint; a different call reopens a final row as `pending_bot` (the old decision stays in `approval_audit`) or cancels a pending one as `system:superseded` first; an id owned by another session gets 400. Residual risk: a bot answer sent for the old call while the row is being reopened can land on the new call | Harness ids can repeat for a different call, which reused an earlier accept | Spec |
+| 0.35 | 2026-12-07 | — | Sections 1, 3.7 and 5 are reworded without deployment identifiers; in row 0.1 a person's name is redacted as `[redacted]` | The ADR must follow the reference policy | Spec |
+| 0.36 | 2026-12-07 | 005 | Supersedes 0.7 for R3: a session without a workspace is still denied (and audited) for an R3 call that does not depend on the roots; everything else keeps the normal card | R3 must not reach a human card only because a session has no workspace | Spec |
+| 0.37 | 2026-12-07 | 001, 002 | Known gap: Codex and Antigravity elicitation hooks pass no tool name and are not gated; Cursor and generic agent hooks pass no `tool_input` and always classify R2. The hooks are not extended here | Docs claimed every native hook is gated | Spec |
+| 0.38 | 2026-12-07 | 020, 031 | The outbox dispatcher serves only the default workspace, like escalation rows | Same limit as 0.26 | Spec |
+| 0.39 | 2026-12-07 | 031 | A push POST times out after at most half the claim lease, and a claim takes only as many rows as finish within 80% of the lease | A slow batch could outlive its lease and be delivered twice | Spec |
+| 0.40 | 2026-12-07 | 005, 013 | An unexpected error inside the gate shows the normal card; it never approves | Fail safe | Spec |
+| 0.41 | 2026-12-07 | 032 | An idempotent onboarding re-submit that changes the callback writes a `callback_changed` audit row (type only, no URL) | A push target change must be auditable | Spec |

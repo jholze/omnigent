@@ -315,7 +315,7 @@ async def test_ac_070d_every_tool_matches_the_owner(chat_client, db_uri: str, mo
     token = created.json()["token"]
     allowed_session = _seed_session(db_uri, JENS)
     denied_session = _seed_session(db_uri, ANNA)
-    foreign = await create_account(chat_client, ANNA, "grok-anna")
+    foreign = await create_account(chat_client, ANNA, "other-bot")
     foreign_account_id = foreign.json()["account"]["id"]
     original = mcp_endpoint.tool_definitions
     real_call = mcp_endpoint._call_tool

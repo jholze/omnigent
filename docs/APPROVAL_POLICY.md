@@ -10,16 +10,19 @@ human only sees a card when a project has no member bots.
 ## Where it runs
 
 The gate runs in `_publish_and_wait_for_harness_elicitation`
-(`omnigent/server/routes/_sessions/orchestration.py`). Every native harness
-permission hook passes through it: Claude Code, Kimi, Devin, Cursor, Codex, Pi,
-and the generic agent hook. It decides only cards with `phase: pre_tool_use` and
-a `*_native_permission` policy name. `AskUserQuestion` and `ExitPlanMode` are
+(`omnigent/server/routes/_sessions/orchestration.py`). It decides hooks that pass
+a tool name: Claude Code and the other `pre_tool_use` native hooks, Cursor, Pi
+and the generic agent hook. Cursor and generic hooks send no `tool_input`, so
+they always classify R2. Codex and Antigravity elicitation hooks pass no tool
+name and are not gated; their cards reach the human. It decides only cards with
+`phase: pre_tool_use` and a `*_native_permission` policy name. `AskUserQuestion` and `ExitPlanMode` are
 real questions and always reach the human.
 
 Inputs are only the tool name, the structured tool arguments, the session's
 workspace roots, and the project id. Model text and tool descriptions are never
 inputs, so a prompt injection cannot change a decision. A session without a
-workspace is not gated.
+workspace is gated only for R3: a call that is R3 without roots (for example
+`git push --force`) is denied and audited; everything else shows the card.
 
 ## Risk classes
 
@@ -183,7 +186,9 @@ never hold tokens, secrets, model text, or file contents.
 The server pushes session events to every member bot with a callback. Rows go to
 the `chat_agent_outbox` table, one per event and bot, and survive a restart. A
 dispatcher task delivers them, retries with exponential backoff and jitter (10
-attempts, 1 h cap), then sets `dead_letter`.
+attempts, 1 h cap), then sets `dead_letter`. Like escalation rows, the dispatcher
+serves only the default workspace. Each POST times out below half the claim lease,
+and a claim takes only as many rows as fit in that lease.
 
 | Event | When |
 | --- | --- |
