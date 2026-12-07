@@ -56,7 +56,6 @@ _NULL_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
 # Characters after ``$`` that start a parameter, arithmetic or command expansion.
 _EXPANSION_FOLLOWERS = frozenset("_{(@*#?$!-")
 _GLOB_CHARS = frozenset("*?[")
-_REDIRECT_PREFIX_RE = re.compile(r"^(?:\d+|&|\{[A-Za-z_]\w*\})?(?:>>|>\||<>|>|<)?&?$")
 # Destructive commands spotted in raw text, for segments whose words cannot be
 # trusted (expansions, substitutions, unparseable syntax).
 _DESTRUCTIVE_TEXT_PATTERNS = (
@@ -638,6 +637,8 @@ class ShellWord:
     :param tilde: Starts with an unquoted ``~`` (also right after a redirect).
     :param glob: Holds an unquoted ``*``, ``?`` or ``[``.
     :param brace: Holds an unquoted brace expansion (``{a,b}`` or ``{1..3}``).
+    :param joined: Glued to the previous word with no whitespace between.
+    :param redirect: An unquoted redirect operator such as ``>``, ``2>&`` or ``<``.
     """
 
     text: str
@@ -645,6 +646,8 @@ class ShellWord:
     tilde: bool = False
     glob: bool = False
     brace: bool = False
+    joined: bool = False
+    redirect: bool = False
 
 
 _NO_FLAGS = {"expands": False, "tilde": False, "glob": False, "brace": False}
@@ -698,15 +701,25 @@ def _starts_expansion(text: str, index: int) -> bool:
     return follower.isalnum() or follower in _EXPANSION_FOLLOWERS
 
 
+_REDIRECT_OPERATORS = ("<<<", "<<", "<>", ">>", ">|", ">", "<")
+_FD_PREFIX_RE = re.compile(r"^(?:\d+|&|\{[A-Za-z_]\w*\})$")
+
+
 def shell_words(segment: str) -> list[ShellWord]:
-    """Split *segment* like :func:`shlex.split`, flagging what the shell would expand.
+    """Split *segment* into shell words, flagging what the shell would expand.
+
+    An unquoted ``<`` or ``>`` always starts its own operator word (``redirect``),
+    even inside a word: ``x>/etc/f`` is ``x``, ``>``, ``/etc/f``. A preceding
+    word made only of an fd (``2``, ``&``, ``{fd}``) becomes the operator's
+    prefix, and a ``&`` after ``>``/``<`` joins it (``2>&``). Words glued to
+    the previous one are ``joined``, so :func:`shlex_view` restores shlex words.
 
     :raises ValueError: On an unterminated quote or a trailing backslash.
     """
     words: list[ShellWord] = []
     buf: list[str] = []
     flags = dict(_NO_FLAGS)
-    in_word = False
+    in_word = quoted = joined = False
     quote: str | None = None
     index = 0
     while index < len(segment):
@@ -727,18 +740,36 @@ def shell_words(segment: str) -> list[ShellWord]:
                 buf.append(char)
         elif char.isspace():
             if in_word:
-                words.append(ShellWord("".join(buf), **flags))
-                buf, in_word = [], False
-                flags = dict(_NO_FLAGS)
+                words.append(ShellWord("".join(buf), joined=joined, **flags))
+            buf, flags, in_word, quoted, joined = [], dict(_NO_FLAGS), False, False, False
+        elif char in "<>":
+            current = "".join(buf)
+            prefix = ""
+            if in_word and not quoted and _FD_PREFIX_RE.match(current):
+                prefix, operator_joined = current, joined
+            else:
+                operator_joined = in_word or joined
+                if in_word:
+                    words.append(ShellWord(current, joined=joined, **flags))
+            operator = next(op for op in _REDIRECT_OPERATORS if segment.startswith(op, index))
+            index += len(operator)
+            if operator in ("<", ">") and segment.startswith("&", index):
+                operator += "&"
+                index += 1
+            words.append(ShellWord(prefix + operator, joined=operator_joined, redirect=True))
+            buf, flags, in_word, quoted, joined = [], dict(_NO_FLAGS), False, False, True
+            continue
         else:
             in_word = True
             if char == "\\":
                 if index + 1 >= len(segment):
                     raise ValueError("No escaped character")
                 buf.append(segment[index + 1])
+                quoted = True
                 index += 1
             elif char in "'\"":
                 quote = char
+                quoted = True
             else:
                 flags["expands"] = flags["expands"] or _starts_expansion(segment, index)
                 if char == "=" and not buf and segment[index + 1 : index + 2].isalpha():
@@ -746,15 +777,26 @@ def shell_words(segment: str) -> list[ShellWord]:
                 flags["glob"] = flags["glob"] or char in _GLOB_CHARS
                 if char == "{" and _starts_brace_expansion(segment, index):
                     flags["brace"] = True
-                if char == "~" and _REDIRECT_PREFIX_RE.match("".join(buf)):
+                if char == "~" and not buf:
                     flags["tilde"] = True
                 buf.append(char)
         index += 1
     if quote is not None:
         raise ValueError("No closing quotation")
     if in_word:
-        words.append(ShellWord("".join(buf), **flags))
+        words.append(ShellWord("".join(buf), joined=joined, **flags))
     return words
+
+
+def shlex_view(words: Iterable[ShellWord]) -> list[str]:
+    """Rejoin glued words, giving what :func:`shlex.split` returns for the segment."""
+    view: list[str] = []
+    for word in words:
+        if word.joined and view:
+            view[-1] += word.text
+        else:
+            view.append(word.text)
+    return view
 
 
 def _mentions_destructive(text: str) -> bool:
@@ -882,22 +924,30 @@ def _starts_with(tokens: Sequence[str], phrases: Iterable[tuple[str, ...]]) -> b
     )
 
 
-def _split_redirects(tokens: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
-    """Separate redirect targets (``> file``, ``2>>file``, ``< in``) from argv."""
+def _split_redirects(
+    tokens: list[str], operators: Sequence[bool] | None = None
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Separate redirect targets (``> file``, ``2>>file``, ``< in``) from argv.
+
+    :param operators: Per token, whether it is a real redirect operator (from
+        :func:`shell_words`); a quoted ``">"`` is then an ordinary argument.
+        Without it, any token shaped like a redirect counts.
+    """
     argv: list[str] = []
     redirects: list[tuple[str, str]] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
         match = _REDIRECT_RE.match(token)
-        if match is None:
+        if match is None or (operators is not None and not operators[index]):
             argv.append(token)
             index += 1
             continue
         operator, duplicate, target = match.group(1), match.group(2), match.group(3)
         if not target and index + 1 < len(tokens):
-            target = tokens[index + 1]
-            index += 1
+            if operators is None or not operators[index + 1]:
+                target = tokens[index + 1]
+                index += 1
         index += 1
         if operator in ("<<", "<<<"):
             continue  # here-document delimiter or here-string data, not a path
@@ -945,11 +995,13 @@ def _classify_segment(
         words = shell_words(segment)
     except ValueError:
         return _unparseable(policy, segment, roots)
-    if [word.text for word in words] != raw_tokens:
+    if shlex_view(words) != raw_tokens:
         return _unparseable(policy, segment, roots)
     if not raw_tokens:
         return Classification(RiskClass.R0, "r0.shell_empty")
-    tokens, redirects = _split_redirects(raw_tokens)
+    tokens, redirects = _split_redirects(
+        [word.text for word in words], [word.redirect for word in words]
+    )
     result = Classification(RiskClass.R0, "r0.shell_read")
     if _unresolved_expansion(words):
         # The real argument is unknown, so in-workspace path checks prove nothing.
@@ -1110,6 +1162,9 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
     sub, rest = args[index], args[index + 1 :]
     if _git_discards_work(sub, rest):
         return riskier(result, Classification(RiskClass.R2, "r2.git_discard"))
+    result = riskier(result, _git_path_operands(policy, sub, rest, roots))
+    if result.risk_class is RiskClass.R3:
+        return result
     if sub == "push":
         return riskier(result, _classify_git_push(policy, rest))
     if sub == "merge" and any(arg in policy.protected_branches for arg in rest):
@@ -1134,6 +1189,29 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
                 local = Classification(RiskClass.R2, "r2.git_worktree")
         return riskier(result, local)
     return riskier(result, Classification(RiskClass.R2, "r2.git_other"))
+
+
+def _git_path_operands(
+    policy: ApprovalPolicy, sub: str, rest: list[str], roots: Sequence[str]
+) -> Classification:
+    """Path checks for ``git add <path>`` and ``REV:path`` (``git show HEAD:.env``).
+
+    Staging or printing a secret file is R3, like reading it.
+    """
+    result = Classification(RiskClass.R0, "r0.git_read")
+    # Only read commands take ``REV:path``; a commit message may contain ``:``.
+    reads_revisions = sub in policy.git_read_subcommands or sub == "cat-file"
+    for arg in rest:
+        if arg.startswith("-"):
+            continue
+        path = None
+        if sub == "add":
+            path = arg
+        elif reads_revisions and ":" in arg and "://" not in arg:
+            path = arg.split(":", 1)[1]
+        if path:
+            result = riskier(result, _classify_path(policy, path, roots, write=False))
+    return result
 
 
 def _short_flags(args: Iterable[str]) -> set[str]:

@@ -53,7 +53,10 @@ duplication such as `2>&1` is part of the redirect, not a `&` separator.
 
 Every bash redirect form names its file the same way: `>`, `>>`, `>|`, `<>`,
 `&>`, `&>>`, `n>`, `{fd}>`, and `>&word`/`<&word` when `word` is not a
-descriptor number or `-`. A brace expansion counts even with quoted members
+descriptor number or `-`. An unquoted `<` or `>` is an operator even inside a
+word, so `echo x>/etc/f` is checked like `echo x > /etc/f`; a quoted or escaped
+`>` (`"a>b"`, `a\>b`) is literal. `git add <path>` and `git show REV:path` get
+the same path and secret-file checks as `cat`. A brace expansion counts even with quoted members
 (`{"/etc",x}`). History (`!!`) and zsh `=cmd` expansions are unresolved. Shell
 the parser cannot follow (here-documents, `$'..'`, line continuations,
 substitutions) is R2, raised to the class of any redirect target or secret file

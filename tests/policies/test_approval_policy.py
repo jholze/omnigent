@@ -337,6 +337,91 @@ def test_ac_aap_004_numeric_or_dash_ampersand_target_is_descriptor_duplication(
     assert decision.outcome == "allow"
 
 
+@pytest.mark.parametrize(
+    ("command", "rule_id"),
+    [
+        ("echo x>/etc/f", "r3.protected_path"),
+        ("echo hi>>/etc/f", "r3.protected_path"),
+        ("echo hi>&/etc/f", "r3.protected_path"),
+        ("echo x>~/.omnigent/y", "r3.protected_path"),
+        ("echo hi>.env", "r3.secret_file"),
+        ('echo "a">/etc/f', "r3.protected_path"),
+        ('echo a>"/etc/f"', "r3.protected_path"),
+        ("ls -la>/etc/f", "r3.protected_path"),
+        ("pytest tests>.env", "r3.secret_file"),
+        ("pytest -q>/etc/f", "r3.protected_path"),
+        ("echo a<.env", "r3.secret_file"),
+        ("cat a<.env", "r3.secret_file"),
+        ("echo a 2>/etc/f", "r3.protected_path"),
+        ("git log --format=%h>/etc/f", "r3.protected_path"),
+    ],
+)
+def test_ac_aap_005_redirect_glued_inside_a_word_is_classified_like_the_spaced_form(
+    base_policy, workspace, command, rule_id
+):
+    """AC-AAP-005: ``x>/etc/f`` redirects exactly like ``x > /etc/f``."""
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id, decision.outcome) == (
+        RiskClass.R3,
+        rule_id,
+        "deny",
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("echo x>out.txt", RiskClass.R1),
+        ("echo x>/dev/null", RiskClass.R0),
+        ("pytest -q 2>&1", RiskClass.R1),
+        ("pytest -q>out.txt 2>&1", RiskClass.R1),
+        ('echo "a>b"', RiskClass.R0),
+        ("echo 'a>b'", RiskClass.R0),
+        ("echo a\\>b", RiskClass.R0),
+        ("git log '--format=%h>x'", RiskClass.R0),
+    ],
+)
+def test_ac_aap_002_glued_workspace_redirects_and_quoted_operators_stay_allowed(
+    base_policy, workspace, command, expected
+):
+    """AC-AAP-002: a glued redirect inside the workspace stays R1; quoted ``>`` is literal."""
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.outcome) == (expected, "allow")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git add .env",
+        "git add src/.env",
+        "git add id_rsa",
+        "git show HEAD:.env",
+        "git show HEAD~1:config/server.pem",
+        "git cat-file -p HEAD:.env",
+    ],
+)
+def test_ac_aap_005_git_staging_or_printing_a_secret_file_is_r3(base_policy, workspace, command):
+    """AC-AAP-005: ``git add`` and ``REV:path`` operands get the secret-file check."""
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.outcome) == (RiskClass.R3, "deny")
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("git add src/app.py", RiskClass.R1),
+        ("git show HEAD:src/app.py", RiskClass.R0),
+        ('git commit -m "fix:.env handling"', RiskClass.R1),
+        ("git push origin HEAD:feature", RiskClass.R2),
+    ],
+)
+def test_ac_aap_002_git_path_operands_without_secrets_keep_their_class(
+    base_policy, workspace, command, expected
+):
+    """AC-AAP-002: ordinary ``git add`` / ``REV:path`` and commit messages are unchanged."""
+    assert _bash(base_policy, workspace, command).risk_class is expected
+
+
 # Each bash redirect or expansion form next to a plain, spaced equivalent. The form
 # must be classified at least as strictly: R3 stays R3, a write outside stays R2.
 SHELL_GRAMMAR_AUDIT = [
