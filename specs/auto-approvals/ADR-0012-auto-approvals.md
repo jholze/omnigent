@@ -233,3 +233,4 @@ Decision: one durable, server-side delivery path for every project member bot.
 | 0.39 | 2026-12-07 | 031 | A push POST times out after at most half the claim lease, and a claim takes only as many rows as finish within 80% of the lease | A slow batch could outlive its lease and be delivered twice | Spec |
 | 0.40 | 2026-12-07 | 005, 013 | An unexpected error inside the gate shows the normal card; it never approves | Fail safe | Spec |
 | 0.41 | 2026-12-07 | 032 | An idempotent onboarding re-submit that changes the callback writes a `callback_changed` audit row (type only, no URL) | A push target change must be auditable | Spec |
+| 0.42 | 2026-12-07 | 011 | A hook still waiting on an id whose row was reopened for another call returns `cancel` and never finalises or claims that row; `claim` also requires the waiter's call fingerprint | Without it, the earlier call took the later call's verdict | Spec |

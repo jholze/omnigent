@@ -657,7 +657,12 @@ async def finalize(
     if store is None:
         return False
     claimed = await asyncio.to_thread(
-        store.claim, escalation.id, status=status, decided_by=decided_by, now=int(time.time())
+        store.claim,
+        escalation.id,
+        status=status,
+        decided_by=decided_by,
+        now=int(time.time()),
+        call_fingerprint=escalation.call_fingerprint,
     )
     if not claimed:
         return False
@@ -925,8 +930,13 @@ async def _wait_for_bots(
         while True:
             remaining_deadline = escalation.deadline_at - time.time()
             if remaining_deadline <= 0:
+                current = await asyncio.to_thread(store.get_escalation, elicitation_id)
+                if _superseded(escalation, current):
+                    return _superseded_result()
                 await finalize(store, escalation, status=TIMEOUT, decided_by="system:timeout")
                 current = await asyncio.to_thread(store.get_escalation, elicitation_id)
+                if _superseded(escalation, current):
+                    return _superseded_result()
                 return _result_for_status(current or escalation)
             slice_s = min(
                 _ESCALATION_POLL_SECONDS, remaining_deadline, wait_until - time.monotonic()
@@ -944,10 +954,14 @@ async def _wait_for_bots(
                 status = verdict.action if verdict.action in ("accept", "decline") else "cancel"
                 await finalize(store, escalation, status=status, decided_by="user")
                 current = await asyncio.to_thread(store.get_escalation, elicitation_id)
+                if _superseded(escalation, current):
+                    return _superseded_result()
                 return _result_for_status(current) if current is not None else verdict
             if disconnect in done:
                 return None
             current = await asyncio.to_thread(store.get_escalation, elicitation_id)
+            if _superseded(escalation, current):
+                return _superseded_result()
             if current is not None and current.status != PENDING_BOT:
                 return _result_for_status(current)
     finally:
@@ -961,6 +975,15 @@ async def _wait_for_bots(
         if _harness_elicitation_registry.get(elicitation_id) is future:
             _harness_elicitation_registry.pop(elicitation_id, None)
             _harness_elicitation_owners.pop(elicitation_id, None)
+
+
+def _superseded_result() -> ElicitationResult:
+    return ElicitationResult(action="cancel")
+
+
+def _superseded(escalation: Escalation, current: Escalation | None) -> bool:
+    """Whether the row now belongs to another call that reused this id."""
+    return current is not None and current.call_fingerprint != escalation.call_fingerprint
 
 
 def _owner_session_id(escalation: Escalation, request: Any) -> str:

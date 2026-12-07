@@ -802,3 +802,41 @@ async def test_ac_aap_013_gate_error_shows_the_owner_card(
         await _finish(task)
 
     assert world.audit(eid) == []
+
+
+async def test_ac_aap_011_superseded_waiter_gets_cancel_not_the_new_calls_verdict(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-AAP-011: call A still waiting on a reused id never takes call B's answer."""
+    verdicts: dict[str, str] = {}
+    real_gate = approval_gate.gate_harness_elicitation
+
+    async def _spy(*args: object, **kwargs: object) -> object:
+        result = await real_gate(*args, **kwargs)
+        verdicts[str(kwargs["tool_input"]["command"])] = getattr(result, "action", str(result))
+        return result
+
+    monkeypatch.setattr(approval_gate, "gate_harness_elicitation", _spy)
+    bot = world.make_bot("stale-waiter-bot")
+    other = {"command": "curl https://example.com/other"}
+    eid, first = world.post_hook("Bash", CURL)
+    await world.wait_pending(bot, eid)
+    _eid, second = world.post_hook("Bash", other, elicitation_id=eid)
+    b_fingerprint = approval_gate.call_fingerprint("Bash", other, None)
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            stored = world.escalation(eid)
+            if stored.call_fingerprint == b_fingerprint and stored.status == PENDING_BOT:
+                break
+            await asyncio.sleep(0.05)
+        answered = await world.resolve(bot, eid, "accept")
+        first_response, second_response = await asyncio.wait_for(asyncio.gather(first, second), 20)
+    finally:
+        await _finish(first)
+        await _finish(second)
+
+    assert answered.ok, answered
+    assert verdicts == {CURL["command"]: "cancel", other["command"]: "accept"}
+    assert (_behavior(first_response), _behavior(second_response)) == ("deny", "allow")
+    assert [(r.outcome, r.decided_by) for r in world.audit(eid)][-1] == ("accept", bot.decider)

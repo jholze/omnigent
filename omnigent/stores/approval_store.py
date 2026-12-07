@@ -190,24 +190,36 @@ class ApprovalStore:
             row = _escalation_row(session, escalation_id)
             return _to_escalation(row) if row is not None else None
 
-    def claim(self, escalation_id: str, *, status: str, decided_by: str, now: int) -> bool:
+    def claim(
+        self,
+        escalation_id: str,
+        *,
+        status: str,
+        decided_by: str,
+        now: int,
+        call_fingerprint: str | None = None,
+    ) -> bool:
         """Move a ``pending_bot`` row to *status*. Only the first caller succeeds.
 
         :param status: ``accept`` / ``decline`` / ``cancel`` / ``timeout``.
+        :param call_fingerprint: When set, the row must still be for this call.
         :returns: ``True`` when this call made the transition.
         """
         if status not in FINAL_STATUSES:
             raise ValueError(f"unknown escalation status {status!r}")
 
         def _write(session: Session) -> bool:
-            result = session.execute(
-                update(SqlApprovalEscalation)
-                .where(
-                    SqlApprovalEscalation.workspace_id == current_workspace_id(),
-                    SqlApprovalEscalation.id == escalation_id,
-                    SqlApprovalEscalation.status == PENDING_BOT,
+            statement = update(SqlApprovalEscalation).where(
+                SqlApprovalEscalation.workspace_id == current_workspace_id(),
+                SqlApprovalEscalation.id == escalation_id,
+                SqlApprovalEscalation.status == PENDING_BOT,
+            )
+            if call_fingerprint is not None:
+                statement = statement.where(
+                    SqlApprovalEscalation.call_fingerprint == call_fingerprint
                 )
-                .values(status=status, decided_by=decided_by[:192], decided_at=now)
+            result = session.execute(
+                statement.values(status=status, decided_by=decided_by[:192], decided_at=now)
             )
             return bool(getattr(result, "rowcount", 0))
 
