@@ -202,3 +202,61 @@ async def test_unregistered_sources_keep_unsupported_alias_result(
     assert not any("beta_factory_" in s or "project_identities" in s for s in statements)
     if mode != "unrelated-task":
         assert not any("FROM scheduled_tasks" in s for s in statements)
+
+
+def _slack_message(text: str) -> dict[str, Any]:
+    return {"type": "session_message", "data": {"message": text}}
+
+
+@pytest.mark.asyncio
+async def test_lead_alias_with_idempotency_key_delivers_once(
+    manager: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The alias resolves to the manager's Lead first, and a retry with the same key replays."""
+    env = manager
+    from omnigent.server.routes.sessions import routes_events
+
+    targets: list[str] = []
+
+    async def policy(_request: Any, session_id: Any, *args: Any, **kwargs: Any) -> Any:
+        targets.append(session_id)
+        return {"verdict": "deny", "reason": "Stop before runner delivery"}
+
+    monkeypatch.setattr(routes_events, "_evaluate_input_policy", policy)
+    headers = {**env.headers, "Idempotency-Key": "slack-retry-1"}
+    first = await env.client.post(
+        "/v1/sessions/lead/events", headers=headers, json=_slack_message("Please look")
+    )
+    retry = await env.client.post(
+        "/v1/sessions/lead/events", headers=headers, json=_slack_message("Please look")
+    )
+    assert first.is_success, first.text
+    assert retry.status_code == first.status_code
+    assert retry.json() == first.json()
+    assert targets == [env.router]
+
+
+@pytest.mark.asyncio
+async def test_startup_wait_refuses_slack_forwarding_before_saving_input(
+    manager: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A startup-held Slack forward is refused up front instead of being saved for a drainer."""
+    env = manager
+    from omnigent.server.routes.sessions import routes_events
+
+    saved: list[Any] = []
+
+    class _Startup:
+        async def accepts(self, *_args: Any) -> bool:
+            return True
+
+        async def enqueue(self, *args: Any, **kwargs: Any) -> Any:
+            saved.append(args)
+
+    monkeypatch.setattr(routes_events, "session_inputs", lambda _app: _Startup())
+    response = await env.client.post(
+        "/v1/sessions/lead/events", headers=env.headers, json=_slack_message("Hold this")
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["code"] == "factory_router_unavailable"
+    assert saved == []

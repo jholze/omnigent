@@ -18,9 +18,18 @@ from omnigent.planes.routes import (
     record_route_planes,
     route_identity,
 )
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as app_module
+from omnigent.server import manager_webhook_dispatcher, session_live_state, stall_watchdog
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
+from omnigent.server.auth import create_auth_provider
+from omnigent.server.principals import principals, set_principal_resolver
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.test_factory_access import ALICE, AS_ALICE, AS_BOB, _app
 
@@ -199,6 +208,8 @@ async def test_project_lifespan_starts_no_application_workers(
     monkeypatch.setattr(FactoryRuntime, "start_beta_retention", forbidden)
     monkeypatch.setattr(ManagedSandboxReaper, "start", forbidden)
     monkeypatch.setattr(app_module, "_ensure_default_agents", forbidden)
+    monkeypatch.setattr(stall_watchdog, "start_stall_watchdog", forbidden)
+    monkeypatch.setattr(manager_webhook_dispatcher, "start_dispatcher", forbidden)
     caplog.set_level("INFO", logger=app_module.__name__)
     app = plane_app("project")
     async with app.router.lifespan_context(app):
@@ -246,3 +257,71 @@ async def test_session_plane_keeps_the_existing_worker_lifespan(
     app = plane_app(plane)
     async with app.router.lifespan_context(app):
         assert started == ["harness", "seed", "beta-hooks", "retention", "notifications"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plane", ["all", "session"])
+async def test_stall_watchdog_and_webhook_dispatcher_start_on_owning_planes(
+    plane_app, monkeypatch: pytest.MonkeyPatch, plane: str
+) -> None:
+    started = []
+    monkeypatch.setattr(
+        stall_watchdog, "start_stall_watchdog", lambda: started.append("watchdog") or None
+    )
+    monkeypatch.setattr(
+        manager_webhook_dispatcher,
+        "start_dispatcher",
+        lambda store: started.append("dispatcher") or None,
+    )
+    app = plane_app(plane)
+    async with app.router.lifespan_context(app):
+        assert started == ["watchdog", "dispatcher"]
+
+
+@pytest.mark.parametrize("plane", ["all", "session", "project"])
+def test_account_principal_resolver_is_installed_on_every_plane(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    plane: str,
+) -> None:
+    """A linked email authorizes the username on every plane; only the bootstrap is gated."""
+    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_COOKIE_SECRET", "ab" * 32)
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://localhost:8000")
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", "admin-pw-12345")
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_INIT_ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "admin-creds"))
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_AUTO_OPEN", "0")
+    monkeypatch.delenv("OMNIGENT_OIDC_ISSUER", raising=False)
+    accounts = SqlAlchemyAccountStore(db_uri)
+    set_principal_resolver(None)
+    try:
+        app = app_module.create_app(
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            file_store=SqlAlchemyFileStore(db_uri),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+            agent_cache=AgentCache(
+                artifact_store=LocalArtifactStore(str(tmp_path / "artifacts")),
+                cache_dir=tmp_path / "cache",
+            ),
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+            auth_provider=create_auth_provider(),
+            account_store=accounts,
+            plane=plane,
+        )
+        # Seeded after boot so the first-boot bootstrap still sees an empty user table.
+        accounts.create_user_with_password("linked-user", "hash")
+        accounts.link_google(
+            "https://issuer.example.com", "sub-1", "linked-user", "linked@example.com"
+        )
+        assert principals("linked-user") == {"linked-user", "linked@example.com"}
+        assert (accounts.get_user("admin") is None) == (plane == "project")
+    finally:
+        set_principal_resolver(None)
+        # create_app wires the (read-only on the project plane) store into this global.
+        session_live_state.configure(None)
+        if app.state.factory is not None:
+            app.state.factory.close()

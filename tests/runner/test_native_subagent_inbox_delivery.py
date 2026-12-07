@@ -444,6 +444,10 @@ async def test_parent_wake_follows_child_ownership(
     if expects_wake:
         assert len(server.wakes) == 1
         assert "sys_read_inbox" in server.wakes[0]["data"]["content"][0]["text"]
+        # The first wake shares its dedupe key with the server's returned-event wake.
+        assert server.wakes[0]["subagent_wake_key"] == subagent_work.subagent_wake_message_id(
+            CHILD_SESSION_ID, entry.wake_turn_key or entry.work_id
+        )
     else:
         assert server.wakes == []
 
