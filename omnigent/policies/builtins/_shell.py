@@ -303,6 +303,18 @@ def _skip_heredoc_bodies(
     return i
 
 
+def _ends_with_unescaped(buf: list[str], chars: str) -> bool:
+    """Whether *buf* ends in one of *chars* not escaped by an odd run of backslashes."""
+    if not buf or buf[-1] not in chars:
+        return False
+    backslashes = 0
+    for char in reversed(buf[:-1]):
+        if char != "\\":
+            break
+        backslashes += 1
+    return backslashes % 2 == 0
+
+
 def _split_unquoted_operators(command: str) -> list[str]:
     """Keep quoted arguments intact when splitting shell operators."""
     segments: list[str] = []
@@ -389,8 +401,10 @@ def _split_unquoted_operators(command: str) -> list[str]:
             at_word_start = False
             i = match.end()
             continue
-        elif ch == "&" and buf and buf[-1] in "<>" and command[i : i + 2] != "&&":
-            # ``2>&1`` / ``<&3`` duplicate a descriptor; the ``&`` is not a separator.
+        elif (ch == "&" and command[i : i + 2] != "&&" and _ends_with_unescaped(buf, "<>")) or (
+            ch == "|" and command[i : i + 2] != "||" and _ends_with_unescaped(buf, ">")
+        ):
+            # ``2>&1``, ``>&file``, ``<&3`` and ``>|file`` are redirects, not separators.
             buf.append(ch)
         elif command[i : i + 2] in ("&&", "||"):
             if not unsupported_segment:

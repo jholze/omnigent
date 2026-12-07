@@ -51,6 +51,14 @@ the workspace root are R3 like `rm -rf .`. `cd` inside the roots is R0; `cd`
 alone, `cd -`, `cd ~` and `cd` out of the roots are R2. A descriptor
 duplication such as `2>&1` is part of the redirect, not a `&` separator.
 
+Every bash redirect form names its file the same way: `>`, `>>`, `>|`, `<>`,
+`&>`, `&>>`, `n>`, `{fd}>`, and `>&word`/`<&word` when `word` is not a
+descriptor number or `-`. A brace expansion counts even with quoted members
+(`{"/etc",x}`). History (`!!`) and zsh `=cmd` expansions are unresolved. Shell
+the parser cannot follow (here-documents, `$'..'`, line continuations,
+substitutions) is R2, raised to the class of any redirect target or secret file
+its words reveal, so it is never weaker than the same command written plainly.
+
 Local git commands that throw work away are R2 (`r2.git_discard`):
 `git checkout -- .`, `git checkout -f`, `git restore`, `git reset --hard`,
 `git clean` (not `-n`), `git stash drop`/`clear`, `git branch -D`.

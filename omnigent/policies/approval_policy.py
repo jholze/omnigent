@@ -12,6 +12,7 @@ class of its riskiest part; an unparseable one is at least ``R2``.
 
 from __future__ import annotations
 
+import codecs
 import fnmatch
 import hashlib
 import logging
@@ -46,12 +47,16 @@ OUTCOMES = ("allow", "escalate", "deny")
 MIN_ESCALATION_TIMEOUT_SECONDS = 30
 MAX_ESCALATION_TIMEOUT_SECONDS = 86_400
 _PATH_ARGUMENT_KEYS = ("file_path", "path", "notebook_path")
-_REDIRECT_RE = re.compile(r"^(?:\d*|&)(>>?|<)(.*)$")
+# Redirect word: optional fd (``2``, ``&`` for ``&>``, ``{name}``), operator, optional
+# ``&`` (``>&``/``<&``), then the target glued on or in the next word.
+_REDIRECT_RE = re.compile(r"^(?:\d+|&|\{[A-Za-z_]\w*\})?(>>|>\||<>|<<<|<<|>|<)(&?)(.*)$")
+# ``>&2``, ``<&0``, ``>&-``, ``>&3-``: descriptor duplication or close, not a file.
+_FD_TARGET_RE = re.compile(r"^(?:\d+-?|-)$")
 _NULL_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
 # Characters after ``$`` that start a parameter, arithmetic or command expansion.
 _EXPANSION_FOLLOWERS = frozenset("_{(@*#?$!-")
 _GLOB_CHARS = frozenset("*?[")
-_REDIRECT_PREFIX_RE = re.compile(r"^(?:\d*|&)(?:>>?|<)?$")
+_REDIRECT_PREFIX_RE = re.compile(r"^(?:\d+|&|\{[A-Za-z_]\w*\})?(?:>>|>\||<>|>|<)?&?$")
 # Destructive commands spotted in raw text, for segments whose words cannot be
 # trusted (expansions, substitutions, unparseable syntax).
 _DESTRUCTIVE_TEXT_PATTERNS = (
@@ -646,21 +651,47 @@ _NO_FLAGS = {"expands": False, "tilde": False, "glob": False, "brace": False}
 
 
 def _starts_brace_expansion(text: str, index: int) -> bool:
-    """An unquoted ``{`` whose word holds ``,`` or ``..`` before the closing ``}``."""
-    body: list[str] = []
-    for char in text[index + 1 :]:
-        if char.isspace() or char in "'\"":
+    """An unquoted ``{`` with an unquoted ``,`` or ``..`` before its matching ``}``.
+
+    Quoted spans (``{"/etc",x}``) are skipped, not treated as the end of the word;
+    nested braces count too. Over-flagging only makes a call stricter.
+    """
+    depth = 1
+    quote: str | None = None
+    found = False
+    position = index + 1
+    while position < len(text):
+        char = text[position]
+        if quote is not None:
+            if char == quote:
+                quote = None
+            elif char == "\\" and quote == '"':
+                position += 1
+        elif char == "\\":
+            position += 1
+        elif char in "'\"":
+            quote = char
+        elif char.isspace():
             return False
-        if char == "}":
-            inner = "".join(body)
-            return "," in inner or ".." in inner
-        body.append(char)
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return found
+        elif char == "," or text.startswith("..", position):
+            found = True
+        position += 1
     return False
 
 
 def _starts_expansion(text: str, index: int) -> bool:
     if text[index] == "`":
         return True
+    follower = text[index + 1] if index + 1 < len(text) else ""
+    if text[index] == "!":
+        # History expansion (``!!``, ``!-2``, ``!git``); a lone ``!`` is negation.
+        return bool(follower) and (follower.isalnum() or follower in "!-?$#")
     if text[index] != "$" or index + 1 >= len(text):
         return False
     follower = text[index + 1]
@@ -710,6 +741,8 @@ def shell_words(segment: str) -> list[ShellWord]:
                 quote = char
             else:
                 flags["expands"] = flags["expands"] or _starts_expansion(segment, index)
+                if char == "=" and not buf and segment[index + 1 : index + 2].isalpha():
+                    flags["expands"] = True  # zsh ``=cmd`` expands to the command's path
                 flags["glob"] = flags["glob"] or char in _GLOB_CHARS
                 if char == "{" and _starts_brace_expansion(segment, index):
                     flags["brace"] = True
@@ -728,16 +761,57 @@ def _mentions_destructive(text: str) -> bool:
     return any(pattern.search(text) for pattern in _DESTRUCTIVE_TEXT_PATTERNS)
 
 
-def _unparseable(text: str) -> Classification:
-    """Unparseable shell: R3 when it names a push, a PR merge or a recursive rm."""
+_ANSI_C_QUOTE_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
+
+
+def _decode_ansi_c(match: re.Match[str]) -> str:
+    try:
+        decoded = codecs.decode(match.group(1), "unicode_escape")
+    except UnicodeDecodeError:
+        decoded = match.group(1)
+    return shlex.quote(decoded)
+
+
+def _loose_words(text: str) -> list[str]:
+    """Best-effort words of shell the splitter rejected, for a strictness floor.
+
+    Decodes ``$'..'``, drops backslash-newlines, ignores here-document bodies,
+    and splits shell punctuation into its own words.
+    """
+    text = text.replace("\\\n", "")
+    if re.search(r"<<(?!<)", text):
+        text = text.split("\n", 1)[0]
+    text = _ANSI_C_QUOTE_RE.sub(_decode_ansi_c, text)
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>")
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return text.split()
+
+
+def _unparseable(policy: ApprovalPolicy, text: str, roots: Sequence[str]) -> Classification:
+    """Unparseable shell, never weaker than its readable parts.
+
+    R3 when it names a push, a PR merge or a recursive rm; otherwise R2, raised
+    by any redirect target or secret file the loose words reveal.
+    """
     if _mentions_destructive(text):
         return Classification(RiskClass.R3, "r3.unresolved_destructive")
-    return Classification(RiskClass.R2, "r2.shell_unparseable")
+    result = Classification(RiskClass.R2, "r2.shell_unparseable")
+    argv, redirects = _split_redirects(_loose_words(text))
+    for kind, target in redirects:
+        if target:
+            result = riskier(result, _classify_path(policy, target, roots, write=kind == "write"))
+    for word in argv:
+        if word and not word.startswith("-") and _is_secret(policy, resolve_path(word, roots)):
+            result = riskier(result, Classification(RiskClass.R3, "r3.secret_file"))
+    return result
 
 
 def _word_target(word: ShellWord) -> str:
     match = _REDIRECT_RE.match(word.text)
-    return match.group(2) if match is not None and match.group(2) else word.text
+    return match.group(3) if match is not None and match.group(3) else word.text
 
 
 def _unresolved_expansion(words: Iterable[ShellWord]) -> bool:
@@ -794,7 +868,7 @@ def classify_command(
         unparseable = True
     result = Classification(RiskClass.R0, "r0.shell_read")
     if unparseable:
-        result = _unparseable(command)
+        result = _unparseable(policy, command, roots)
     if not segments and not unparseable:
         return Classification(RiskClass.R2, "r2.shell_unparseable")
     for segment in segments:
@@ -816,18 +890,21 @@ def _split_redirects(tokens: list[str]) -> tuple[list[str], list[tuple[str, str]
     while index < len(tokens):
         token = tokens[index]
         match = _REDIRECT_RE.match(token)
-        if match is None or token in ("-", "<>"):
+        if match is None:
             argv.append(token)
             index += 1
             continue
-        operator, target = match.group(1), match.group(2)
+        operator, duplicate, target = match.group(1), match.group(2), match.group(3)
         if not target and index + 1 < len(tokens):
             target = tokens[index + 1]
             index += 1
         index += 1
-        if target.startswith("&"):
-            continue
-        redirects.append(("read" if operator == "<" else "write", target))
+        if operator in ("<<", "<<<"):
+            continue  # here-document delimiter or here-string data, not a path
+        if duplicate and _FD_TARGET_RE.match(target):
+            continue  # ``2>&1``, ``>&-``: descriptor duplication
+        # ``>&file`` and ``&>file`` write the file, like ``>file``.
+        redirects.append(("read" if operator in ("<",) else "write", target))
     return argv, redirects
 
 
@@ -867,9 +944,9 @@ def _classify_segment(
         raw_tokens = shlex.split(segment)
         words = shell_words(segment)
     except ValueError:
-        return _unparseable(segment)
+        return _unparseable(policy, segment, roots)
     if [word.text for word in words] != raw_tokens:
-        return _unparseable(segment)
+        return _unparseable(policy, segment, roots)
     if not raw_tokens:
         return Classification(RiskClass.R0, "r0.shell_empty")
     tokens, redirects = _split_redirects(raw_tokens)
@@ -884,6 +961,10 @@ def _classify_segment(
     if _glob_may_hit_secret(policy, words):
         result = riskier(result, Classification(RiskClass.R2, "r2.glob_secret"))
     for kind, target in redirects:
+        if not target:
+            # ``cmd >`` with nothing after it (or a split ``>(...)``): the target is unknown.
+            result = riskier(result, Classification(RiskClass.R2, "r2.shell_unparseable"))
+            continue
         result = riskier(result, _classify_path(policy, target, roots, write=kind == "write"))
     privileged = any(
         token.rsplit("/", 1)[-1] in policy.privileged_commands for token in tokens[:3]

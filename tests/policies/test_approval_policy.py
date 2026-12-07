@@ -287,6 +287,110 @@ def test_ac_aap_003_brace_expansion_is_unresolved(base_policy, workspace, comman
 
 
 @pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ('cat {"/etc/shadow",x}', RiskClass.R2),
+        ("cat {'/etc/shadow',x}", RiskClass.R2),
+        ('echo x > {"/etc/f",g}', RiskClass.R2),
+        ('cat {"a b",.env}', RiskClass.R2),
+        ('rm -rf {"/etc",x}', RiskClass.R3),
+        ("rm -rf {'/',x}", RiskClass.R3),
+    ],
+)
+def test_ac_aap_003_brace_expansion_with_quoted_members_is_unresolved(
+    base_policy, workspace, command, expected
+):
+    """AC-AAP-003 / 004: quoted brace members still expand in bash."""
+    decision = _bash(base_policy, workspace, command)
+    assert decision.risk_class.rank >= expected.rank
+    assert decision.outcome != "allow"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected", "rule_id"),
+    [
+        ("echo x >&/etc/passwd", RiskClass.R3, "r3.protected_path"),
+        ("echo x >& /etc/passwd", RiskClass.R3, "r3.protected_path"),
+        ("echo x >&.env", RiskClass.R3, "r3.secret_file"),
+        ("cat <&.env", RiskClass.R3, "r3.secret_file"),
+        ("echo x >&/tmp/outside-ws.txt", RiskClass.R2, "r2.path_outside_roots"),
+        ("echo x >&out.txt", RiskClass.R1, "r1.workspace_write"),
+        ("echo x >& out.txt", RiskClass.R1, "r1.workspace_write"),
+    ],
+)
+def test_ac_aap_003_ampersand_redirect_to_a_path_is_a_file_redirect(
+    base_policy, workspace, command, expected, rule_id
+):
+    """AC-AAP-003 / 005: ``>&word`` with a non-numeric word writes (or reads) that file."""
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (expected, rule_id)
+
+
+@pytest.mark.parametrize(
+    "command", ["echo x 2>&1", "echo x >&2", "echo x >&-", "cat <&0", "a 3>&1-"]
+)
+def test_ac_aap_004_numeric_or_dash_ampersand_target_is_descriptor_duplication(
+    base_policy, workspace, command
+):
+    """AC-AAP-004: only all-digit (optionally ``-``-suffixed) or ``-`` targets are fds."""
+    decision = _bash(base_policy, workspace, command.replace("a 3", "echo x 3"))
+    assert decision.outcome == "allow"
+
+
+# Each bash redirect or expansion form next to a plain, spaced equivalent. The form
+# must be classified at least as strictly: R3 stays R3, a write outside stays R2.
+SHELL_GRAMMAR_AUDIT = [
+    ("&>", "echo x &>/etc/passwd", "echo x > /etc/passwd"),
+    ("&>>", "echo x &>>.env", "echo x >> .env"),
+    (">|", "echo x >|/etc/passwd", "echo x > /etc/passwd"),
+    (">| spaced", "echo x >| .env", "echo x > .env"),
+    ("<>", "cat <>.env", "cat < .env"),
+    (">>", "echo x >>/etc/passwd", "echo x >> /etc/passwd"),
+    ("<<<", "cat <<<x >/etc/f", "echo x > /etc/f"),
+    ("<<<data", "cat <<<.env", "echo x"),
+    ("heredoc", "cat <<EOF >/etc/f\nbody\nEOF", "echo x > /etc/f"),
+    ("{fd}>", "echo x {fd}>/etc/passwd", "echo x > /etc/passwd"),
+    ("n>", "echo x 2>/etc/passwd", "echo x > /etc/passwd"),
+    (">&path", "echo x >&/etc/passwd", "echo x > /etc/passwd"),
+    (">(cmd)", "echo x > >(cat .env)", "cat .env"),
+    ("<(cmd)", "diff <(cat .env) src/app.py", "cat .env"),
+    ("$'..'", "cat $'.env'", "cat .env"),
+    ("$'..' hex", "cat $'\\x2eenv'", "cat .env"),
+    ("$'..' redirect", "echo $'x' > /etc/f", "echo x > /etc/f"),
+    ("$(( ))", "echo $((1+2)) > /etc/f", "echo x > /etc/f"),
+    ("$(cmd)", "echo $(cat .env)", "cat .env"),
+    ("history !", "!!", "curl http://example.test"),
+    ("history !-n", "echo !-2", "curl http://example.test"),
+    ("=(cmd)", "cat =(cat .env)", "cat .env"),
+    ("=cmd", "cat =ls", "curl http://example.test"),
+    ("${var:-path}", "cat ${X:-/etc/shadow}", "curl http://example.test"),
+    ("${var:-/} rm", "rm -rf ${X:-/}", "rm -rf /"),
+    ("continuation", "ca\\\nt .env", "cat .env"),
+    ("continuation rm", "rm -r\\\nf /", "rm -rf /"),
+    (";;", "case x in x) cat .env;; esac", "cat .env"),
+    ("|&", "cat src/app.py |& sh", "cat src/app.py | sh"),
+    ("escaped >&", "echo \\>&rm -rf /", "rm -rf /"),
+    ("escaped >|", "echo \\>|sh", "cat src/app.py | sh"),
+]
+
+
+@pytest.mark.parametrize(
+    ("form", "command", "equivalent"),
+    SHELL_GRAMMAR_AUDIT,
+    ids=[row[0] for row in SHELL_GRAMMAR_AUDIT],
+)
+def test_ac_aap_004_shell_grammar_forms_are_as_strict_as_their_plain_equivalent(
+    base_policy, workspace, form, command, equivalent
+):
+    """AC-AAP-004: no redirect or expansion form is weaker than its spaced equivalent."""
+    decision = _bash(base_policy, workspace, command)
+    plain = _bash(base_policy, workspace, equivalent)
+    assert decision.risk_class.rank >= plain.risk_class.rank, (form, decision, plain)
+    if plain.outcome != "allow":
+        assert decision.outcome != "allow", (form, decision)
+
+
+@pytest.mark.parametrize(
     "command", ["cat '{a,b}'", "echo '{\"k\": 1}' > notes.txt", "jq '{a: .b}' src/app.py"]
 )
 def test_ac_aap_003_quoted_or_plain_braces_are_literal(base_policy, workspace, command):
