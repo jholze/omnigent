@@ -41,6 +41,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysSessionAnswerChildTool,
     SysSessionArchiveTool,
     SysSessionCloseTool,
     SysSessionCreateTool,
@@ -560,6 +561,8 @@ class ToolManager:
             sub_specs=sub_specs,
         )
         self._tools[SysSessionCloseTool.name()] = SysSessionCloseTool()
+        # A lead answers its own children's approval cards under the approval policy.
+        self._tools[SysSessionAnswerChildTool.name()] = SysSessionAnswerChildTool()
         # Archive pairs with close: a parent may archive its own ENDED
         # direct children (never delete, never non-children/running).
         self._tools[SysSessionArchiveTool.name()] = SysSessionArchiveTool()
