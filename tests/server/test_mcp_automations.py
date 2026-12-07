@@ -33,7 +33,12 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.mcp_endpoint import _Api
 from omnigent.server.mcp_extensions import AUTOMATION_TOOL_NAMES
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
-from omnigent.server.scheduled.dispatch_scheduler import ScheduledTaskDispatchHooks
+from omnigent.server.scheduled import fire as fire_mod
+from omnigent.server.scheduled.dispatch_scheduler import (
+    ScheduledTaskDispatchHooks,
+    StartupLease,
+)
+from omnigent.server.scheduled.schedule import manual_trigger_key, occurrence_host_id
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -737,6 +742,72 @@ async def test_ac_aut_023_run_now_on_paused_task_returns_202_payload_and_records
     assert [run["id"] for run in runs] == [payload["run_id"]]
 
 
+async def test_ac_aut_023_run_now_session_is_new_top_level_with_the_tasks_agent(
+    db_uri: str,
+) -> None:
+    """The app harness mocks dispatch, so no run session exists there.
+
+    The claimed-run executor harness fires a manual run for real: it must create a
+    new top-level conversation of the task's agent.
+    """
+    from tests.server.scheduled.test_claimed_fire import (
+        _AGENT_ID,
+        _ConversationStore,
+        _deps,
+        _runs,
+    )
+
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.configure_dispatch(True)
+    created = store.create(
+        uuid.uuid4().hex, "nightly", "do it", _WEEKLY, None, _AGENT_ID, "UTC",
+        workspace="/repo", host_id=uuid.uuid4().hex,
+    )  # fmt: skip
+    task = store.get(created.id)
+    assert task is not None
+    trigger_key = manual_trigger_key(None)
+    run = store.request_manual_run(
+        task,
+        now=1_800_000_000,
+        trigger_key=trigger_key,
+        host_id=occurrence_host_id(task, trigger_key),
+    )
+    assert run is not None
+    claimed = store.claim_pending_run(run, now=1_800_000_000, lease_seconds=120)
+    assert claimed is not None
+    task, run = claimed
+    conversations = _ConversationStore()
+    executor = fire_mod.ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations), launch_dispatch=AsyncMock()
+    )
+
+    await executor.fire(
+        task, StartupLease(store, run, now=lambda: 1_800_000_000, lease_seconds=120)
+    )
+
+    [session_id] = conversations.ids
+    [request] = conversations.created
+    assert request["agent_id"] == _AGENT_ID
+    assert request.get("parent_conversation_id") is None
+    assert [item.conversation_id for item in _runs(store, task)] == [session_id]
+
+
+async def test_ac_aut_023_run_now_recorded_run_has_no_session_until_dispatch(
+    client: httpx.AsyncClient, agent_id: str
+) -> None:
+    task = await _rest_create(client, agent_id)
+    assert task.get("source_session_id") is None
+    assert task["agent_id"] == agent_id
+
+    payload = _ok(
+        await _call(client, "automation_run_now", {"automation_id": task["id"], "confirm": True})
+    )
+
+    runs = _ok(await _call(client, "automation_runs_list", {"automation_id": task["id"]}))["runs"]
+    assert [run["id"] for run in runs] == [payload["run_id"]]
+    assert not runs[0].get("session_id") and not runs[0].get("conversation_id")
+
+
 async def test_ac_aut_024_run_now_without_confirm_previews_and_records_nothing(
     client: httpx.AsyncClient, agent_id: str
 ) -> None:
@@ -912,6 +983,110 @@ async def test_ac_aut_030_project_scoped_agent_account_is_403_out_of_scope_every
     recorded = [row for row in denials if row.get("scope_denied")]
     assert recorded
     assert {row["account_id"] for row in recorded} == {account["account"]["id"]}
+
+
+@pytest.mark.parametrize(
+    "tool",
+    ["automation_create", "automation_update", "automation_delete", "automation_run_now"],
+)
+async def test_ac_aut_030_project_scoped_unconfirmed_write_is_denied_after_one_read(
+    client: httpx.AsyncClient,
+    agent_id: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+) -> None:
+    project_id = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(project_id, "EQUent", JENS)
+    account = await _account(client, "equent-bot", project_ids=[project_id])
+    task = await _rest_create(client, agent_id, name="Untouchable")
+    task_path = f"/v1/scheduled-tasks/{task['id']}"
+    arguments = {
+        "automation_create": _create_args(agent_id, name="Blocked"),
+        "automation_update": {"automation_id": task["id"], "pause": True},
+        "automation_delete": {"automation_id": task["id"]},
+        "automation_run_now": {"automation_id": task["id"]},
+    }[tool]
+    expected_read = "/v1/scheduled-tasks" if tool == "automation_create" else task_path
+    seen = _record_rest_calls(monkeypatch)
+    denials: list[dict[str, Any]] = []
+    import omnigent.debug_logging as debug_logging
+
+    real = debug_logging.add_audit_attrs
+
+    def spy(**attrs: object) -> None:
+        denials.append(dict(attrs))
+        real(**attrs)
+
+    monkeypatch.setattr(debug_logging, "add_audit_attrs", spy)
+
+    error = _fail(await _call(client, tool, arguments, token=account["token"]))
+
+    assert (error["code"], error["http_status"]) == ("out_of_scope", 403)
+    assert not {"dry_run", "will_lose", "method", "path", "body"} & set(error)
+    assert seen == [("GET", expected_read)]
+    recorded = [row for row in denials if row.get("scope_denied")]
+    assert {row["account_id"] for row in recorded} == {account["account"]["id"]}
+    assert await _rest_names(client) == ["Untouchable"]
+    assert (await _rest_get(client, task["id"])).json()["state"] == "active"
+    runs = _ok(await _call(client, "automation_runs_list", {"automation_id": task["id"]}))
+    assert runs["runs"] == []
+
+
+@pytest.mark.parametrize("as_account", [False, True], ids=["user", "unscoped_account"])
+async def test_ac_aut_030_unscoped_previews_still_work_and_mutate_nothing(
+    client: httpx.AsyncClient, agent_id: str, as_account: bool
+) -> None:
+    token = (
+        (await create_account(client, JENS, "grok-jens")).json()["token"] if as_account else None
+    )
+    task = await _rest_create(client, agent_id, name="Untouched")
+    previews = {
+        "automation_create": _create_args(agent_id, name="Never Created"),
+        "automation_update": {"automation_id": task["id"], "pause": True},
+        "automation_delete": {"automation_id": task["id"]},
+        "automation_run_now": {"automation_id": task["id"]},
+    }
+
+    for name, arguments in previews.items():
+        preview = _ok(await _call(client, name, arguments, token=token))
+        assert preview["dry_run"] is True, name
+
+    assert await _rest_names(client) == ["Untouched"]
+    assert (await _rest_get(client, task["id"])).json()["state"] == "active"
+    runs = _ok(await _call(client, "automation_runs_list", {"automation_id": task["id"]}))
+    assert runs["runs"] == []
+
+
+async def _shared_with_jens_as_viewer(client: httpx.AsyncClient, agent_id: str) -> dict[str, Any]:
+    shared = await _rest_create(client, agent_id, user=ANNA, name="Anna Shared")
+    granted = await client.put(
+        f"/v1/scheduled-tasks/{shared['id']}/permissions",
+        json={"user_id": JENS, "level": LEVEL_READ},
+        headers=headers_for(ANNA),
+    )
+    assert granted.status_code == 200, granted.text
+    return shared
+
+
+@pytest.mark.parametrize("tool", ["automation_update", "automation_delete", "automation_run_now"])
+async def test_ac_aut_019_020_030_viewer_preview_is_404_not_found_without_will_lose(
+    client: httpx.AsyncClient, agent_id: str, tool: str
+) -> None:
+    shared = await _shared_with_jens_as_viewer(client, agent_id)
+    arguments: dict[str, Any] = {"automation_id": shared["id"]}
+    if tool == "automation_update":
+        arguments["pause"] = True
+
+    error = _fail(await _call(client, tool, arguments))
+
+    assert error["code"] == "not_found"
+    assert error["http_status"] == 404
+    assert error["message"] == "Scheduled task not found"
+    assert not {"dry_run", "will_lose", "method", "path", "body"} & set(error)
+    assert (await _rest_get(client, shared["id"], ANNA)).json()["state"] == "active"
+    runs = _ok(await _call(client, "automation_runs_list", {"automation_id": shared["id"]}))
+    assert runs["runs"] == []
 
 
 async def test_ac_aut_031_revoked_agent_account_gets_401_and_no_tool_runs(
