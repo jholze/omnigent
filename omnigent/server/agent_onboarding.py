@@ -254,19 +254,13 @@ class OnboardingService:
         ]
         if missing:
             raise OnboardingError("incomplete: " + ", ".join(missing))
-        push = self._apply_callback(account, _merge_callback(callback, answers))
         digest = _answers_hash(answers)
-        if record.answers_hash == digest and record.status in {
+        idempotent = record.answers_hash == digest and record.status in {
             "submitted",
             "awaiting_owner",
             "active",
-        }:
-            view = self._view(caller, account, record, guide)
-            view["idempotent"] = True
-            if push is not None:
-                view["bot_push"] = push
-            return view
-        if record.status not in {
+        }
+        if not idempotent and record.status not in {
             "invited",
             "access_ok",
             "rework",
@@ -274,6 +268,14 @@ class OnboardingService:
             "refresh_required",
         }:
             raise OnboardingError("invalid_status")
+        # Store the callback only once the record may take this submission.
+        push = self._apply_callback(account, _merge_callback(callback, answers))
+        if idempotent:
+            view = self._view(caller, account, record, guide)
+            view["idempotent"] = True
+            if push is not None:
+                view["bot_push"] = push
+            return view
         findings = _plausibility(guide, questions, answers)
         record.answers = dict(answers)
         record.answers_hash = digest

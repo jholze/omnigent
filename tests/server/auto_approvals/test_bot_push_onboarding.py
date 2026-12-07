@@ -486,3 +486,18 @@ async def test_ac_aap_038_guide_and_docs_explain_callback_setup_and_verification
     docs = (Path(__file__).resolve().parents[3] / "docs" / "APPROVAL_POLICY.md").read_text()
     for needle in ("callback_url", "signing_secret", "hmac.compare_digest", "bot_push.test"):
         assert needle in docs, needle
+
+
+async def test_ac_aap_032_rejected_submission_does_not_change_the_callback(flow: Flow) -> None:
+    """AC-AAP-032: a submit refused by the status guard stores no callback and no secret."""
+    bot, _submitted, _approved = await flow.onboard("status-guard-bot", 9341)
+    before = flow.world.push_store.get_account(bot.account_id)
+
+    refused = await flow.submit(
+        bot, answers=_answers(branch="other-branch"), callback_url=HOOK.format(port=9342)
+    )
+
+    after = flow.world.push_store.get_account(bot.account_id)
+    assert (refused.ok, refused.code) == (False, "invalid_status")
+    assert after.webhook_url == HOOK.format(port=9341)
+    assert after.push_secret_version == before.push_secret_version
