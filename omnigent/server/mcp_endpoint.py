@@ -700,6 +700,12 @@ def _team_chat_enabled(request: Request) -> bool:
     return bool(enabled(Feature.TEAM_CHAT))
 
 
+def _automations_enabled(request: Request) -> bool:
+    """Whether ``/v1/scheduled-tasks`` is mounted and enabled for this request."""
+    available = getattr(request.app.state, "automations_available", None)
+    return bool(available()) if callable(available) else False
+
+
 def _caller_id(request: Request, auth_provider: AuthProvider | None) -> str | None:
     """The authenticated principal, or ``None`` when auth is not configured."""
     return require_user(request, auth_provider)
@@ -725,6 +731,10 @@ def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list
         from omnigent.server.agent_onboarding import onboarding_tool_definitions
 
         tools = [*tools, *onboarding_tool_definitions()]
+    if _automations_enabled(request):
+        from omnigent.server.mcp_extensions import automation_tool_definitions
+
+        tools = [*tools, *automation_tool_definitions()]
     if _team_chat_enabled(request):
         include_schema = _structured_output(request_protocol_version(request))
         tools = [
@@ -786,12 +796,15 @@ def _tool_error(
     message: str,
     *,
     code: str | None = None,
+    http_status: int | None = None,
     retry_after_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Tool error with optional structured ``code`` and retry hint."""
+    """Tool error with optional structured ``code``, REST status, and retry hint."""
     structured: dict[str, Any] | None = None
     if code is not None:
         structured = {"code": code, "message": message}
+        if http_status is not None:
+            structured["http_status"] = http_status
         if retry_after_seconds is not None:
             structured["retry_after_seconds"] = retry_after_seconds
     return _tool_result(message, is_error=True, structured=structured)
@@ -875,6 +888,7 @@ async def _perform_call(
     params: Mapping[str, Any],
 ) -> dict[str, Any]:
     from omnigent.server.mcp_chat import CHAT_TOOL_NAMES
+    from omnigent.server.mcp_extensions import AUTOMATION_TOOL_NAMES
 
     name = params.get("name")
     args = params.get("arguments", {})
@@ -927,6 +941,15 @@ async def _perform_call(
                     http_status=exc.http_status or 422,
                     version=version,
                     retry_after_s=exc.retry_after_seconds,
+                )
+            if name in AUTOMATION_TOOL_NAMES:
+                # REST errors pass through with their status, structured.
+                status = exc.http_status
+                return _tool_error(
+                    str(exc),
+                    code=exc.code or (f"http_{status}" if status else "error"),
+                    http_status=status,
+                    retry_after_seconds=exc.retry_after_seconds,
                 )
             return _tool_error(
                 str(exc), code=exc.code, retry_after_seconds=exc.retry_after_seconds
@@ -1476,8 +1499,14 @@ async def _call_tool(
         return await _control(api, args, "interrupt")
     if name == "stop_session":
         return await _control(api, args, "stop_session")
-    from omnigent.server.mcp_extensions import NOT_AN_EXTENSION, call_extension
+    from omnigent.server.mcp_extensions import (
+        AUTOMATION_TOOL_NAMES,
+        NOT_AN_EXTENSION,
+        call_extension,
+    )
 
+    if name in AUTOMATION_TOOL_NAMES and not _automations_enabled(request):
+        raise ToolFailure("automations disabled", code="automations_disabled", http_status=404)
     extended = await call_extension(api, name, args)
     if extended is not NOT_AN_EXTENSION:
         return extended

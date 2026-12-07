@@ -5,6 +5,10 @@ This file is generated at release time from each PR's `## Changelog` section
 PRs and author credits. The concise, curated highlights live on the website
 under `/releases`.
 
+## Fork (jholze/omnigent) — unreleased
+
+- [Feature] `/mcp` gains `automation_create`, `automation_list`, `automation_get`, `automation_update` (pause/resume), `automation_delete`, `automation_run_now`, and `automation_runs_list`: owner-scoped wrappers over `/v1/scheduled-tasks`, dry-run unless `confirm` is true, listed only when automations are enabled. (#210)
+
 ## [v0.24.0] — 2026-12-01
 
 - [Bug fix] Improve workspace file transfers and agent-bundle download validation. ([#15457](https://github.com/omnigent-ai/omnigent/pull/15457), [@dhruv0811](https://github.com/dhruv0811))

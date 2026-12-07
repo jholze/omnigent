@@ -125,9 +125,32 @@ includes `will_lose`, a sentence naming what that call removes.
 | `list_extensions`, `get_extension` | `GET /v1/extensions` and `GET /v1/extensions/{id}` |
 | `session_access` | `list`, `owner`, `grant`, `revoke` on `.../permissions`. `grant` and `revoke` need confirm. Level is 1–3 |
 | `sharing` | `get` or `set` on `/v1/sharing`. `set` needs confirm. A deployment-managed setting is refused by the route |
+| `automation_create` | `POST /v1/scheduled-tasks`. `name`, `prompt`, `rrule`, `agent_id` or `agent_name`, plus optional `timezone`, `model` (sent as `model_override`), `reasoning_effort`, `permission_mode`, `mcp_services`, `max_cost_usd`, `workspace`, `host_id`, `execution_target`, `overlap_mode`, `max_retries`, `notifications`, `project_id`. Dry-run unless `confirm` is true |
+| `automation_list` | `GET /v1/scheduled-tasks`. Compact rows: `id`, `name`, `state`, `rrule`, `timezone`, `agent_id`, `project_id`, `next_run_at`, `last_run_at`, `last_run_status`, `viewer_role`. `kind` is `automation` (default) or `all`. `project_id` keeps one project (`""` keeps unfiled) and `name_contains` matches names ignoring case |
+| `automation_get` | `GET /v1/scheduled-tasks/{id}`, unchanged |
+| `automation_update` | `PATCH /v1/scheduled-tasks/{id}` with only the fields passed. `pause: true` / `resume: true` set `state` to `paused` / `active`. `null` keeps the REST meaning: `max_cost_usd: null` clears the cap, `project_id: null` unfiles; `mcp_services: []` clears services. Dry-run unless `confirm` is true |
+| `automation_delete` | `DELETE /v1/scheduled-tasks/{id}`. The preview's `will_lose` names the task and its run history; sessions its runs created stay. Dry-run unless `confirm` is true |
+| `automation_run_now` | `POST /v1/scheduled-tasks/{id}/run`, also for a paused task. Returns the 202 payload. Dry-run unless `confirm` is true |
+| `automation_runs_list` | `GET /v1/scheduled-tasks/{id}/runs`. `limit` 1–100 (default 20) and `after` (the previous page's `next_cursor`) |
 
 `confirm` must be the boolean `true`. Any other value, including the string
 `"true"` and the number `1`, is a dry-run.
+
+The `automation_*` tools are listed only when the server serves
+`/v1/scheduled-tasks` for the caller; otherwise a call answers
+`automations disabled`. They are owner-scoped like the REST routes: another
+user's unshared automation is 404. The REST route is the only validator, so a
+bad RRULE, timezone, MCP service, or cost cap comes back as the route's error,
+with its status in `structuredContent.http_status`. An argument outside the
+tool schema is refused with `invalid_arguments` before any request. A
+project-scoped agent account is refused with 403 `out_of_scope`.
+
+A write preview first reads through REST, so it is refused exactly where the
+write would be: `automation_create` reads `GET /v1/scheduled-tasks`, and
+`automation_update`, `automation_delete`, and `automation_run_now` read
+`GET /v1/scheduled-tasks/{id}`. A task you only view (`viewer_role` `viewer`)
+answers 404 `not_found` on these previews, as the owner-only write routes do.
+The preview read changes no task.
 
 ### Stall detection
 
