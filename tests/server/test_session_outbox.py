@@ -314,6 +314,31 @@ def test_publish_status_records_terminal_edges_and_skips_swallowed_idle(
     assert store.list_deliveries(sticky)[0] == []
 
 
+def test_publish_status_idle_edge_records_outbox_row_and_notifies_turn_end(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """One running->idle edge writes the webhook row and notifies turn-end listeners."""
+    _enable(tmp_path, monkeypatch)
+    store = SqlAlchemySessionLifecycleStore(db_uri)
+    session_outbox.configure(store, summary_lookup=lambda _sid: "finished")
+    from omnigent.server.routes._sessions import helpers as session_helpers
+
+    notified: list[str] = []
+    titled: list[str] = []
+    monkeypatch.setattr(session_helpers.session_pull_requests, "notify_turn_end", notified.append)
+    monkeypatch.setattr(
+        session_helpers.background_session_titles, "notify_turn_end", titled.append
+    )
+    session_id = _sid()
+    session_helpers._publish_status(session_id, "running", response_id="resp-1")
+    session_helpers._publish_status(session_id, "idle", turn_completed=True)
+
+    rows = store.list_deliveries(session_id)[0]
+    assert [json.loads(row.payload)["response_id"] for row in rows] == ["resp-1"]
+    assert notified == [session_id]
+    assert titled == [session_id]
+
+
 def test_two_failures_without_a_response_id_both_persist(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

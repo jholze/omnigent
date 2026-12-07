@@ -14,8 +14,8 @@ from sqlalchemy.engine import Connection, Engine
 
 from omnigent.db.utils import _get_current_db_revision
 
-# The fork branch head below the latest sync merge revision.
-FORK_BRANCH_HEADS = frozenset({"us1a2b3c4d5e"})
+# Fork heads a downgrade below a sync merge revision can leave behind.
+FORK_BRANCH_HEADS = frozenset({"us1a2b3c4d5e", "us2b3c4d5e6f"})
 
 
 def upstream_revision(revision: str | tuple[str, ...] | None) -> str | tuple[str, ...] | None:

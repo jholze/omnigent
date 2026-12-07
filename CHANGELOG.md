@@ -7,6 +7,7 @@ under `/releases`.
 
 ## Fork (jholze/omnigent) — unreleased
 
+- [Maintenance] Upstream sync 2026-12-07: merges omnigent-ai/omnigent@81d31eea8 (297 commits: session/project planes, Factory KPIs, files and Slack links, Spaces templates, `workflows` on by default). Fork behaviour is kept: agent-account project scoping, the native `/mcp` extensions with the app-auth registry user, the manager webhook and idempotent event posts, the stall watchdog, team chat and agent onboarding flags, and React 19.3.1. Accounts on the project plane keep the fork principal resolver and skip the admin bootstrap. Alembic merge revision `us3c4d5e6f7a` joins the fork and upstream heads.
 - [Feature] `/mcp` gains `automation_create`, `automation_list`, `automation_get`, `automation_update` (pause/resume), `automation_delete`, `automation_run_now`, and `automation_runs_list`: owner-scoped wrappers over `/v1/scheduled-tasks`, dry-run unless `confirm` is true, listed only when automations are enabled. (#210)
 
 ## [v0.24.0] — 2026-12-01
