@@ -34,6 +34,19 @@ Paths are resolved with `realpath`, so `..` and symlink escapes leave the roots.
 A compound shell command (`a && b | c`) takes the riskiest class of its parts;
 shell syntax the parser cannot follow is R2.
 
+A word whose value is only known after shell expansion cannot be checked against
+the roots: `$VAR`, `${VAR}`, `$(...)`, backticks, a `~user` that does not
+resolve, and a glob that is absolute or uses `..`. Such a command is at least
+R2 (`r2.unresolved_expansion`), so `cat "$HOME/.ssh/x"` or `echo x > $DIR/f`
+escalates. A push, `gh pr merge` or recursive `rm` with such a word, or inside
+unparseable syntax, is R3 (`r3.unresolved_destructive`), for example
+`git push origin $BR` or `rm -rf $HOME`. A `$` in single quotes, an escaped `\$`
+and a workspace-relative glob such as `src/*.py` stay literal.
+
+Local git commands that throw work away are R2 (`r2.git_discard`):
+`git checkout -- .`, `git checkout -f`, `git restore`, `git reset --hard`,
+`git clean` (not `-n`), `git stash drop`/`clear`, `git branch -D`.
+
 ## Policy files
 
 The global default ships as `omnigent/policies/approval_default.yaml`. A server
@@ -65,6 +78,11 @@ rules:
     action: allow
 ```
 
+A rule's `command` regex is matched per shell segment. An `allow` rule must
+match every segment and never matches a command with substitutions, so
+`^git status` does not allow `git status; curl ...`. `escalate` and `deny`
+rules match the whole command or any segment.
+
 A project file can never loosen R3: `classes.R3` other than `deny` makes the
 file invalid, and a project rule that matches an R3 call is clamped to `deny`.
 An invalid project file is logged as an error and the global policy applies.
@@ -89,14 +107,30 @@ Answer with MCP `answer_elicitation` or
 `POST /v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve`. The first
 answer wins. A later answer gets `409 already_resolved`. A bot outside the
 project gets `404`. No bot can approve an R3 call (`409 policy_denied`).
+Membership answers escalations only: other cards of the session, such as
+`AskUserQuestion` or `ExitPlanMode`, need the caller's own session access
+(otherwise `404`).
+
+The `command` in the bot-facing `args_summary` is redacted: values of
+`--token`/`--password`/`--api-key`-style options, `KEY=value` assignments,
+`Authorization`/`Cookie` headers, `-u`/`-H`/`-p` values of HTTP and database
+clients, URL userinfo and secret query parameters become `[redacted]`.
 
 A lead session can answer its own child with the `sys_session_answer_child`
 tool. It calls the resolve route with `?via_session=<parent id>`, under the
-same rules.
+same rules. The caller needs edit access to the parent as well as the child.
+An accept through `via_session` fails closed (`409 policy_denied`) when the
+server holds no parked tool call it can classify.
 
 Without an answer within `escalation_timeout_seconds` the call is declined by
 `system:timeout`. A session with no project, or a project without member bots,
 keeps the normal owner card for R2.
+
+There is no background sweeper. The waiting hook declines at the deadline; if
+the server restarted meanwhile, the overdue row is declined as `system:timeout`
+the next time it is read (`approvals_pending`, `get_elicitation`) or answered
+(`409 already_resolved`). Until then the row stays `pending_bot` in the
+database.
 
 ## Audit
 
@@ -145,6 +179,13 @@ server sends one `bot_push.test` to that bot only and returns the result as
 `push_test` in the approve response.
 
 `onboarding_get_guide` repeats these steps under `bot_push`.
+
+The URL is checked (FR-065) when it is stored and again before each delivery. At
+delivery the host name is resolved once, every address must be public, and the
+request connects to that address while the `Host` header and TLS server name
+(SNI) keep the name, so certificates are still checked against it. A name that
+rebinds to an internal address between the check and the connect is refused
+(`callback_rejected`).
 
 ### `omnigent_signed` deliveries
 
