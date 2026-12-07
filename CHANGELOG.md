@@ -5,6 +5,10 @@ This file is generated at release time from each PR's `## Changelog` section
 PRs and author credits. The concise, curated highlights live on the website
 under `/releases`.
 
+## Fork (jholze/omnigent) — unreleased
+
+- [Maintenance] Upstream sync 2026-12-07: merges omnigent-ai/omnigent@81d31eea8 (297 commits: session/project planes, Factory KPIs, files and Slack links, Spaces templates, `workflows` on by default). Fork behaviour is kept: agent-account project scoping, the native `/mcp` extensions with the app-auth registry user, the manager webhook and idempotent event posts, the stall watchdog, team chat and agent onboarding flags, and React 19.3.1. Accounts on the project plane keep the fork principal resolver and skip the admin bootstrap. Alembic merge revision `us3c4d5e6f7a` joins the fork and upstream heads.
+
 ## [v0.24.0] — 2026-12-01
 
 - [Bug fix] Improve workspace file transfers and agent-bundle download validation. ([#15457](https://github.com/omnigent-ai/omnigent/pull/15457), [@dhruv0811](https://github.com/dhruv0811))
