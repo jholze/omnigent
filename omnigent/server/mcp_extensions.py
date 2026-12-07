@@ -27,10 +27,12 @@ from omnigent.server.mcp_endpoint import (
     _CONFIRM_HELP,
     ToolFailure,
     _Api,
+    _optional_int,
     _optional_str,
     _preview,
     _require_id,
     _require_present_str,
+    _resolve_agent_id,
     _session_path,
     _timeout_seconds,
     _watch_posted,
@@ -356,6 +358,147 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "confirm": _CONFIRM,
             },
             ["action"],
+        ),
+    ]
+
+
+_AUTOMATION_SCOPE = (
+    "Owner-scoped: only the caller's automations, or ones shared with them for reads. "
+    "Schedules are RFC 5545 RRULEs, not cron, with a 10 minute minimum interval. "
+    "Each run starts a new top-level session."
+)
+_AUTOMATION_ID = {"type": "string", "description": "Automation id from automation_list."}
+_AUTOMATION_DRY_RUN = "Dry-run unless confirm is true."
+
+
+def _nullable(json_type: str, description: str) -> dict[str, Any]:
+    return {"type": [json_type, "null"], "description": description}
+
+
+def _automation_fields(*, update: bool) -> dict[str, Any]:
+    """Task fields shared by create and update. REST validates every value."""
+    clears = " null clears it." if update else ""
+    return {
+        "name": {"type": "string", "description": "Automation name."},
+        "prompt": {"type": "string", "description": "Message each run sends to the agent."},
+        "rrule": {
+            "type": "string",
+            "description": (
+                "RFC 5545 RRULE, not cron, e.g. FREQ=WEEKLY;BYDAY=SU;BYHOUR=20;BYMINUTE=0. "
+                "Minimum interval 10 minutes."
+            ),
+        },
+        "agent_id": {"type": "string", "description": "data[].id from list_agents."},
+        "agent_name": {
+            "type": "string",
+            "description": "data[].name from list_agents. Resolved to agent_id.",
+        },
+        "timezone": _nullable(
+            "string",
+            "IANA timezone for the RRULE. Omitted means UTC; null means the owner's default.",
+        ),
+        "model": _nullable("string", "Model override for runs (model_override)." + clears),
+        "reasoning_effort": _nullable("string", "Reasoning effort for runs." + clears),
+        "permission_mode": _nullable("string", "Permission mode for runs." + clears),
+        "mcp_services": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "MCP services from the owner's connections. [] clears them.",
+        },
+        "max_cost_usd": _nullable("number", "Cost cap per run, above 0." + clears),
+        "workspace": _nullable("string", "Working directory for runs."),
+        "host_id": _nullable("string", "Host id from list_hosts."),
+        "execution_target": {
+            "type": "string",
+            "description": "connected_host (default) or managed_sandbox.",
+        },
+        "overlap_mode": {
+            "type": "string",
+            "description": "What happens when a run is due while one is still running.",
+        },
+        "max_retries": _nullable("integer", "Retries after a failed run."),
+        "notifications": {"type": "boolean", "description": "Inbox notifications per run."},
+        "project_id": _nullable(
+            "string", "Project id for run sessions." + (" null unfiles them." if update else "")
+        ),
+    }
+
+
+def automation_tool_definitions() -> list[dict[str, Any]]:
+    """``automation_*`` tools over ``/v1/scheduled-tasks``, listed only when automations are on."""
+    return [
+        _tool(
+            "automation_create",
+            "Create an automation. POST /v1/scheduled-tasks. "
+            f"{_AUTOMATION_SCOPE} timezone defaults to UTC. Pass agent_id or agent_name. "
+            f"{_AUTOMATION_DRY_RUN}",
+            {**_automation_fields(update=False), "confirm": _CONFIRM},
+            ["name", "prompt", "rrule"],
+        ),
+        _tool(
+            "automation_list",
+            "List the caller's automations as compact rows. GET /v1/scheduled-tasks. "
+            f"{_AUTOMATION_SCOPE} kind all also lists reminders and timers.",
+            {
+                "kind": _enum(("automation", "all"), "Defaults to automation."),
+                "project_id": {
+                    "type": "string",
+                    "description": "Keep rows with this project id. Empty string keeps unfiled.",
+                },
+                "name_contains": {
+                    "type": "string",
+                    "description": "Keep rows whose name contains this, ignoring case.",
+                },
+            },
+            [],
+        ),
+        _tool(
+            "automation_get",
+            "Read one automation unchanged. GET /v1/scheduled-tasks/{id}. "
+            f"{_AUTOMATION_SCOPE} Others' automations answer 404.",
+            {"automation_id": _AUTOMATION_ID},
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_update",
+            "Change an automation. PATCH /v1/scheduled-tasks/{id}. Sends only the fields "
+            "passed. pause:true and resume:true set state paused or active. "
+            f"{_AUTOMATION_SCOPE} timezone defaults to UTC on create. {_AUTOMATION_DRY_RUN}",
+            {
+                "automation_id": _AUTOMATION_ID,
+                **_automation_fields(update=True),
+                "state": _enum(("active", "paused"), "Delete with automation_delete."),
+                "pause": {"type": "boolean", "description": "true sets state paused."},
+                "resume": {"type": "boolean", "description": "true sets state active."},
+                "confirm": _CONFIRM,
+            },
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_delete",
+            "Delete an automation and its run history. DELETE /v1/scheduled-tasks/{id}. "
+            "Sessions its runs created stay. The preview names the task in will_lose. "
+            f"{_AUTOMATION_SCOPE} {_AUTOMATION_DRY_RUN}",
+            {"automation_id": _AUTOMATION_ID, "confirm": _CONFIRM},
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_run_now",
+            "Start a run now, also for a paused automation. POST /v1/scheduled-tasks/{id}/run. "
+            f"Returns the 202 payload. {_AUTOMATION_SCOPE} {_AUTOMATION_DRY_RUN}",
+            {"automation_id": _AUTOMATION_ID, "confirm": _CONFIRM},
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_runs_list",
+            "List an automation's runs, newest first. GET /v1/scheduled-tasks/{id}/runs. "
+            f"Pass next_cursor as after for the next page. {_AUTOMATION_SCOPE}",
+            {
+                "automation_id": _AUTOMATION_ID,
+                "limit": {"type": "integer", "description": "1 to 100. Defaults to 20."},
+                "after": {"type": "string", "description": "next_cursor of the previous page."},
+            },
+            ["automation_id"],
         ),
     ]
 
@@ -1242,6 +1385,184 @@ async def _sharing(api: _Api, args: dict[str, Any]) -> Any:
     )
 
 
+AUTOMATION_TOOL_NAMES = frozenset(tool["name"] for tool in automation_tool_definitions())
+_AUTOMATION_PROPERTIES = {
+    tool["name"]: frozenset(tool["inputSchema"]["properties"])
+    for tool in automation_tool_definitions()
+}
+# MCP argument name -> REST body field. The REST route validates every value.
+_AUTOMATION_BODY_FIELDS = {
+    "name": "name",
+    "prompt": "prompt",
+    "rrule": "rrule",
+    "timezone": "timezone",
+    "model": "model_override",
+    "reasoning_effort": "reasoning_effort",
+    "permission_mode": "permission_mode",
+    "mcp_services": "mcp_services",
+    "max_cost_usd": "max_cost_usd",
+    "workspace": "workspace",
+    "host_id": "host_id",
+    "execution_target": "execution_target",
+    "overlap_mode": "overlap_mode",
+    "max_retries": "max_retries",
+    "notifications": "notifications",
+    "project_id": "project_id",
+    "state": "state",
+}
+_AUTOMATION_COMPACT_FIELDS = (
+    "id",
+    "name",
+    "state",
+    "rrule",
+    "timezone",
+    "agent_id",
+    "project_id",
+    "next_run_at",
+    "last_run_at",
+    "last_run_status",
+    "viewer_role",
+)
+
+
+def _automation_args(name: str, args: Mapping[str, Any]) -> None:
+    """Refuse arguments outside the tool schema before any request is made."""
+    unknown = sorted(set(args) - _AUTOMATION_PROPERTIES[name])
+    if unknown:
+        raise ToolFailure(
+            f"invalid arguments for {name}: unknown argument {', '.join(unknown)}",
+            code="invalid_arguments",
+        )
+
+
+def _automation_path(args: Mapping[str, Any], *parts: str) -> str:
+    path = f"/v1/scheduled-tasks/{quote(_part(args, 'automation_id'), safe='')}"
+    return "/".join((path, *parts))
+
+
+def _automation_body(args: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy only the passed fields, null included, under their REST names."""
+    return {field: args[arg] for arg, field in _AUTOMATION_BODY_FIELDS.items() if arg in args}
+
+
+async def _automation_agent(api: _Api, args: Mapping[str, Any], tool: str) -> str | None:
+    if args.get("agent_id") is None and args.get("agent_name") is None:
+        return None
+    # Only the agent fields: the automation's own name must not select an agent.
+    picked = {key: args.get(key) for key in ("agent_id", "agent_name")}
+    if not _optional_str(picked["agent_id"], "agent_id") and not _optional_str(
+        picked["agent_name"], "agent_name"
+    ):
+        raise ToolFailure(f"{tool} needs agent_id or agent_name")
+    return await _resolve_agent_id(api, picked)
+
+
+async def _automation_create(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_create", args)
+    agent_id = await _automation_agent(api, args, "automation_create")
+    if agent_id is None:
+        raise ToolFailure("automation_create needs agent_id or agent_name")
+    body = {**_automation_body(args), "agent_id": agent_id}
+    return await _write(
+        api,
+        args,
+        "POST",
+        "/v1/scheduled-tasks",
+        body,
+        extra={"effect": "Creates an active automation. Each run starts a new top-level session."},
+    )
+
+
+async def _automation_list(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_list", args)
+    kind = args.get("kind")
+    if kind not in {None, "automation", "all"}:
+        raise ToolFailure("kind must be automation or all")
+    project_id = _optional_str(args.get("project_id"), "project_id")
+    name_contains = _optional_str(args.get("name_contains"), "name_contains")
+    payload = await _read(api, "GET", _with_query("/v1/scheduled-tasks", {"kind": kind}))
+    tasks = payload.get("scheduled_tasks") if isinstance(payload, dict) else None
+    rows = [
+        {field: task.get(field) for field in _AUTOMATION_COMPACT_FIELDS}
+        for task in tasks or []
+        if isinstance(task, dict)
+    ]
+    if project_id is not None:
+        rows = [row for row in rows if (row["project_id"] or "") == project_id]
+    if name_contains:
+        wanted = name_contains.casefold()
+        rows = [row for row in rows if wanted in str(row["name"] or "").casefold()]
+    return {"automations": rows}
+
+
+async def _automation_get(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_get", args)
+    return await _read(api, "GET", _automation_path(args))
+
+
+async def _automation_update(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_update", args)
+    path = _automation_path(args)
+    body = _automation_body(args)
+    pause = _optional_flag(args, "pause")
+    resume = _optional_flag(args, "resume")
+    if pause and resume:
+        raise ToolFailure("pass pause or resume, not both")
+    toggled = "paused" if pause else "active" if resume else None
+    if toggled is not None:
+        if "state" in body and body["state"] != toggled:
+            raise ToolFailure(f"state {body['state']!r} disagrees with pause/resume")
+        body["state"] = toggled
+    agent_id = await _automation_agent(api, args, "automation_update")
+    if agent_id is not None:
+        body["agent_id"] = agent_id
+    if not body:
+        raise ToolFailure("automation_update needs a field to change, pause, or resume")
+    return await _write(
+        api,
+        args,
+        "PATCH",
+        path,
+        body,
+        extra={"effect": "Patches this automation. Omitted fields stay as they are."},
+    )
+
+
+async def _automation_delete(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_delete", args)
+    path = _automation_path(args)
+    loss: str | None = None
+    if args.get("confirm") is not True:
+        task = await _read(api, "GET", path)
+        name = task.get("name") if isinstance(task, dict) else None
+        loss = (
+            f"Deletes automation {name!r} ({args['automation_id']}) and its run history. "
+            "Sessions created by its runs stay."
+        )
+    return await _write(api, args, "DELETE", path, {}, loss=loss)
+
+
+async def _automation_run_now(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_run_now", args)
+    return await _write(
+        api,
+        args,
+        "POST",
+        _automation_path(args, "run"),
+        {},
+        extra={"effect": "Starts a run now in a new top-level session, even when paused."},
+    )
+
+
+async def _automation_runs_list(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_runs_list", args)
+    limit = _optional_int(args.get("limit"), "limit", 1, 100) or 20
+    after = _optional_str(args.get("after"), "after")
+    return await _read(
+        api, "GET", _with_query(_automation_path(args, "runs"), {"limit": limit, "after": after})
+    )
+
+
 _HANDLERS: dict[str, _Handler] = {
     "get_elicitation": _get_elicitation,
     "answer_elicitation": _answer_elicitation,
@@ -1259,4 +1580,11 @@ _HANDLERS: dict[str, _Handler] = {
     "get_extension": _get_extension,
     "session_access": _session_access,
     "sharing": _sharing,
+    "automation_create": _automation_create,
+    "automation_list": _automation_list,
+    "automation_get": _automation_get,
+    "automation_update": _automation_update,
+    "automation_delete": _automation_delete,
+    "automation_run_now": _automation_run_now,
+    "automation_runs_list": _automation_runs_list,
 }

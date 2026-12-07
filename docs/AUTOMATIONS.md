@@ -294,6 +294,19 @@ Each run shares the session it creates with the automation's grantees. A `contin
 
 A run's child sessions need no grants of their own: whoever can read the run's session can open them. Sessions its agent starts with `sys_session_create` in any other placement, whether standalone or nested agents, are separate sessions, so each is shared with the automation's current grantees who can still see the session it was launched from, as it is created and before its runner starts its first task. This covers sessions started from the run's session, from one of its child sessions, and from sessions started that way, at any depth. Each is labeled `omnigent.scheduled_task_launch` with the automation's ID, so it can be grouped with the automation's runs. The launch must come from a session one of the automation's runs created, or from a session started from one; a fork or side chat of either does not count. A grantee can still see the launching session when they hold their own grant on its tree's root, which is that session itself unless it is a child session. Someone removed from that session, by hand or by another automation that continues it, does not get the launches. The automation's owner must also own the launching session, and a deleted automation shares nothing. The server's sharing mode applies; under `restricted_read_only` a new sandbox is shared before its workspace is known. A sharing failure is logged and never fails the launch. An automation shared with no one still labels the sessions but grants nothing. Clients can't set the label, and forks drop it. Sessions started before someone is added to or removed from the automation keep their grants.
 
+## Managing automations over MCP
+
+External MCP clients connected to `/mcp` can manage automations with seven
+tools: `automation_create`, `automation_list`, `automation_get`,
+`automation_update` (with `pause: true` / `resume: true`), `automation_delete`,
+`automation_run_now`, and `automation_runs_list`. Each calls the REST routes
+below with the caller's credentials, so ownership, sharing, and validation are
+exactly the REST behavior. Writes return the planned request unless `confirm`
+is boolean `true`; the delete preview names the task and its run history in
+`will_lose`. The tools are absent when automations are disabled. A
+project-scoped agent account is refused with 403 `out_of_scope`. See
+[MCP tools](mcp.md#tools) for arguments.
+
 ## API reference
 
 | Method | Path | Purpose |
