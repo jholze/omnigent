@@ -679,6 +679,52 @@ def record_decision(
     return DecisionWrite(elicitation=row)
 
 
+def record_policy_decision(
+    *,
+    session_id: str,
+    elicitation_id: str,
+    action: str,
+    approval: dict[str, Any],
+) -> bool:
+    """Emit ``session.decision_resolved`` for an approval-policy decision.
+
+    Covers automatic allow/deny, a member bot's answer, and the escalation
+    timeout. *approval* carries ``risk_class``, ``rule_id``, ``outcome``,
+    ``decided_by``, and ``policy_hash``; never tool arguments or secrets. A
+    ledger row raised for the escalation is marked decided as well. The
+    transition key matches :func:`record_decision`, so the event is emitted once.
+    """
+    config = _active_config()
+    store = _store
+    if config is None or store is None or not elicitation_id:
+        return False
+    now = now_epoch()
+    decision = {"action": action if action in _RESOLVE_ACTIONS else "cancel"}
+    if store.get_elicitation(elicitation_id) is not None:
+        store.record_decision(
+            elicitation_id,
+            decision_payload=json.dumps(decision, separators=(",", ":")),
+            decided_by=str(approval.get("decided_by") or "")[:128] or None,
+            now=now,
+        )
+    payload = {
+        "elicitation_id": elicitation_id,
+        "session_id": session_id,
+        "target_session_id": session_id,
+        "decision": decision,
+        "approval": _redact_denylist(dict(approval)),
+        "fork_extension": True,
+    }
+    return _record(
+        config=config,
+        session_id=session_id,
+        event_type="session.decision_resolved",
+        transition_key=f"elicitation:{elicitation_id}:decision_resolved",
+        payload=payload,
+        now=now,
+    )
+
+
 def record_elicitation_resumed(*, elicitation_id: str) -> bool:
     """Record ``session.resumed`` once the runner or harness consumed the verdict."""
     config = _active_config()

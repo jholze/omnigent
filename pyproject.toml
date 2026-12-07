@@ -491,6 +491,7 @@ include = ["omnigent*"]
 # at "/" when no web UI bundle is present
 "omnigent.server" = ["static/web-ui/**/*", "static/api_only_landing.html"]
 "omnigent.resources.onboarding" = ["*.yaml"]
+"omnigent.policies" = ["approval_default.yaml"]
 
 [tool.pytest.ini_options]
 # auto mode: async tests without @pytest.mark.asyncio() are auto-

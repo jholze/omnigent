@@ -589,6 +589,33 @@ async def _publish_and_wait_for_harness_elicitation(
     """
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
+    # The approval policy decides harness permission cards before one exists:
+    # allow/deny return at once; escalations wait for project bots, not a card.
+    from omnigent.server import approval_gate
+
+    # Reserve the id before the gate yields so a concurrent session cannot claim it.
+    reserved = elicitation_id not in _harness_elicitation_owners
+    if reserved:
+        _harness_elicitation_owners[elicitation_id] = session_id
+    try:
+        gated = await approval_gate.gate_harness_elicitation(
+            request,
+            session_id=session_id,
+            params=params,
+            elicitation_id=elicitation_id,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            conversation_store=conversation_store,
+            timeout_s=timeout_s,
+        )
+    except BaseException:
+        if reserved and elicitation_id not in _harness_elicitation_registry:
+            _harness_elicitation_owners.pop(elicitation_id, None)
+        raise
+    if gated is not approval_gate.NOT_GATED:
+        if reserved and elicitation_id not in _harness_elicitation_registry:
+            _harness_elicitation_owners.pop(elicitation_id, None)
+        return cast("ElicitationResult | None", gated)
     future: asyncio.Future[ElicitationResult] = asyncio.get_running_loop().create_future()
     # ``resolved_elsewhere`` is set when a native-side signal proves the
     # prompt was answered outside the web UI: either a mirrored tool
@@ -3088,6 +3115,17 @@ async def _resolve_elicitation(
         if _parked is not None and _harness_elicitation_owners.get(elicitation_id) == session_id:
             _parked.resolved_elsewhere.set()
 
+    # An R2 card the approval policy left to the owner is audited when answered.
+    if isinstance(elicitation_id, str) and elicitation_id:
+        from omnigent.server import approval_gate
+
+        await asyncio.to_thread(
+            approval_gate.audit_owner_answer,
+            conversation_store,
+            elicitation_id,
+            data.get("action"),
+            decided_by,
+        )
     # Fan-out for every other subscribed client (other tabs, REPL
     # TUI). Idempotent vs. the runner's own ``wait_for_user_approval``
     # finally / harness hook finally — those also publish for the id.

@@ -219,6 +219,9 @@ def denial_reason(method: str, path: str, query: dict[str, str]) -> str | None:
         return None if method in ("GET", "HEAD", "POST") else "unscoped_endpoint"
     if trimmed == "/v1/sessions/projects":
         return None if read else "project_management"
+    if trimmed == "/v1/approvals/pending":
+        # Membership is checked by the route (ADR-0012).
+        return None if read else "unscoped_endpoint"
     if trimmed.startswith("/v1/sessions/"):
         rest = trimmed.removeprefix("/v1/sessions/").partition("/")[2]
         return _session_subpath_denial(method, rest)

@@ -86,6 +86,14 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             ["session_id", "elicitation_id", "action"],
         ),
         _tool(
+            "approvals_pending",
+            "List tool approvals escalated to the project bots you are a member of "
+            "(state pending_bot). Answer one with answer_elicitation; the first answer wins. "
+            "GET /v1/approvals/pending.",
+            {"project_id": {"type": "string", "description": "Only this project."}},
+            [],
+        ),
+        _tool(
             "session_files",
             "Session files: list, get, content, or delete. Upload is multipart and is not a tool. "
             "delete names the file in will_lose and needs confirm.",
@@ -678,6 +686,14 @@ async def _get_elicitation(api: _Api, args: dict[str, Any]) -> Any:
     return await _read(
         api, "GET", _session(_sid(args), "elicitations", _part(args, "elicitation_id"))
     )
+
+
+async def _approvals_pending(api: _Api, args: dict[str, Any]) -> Any:
+    project_id = _optional_str(args.get("project_id"), "project_id")
+    path = "/v1/approvals/pending"
+    if project_id:
+        path = _with_query(path, {"project_id": _require_id(project_id, "project_id")})
+    return await _read(api, "GET", path)
 
 
 async def _answer_elicitation(api: _Api, args: dict[str, Any]) -> Any:
@@ -1584,6 +1600,7 @@ async def _automation_runs_list(api: _Api, args: dict[str, Any]) -> Any:
 _HANDLERS: dict[str, _Handler] = {
     "get_elicitation": _get_elicitation,
     "answer_elicitation": _answer_elicitation,
+    "approvals_pending": _approvals_pending,
     "session_files": _session_files,
     "session_workspace": _session_workspace,
     "session_github": _session_github,

@@ -1,0 +1,948 @@
+"""Approval policy: classify a harness tool call into a risk class (ADR-0012).
+
+Pure module. Inputs are only the tool name, the structured tool arguments, the
+session's workspace roots, and the loaded policy. Model text, tool
+descriptions, and reasons are never inputs, so a hostile prompt cannot change
+the decision for the same structured call.
+
+Risk classes, lowest to highest: ``R0`` read, ``R1`` workspace write, ``R2``
+risky, ``R3`` destructive or production. A compound shell command takes the
+class of its riskiest part; an unparseable one is at least ``R2``.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import logging
+import os
+import re
+import shlex
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from enum import Enum
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from omnigent.policies.builtins._shell import (
+    MAX_SHELL_NESTING,
+    UnsupportedShellSyntax,
+    is_shell_interpreter,
+    is_unresolved_invocation,
+    real_invocation_tokens,
+    split_command_segments,
+    unwrap_shell_command,
+)
+
+_logger = logging.getLogger(__name__)
+
+DEFAULT_POLICY_RESOURCE = "approval_default.yaml"
+PROJECT_POLICY_RELATIVE_PATH = Path(".omnigent") / "approval-policy.yaml"
+PROJECT_POLICY_DIRNAME = "approval-policies"
+OUTCOMES = ("allow", "escalate", "deny")
+MIN_ESCALATION_TIMEOUT_SECONDS = 30
+MAX_ESCALATION_TIMEOUT_SECONDS = 86_400
+_PATH_ARGUMENT_KEYS = ("file_path", "path", "notebook_path")
+_REDIRECT_RE = re.compile(r"^(?:\d*|&)(>>?|<)(.*)$")
+_NULL_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
+
+
+class RiskClass(str, Enum):
+    """Risk class of one tool call. Compare with :func:`riskier`."""
+
+    R0 = "R0"
+    R1 = "R1"
+    R2 = "R2"
+    R3 = "R3"
+
+    @property
+    def rank(self) -> int:
+        """Ordering key: ``R0`` is 0, ``R3`` is 3."""
+        return int(self.value[1])
+
+
+class ApprovalPolicyError(ValueError):
+    """A policy file is malformed. The message is safe to log."""
+
+
+@dataclass(frozen=True)
+class Classification:
+    """Built-in classification of one call.
+
+    :param risk_class: The call's risk class.
+    :param rule_id: Stable id of the built-in rule that decided, e.g.
+        ``"r0.read_tool"`` or ``"r3.force_push"``.
+    """
+
+    risk_class: RiskClass
+    rule_id: str
+
+
+@dataclass(frozen=True)
+class ApprovalRule:
+    """One configured rule, checked before the class table.
+
+    :param rule_id: Stable id, recorded in audit rows.
+    :param tools: Tool-name globs. Empty matches every tool.
+    :param command: Regex searched in a shell ``command`` argument, or ``None``.
+    :param path: Glob matched against the resolved path argument, or ``None``.
+    :param action: ``allow`` / ``escalate`` / ``deny``.
+    :param source: ``global`` or ``project``. Project rules cannot loosen R3.
+    """
+
+    rule_id: str
+    tools: tuple[str, ...]
+    command: re.Pattern[str] | None
+    path: str | None
+    action: str
+    source: str
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    """The policy outcome for one call.
+
+    :param risk_class: Built-in risk class.
+    :param rule_id: Configured rule id when one matched, else the built-in id.
+    :param outcome: ``allow`` / ``escalate`` / ``deny``.
+    :param policy_hash: SHA-256 of the policy file bytes in effect.
+    """
+
+    risk_class: RiskClass
+    rule_id: str
+    outcome: str
+    policy_hash: str
+
+
+@dataclass(frozen=True)
+class ApprovalPolicy:
+    """A loaded policy: the global default plus an optional project override."""
+
+    enabled: bool
+    escalation_timeout_seconds: int
+    classes: Mapping[RiskClass, str]
+    passthrough_tools: frozenset[str]
+    read_tools: frozenset[str]
+    write_tools: frozenset[str]
+    network_tools: frozenset[str]
+    shell_tools: frozenset[str]
+    external_send_tools: tuple[str, ...]
+    read_commands: frozenset[str]
+    git_read_subcommands: frozenset[str]
+    git_local_write_subcommands: frozenset[str]
+    gh_read_subcommands: tuple[tuple[str, ...], ...]
+    gh_risky_subcommands: tuple[tuple[str, ...], ...]
+    test_commands: tuple[tuple[str, ...], ...]
+    workspace_write_commands: frozenset[str]
+    network_commands: frozenset[str]
+    install_commands: tuple[tuple[str, ...], ...]
+    privileged_commands: frozenset[str]
+    external_send_commands: frozenset[str]
+    deploy_patterns: tuple[re.Pattern[str], ...]
+    external_send_patterns: tuple[re.Pattern[str], ...]
+    protected_branches: frozenset[str]
+    protected_ports: tuple[int, ...]
+    secret_path_patterns: tuple[str, ...]
+    secret_path_exceptions: frozenset[str]
+    protected_write_patterns: tuple[str, ...]
+    rules: tuple[ApprovalRule, ...] = ()
+    policy_hash: str = ""
+    sources: tuple[str, ...] = field(default_factory=tuple)
+
+    def is_passthrough(self, tool_name: str) -> bool:
+        """Whether the gate leaves this tool's card to the human."""
+        return tool_name in self.passthrough_tools
+
+
+# ── Loading ──────────────────────────────────────────────────────────
+
+
+def _str_list(raw: Mapping[str, Any], key: str) -> list[str]:
+    value = raw.get(key, [])
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ApprovalPolicyError(f"{key} must be a list of strings")
+    return list(value)
+
+
+def _section(raw: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = raw.get(key, {})
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ApprovalPolicyError(f"{key} must be a mapping")
+    return value
+
+
+def _word_phrases(values: Iterable[str]) -> tuple[tuple[str, ...], ...]:
+    return tuple(tuple(value.split()) for value in values if value.strip())
+
+
+def _compile_patterns(values: Iterable[str], key: str) -> tuple[re.Pattern[str], ...]:
+    compiled: list[re.Pattern[str]] = []
+    for value in values:
+        try:
+            compiled.append(re.compile(value))
+        except re.error as exc:
+            raise ApprovalPolicyError(f"{key} has an invalid regex: {exc}") from exc
+    return tuple(compiled)
+
+
+def _timeout(raw: object) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ApprovalPolicyError("settings.escalation_timeout_seconds must be an integer")
+    return max(MIN_ESCALATION_TIMEOUT_SECONDS, min(MAX_ESCALATION_TIMEOUT_SECONDS, raw))
+
+
+def _classes(raw: Mapping[str, Any]) -> dict[RiskClass, str]:
+    parsed: dict[RiskClass, str] = {}
+    for key, value in raw.items():
+        try:
+            risk_class = RiskClass(str(key))
+        except ValueError as exc:
+            raise ApprovalPolicyError(f"classes has an unknown class {key!r}") from exc
+        if value not in OUTCOMES:
+            raise ApprovalPolicyError(f"classes.{key} must be one of {', '.join(OUTCOMES)}")
+        parsed[risk_class] = str(value)
+    return parsed
+
+
+def _rules(raw: object, source: str) -> tuple[ApprovalRule, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ApprovalPolicyError("rules must be a list")
+    rules: list[ApprovalRule] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(raw):
+        if not isinstance(entry, Mapping):
+            raise ApprovalPolicyError(f"rules[{index}] must be a mapping")
+        rule_id = entry.get("id")
+        if not isinstance(rule_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", rule_id):
+            raise ApprovalPolicyError(f"rules[{index}].id must be a short identifier")
+        if rule_id in seen:
+            raise ApprovalPolicyError(f"rules has a duplicate id {rule_id!r}")
+        seen.add(rule_id)
+        action = entry.get("action")
+        if action not in OUTCOMES:
+            raise ApprovalPolicyError(
+                f"rules[{index}].action must be one of {', '.join(OUTCOMES)}"
+            )
+        tools_raw = entry.get("tool", [])
+        tools = [tools_raw] if isinstance(tools_raw, str) else tools_raw
+        if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
+            raise ApprovalPolicyError(f"rules[{index}].tool must be a string or list")
+        match = entry.get("match") or {}
+        if not isinstance(match, Mapping):
+            raise ApprovalPolicyError(f"rules[{index}].match must be a mapping")
+        command_raw = match.get("command")
+        path_raw = match.get("path")
+        if command_raw is not None and not isinstance(command_raw, str):
+            raise ApprovalPolicyError(f"rules[{index}].match.command must be a string")
+        if path_raw is not None and not isinstance(path_raw, str):
+            raise ApprovalPolicyError(f"rules[{index}].match.path must be a string")
+        command = (
+            _compile_patterns([command_raw], f"rules[{index}].match.command")[0]
+            if (command_raw is not None)
+            else None
+        )
+        rules.append(
+            ApprovalRule(
+                rule_id=f"{source}:{rule_id}",
+                tools=tuple(tools),
+                command=command,
+                path=path_raw,
+                action=str(action),
+                source=source,
+            )
+        )
+    return tuple(rules)
+
+
+def _parse_yaml(text: str, origin: str) -> Mapping[str, Any]:
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ApprovalPolicyError(f"{origin} is not valid YAML") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, Mapping):
+        raise ApprovalPolicyError(f"{origin} must be a mapping")
+    return data
+
+
+def parse_policy(text: str, *, origin: str = "approval policy") -> ApprovalPolicy:
+    """Parse a complete (global) policy document.
+
+    :param text: YAML text with every section of ``approval_default.yaml``.
+    :param origin: Label used in error messages.
+    :returns: The parsed policy. Its hash covers *text* only.
+    :raises ApprovalPolicyError: When a section is malformed or a class is missing.
+    """
+    raw = _parse_yaml(text, origin)
+    settings = _section(raw, "settings")
+    tools = _section(raw, "tools")
+    shell = _section(raw, "shell")
+    classes = _classes(_section(raw, "classes"))
+    missing = [risk.value for risk in RiskClass if risk not in classes]
+    if missing:
+        raise ApprovalPolicyError(f"classes is missing {', '.join(missing)}")
+    enabled = settings.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ApprovalPolicyError("settings.enabled must be a boolean")
+    ports = raw.get("protected_ports", [])
+    if not isinstance(ports, list) or not all(
+        isinstance(port, int) and not isinstance(port, bool) for port in ports
+    ):
+        raise ApprovalPolicyError("protected_ports must be a list of integers")
+    return ApprovalPolicy(
+        enabled=enabled,
+        escalation_timeout_seconds=_timeout(settings.get("escalation_timeout_seconds", 900)),
+        classes=classes,
+        passthrough_tools=frozenset(_str_list(raw, "passthrough_tools")),
+        read_tools=frozenset(_str_list(tools, "read")),
+        write_tools=frozenset(_str_list(tools, "write")),
+        network_tools=frozenset(_str_list(tools, "network")),
+        shell_tools=frozenset(_str_list(tools, "shell")),
+        external_send_tools=tuple(_str_list(tools, "external_send")),
+        read_commands=frozenset(_str_list(shell, "read_commands")),
+        git_read_subcommands=frozenset(_str_list(shell, "git_read_subcommands")),
+        git_local_write_subcommands=frozenset(_str_list(shell, "git_local_write_subcommands")),
+        gh_read_subcommands=_word_phrases(_str_list(shell, "gh_read_subcommands")),
+        gh_risky_subcommands=_word_phrases(_str_list(shell, "gh_risky_subcommands")),
+        test_commands=_word_phrases(_str_list(shell, "test_commands")),
+        workspace_write_commands=frozenset(_str_list(shell, "workspace_write_commands")),
+        network_commands=frozenset(_str_list(shell, "network_commands")),
+        install_commands=_word_phrases(_str_list(shell, "install_commands")),
+        privileged_commands=frozenset(_str_list(shell, "privileged_commands")),
+        external_send_commands=frozenset(_str_list(shell, "external_send_commands")),
+        deploy_patterns=_compile_patterns(_str_list(shell, "deploy_patterns"), "deploy_patterns"),
+        external_send_patterns=_compile_patterns(
+            _str_list(shell, "external_send_patterns"), "external_send_patterns"
+        ),
+        protected_branches=frozenset(_str_list(raw, "protected_branches")),
+        protected_ports=tuple(ports),
+        secret_path_patterns=tuple(_str_list(raw, "secret_path_patterns")),
+        secret_path_exceptions=frozenset(_str_list(raw, "secret_path_exceptions")),
+        protected_write_patterns=tuple(_str_list(raw, "protected_write_patterns")),
+        rules=_rules(raw.get("rules"), "global"),
+        policy_hash=_digest(text),
+        sources=(origin,),
+    )
+
+
+def _digest(*parts: str) -> str:
+    hasher = hashlib.sha256()
+    for part in parts:
+        hasher.update(part.encode("utf-8"))
+        hasher.update(b"\0")
+    return hasher.hexdigest()
+
+
+def default_policy_text() -> str:
+    """Return the packaged ``approval_default.yaml`` text."""
+    return (
+        resources.files("omnigent.policies")
+        .joinpath(DEFAULT_POLICY_RESOURCE)
+        .read_text(encoding="utf-8")
+    )
+
+
+def load_global_policy(path: str | os.PathLike[str] | None = None) -> ApprovalPolicy:
+    """Load the global policy from *path*, or the packaged default.
+
+    :param path: Server-configured replacement for the packaged file. A
+        replacement may change any class, including R3.
+    :raises ApprovalPolicyError: When the file is unreadable or malformed.
+    """
+    if path is None:
+        return parse_policy(default_policy_text(), origin="package:approval_default.yaml")
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ApprovalPolicyError("global approval policy file is unreadable") from exc
+    return parse_policy(text, origin=f"file:{path}")
+
+
+_OVERRIDE_KEYS = frozenset({"version", "settings", "classes", "rules"})
+
+
+def apply_project_override(
+    base: ApprovalPolicy, text: str, *, origin: str = "project override"
+) -> ApprovalPolicy:
+    """Merge a project override into *base*.
+
+    Only ``classes``, ``rules``, and ``settings.escalation_timeout_seconds``
+    may be set. ``classes.R3`` must stay ``deny``; project rules are clamped so
+    they cannot loosen an R3 call (see :func:`decide`).
+
+    :raises ApprovalPolicyError: When the override is malformed or tries to
+        loosen R3 or change another section.
+    """
+    raw = _parse_yaml(text, origin)
+    unknown = sorted(set(raw) - _OVERRIDE_KEYS)
+    if unknown:
+        raise ApprovalPolicyError(f"{origin} may not set {', '.join(unknown)}")
+    classes = dict(base.classes)
+    override_classes = _classes(_section(raw, "classes"))
+    if override_classes.get(RiskClass.R3, "deny") != "deny":
+        raise ApprovalPolicyError(f"{origin} may not change classes.R3")
+    classes.update(override_classes)
+    settings = _section(raw, "settings")
+    unknown_settings = sorted(set(settings) - {"escalation_timeout_seconds"})
+    if unknown_settings:
+        raise ApprovalPolicyError(f"{origin} may not set settings.{unknown_settings[0]}")
+    timeout = base.escalation_timeout_seconds
+    if "escalation_timeout_seconds" in settings:
+        timeout = _timeout(settings["escalation_timeout_seconds"])
+    project_rules = _rules(raw.get("rules"), "project")
+    return replace(
+        base,
+        classes=classes,
+        escalation_timeout_seconds=timeout,
+        rules=project_rules + base.rules,
+        policy_hash=_digest(base.policy_hash, text),
+        sources=(*base.sources, origin),
+    )
+
+
+def project_override_candidates(
+    project_id: str | None,
+    project_workspace: str | None,
+    data_dir: str | os.PathLike[str] | None,
+) -> list[Path]:
+    """Return override file paths in precedence order (first existing wins)."""
+    candidates: list[Path] = []
+    if project_workspace:
+        candidates.append(Path(project_workspace) / PROJECT_POLICY_RELATIVE_PATH)
+    if project_id and data_dir is not None and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", project_id):
+        candidates.append(Path(data_dir) / PROJECT_POLICY_DIRNAME / f"{project_id}.yaml")
+    return candidates
+
+
+def load_effective_policy(
+    base: ApprovalPolicy,
+    *,
+    project_id: str | None,
+    project_workspace: str | None,
+    data_dir: str | os.PathLike[str] | None,
+) -> ApprovalPolicy:
+    """Return *base* merged with the project's override file, if one exists.
+
+    An unreadable or invalid override logs an error and returns *base*.
+    """
+    for candidate in project_override_candidates(project_id, project_workspace, data_dir):
+        if not candidate.is_file():
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8")
+            return apply_project_override(base, text, origin=f"file:{candidate}")
+        except (OSError, ApprovalPolicyError) as exc:
+            _logger.error(
+                "approval policy override %s rejected (%s); using the global default",
+                candidate,
+                exc,
+            )
+            return base
+    return base
+
+
+# ── Classification ───────────────────────────────────────────────────
+
+
+def riskier(first: Classification, second: Classification) -> Classification:
+    """Return the riskier classification; ties keep *first*."""
+    return second if second.risk_class.rank > first.risk_class.rank else first
+
+
+def _expand_home(path: str) -> str:
+    return os.path.expanduser(path) if path.startswith("~") else path
+
+
+def resolve_path(path: str, roots: Sequence[str]) -> str:
+    """Resolve *path* (``~``, ``..``, symlinks) against the first root."""
+    expanded = _expand_home(path)
+    if not os.path.isabs(expanded):
+        base = roots[0] if roots else os.getcwd()
+        expanded = os.path.join(base, expanded)
+    return os.path.realpath(expanded)
+
+
+def normalize_roots(roots: Iterable[str]) -> list[str]:
+    """Resolve and de-duplicate workspace roots, keeping their order."""
+    seen: list[str] = []
+    for root in roots:
+        if not root:
+            continue
+        resolved = os.path.realpath(_expand_home(root))
+        if resolved != os.sep and resolved not in seen:
+            seen.append(resolved)
+    return seen
+
+
+def path_inside_roots(resolved: str, roots: Sequence[str]) -> bool:
+    """Whether the resolved path is one of *roots* or below one."""
+    for root in roots:
+        if resolved == root or resolved.startswith(root.rstrip(os.sep) + os.sep):
+            return True
+    return False
+
+
+def _is_secret(policy: ApprovalPolicy, resolved: str) -> bool:
+    name = os.path.basename(resolved)
+    if name in policy.secret_path_exceptions:
+        return False
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in policy.secret_path_patterns)
+
+
+def _glob_match(resolved: str, pattern: str) -> bool:
+    expanded = _expand_home(pattern)
+    if fnmatch.fnmatchcase(resolved, expanded):
+        return True
+    # ``**/x`` also matches ``x`` at any depth, including a root-level file.
+    if expanded.startswith("**/"):
+        return fnmatch.fnmatchcase(resolved, "*/" + expanded[3:])
+    return False
+
+
+def _is_protected_write(policy: ApprovalPolicy, *paths: str) -> bool:
+    return any(
+        _glob_match(path, pattern) for path in paths for pattern in policy.protected_write_patterns
+    )
+
+
+def _literal_path(path: str, roots: Sequence[str]) -> str:
+    """Absolute, ``..``-collapsed path without following symlinks."""
+    expanded = _expand_home(path)
+    if not os.path.isabs(expanded):
+        expanded = os.path.join(roots[0] if roots else os.getcwd(), expanded)
+    return os.path.normpath(expanded)
+
+
+def _classify_path(
+    policy: ApprovalPolicy,
+    raw_path: str,
+    roots: Sequence[str],
+    *,
+    write: bool,
+) -> Classification:
+    resolved = resolve_path(raw_path, roots)
+    if resolved in _NULL_DEVICES:
+        return Classification(RiskClass.R0, "r0.null_device")
+    if _is_secret(policy, resolved):
+        return Classification(RiskClass.R3, "r3.secret_file")
+    if write and _is_protected_write(policy, resolved, _literal_path(raw_path, roots)):
+        return Classification(RiskClass.R3, "r3.protected_path")
+    if not path_inside_roots(resolved, roots):
+        return Classification(RiskClass.R2, "r2.path_outside_roots")
+    if write:
+        return Classification(RiskClass.R1, "r1.workspace_write")
+    return Classification(RiskClass.R0, "r0.workspace_read")
+
+
+def _path_arguments(tool_input: Mapping[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for key in _PATH_ARGUMENT_KEYS:
+        value = tool_input.get(key)
+        if isinstance(value, str) and value:
+            paths.append(value)
+    return paths
+
+
+def _mentions_protected_port(policy: ApprovalPolicy, text: str) -> bool:
+    return any(
+        re.search(rf"(?<![0-9]){port}(?![0-9])", text) is not None
+        for port in policy.protected_ports
+    )
+
+
+def _tool_glob(tool_name: str, patterns: Iterable[str]) -> bool:
+    return any(fnmatch.fnmatchcase(tool_name, pattern) for pattern in patterns)
+
+
+def classify(
+    policy: ApprovalPolicy,
+    tool_name: str,
+    tool_input: Mapping[str, Any] | None,
+    roots: Sequence[str],
+) -> Classification:
+    """Classify one harness tool call.
+
+    :param policy: The effective policy.
+    :param tool_name: Harness tool name, e.g. ``"Read"`` or ``"Bash"``.
+    :param tool_input: Structured tool arguments. Free-text fields such as a
+        ``description`` are ignored.
+    :param roots: Resolved workspace roots (see :func:`normalize_roots`).
+    :returns: The built-in classification.
+    """
+    args = tool_input if isinstance(tool_input, Mapping) else {}
+    if _tool_glob(tool_name, policy.external_send_tools):
+        return Classification(RiskClass.R3, "r3.external_send_tool")
+    if tool_name in policy.shell_tools:
+        command = args.get("command")
+        if isinstance(command, list) and all(isinstance(part, str) for part in command):
+            command = shlex.join(command)
+        if not isinstance(command, str) or not command.strip():
+            return Classification(RiskClass.R2, "r2.shell_unparseable")
+        return classify_command(policy, command, roots)
+    if tool_name in policy.network_tools:
+        url = args.get("url")
+        if isinstance(url, str) and _mentions_protected_port(policy, url):
+            return Classification(RiskClass.R3, "r3.protected_port")
+        if isinstance(url, str) and any(p.search(url) for p in policy.external_send_patterns):
+            return Classification(RiskClass.R3, "r3.external_send")
+        return Classification(RiskClass.R2, "r2.network_tool")
+    if tool_name in policy.read_tools or tool_name in policy.write_tools:
+        write = tool_name in policy.write_tools
+        paths = _path_arguments(args)
+        if not paths:
+            if write:
+                return Classification(RiskClass.R2, "r2.write_without_path")
+            return Classification(RiskClass.R0, "r0.read_tool")
+        result = Classification(
+            RiskClass.R1 if write else RiskClass.R0,
+            "r1.write_tool" if write else "r0.read_tool",
+        )
+        for path in paths:
+            result = riskier(result, _classify_path(policy, path, roots, write=write))
+        return result
+    return Classification(RiskClass.R2, "r2.unknown_tool")
+
+
+def classify_command(
+    policy: ApprovalPolicy, command: str, roots: Sequence[str], *, depth: int = 0
+) -> Classification:
+    """Classify a shell command string by its riskiest segment."""
+    if depth > MAX_SHELL_NESTING:
+        return Classification(RiskClass.R2, "r2.shell_nesting")
+    unparseable = False
+    try:
+        segments = split_command_segments(command)
+    except UnsupportedShellSyntax as exc:
+        segments = exc.completed_segments
+        unparseable = True
+    result = Classification(RiskClass.R0, "r0.shell_read")
+    if unparseable:
+        result = Classification(RiskClass.R2, "r2.shell_unparseable")
+    if not segments and not unparseable:
+        return Classification(RiskClass.R2, "r2.shell_unparseable")
+    for segment in segments:
+        result = riskier(result, _classify_segment(policy, segment, roots, depth))
+    return result
+
+
+def _starts_with(tokens: Sequence[str], phrases: Iterable[tuple[str, ...]]) -> bool:
+    return any(
+        len(tokens) >= len(phrase) and tuple(tokens[: len(phrase)]) == phrase for phrase in phrases
+    )
+
+
+def _split_redirects(tokens: list[str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Separate redirect targets (``> file``, ``2>>file``, ``< in``) from argv."""
+    argv: list[str] = []
+    redirects: list[tuple[str, str]] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        match = _REDIRECT_RE.match(token)
+        if match is None or token in ("-", "<>"):
+            argv.append(token)
+            index += 1
+            continue
+        operator, target = match.group(1), match.group(2)
+        if not target and index + 1 < len(tokens):
+            target = tokens[index + 1]
+            index += 1
+        index += 1
+        if target.startswith("&"):
+            continue
+        redirects.append(("read" if operator == "<" else "write", target))
+    return argv, redirects
+
+
+def _looks_like_path(token: str) -> bool:
+    return "/" in token or token.startswith((".", "~")) or token in ("..", ".")
+
+
+def _paths_class(
+    policy: ApprovalPolicy,
+    tokens: Iterable[str],
+    roots: Sequence[str],
+    *,
+    write: bool,
+    base: Classification,
+) -> Classification:
+    result = base
+    for token in tokens:
+        if token.startswith("-") or not _looks_like_path(token):
+            if write and not token.startswith("-"):
+                # A bare relative name is a file in the working directory.
+                result = riskier(result, _classify_path(policy, token, roots, write=True))
+            continue
+        result = riskier(result, _classify_path(policy, token, roots, write=write))
+    return result
+
+
+def _classify_segment(
+    policy: ApprovalPolicy, segment: str, roots: Sequence[str], depth: int
+) -> Classification:
+    if _mentions_protected_port(policy, segment):
+        return Classification(RiskClass.R3, "r3.protected_port")
+    if any(pattern.search(segment) for pattern in policy.deploy_patterns):
+        return Classification(RiskClass.R3, "r3.deploy")
+    if any(pattern.search(segment) for pattern in policy.external_send_patterns):
+        return Classification(RiskClass.R3, "r3.external_send")
+    try:
+        raw_tokens = shlex.split(segment)
+    except ValueError:
+        return Classification(RiskClass.R2, "r2.shell_unparseable")
+    if not raw_tokens:
+        return Classification(RiskClass.R0, "r0.shell_empty")
+    tokens, redirects = _split_redirects(raw_tokens)
+    result = Classification(RiskClass.R0, "r0.shell_read")
+    for kind, target in redirects:
+        result = riskier(result, _classify_path(policy, target, roots, write=kind == "write"))
+    privileged = any(
+        token.rsplit("/", 1)[-1] in policy.privileged_commands for token in tokens[:3]
+    )
+    if privileged:
+        result = riskier(result, Classification(RiskClass.R2, "r2.privileged"))
+    real = real_invocation_tokens(tokens)
+    if not real:
+        return result
+    if is_unresolved_invocation(real):
+        return riskier(result, Classification(RiskClass.R2, "r2.shell_unresolved"))
+    inner = unwrap_shell_command(real)
+    if inner is not None:
+        return riskier(result, classify_command(policy, inner, roots, depth=depth + 1))
+    if is_shell_interpreter(real):
+        return riskier(result, Classification(RiskClass.R2, "r2.shell_interpreter"))
+    return riskier(result, _classify_argv(policy, real, roots))
+
+
+def _classify_argv(
+    policy: ApprovalPolicy, argv: list[str], roots: Sequence[str]
+) -> Classification:
+    head = argv[0].rsplit("/", 1)[-1]
+    words = [head, *argv[1:]]
+    if head in policy.external_send_commands:
+        return Classification(RiskClass.R3, "r3.external_send")
+    if head == "git":
+        return _classify_git(policy, argv[1:], roots)
+    if head == "gh":
+        return _classify_gh(policy, argv[1:])
+    if _starts_with(words, policy.test_commands):
+        return _paths_class(
+            policy, argv[1:], roots, write=False, base=Classification(RiskClass.R1, "r1.test")
+        )
+    if _starts_with(words, policy.install_commands):
+        return Classification(RiskClass.R2, "r2.package_install")
+    if head in policy.network_commands:
+        return Classification(RiskClass.R2, "r2.network_command")
+    if head == "rm":
+        return _classify_rm(policy, argv[1:], roots)
+    if head in policy.workspace_write_commands:
+        return _paths_class(
+            policy,
+            argv[1:],
+            roots,
+            write=True,
+            base=Classification(RiskClass.R1, "r1.workspace_write"),
+        )
+    if head in policy.read_commands:
+        return _classify_read_command(policy, head, argv[1:], roots)
+    return Classification(RiskClass.R2, "r2.unknown_command")
+
+
+def _classify_read_command(
+    policy: ApprovalPolicy, head: str, args: list[str], roots: Sequence[str]
+) -> Classification:
+    base = Classification(RiskClass.R0, "r0.read_command")
+    if head == "find" and any(
+        arg in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or arg.startswith("-fprint")
+        for arg in args
+    ):
+        return Classification(RiskClass.R2, "r2.find_action")
+    if head == "sed" and any(arg == "-i" or arg.startswith(("-i", "--in-place")) for arg in args):
+        operands = [arg for arg in args if not arg.startswith("-")][1:]
+        return _paths_class(
+            policy,
+            operands,
+            roots,
+            write=True,
+            base=Classification(RiskClass.R1, "r1.workspace_write"),
+        )
+    if head == "sort" and any(arg == "-o" or arg.startswith(("-o", "--output")) for arg in args):
+        return Classification(RiskClass.R2, "r2.unknown_command")
+    return _paths_class(policy, args, roots, write=False, base=base)
+
+
+def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) -> Classification:
+    recursive = any(
+        arg in ("--recursive", "--force")
+        or (
+            arg.startswith("-")
+            and not arg.startswith("--")
+            and ("r" in arg or "R" in arg or "f" in arg)
+        )
+        for arg in args
+    )
+    targets = [arg for arg in args if not arg.startswith("-")]
+    if not targets:
+        return Classification(RiskClass.R1, "r1.workspace_write")
+    result = Classification(RiskClass.R1, "r1.workspace_write")
+    for target in targets:
+        if any(char in target for char in "*?[") and not _looks_like_path(target):
+            target_class = _classify_path(policy, ".", roots, write=True)
+        else:
+            target_class = _classify_path(policy, target, roots, write=True)
+        if target_class.rule_id == "r2.path_outside_roots" and recursive:
+            target_class = Classification(RiskClass.R3, "r3.rm_outside_roots")
+        if resolve_path(target, roots) in roots and recursive:
+            target_class = Classification(RiskClass.R3, "r3.rm_workspace_root")
+        result = riskier(result, target_class)
+    return result
+
+
+_GIT_GLOBAL_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+
+
+def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) -> Classification:
+    result = Classification(RiskClass.R0, "r0.git_read")
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        option = args[index]
+        name, equals, value = option.partition("=")
+        if name in _GIT_GLOBAL_VALUE_OPTIONS:
+            if not equals:
+                index += 1
+                value = args[index] if index < len(args) else ""
+            if name == "-c":
+                result = riskier(result, Classification(RiskClass.R2, "r2.git_config_override"))
+            elif value:
+                result = riskier(result, _classify_path(policy, value, roots, write=False))
+        index += 1
+    if index >= len(args):
+        return result
+    sub, rest = args[index], args[index + 1 :]
+    if sub == "push":
+        return riskier(result, _classify_git_push(policy, rest))
+    if sub == "merge" and any(arg in policy.protected_branches for arg in rest):
+        # Merging a protected branch in is local; merging into one is pushed later.
+        return riskier(result, Classification(RiskClass.R1, "r1.git_local_write"))
+    if sub == "branch":
+        if not rest or all(arg in ("--list", "-a", "-r", "-v", "-vv", "--all") for arg in rest):
+            return result
+        return riskier(result, Classification(RiskClass.R1, "r1.git_local_write"))
+    if sub in policy.git_read_subcommands:
+        return riskier(result, _paths_class(policy, rest, roots, write=False, base=result))
+    if sub in policy.git_local_write_subcommands:
+        if "--no-verify" in rest or ("-n" in rest and sub == "commit"):
+            return riskier(result, Classification(RiskClass.R2, "r2.git_skip_hooks"))
+        local = Classification(RiskClass.R1, "r1.git_local_write")
+        if sub == "worktree":
+            if rest[:1] == ["add"]:
+                operands = [arg for arg in rest[1:] if not arg.startswith("-")]
+                if operands:
+                    local = riskier(local, _classify_path(policy, operands[0], roots, write=True))
+            elif rest[:1] not in (["list"], ["prune"]):
+                local = Classification(RiskClass.R2, "r2.git_worktree")
+        return riskier(result, local)
+    return riskier(result, Classification(RiskClass.R2, "r2.git_other"))
+
+
+def _classify_git_push(policy: ApprovalPolicy, args: list[str]) -> Classification:
+    force_flags = ("--force", "-f", "--force-with-lease", "--force-if-includes", "--mirror")
+    for arg in args:
+        if arg in force_flags or arg.startswith("--force-with-lease="):
+            return Classification(RiskClass.R3, "r3.force_push")
+        if arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:]:
+            return Classification(RiskClass.R3, "r3.force_push")
+        if arg in ("--delete", "-d", "--all", "--prune"):
+            return Classification(RiskClass.R3, "r3.push_delete")
+    operands = [arg for arg in args if not arg.startswith("-")]
+    refspecs = operands[1:]
+    for refspec in refspecs:
+        if refspec.startswith("+"):
+            return Classification(RiskClass.R3, "r3.force_push")
+        source, _, destination = refspec.partition(":")
+        target = (destination or source).removeprefix("refs/heads/")
+        if refspec.startswith(":"):
+            return Classification(RiskClass.R3, "r3.push_delete")
+        if target in policy.protected_branches:
+            return Classification(RiskClass.R3, "r3.push_protected_branch")
+    return Classification(RiskClass.R2, "r2.git_push")
+
+
+def _classify_gh(policy: ApprovalPolicy, args: list[str]) -> Classification:
+    words = [arg for arg in args if not arg.startswith("-")]
+    if words[:2] == ["pr", "merge"]:
+        return Classification(RiskClass.R3, "r3.gh_pr_merge")
+    if _starts_with(words, policy.gh_read_subcommands):
+        return Classification(RiskClass.R0, "r0.gh_read")
+    if _starts_with(words, policy.gh_risky_subcommands):
+        return Classification(RiskClass.R2, "r2.gh_write")
+    return Classification(RiskClass.R2, "r2.gh_other")
+
+
+# ── Decision ─────────────────────────────────────────────────────────
+
+
+def _rule_matches(
+    rule: ApprovalRule,
+    tool_name: str,
+    args: Mapping[str, Any],
+    roots: Sequence[str],
+) -> bool:
+    if rule.tools and not _tool_glob(tool_name, rule.tools):
+        return False
+    if rule.command is not None:
+        command = args.get("command")
+        if not isinstance(command, str) or rule.command.search(command) is None:
+            return False
+    if rule.path is not None:
+        paths = _path_arguments(args)
+        if not paths or not any(
+            _glob_match(resolve_path(path, roots), rule.path) for path in paths
+        ):
+            return False
+    return True
+
+
+def decide(
+    policy: ApprovalPolicy,
+    tool_name: str,
+    tool_input: Mapping[str, Any] | None,
+    roots: Iterable[str],
+) -> ApprovalDecision:
+    """Classify a call and map it to an outcome.
+
+    Configured rules are checked first; the first match wins. A project rule
+    on an R3 call is clamped to ``deny``. Without a matching rule the class
+    table decides.
+    """
+    resolved_roots = normalize_roots(roots)
+    args = tool_input if isinstance(tool_input, Mapping) else {}
+    classification = classify(policy, tool_name, args, resolved_roots)
+    for rule in policy.rules:
+        if not _rule_matches(rule, tool_name, args, resolved_roots):
+            continue
+        outcome = rule.action
+        if classification.risk_class is RiskClass.R3 and rule.source == "project":
+            outcome = "deny"
+        return ApprovalDecision(
+            risk_class=classification.risk_class,
+            rule_id=rule.rule_id,
+            outcome=outcome,
+            policy_hash=policy.policy_hash,
+        )
+    return ApprovalDecision(
+        risk_class=classification.risk_class,
+        rule_id=classification.rule_id,
+        outcome=policy.classes.get(classification.risk_class, "escalate"),
+        policy_hash=policy.policy_hash,
+    )
