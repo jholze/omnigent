@@ -127,9 +127,7 @@ Example within an already authorized and configured workspace/account scope:
 ```python
 cursor = None
 while True:
-    page = store.cleanup_notification_batches(
-        project_id, writers_fenced=True, after=cursor
-    )
+    page = store.cleanup_notification_batches(project_id, writers_fenced=True, after=cursor)
     cursor = page.next_cursor
     if cursor is None:
         break
