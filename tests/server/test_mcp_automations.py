@@ -1089,6 +1089,42 @@ async def test_ac_aut_019_020_030_viewer_preview_is_404_not_found_without_will_l
     assert runs["runs"] == []
 
 
+@pytest.mark.parametrize("tool", ["automation_update", "automation_delete", "automation_run_now"])
+@pytest.mark.parametrize("confirm", [False, True], ids=["preview", "confirmed"])
+async def test_ac_aut_019_020_viewer_mcp_error_mirrors_rest_status_and_code(
+    client: httpx.AsyncClient, agent_id: str, tool: str, confirm: bool
+) -> None:
+    """AC-AUT-019/020: a viewer's MCP write error equals the REST status, detail and code."""
+    shared = await _shared_with_jens_as_viewer(client, agent_id)
+    path = f"/v1/scheduled-tasks/{shared['id']}"
+    rest_call = {
+        "automation_update": lambda: client.patch(
+            path, json={"state": "paused"}, headers=headers_for(JENS)
+        ),
+        "automation_delete": lambda: client.delete(path, headers=headers_for(JENS)),
+        "automation_run_now": lambda: client.post(f"{path}/run", headers=headers_for(JENS)),
+    }[tool]
+    rest = await rest_call()
+    assert rest.status_code == 404, (tool, rest.status_code, rest.text)
+    rest_error = rest.json()["error"]
+    assert rest_error["code"] == "not_found"
+
+    arguments: dict[str, Any] = {"automation_id": shared["id"]}
+    if tool == "automation_update":
+        arguments["pause"] = True
+    if confirm:
+        arguments["confirm"] = True
+    error = _fail(await _call(client, tool, arguments))
+
+    assert error["http_status"] == rest.status_code
+    assert error["code"] == rest_error["code"]
+    assert error["message"] == rest_error["message"]
+    task = (await _rest_get(client, shared["id"], ANNA)).json()
+    assert task["state"] == "active"
+    runs = _ok(await _call(client, "automation_runs_list", {"automation_id": shared["id"]}))
+    assert runs["runs"] == []
+
+
 async def test_ac_aut_031_revoked_agent_account_gets_401_and_no_tool_runs(
     client: httpx.AsyncClient, agent_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
