@@ -66,8 +66,12 @@ def _outcome(response) -> tuple:
     return ("error", text.split(":", 1)[0])
 
 
-def _arguments(name: str, session_id: str, *, allow: bool) -> dict:
+def _arguments(name: str, session_id: str, *, allow: bool, account_id: str = "") -> dict:
     """Arguments that do not wait on a runner."""
+    if name.startswith("bot_push_"):
+        # Explicit id: the default ``self`` is the caller's own account, which
+        # the bot has and its human owner does not.
+        return {"account_id": account_id, "event_id": "missing", "confirm": True}
     if name == "x_debug_dump":
         return {"confirm": True, "allow": allow}
     if name in {
@@ -311,6 +315,8 @@ async def test_ac_070d_every_tool_matches_the_owner(chat_client, db_uri: str, mo
     token = created.json()["token"]
     allowed_session = _seed_session(db_uri, JENS)
     denied_session = _seed_session(db_uri, ANNA)
+    foreign = await create_account(chat_client, ANNA, "grok-anna")
+    foreign_account_id = foreign.json()["account"]["id"]
     original = mcp_endpoint.tool_definitions
     real_call = mcp_endpoint._call_tool
 
@@ -356,7 +362,8 @@ async def test_ac_070d_every_tool_matches_the_owner(chat_client, db_uri: str, mo
     names = [tool["name"] for tool in with_dump()]
     for name in names:
         for allow, session_id in ((True, allowed_session), (False, denied_session)):
-            arguments = _arguments(name, session_id, allow=allow)
+            target_account = account["id"] if allow else foreign_account_id
+            arguments = _arguments(name, session_id, allow=allow, account_id=target_account)
             bot = await tools_call(chat_client, name, arguments, token=token)
             owner = await tools_call(chat_client, name, arguments, user=JENS)
             bot_outcome = _outcome(bot)
