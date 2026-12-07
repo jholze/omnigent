@@ -94,6 +94,39 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             [],
         ),
         _tool(
+            "bot_push_deliveries",
+            "Bot-push delivery log: event, status, attempts, last HTTP code, next attempt. "
+            "A bot sees its own account; an owner its accounts; an admin all. No payloads.",
+            {
+                "account_id": {
+                    "type": "string",
+                    "description": "Account id, or self. Omit for every visible account.",
+                },
+                "limit": {"type": "integer"},
+            },
+            [],
+        ),
+        _tool(
+            "bot_push_retry",
+            "Move a dead-lettered bot-push delivery back to pending. Needs confirm.",
+            {
+                "event_id": {"type": "string"},
+                "account_id": {"type": "string", "description": "Account id; default self."},
+                "confirm": _CONFIRM,
+            },
+            ["event_id"],
+        ),
+        _tool(
+            "bot_push_rotate_secret",
+            "Rotate the bot-push signing secret. The new value is shown once; the old one "
+            "still signs during a short overlap. Needs confirm.",
+            {
+                "account_id": {"type": "string", "description": "Account id; default self."},
+                "confirm": _CONFIRM,
+            },
+            [],
+        ),
+        _tool(
             "session_files",
             "Session files: list, get, content, or delete. Upload is multipart and is not a tool. "
             "delete names the file in will_lose and needs confirm.",
@@ -694,6 +727,40 @@ async def _approvals_pending(api: _Api, args: dict[str, Any]) -> Any:
     if project_id:
         path = _with_query(path, {"project_id": _require_id(project_id, "project_id")})
     return await _read(api, "GET", path)
+
+
+def _push_account(args: Mapping[str, Any]) -> str:
+    account_id = _optional_str(args.get("account_id"), "account_id") or "self"
+    return _require_id(account_id, "account_id")
+
+
+async def _bot_push_deliveries(api: _Api, args: dict[str, Any]) -> Any:
+    account_id = _optional_str(args.get("account_id"), "account_id")
+    path = "/v1/agent-accounts/deliveries"
+    if account_id:
+        path = f"/v1/agent-accounts/{_require_id(account_id, 'account_id')}/deliveries"
+    limit = _optional_int(args.get("limit"), "limit", 1, 500)
+    if limit is not None:
+        path = _with_query(path, {"limit": limit})
+    return await _read(api, "GET", path)
+
+
+async def _bot_push_retry(api: _Api, args: dict[str, Any]) -> Any:
+    event_id = _part(args, "event_id")
+    path = f"/v1/agent-accounts/{_push_account(args)}/deliveries/{event_id}/retry"
+    return await _write(api, args, "POST", path, {})
+
+
+async def _bot_push_rotate_secret(api: _Api, args: dict[str, Any]) -> Any:
+    path = f"/v1/agent-accounts/{_push_account(args)}/push-secret/rotate"
+    return await _write(
+        api,
+        args,
+        "POST",
+        path,
+        {},
+        extra={"effect": "Issues a new signing secret; the current one expires after overlap."},
+    )
 
 
 async def _answer_elicitation(api: _Api, args: dict[str, Any]) -> Any:
@@ -1601,6 +1668,9 @@ _HANDLERS: dict[str, _Handler] = {
     "get_elicitation": _get_elicitation,
     "answer_elicitation": _answer_elicitation,
     "approvals_pending": _approvals_pending,
+    "bot_push_deliveries": _bot_push_deliveries,
+    "bot_push_retry": _bot_push_retry,
+    "bot_push_rotate_secret": _bot_push_rotate_secret,
     "session_files": _session_files,
     "session_workspace": _session_workspace,
     "session_github": _session_github,

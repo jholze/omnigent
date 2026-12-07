@@ -41,6 +41,8 @@ _WRITE_ARGS = {
     "interrupt_turn": {},
     "stop_session": {},
     "answer_elicitation": {"elicitation_id": "elicit_dry", "action": "accept"},
+    "bot_push_retry": {"event_id": "event_dry"},
+    "bot_push_rotate_secret": {},
     "session_files": {"action": "delete", "file_id": "file_dry"},
     "session_workspace": {"action": "delete", "path": "notes.txt"},
     "session_github": {"action": "attach_pr", "url": "https://github.com/example/repo/pull/1"},
@@ -54,7 +56,14 @@ _WRITE_ARGS = {
     "sharing": {"action": "set", "sharing_mode": "read_only"},
 }
 
-_NO_SESSION = {"create_session", "project", "host_fs", "sharing"}
+_NO_SESSION = {
+    "create_session",
+    "project",
+    "host_fs",
+    "sharing",
+    "bot_push_retry",
+    "bot_push_rotate_secret",
+}
 _LOSS = {
     "session_files",
     "session_workspace",
