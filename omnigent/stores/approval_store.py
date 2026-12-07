@@ -51,6 +51,8 @@ class ProjectMember:
     owner_id: str
     webhook_url: str
     secret_version: int
+    # Bot-push subscriptions; ``None`` means every event (ADR-0012 3.7).
+    push_events: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -409,4 +411,18 @@ def _to_member(row: SqlChatAgentAccount) -> ProjectMember:
         owner_id=row.owner_id,
         webhook_url=row.webhook_url or "",
         secret_version=row.secret_version,
+        push_events=decode_push_events(row.push_events),
     )
+
+
+def decode_push_events(raw: str | None) -> tuple[str, ...] | None:
+    """Decode the stored JSON event list. ``None`` or unreadable means all events."""
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(value, list):
+        return None
+    return tuple(item for item in value if isinstance(item, str))

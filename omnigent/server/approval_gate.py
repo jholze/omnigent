@@ -21,15 +21,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import random
-import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
-
-import httpx
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.approval_policy import (
@@ -62,8 +58,6 @@ NOT_GATED: Any = object()
 _PERMISSION_POLICY_SUFFIX = "_native_permission"
 _SETTINGS_TTL_SECONDS = 5.0
 _ESCALATION_POLL_SECONDS = 2.0
-_WEBHOOK_TIMEOUT_SECONDS = 10.0
-_WEBHOOK_ATTEMPTS = 3
 _SUMMARY_KEYS = ("file_path", "path", "notebook_path", "command", "url", "pattern", "glob")
 _SUMMARY_MAX_CHARS = 500
 _OWNER_CARD_TTL_SECONDS = 86_400.0
@@ -101,9 +95,6 @@ _store_override: ApprovalStore | None = None
 _stores_lock = threading.Lock()
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by unguessable elicitation_id
 _owner_cards: dict[str, tuple[float, _DecisionContext]] = {}
-# custom-lint: disable-next=workspace-scoped-cache -- task objects
-_background_tasks: set[asyncio.Task[None]] = set()
-_webhook_transport: httpx.AsyncBaseTransport | None = None
 
 
 def approval_settings() -> ApprovalSettings:
@@ -167,19 +158,12 @@ def configure(store: ApprovalStore | None) -> None:
 
 def reset_for_tests() -> None:
     """Drop every cache and pin."""
-    global _settings_cache, _store_override, _webhook_transport
+    global _settings_cache, _store_override
     _settings_cache = None
     _policy_cache.clear()
     _stores.clear()
     _owner_cards.clear()
     _store_override = None
-    _webhook_transport = None
-
-
-def set_webhook_transport_for_tests(transport: httpx.AsyncBaseTransport | None) -> None:
-    """Route account-webhook pushes through *transport* (a mock receiver)."""
-    global _webhook_transport
-    _webhook_transport = transport
 
 
 def store_for(conversation_store: Any | None) -> ApprovalStore | None:
@@ -426,7 +410,7 @@ def _deny_feedback(decision: ApprovalDecision) -> str:
     )
 
 
-# ── Account webhook push ────────────────────────────────────────────
+# ── Bot push ────────────────────────────────────────────
 
 
 def escalation_payload(escalation: Escalation) -> dict[str, Any]:
@@ -457,96 +441,29 @@ def escalation_payload(escalation: Escalation) -> dict[str, Any]:
     }
 
 
-def _url_rejected(url: str) -> bool:
-    from omnigent.server.agent_account_tokens import webhook_url_rejected
-
-    return webhook_url_rejected(url)
-
-
-async def _post_webhook(member: ProjectMember, event_type: str, data: dict[str, Any]) -> None:
-    """POST one signed event to a member's ``webhook_url``. Best-effort with retries."""
-    from omnigent.server import manager_webhook_signing as signing
-    from omnigent.server.agent_account_tokens import derive_webhook_secret
-
-    if not member.webhook_url:
-        return
-    if await asyncio.to_thread(_url_rejected, member.webhook_url):
-        _logger.warning(
-            "approval push skipped: account %s webhook_url rejected", member.account_id
-        )
-        return
-    try:
-        secret = derive_webhook_secret(member.account_id, member.secret_version)
-    except RuntimeError:
-        _logger.warning("approval push skipped: agent-account secret is not configured")
-        return
-    event_id = secrets.token_hex(16)
-    body = json.dumps(
-        {"type": event_type, "event_id": event_id, "data": data},
-        separators=(",", ":"),
-        default=str,
-    )
-    for attempt in range(1, _WEBHOOK_ATTEMPTS + 1):
-        timestamp = int(time.time())
-        headers = signing.build_headers(
-            event_id=event_id,
-            event_type=event_type,
-            attempt=attempt,
-            timestamp=timestamp,
-            key_id=f"agent-account:{member.account_id}:{member.secret_version}",
-            signature=signing.sign(
-                secret=secret, timestamp=timestamp, event_id=event_id, raw_json_body=body
-            ),
-        )
-        try:
-            async with httpx.AsyncClient(
-                follow_redirects=False,
-                timeout=_WEBHOOK_TIMEOUT_SECONDS,
-                transport=_webhook_transport,
-            ) as client:
-                response = await client.post(member.webhook_url, content=body, headers=headers)
-            if response.status_code < 300:
-                return
-            if 400 <= response.status_code < 500 and response.status_code != 429:
-                _logger.info(
-                    "approval push to account %s refused with %s",
-                    member.account_id,
-                    response.status_code,
-                )
-                return
-        except httpx.HTTPError as exc:
-            _logger.info("approval push to account %s failed: %s", member.account_id, type(exc))
-        if attempt < _WEBHOOK_ATTEMPTS:
-            await asyncio.sleep(min(30.0, (2**attempt) * random.uniform(0.5, 1.0)))
-
-
-def _spawn(coro_factory: Callable[[], Any]) -> None:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return
-    task = loop.create_task(coro_factory())
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
-
-
 async def notify_members(
     store: ApprovalStore | None, escalation: Escalation, event_type: str
-) -> list[ProjectMember]:
-    """Push *event_type* to every member bot with a ``webhook_url``.
+) -> list[str]:
+    """Write *event_type* to the bot-push outbox for every member with a callback.
 
-    Delivery runs in background tasks; this returns once they are scheduled.
+    The dispatcher delivers it; pull through ``approvals_pending`` stays the fallback.
 
-    :returns: The members of the escalation's project at send time.
+    :returns: The inserted outbox event ids.
     """
+    from omnigent.server import bot_push
+
     if store is None:
         return []
-    members = await asyncio.to_thread(store.project_members, escalation.project_id)
-    data = escalation_payload(escalation)
-    for member in members:
-        if member.webhook_url:
-            _spawn(lambda member=member: _post_webhook(member, event_type, data))
-    return members
+    return await asyncio.to_thread(
+        bot_push.publish,
+        event_type=event_type,
+        project_id=escalation.project_id,
+        session_id=escalation.session_id,
+        data=escalation_payload(escalation),
+        dedupe_key=f"elicitation:{escalation.id}",
+        message=escalation.id,
+        location=store.storage_location,
+    )
 
 
 def _raise_awaiting_decision(

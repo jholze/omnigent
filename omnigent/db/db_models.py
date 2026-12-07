@@ -3334,6 +3334,14 @@ class SqlChatAgentAccount(OmnigentBase):
     revoked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # JSON list of allowed project ids. NULL is unscoped; an empty list denies all.
     project_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Bot push (ADR-0012): target type, encrypted Bearer value, JSON event list
+    # (NULL is all events), and the signing-secret derivation versions.
+    callback_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    callback_auth: Mapped[str | None] = mapped_column(Text, nullable=True)
+    push_events: Mapped[str | None] = mapped_column(Text, nullable=True)
+    push_secret_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    push_secret_previous_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    push_secret_rotated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         Index(
@@ -3543,6 +3551,8 @@ class SqlChatAgentOutbox(OmnigentBase):
     lease_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_http_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    delivered_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         Index(

@@ -447,6 +447,44 @@ def _record(
     return inserted
 
 
+def _push_to_bots(
+    *,
+    session_id: str,
+    event_type: str,
+    data: dict[str, Any],
+    dedupe_key: str,
+    message: str = "",
+    top_level_only: bool = False,
+) -> None:
+    """Queue a bot-push delivery (ADR-0012). Independent of the manager webhook."""
+    try:
+        from omnigent.server import bot_push
+
+        bot_push.publish_session_event(
+            session_id=session_id,
+            event_type=event_type,
+            data=data,
+            dedupe_key=dedupe_key,
+            message=message,
+            top_level_only=top_level_only,
+        )
+    except Exception:  # bot push must not break the lifecycle write
+        _logger.exception("bot push outbox write failed for %s", session_id)
+
+
+def _final_message_has_result(session_id: str) -> bool:
+    from omnigent.server.bot_push import has_result_block
+
+    lookup = _summary_lookup
+    if lookup is None:
+        return False
+    try:
+        return has_result_block(lookup(session_id))
+    except Exception:  # the check is optional; completion still records
+        _logger.exception("final message lookup failed for %s", session_id)
+        return False
+
+
 def record_session_completed(
     *,
     session_id: str,
@@ -454,7 +492,28 @@ def record_session_completed(
     background_task_count: int | None = None,
     summary: str | None = None,
 ) -> None:
-    """Record ``session.completed`` for a turn that just went idle."""
+    """Record ``session.completed`` for a turn that just went idle.
+
+    Bot push also gets ``session.result_ready`` once per turn when the final
+    assistant message of a top-level session has a ``RESULT`` block.
+    """
+    push_data = {"session_id": session_id, "response_id": response_id}
+    _push_to_bots(
+        session_id=session_id,
+        event_type="session.completed",
+        data=push_data,
+        dedupe_key=f"turn:{response_id}:completed",
+        message="completed",
+    )
+    if _final_message_has_result(session_id):
+        _push_to_bots(
+            session_id=session_id,
+            event_type="session.result_ready",
+            data=push_data,
+            dedupe_key=f"turn:{response_id}:result_ready",
+            message="result_ready",
+            top_level_only=True,
+        )
     config = _active_config()
     if config is None:
         return
@@ -490,6 +549,18 @@ def record_session_failed(
     no turn id, each failure gets its own key. A shared ``turn:none:failed``
     key would drop every later failure of the same session.
     """
+    push_key = f"turn:{response_id}:failed" if response_id else f"failure:{uuid.uuid4().hex}"
+    _push_to_bots(
+        session_id=session_id,
+        event_type="session.failed",
+        data={
+            "session_id": session_id,
+            "response_id": response_id,
+            "reason": {"code": str(error_code)[:64]},
+        },
+        dedupe_key=push_key,
+        message="failed",
+    )
     config = _active_config()
     if config is None:
         return
@@ -582,8 +653,21 @@ def record_elicitation_raised(
     The ledger is written when any of ``session.awaiting_decision``,
     ``session.decision_resolved``, or ``session.resumed`` is subscribed so
     the later verdict and resume events still have a row to anchor on. The
-    outbox row is inserted only for ``session.awaiting_decision``.
+    outbox row is inserted only for ``session.awaiting_decision``. Bot push
+    gets ``session.awaiting_decision`` with ids and the tool name only.
     """
+    tool_name = request.get("tool_name")
+    _push_to_bots(
+        session_id=session_id,
+        event_type="session.awaiting_decision",
+        data={
+            "session_id": session_id,
+            "elicitation_id": elicitation_id,
+            "tool_name": tool_name if isinstance(tool_name, str) else None,
+        },
+        dedupe_key=f"elicitation:{elicitation_id}:awaiting_decision",
+        message=elicitation_id,
+    )
     config = _active_config()
     store = _store
     if config is None or store is None:
