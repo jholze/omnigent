@@ -149,6 +149,37 @@ async def _create_project(client: httpx.AsyncClient, headers: dict[str, str] | N
     return response.json()["id"]
 
 
+# Fork: a project delete also drops the project from agent-account allow-lists
+# (ADR-0011), right after the project row is deleted.
+_AGENT_SCOPE_SELECT = (
+    "SELECT chat_agent_accounts.workspace_id, chat_agent_accounts.id, "
+    "chat_agent_accounts.principal_id, chat_agent_accounts.owner_id, "
+    "chat_agent_accounts.display_name, chat_agent_accounts.handle, "
+    "chat_agent_accounts.token_hash, chat_agent_accounts.token_prefix, "
+    "chat_agent_accounts.secret_version, chat_agent_accounts.webhook_url, "
+    "chat_agent_accounts.created_at, chat_agent_accounts.last_seen_at, "
+    "chat_agent_accounts.revoked_at, chat_agent_accounts.project_ids \nFROM chat_agent_accounts \n"
+)
+_AGENT_SCOPE_SCRUB = {
+    "sqlite": _AGENT_SCOPE_SELECT
+    + "WHERE chat_agent_accounts.workspace_id = ? AND chat_agent_accounts.project_ids IS NOT NULL "
+    "AND (chat_agent_accounts.project_ids LIKE '%' || ? || '%')",
+    "postgresql": _AGENT_SCOPE_SELECT
+    + "WHERE chat_agent_accounts.workspace_id = %(workspace_id_1)s::BIGINT "
+    "AND chat_agent_accounts.project_ids IS NOT NULL "
+    "AND (chat_agent_accounts.project_ids LIKE '%%' || %(project_ids_1)s::VARCHAR || '%%')",
+    "mysql": _AGENT_SCOPE_SELECT + "WHERE chat_agent_accounts.workspace_id = %(workspace_id_1)s "
+    "AND chat_agent_accounts.project_ids IS NOT NULL "
+    "AND (chat_agent_accounts.project_ids LIKE concat('%%', %(project_ids_1)s, '%%'))",
+}
+
+
+def _with_agent_scope_scrub(expected: list[str], dialect: str) -> list[str]:
+    """Insert the fork's allow-list scrub after the project row delete."""
+    index = next(i for i, sql in enumerate(expected) if sql.startswith("DELETE FROM projects "))
+    return [*expected[: index + 1], _AGENT_SCOPE_SCRUB[dialect], *expected[index + 1 :]]
+
+
 @pytest.mark.asyncio
 async def test_default_project_delete_keeps_its_statements(client_for: Any, db_uri: str) -> None:
     _app, client = client_for("")
@@ -167,7 +198,7 @@ async def test_default_project_delete_keeps_its_statements(client_for: Any, db_u
         (Path(__file__).parent / "fixtures" / "project_delete_statements.json").read_text()
     )
     dialect = "postgresql" if engine.dialect.name == "cockroachdb" else engine.dialect.name
-    assert statements == expected[dialect]
+    assert statements == _with_agent_scope_scrub(expected[dialect], dialect)
 
 
 @pytest.mark.asyncio
@@ -240,7 +271,8 @@ async def test_project_delete_reads_table_readiness_once(
         if not initially_sql_ready:
             assert not any("preferences.user_id IN" in sql for sql in statements)
     else:
-        assert tables == {"projects"}
+        # Fork: the agent allow-list scrub reads chat_agent_accounts.
+        assert tables == {"projects", "chat_agent_accounts"}
         assert app.state.factory._stores == {}
     assert projects.factory_tables_ready() is not initially_ready
     assert projects.sql_grants_ready() is not initially_sql_ready

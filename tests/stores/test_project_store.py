@@ -76,6 +76,13 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
     limit = " LIMIT ? OFFSET ?" if dialect == "sqlite" else " LIMIT ?"
     hint = " FORCE INDEX (PRIMARY)" if dialect == "mysql" else ""
     preference_key = "key" if dialect in {"postgresql", "cockroachdb"} else '"key"'
+    agent_scope_like = (
+        "concat('%%', ?, '%%')"
+        if dialect == "mysql"
+        else "'%' || ? || '%'"
+        if dialect == "sqlite"
+        else "'%%' || ? || '%%'"
+    )
     expected = (
         ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"]
         if dialect == "sqlite"
@@ -105,6 +112,17 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
         "DELETE FROM preferences WHERE preferences.workspace_id = ? AND preferences.user_id = ? "
         f"AND preferences.{preference_key} = ?",
         "DELETE FROM projects WHERE projects.workspace_id = ? AND projects.id = ?",
+        # Fork: drop the project from agent-account allow-lists (ADR-0011).
+        "SELECT chat_agent_accounts.workspace_id, chat_agent_accounts.id, "
+        "chat_agent_accounts.principal_id, chat_agent_accounts.owner_id, "
+        "chat_agent_accounts.display_name, chat_agent_accounts.handle, "
+        "chat_agent_accounts.token_hash, chat_agent_accounts.token_prefix, "
+        "chat_agent_accounts.secret_version, chat_agent_accounts.webhook_url, "
+        "chat_agent_accounts.created_at, chat_agent_accounts.last_seen_at, "
+        "chat_agent_accounts.revoked_at, chat_agent_accounts.project_ids FROM chat_agent_accounts "
+        "WHERE chat_agent_accounts.workspace_id = ? "
+        "AND chat_agent_accounts.project_ids IS NOT NULL "
+        "AND (chat_agent_accounts.project_ids LIKE " + agent_scope_like + ")",
     ]
     # Normalize driver bind syntax and casts; preserve the SQL, hints and order.
     assert [
