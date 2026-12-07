@@ -675,3 +675,16 @@ async def test_ac_aap_026_delivery_uses_the_pinned_address(
     assert request.url.host == PUBLIC_IP
     assert request.headers["host"] == "bot.example.com:8443"
     assert request.extensions.get("sni_hostname") == "bot.example.com"
+
+
+@pytest.mark.parametrize("timeout_seconds", [0.5, 10.0, 25.0, 30.0, 600.0])
+async def test_ac_aap_031_claimed_batch_finishes_inside_the_lease(timeout_seconds: float) -> None:
+    """AC-AAP-031: a claim's sequential POSTs, each capped, end before the lease expires."""
+    lease_seconds = bot_push._LEASE_US / 1_000_000
+    parsed = bot_push.parse_settings({"timeout_seconds": timeout_seconds})
+
+    rows = bot_push.batch_size(parsed.timeout_seconds)
+
+    assert parsed.timeout_seconds <= bot_push.MAX_TIMEOUT_SECONDS < lease_seconds
+    assert rows >= 1
+    assert rows == 1 or rows * parsed.timeout_seconds <= lease_seconds * 0.8

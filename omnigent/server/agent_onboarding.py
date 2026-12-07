@@ -275,6 +275,15 @@ class OnboardingService:
             view["idempotent"] = True
             if push is not None:
                 view["bot_push"] = push
+                if push.get("callback_changed"):
+                    # A changed target is audited even when the answers are unchanged.
+                    self._audit(
+                        caller,
+                        record,
+                        "callback_changed",
+                        now,
+                        {"callback_changed": True, "callback_type": push["callback_type"]},
+                    )
             return view
         findings = _plausibility(guide, questions, answers)
         record.answers = dict(answers)
@@ -290,6 +299,7 @@ class OnboardingService:
         if push is not None:
             detail["callback_set"] = True
             detail["callback_type"] = push["callback_type"]
+            detail["callback_changed"] = bool(push.get("callback_changed"))
             detail["signing_secret_issued"] = "signing_secret" in push
         self._audit(caller, saved, "submit", now, detail)
         view = self._view(caller, account, saved, guide)
@@ -343,6 +353,8 @@ class OnboardingService:
             push_events=events,
         )
         view: dict[str, Any] = {
+            "callback_changed": (current.webhook_url or "") != url
+            or (current.callback_type or bot_push.OMNIGENT_SIGNED) != callback_type,
             "callback_type": callback_type,
             "events": list(events) if events is not None else list(bot_push.EVENT_TYPES),
             "callback_auth_stored": bool(sealed or current.callback_auth),

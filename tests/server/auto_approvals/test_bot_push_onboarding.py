@@ -501,3 +501,23 @@ async def test_ac_aap_032_rejected_submission_does_not_change_the_callback(flow:
     assert (refused.ok, refused.code) == (False, "invalid_status")
     assert after.webhook_url == HOOK.format(port=9341)
     assert after.push_secret_version == before.push_secret_version
+
+
+async def test_ac_aap_032_idempotent_resubmit_with_a_new_callback_is_audited_without_the_url(
+    flow: Flow,
+) -> None:
+    """AC-AAP-032: same answers with a changed callback write a callback_changed audit row."""
+    from omnigent.stores.onboarding_store import OnboardingStore
+
+    bot, _submitted, _approved = await flow.onboard("callback-move-bot", 9351)
+    new_url = HOOK.format(port=9352)
+
+    again = await flow.submit(bot, callback_url=new_url)
+
+    assert again.ok, again
+    assert flow.world.push_store.get_account(bot.account_id).webhook_url == new_url
+    store = OnboardingStore(flow.world.db_uri)
+    record = store.get(bot.account_id, flow.world.project_id)
+    changed = [a for a in store.audits(record.id) if a.action == "callback_changed"]
+    assert [a.detail.get("callback_changed") for a in changed] == [True]
+    assert "9352" not in json.dumps([a.detail for a in store.audits(record.id)])

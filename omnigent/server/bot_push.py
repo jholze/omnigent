@@ -103,6 +103,8 @@ _SETTINGS_TTL_SECONDS = 5.0
 _IDLE_POLL_SECONDS = 2.0
 _CLAIM_BATCH_SIZE = 25
 _LEASE_US = 60 * 1_000_000
+# A POST must finish well inside its lease, or another replica may re-deliver it.
+MAX_TIMEOUT_SECONDS = _LEASE_US / 1_000_000 / 2
 _RESULT_BLOCK_RE = re.compile(r"(?m)^\s*(?:[#>*_`\s]*)RESULT\b")
 _TICKETS = {
     APPROVAL_REQUESTED: "approval",
@@ -233,7 +235,7 @@ def parse_settings(raw: Mapping[str, Any]) -> BotPushSettings:
         max_attempts=int(_positive_number(raw, "max_attempts", 10)),
         backoff_base_seconds=_positive_number(raw, "backoff_base_seconds", 10.0),
         backoff_cap_seconds=_positive_number(raw, "backoff_cap_seconds", 3600.0),
-        timeout_seconds=_positive_number(raw, "timeout_seconds", 10.0),
+        timeout_seconds=min(_positive_number(raw, "timeout_seconds", 10.0), MAX_TIMEOUT_SECONDS),
         rotation_overlap_seconds=int(_positive_number(raw, "rotation_overlap_seconds", 600)),
         targets=tuple(targets),
     )
@@ -713,7 +715,7 @@ async def deliver_row(
                 built.url,
                 content=built.body,
                 headers=built.headers,
-                timeout=active.timeout_seconds,
+                timeout=min(active.timeout_seconds, MAX_TIMEOUT_SECONDS),
                 extensions={"sni_hostname": built.sni_hostname} if built.sni_hostname else None,
             )
         except httpx.HTTPError as exc:
@@ -826,12 +828,22 @@ def request_delivery() -> None:
         loop.call_soon_threadsafe(event.set)
 
 
+def batch_size(timeout_seconds: float) -> int:
+    """Rows per claim so sequential POSTs at *timeout_seconds* end inside 80% of the lease."""
+    budget = _LEASE_US / 1_000_000 * 0.8
+    timeout = min(max(timeout_seconds, 0.001), MAX_TIMEOUT_SECONDS)
+    return max(1, min(_CLAIM_BATCH_SIZE, int(budget // timeout)))
+
+
 async def run_once(client: httpx.AsyncClient, store: BotPushStore) -> int:
     """Lease and deliver one batch. Returns the number of rows claimed."""
     if not settings().enabled:
         return 0
     claimed = await asyncio.to_thread(
-        store.claim_batch, limit=_CLAIM_BATCH_SIZE, now_us=now_epoch_us(), lease_us=_LEASE_US
+        store.claim_batch,
+        limit=batch_size(settings().timeout_seconds),
+        now_us=now_epoch_us(),
+        lease_us=_LEASE_US,
     )
     for row in claimed:
         await deliver_row(client, store, row)
