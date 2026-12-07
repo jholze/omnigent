@@ -78,6 +78,8 @@ class _Answer:
     :param store: Approval store holding *escalation*.
     :param restricted: True for bots and parent sessions, which may never
         approve an R3 call.
+    :param fail_closed: True for parent sessions: with no parked tool call to
+        classify, an accept is refused.
     """
 
     conversation: Conversation
@@ -85,6 +87,7 @@ class _Answer:
     escalation: Escalation | None
     store: ApprovalStore | None
     restricted: bool
+    fail_closed: bool = False
 
 
 def register_elicitations_routes(
@@ -110,6 +113,13 @@ def register_elicitations_routes(
         )
         if escalation is not None and escalation.session_id != normalize_uuid(session_id):
             escalation = None
+        if (
+            escalation is not None
+            and store is not None
+            and not await approval_gate.expire_overdue(store, [escalation])
+        ):
+            # Overdue with nobody waiting (e.g. after a restart): now a timeout.
+            escalation = await asyncio.to_thread(store.get_escalation, elicitation_id)
         account_id = approval_gate.caller_account_id(request)
         member = None
         if account_id is not None and store is not None:
@@ -125,7 +135,9 @@ def register_elicitations_routes(
             if escalation is not None and member is None:
                 # A bot outside the project must not learn the request exists.
                 raise OmnigentError("Elicitation not found", code=ErrorCode.NOT_FOUND)
-        if member is not None:
+        # Project membership answers escalations only; any other card (AskUserQuestion,
+        # ExitPlanMode, a policy ASK) needs the caller's own session grant.
+        if member is not None and escalation is not None:
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
@@ -145,13 +157,29 @@ def register_elicitations_routes(
                     "Only the direct parent session may answer this elicitation.",
                     code=ErrorCode.FORBIDDEN,
                 )
-            return _Answer(conv, f"session:{via_session}", escalation, store, True)
+            # The caller must also be able to drive the parent it claims to act for.
+            await _require_access_and_level(
+                user_id,
+                via_session,
+                ELICITATION_RESOLVE_LEVEL,
+                permission_store,
+                conversation_store,
+            )
+            return _Answer(conv, f"session:{via_session}", escalation, store, True, True)
         return _Answer(conv, user_id, escalation, store, account_id is not None)
 
-    async def _reject_r3_answer(session_id: str, elicitation_id: str) -> None:
-        """409 ``policy_denied`` when a parked permission card is an R3 call."""
+    async def _reject_r3_answer(
+        session_id: str, elicitation_id: str, *, fail_closed: bool
+    ) -> None:
+        """409 ``policy_denied`` unless the parked call is known not to be R3.
+
+        With *fail_closed* (parent sessions), a card without a parked tool call
+        or a known class cannot be accepted.
+        """
         parked = _harness_parked_elicitations.get(elicitation_id)
         if parked is None or not parked.tool_name:
+            if fail_closed:
+                raise approval_gate.policy_denied("no parked tool call to check")
             return
         risk_class = await asyncio.to_thread(
             approval_gate.risk_class_for,
@@ -160,8 +188,11 @@ def register_elicitations_routes(
             parked.tool_name,
             parked.tool_input,
         )
-        if risk_class is not None:
-            approval_gate.require_r3_not_approved(risk_class, "accept")
+        if risk_class is None:
+            if fail_closed:
+                raise approval_gate.policy_denied("the call's risk class is unknown")
+            return
+        approval_gate.require_r3_not_approved(risk_class, "accept")
 
     @router.get(
         "/approvals/pending",
@@ -194,9 +225,11 @@ def register_elicitations_routes(
                     raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
                 projects = [wanted]
             rows = await asyncio.to_thread(store.list_pending, projects)
+            rows = await approval_gate.expire_overdue(store, rows)
         else:
             rows = []
             candidates = await asyncio.to_thread(store.list_pending_for_any_project, wanted)
+            candidates = await approval_gate.expire_overdue(store, candidates)
             for row in candidates:
                 try:
                     await _require_access_and_level(
@@ -278,7 +311,7 @@ def register_elicitations_routes(
             if not claimed:
                 raise approval_gate.already_resolved()
         elif answer.restricted and body.action == "accept":
-            await _reject_r3_answer(session_id, elicitation_id)
+            await _reject_r3_answer(session_id, elicitation_id, fail_closed=answer.fail_closed)
         await _resolve_elicitation(
             session_id,
             _resolve_data,

@@ -22,7 +22,7 @@ from omnigent.policies.approval_policy import default_policy_text
 from omnigent.server import approval_gate
 from omnigent.stores.approval_store import PENDING_BOT
 from tests.server.auto_approvals.testkit import World, policy_settings
-from tests.server.chat_testkit import JENS, headers_for, tool_payload, tools_call
+from tests.server.chat_testkit import ANNA, JENS, headers_for, tool_payload, tools_call
 
 pytestmark = pytest.mark.asyncio
 
@@ -494,3 +494,200 @@ async def test_ac_aap_008_pending_approvals_field_lives_only_while_pending_bot(
     assert resolved.ok
     assert after["pending_approvals"] == []
     assert (info_after["pending_bot_count"], info_after["pending_approvals"]) == (0, [])
+
+
+# ── Review fixes: answer scope, redaction, waiter and stale rows ─────
+
+ASK_USER = {
+    "questions": [
+        {
+            "question": "Which option?",
+            "header": "Choice",
+            "options": [
+                {"label": "a", "description": "first"},
+                {"label": "b", "description": "second"},
+            ],
+            "multiSelect": False,
+        }
+    ]
+}
+
+
+async def _wait_owner_card(world: World, elicitation_id: str) -> None:
+    deadline = asyncio.get_running_loop().time() + 15
+    while asyncio.get_running_loop().time() < deadline:
+        if elicitation_id in await world.owner_pending_ids():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"{elicitation_id} never became an owner card")
+
+
+async def test_ac_aap_012_member_bot_cannot_answer_a_passthrough_card(world: World) -> None:
+    """AC-AAP-012: project membership answers escalations only, not AskUserQuestion cards."""
+    other_owner_bot = world.make_bot("member-of-other-owner", owner=ANNA)
+    eid, task = world.post_hook("AskUserQuestion", ASK_USER)
+    try:
+        await _wait_owner_card(world, eid)
+        answered = await world.resolve(other_owner_bot, eid, "accept")
+        still_pending = eid in await world.owner_pending_ids()
+    finally:
+        await _finish(task)
+
+    assert (answered.ok, answered.code) == (False, "not_found")
+    assert still_pending
+    assert world.escalation(eid) is None
+
+
+async def test_ac_aap_016_via_session_checks_the_caller_can_drive_the_parent(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-AAP-016: the parent named in via_session gets its own access check, and a denial
+    there refuses the answer (child access alone is not enough)."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes.sessions import routes_elicitations
+
+    bot = world.make_bot("via-observer")
+    child = world.new_session(parent=world.session_id)
+    real_check = routes_elicitations._require_access_and_level
+    checked: list[tuple[str, int]] = []
+
+    async def deny_parent(user_id, session_id, level, *args, **kwargs):
+        checked.append((session_id, level))
+        if session_id == world.session_id:
+            raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
+        return await real_check(user_id, session_id, level, *args, **kwargs)
+
+    eid, task = world.post_hook("Bash", CURL, session_id=child)
+    try:
+        await world.wait_pending(bot, eid)
+        monkeypatch.setattr(routes_elicitations, "_require_access_and_level", deny_parent)
+        refused = await world.resolve(
+            None, eid, "accept", session_id=child, via_session=world.session_id
+        )
+        still = world.escalation(eid)
+    finally:
+        await _finish(task)
+
+    assert (world.session_id, routes_elicitations.ELICITATION_RESOLVE_LEVEL) in checked
+    assert (refused.ok, refused.status) == (False, 404)
+    assert still is not None and still.status == PENDING_BOT
+
+
+async def test_ac_aap_016_via_session_accept_fails_closed_without_a_parked_call(
+    world: World,
+) -> None:
+    """AC-AAP-016: a parent cannot accept an id with no parked tool call to classify."""
+    child = world.new_session(parent=world.session_id)
+    refused = await world.resolve(
+        None,
+        "elicit_not_parked_" + "0" * 8,
+        "accept",
+        session_id=child,
+        via_session=world.session_id,
+    )
+    assert (refused.status, refused.code) == (409, "policy_denied")
+
+
+async def test_ac_aap_011_cancelled_waiter_future_still_takes_the_bot_answer(
+    world: World,
+) -> None:
+    """AC-AAP-011: a cancelled in-process future does not break the wait; the DB answer wins."""
+    from omnigent.server._elicitation_registry import _harness_elicitation_registry
+
+    bot = world.make_bot("cancel-bot")
+    eid, task = world.post_hook("Bash", CURL)
+    await world.wait_pending(bot, eid)
+    future = _harness_elicitation_registry.get(eid)
+    assert future is not None
+    future.cancel()
+
+    answered = await world.resolve(bot, eid, "accept")
+    hook_response = await asyncio.wait_for(task, 20)
+
+    assert answered.ok, answered
+    assert _behavior(hook_response) == "allow"
+
+
+def _stale_escalation(world: World, suffix: str) -> str:
+    from omnigent.stores.approval_store import ApprovalStore, Escalation
+    from omnigent.util.uuid import normalize_uuid
+
+    now = int(time.time())
+    eid = f"elicit_stale_{suffix}"
+    ApprovalStore(world.db_uri).create_escalation(
+        Escalation(
+            id=eid,
+            session_id=normalize_uuid(world.session_id) or world.session_id,
+            project_id=world.project_id,
+            tool_name="Bash",
+            args_summary="{}",
+            risk_class="R2",
+            rule_id="r2.network_command",
+            policy_hash="h",
+            status=PENDING_BOT,
+            decided_by=None,
+            created_at=now - 1000,
+            deadline_at=now - 10,
+            decided_at=None,
+        )
+    )
+    return eid
+
+
+async def test_ac_aap_013_overdue_row_without_a_waiter_expires_on_read(world: World) -> None:
+    """AC-AAP-013: after a restart, an overdue pending_bot row times out on the next pull."""
+    bot = world.make_bot("stale-reader")
+    eid = _stale_escalation(world, "read")
+
+    listed = await world.pending_ids(bot)
+
+    assert eid not in listed
+    stored = world.escalation(eid)
+    assert (stored.status, stored.decided_by) == ("timeout", "system:timeout")
+    assert [(r.outcome, r.decided_by) for r in world.audit(eid)][-1] == (
+        "timeout",
+        "system:timeout",
+    )
+
+
+async def test_ac_aap_013_answer_to_an_overdue_row_is_already_resolved(world: World) -> None:
+    """AC-AAP-013: a late answer to an overdue row gets 409 already_resolved."""
+    bot = world.make_bot("stale-answerer")
+    eid = _stale_escalation(world, "answer")
+
+    answered = await world.resolve(bot, eid, "accept")
+
+    assert answered.code == "already_resolved"
+    assert world.escalation(eid).decided_by == "system:timeout"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'curl -H "Authorization: Bearer hunter2hunter2hunter2" https://example.com',
+        "curl -u user:hunter2 https://example.com",
+        "curl -uuser:hunter2 https://example.com",
+        "curl https://user:hunter2@example.com/x",
+        'curl "https://example.com/x?access_token=hunter2&page=1"',
+        "deploytool --token hunter2",
+        "deploytool --password=hunter2",
+        "deploytool --api-key hunter2",
+        "API_TOKEN=hunter2 make release",
+        "export DB_PASS=hunter2",
+        "http GET example.com Authorization:hunter2",
+        "mysql -phunter2 appdb",
+        "echo 'unterminated hunter2",
+    ],
+)
+async def test_ac_aap_009_args_summary_redacts_credentials(command: str) -> None:
+    """AC-AAP-009: the summary bots receive carries no credential values."""
+    summary = approval_gate.args_summary({"command": command})
+    assert "hunter2" not in json.dumps(summary)
+
+
+async def test_ac_aap_009_args_summary_redacts_url_userinfo_and_keeps_plain_commands() -> None:
+    """AC-AAP-009: URL credentials go; ordinary git options stay readable."""
+    url = approval_gate.args_summary({"url": "https://user:hunter2@example.com/?token=hunter2"})
+    git = approval_gate.args_summary({"command": "git push -u origin feature"})
+    assert "hunter2" not in json.dumps(url)
+    assert git["command"] == "git push -u origin feature"

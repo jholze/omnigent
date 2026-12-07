@@ -21,6 +21,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import shlex
 import threading
 import time
 from collections.abc import Mapping
@@ -299,6 +301,103 @@ def risk_class_for(
     return decide(policy, tool_name, tool_input, roots).risk_class
 
 
+_REDACTED = "[redacted]"
+# Options whose value is a credential or a header that may carry one.
+_SECRET_VALUE_OPTIONS = frozenset(
+    {
+        "--user",
+        "--header",
+        "--proxy-user",
+        "--oauth2-bearer",
+        "--cookie",
+        "--token",
+        "--password",
+        "--pass",
+        "--passwd",
+        "--api-key",
+        "--apikey",
+        "--secret",
+        "--auth",
+        "--access-token",
+        "--client-secret",
+    }
+)
+# Short options that carry credentials for HTTP and database clients only
+# (``git push -u`` and ``git checkout -b`` stay readable).
+_CLIENT_SECRET_SHORT_OPTIONS = frozenset({"-u", "-U", "-H", "-b", "-E"})
+_CREDENTIAL_CLIENTS = frozenset(
+    {"curl", "wget", "http", "https", "xh", "mysql", "psql", "redis-cli", "lftp", "ftp"}
+)
+_SECRET_WORD_RE = re.compile(r"(?i)token|secret|passw|pwd|api[_-]?key|auth|cred|cookie|bearer")
+# httpie-style header words, e.g. ``Authorization:Bearer x`` or ``X-Api-Key:...``.
+_SECRET_HEADER_RE = re.compile(
+    r"(?i)^((?:proxy-)?authorization\s*:|cookie\s*:|x-[a-z-]*(?:key|token|secret)[a-z-]*\s*:)"
+)
+_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
+_URL_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&][^=&#\s]*(?:token|key|secret|sig|signature|password|auth)[^=&#\s]*=)[^&#\s]+"
+)
+
+
+def _redact_urls(text: str) -> str:
+    text = _URL_USERINFO_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}@", text)
+    return _URL_SECRET_QUERY_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}", text)
+
+
+def _redact_word(word: str) -> str:
+    header = _SECRET_HEADER_RE.match(word)
+    if header is not None:
+        return f"{header.group(1)}{_REDACTED}"
+    option, equals, _value = word.partition("=")
+    if equals and option.startswith("-"):
+        if option in _SECRET_VALUE_OPTIONS or _SECRET_WORD_RE.search(option):
+            return f"{option}={_REDACTED}"
+        return _redact_urls(word)
+    assignment = _ASSIGNMENT_RE.match(word)
+    if assignment is not None:
+        # Environment assignments (``KEY=value``) often carry credentials.
+        return f"{assignment.group(1)}={_REDACTED}"
+    return _redact_urls(word)
+
+
+def redact_command(command: str) -> str:
+    """Drop credential values from a shell command shown to bots.
+
+    Values of ``-u``/``-H``/``--token``-style options, ``KEY=value``
+    assignments, URL userinfo and secret query parameters are replaced. A
+    command that does not split into words keeps only its first word.
+    """
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        head = command.strip().split(maxsplit=1)
+        return f"{head[0]} {_REDACTED}" if head else ""
+    client = any(word.rsplit("/", 1)[-1] in _CREDENTIAL_CLIENTS for word in words)
+    secret_options = (
+        _SECRET_VALUE_OPTIONS | _CLIENT_SECRET_SHORT_OPTIONS if client else _SECRET_VALUE_OPTIONS
+    )
+    redacted: list[str] = []
+    hide_next = False
+    for word in words:
+        if hide_next:
+            redacted.append(_REDACTED)
+            hide_next = False
+            continue
+        if client and len(word) > 2 and word[:2] in (_CLIENT_SECRET_SHORT_OPTIONS | {"-p"}):
+            # Attached values: ``-uuser:pass``, ``-HAuthorization:...``, ``-pSECRET``.
+            redacted.append(word[:2] + _REDACTED)
+            continue
+        if word in secret_options or (
+            word.startswith("--") and "=" not in word and _SECRET_WORD_RE.search(word)
+        ):
+            redacted.append(word)
+            hide_next = True
+            continue
+        redacted.append(_redact_word(word))
+    return shlex.join(redacted)
+
+
 def args_summary(tool_input: Mapping[str, Any] | None) -> dict[str, Any]:
     """Structured-argument summary for bots: paths, command, URL. No contents."""
     from omnigent.server.session_outbox import redact_summary
@@ -309,6 +408,10 @@ def args_summary(tool_input: Mapping[str, Any] | None) -> dict[str, Any]:
     for key in _SUMMARY_KEYS:
         value = tool_input.get(key)
         if isinstance(value, str) and value:
+            if key == "command":
+                value = redact_command(value)
+            elif key == "url":
+                value = _redact_urls(value)
             summary[key] = redact_summary(value, max_chars=_SUMMARY_MAX_CHARS)
     return summary
 
@@ -550,6 +653,24 @@ async def finalize(
     return True
 
 
+async def expire_overdue(
+    store: ApprovalStore | None, escalations: list[Escalation]
+) -> list[Escalation]:
+    """Decline ``pending_bot`` rows past their deadline as ``system:timeout``.
+
+    The waiting hook normally does this; after a server restart nobody waits,
+    so reads expire overdue rows instead. Returns the rows still pending.
+    """
+    now = time.time()
+    live: list[Escalation] = []
+    for escalation in escalations:
+        if escalation.status == PENDING_BOT and escalation.deadline_at <= now:
+            await finalize(store, escalation, status=TIMEOUT, decided_by="system:timeout")
+            continue
+        live.append(escalation)
+    return live
+
+
 async def gate_harness_elicitation(
     request: Any,
     *,
@@ -698,10 +819,13 @@ async def _wait_for_bots(
             )
             if slice_s <= 0:
                 return None
+            # A cancelled or failed future carries no verdict; keep polling the row.
+            broken = future.done() and (future.cancelled() or future.exception() is not None)
+            waiters = {disconnect} if broken else {future, disconnect}
             done, _pending = await asyncio.wait(
-                {future, disconnect}, timeout=slice_s, return_when=asyncio.FIRST_COMPLETED
+                waiters, timeout=slice_s, return_when=asyncio.FIRST_COMPLETED
             )
-            if future in done and future.exception() is None:
+            if future in done and not future.cancelled() and future.exception() is None:
                 verdict = future.result()
                 status = verdict.action if verdict.action in ("accept", "decline") else "cancel"
                 await finalize(store, escalation, status=status, decided_by="user")
@@ -786,6 +910,13 @@ def require_r3_not_approved(risk_class: str | RiskClass, action: str) -> None:
             "The approval policy denies this action; it cannot be approved.",
             code=ErrorCode.POLICY_DENIED,
         )
+
+
+def policy_denied(reason: str) -> OmnigentError:
+    """409 ``policy_denied`` for an approval that cannot be checked."""
+    return OmnigentError(
+        f"The approval policy cannot approve this: {reason}.", code=ErrorCode.POLICY_DENIED
+    )
 
 
 def already_resolved() -> OmnigentError:
