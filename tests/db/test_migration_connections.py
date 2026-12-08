@@ -42,7 +42,7 @@ def test_upstream_sync_20261207_merge_joins_fork_and_upstream_heads() -> None:
     merge = script.get_revision("us3c4d5e6f7a")
     assert merge is not None
     assert set(merge.down_revision) == {"us2b3c4d5e6f", "2f989bb985f7"}
-    assert script.get_heads() == ["us3c4d5e6f7a"]
+    assert script.get_heads() == ["ap1a2b3c4d5e"]
 
 
 def test_upgrade_creates_table_downgrade_drops_it(tmp_path: Path) -> None:

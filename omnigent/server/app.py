@@ -2773,6 +2773,13 @@ def create_app(
             from omnigent.server.manager_webhook_dispatcher import start_dispatcher
 
             webhook_dispatcher_task = start_dispatcher(lifecycle_store)
+        # Bot push (ADR-0012) shares the conversation database.
+        bot_push_task: asyncio.Task[None] | None = None
+        bot_push_location = getattr(conversation_store, "storage_location", None)
+        if isinstance(bot_push_location, str) and "://" in bot_push_location:
+            from omnigent.server.bot_push import start_dispatcher as start_bot_push
+
+            bot_push_task = start_bot_push(bot_push_location)
         # A deleted account's space cleanup noted while spaces were off goes on once they
         # are on, without waiting for the next account deletion or registration.
         deleted_account_spaces = getattr(app_inst.state, "deleted_account_spaces", None)
@@ -3023,6 +3030,10 @@ def create_app(
                 from omnigent.server.manager_webhook_dispatcher import cancel_dispatcher
 
                 await cancel_dispatcher(webhook_dispatcher_task)
+            if bot_push_task is not None:
+                from omnigent.server.bot_push import cancel_dispatcher as cancel_bot_push
+
+                await cancel_bot_push(bot_push_task)
             from omnigent.server import session_outbox as _session_outbox
 
             _session_outbox.configure(None)

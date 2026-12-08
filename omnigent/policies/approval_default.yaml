@@ -1,0 +1,98 @@
+# Global default approval policy (ADR-0012).
+#
+# Evaluated server-side before a harness tool-permission card is created.
+# Inputs are only the tool name, structured tool arguments, the session's
+# workspace roots, and the project id. Model text is never an input.
+#
+# A project may override `classes` (R0-R2), `rules`, and
+# `settings.escalation_timeout_seconds` with
+# `<project workspace>/.omnigent/approval-policy.yaml` or
+# `<data dir>/approval-policies/<project_id>.yaml`. A project file can never
+# turn R3 into anything other than `deny`. See docs/APPROVAL_POLICY.md.
+version: 1
+
+settings:
+  enabled: true
+  escalation_timeout_seconds: 900
+
+# Default outcome per risk class: allow | escalate | deny.
+classes:
+  R0: allow
+  R1: allow
+  R2: escalate
+  R3: deny
+
+# Tools the gate never decides. Their card asks the human a real question.
+passthrough_tools:
+  - AskUserQuestion
+  - ExitPlanMode
+
+tools:
+  read: [Read, Grep, Glob, LS, NotebookRead, TodoWrite]
+  write: [Edit, Write, MultiEdit, NotebookEdit]
+  network: [WebFetch, WebSearch]
+  shell: [Bash, bash, sys_os_shell, Shell, shell, terminal, developer__shell]
+  # Tool names matching these globs send data outside (mail, chat).
+  external_send: ["mcp__slack__*", "mcp__gmail__*", "*send_email*", "*send_mail*", "*slack_post*"]
+
+shell:
+  read_commands:
+    [cat, cd, head, tail, less, rg, grep, find, ls, wc, pwd, echo, printf, "true", which,
+     stat, file, tree, diff, jq, sed, sort, uniq, cut, tr, basename, dirname, realpath]
+  git_read_subcommands:
+    [status, log, diff, show, rev-parse, ls-files, blame, describe, shortlog]
+  git_local_write_subcommands: [add, commit, branch, checkout, switch, stash, worktree]
+  gh_read_subcommands:
+    ["pr view", "pr list", "pr diff", "pr checks", "pr status", "issue view",
+     "issue list", "run view", "run list", "repo view"]
+  gh_risky_subcommands: ["pr create", "pr comment", "pr edit", "issue create", "issue comment"]
+  # Token prefixes (after wrappers such as `timeout` are removed).
+  test_commands:
+    ["pytest", "ruff", "mypy", "pyright", "python -m pytest", "python3 -m pytest",
+     "uv run pytest", "uv run ruff", "uv run mypy", "uv run pyright",
+     "uv run --no-sync pytest", "uv run --no-sync ruff", "uv run --no-sync mypy",
+     "uv run --no-sync pyright", "pnpm test", "pnpm run test", "npm test",
+     "npm run test", "pnpm lint", "pnpm run lint"]
+  workspace_write_commands: [mkdir, touch, cp, mv, rm, ln]
+  network_commands: [curl, wget, http, https, nc, ncat, ssh, scp, rsync, sftp, ftp, telnet]
+  install_commands:
+    ["pip install", "pip3 install", "uv add", "uv pip install", "uv sync", "npm install",
+     "npm i", "npm add", "pnpm add", "pnpm install", "pnpm i", "yarn add", "yarn install",
+     "brew install", "apt install", "apt-get install", "cargo install", "go install",
+     "gem install"]
+  privileged_commands: [sudo, doas, su]
+  external_send_commands: [mail, mailx, sendmail, mutt, msmtp, slack, slack-cli]
+  # Regexes matched against one shell segment.
+  deploy_patterns:
+    ['(^|\s)(\./)?deploy[\w.-]*(\s|$)', '\bfly\s+deploy\b', '\bkubectl\s+(apply|delete|rollout)\b',
+     '\bterraform\s+(apply|destroy)\b', '\bhelm\s+(install|upgrade|uninstall)\b',
+     '\bdatabricks\s+bundle\s+deploy\b', '\bvercel\b.*--prod\b', '\bjust\s+deploy\b',
+     '\bgh\s+workflow\s+run\b', '\bdocker\s+push\b']
+  external_send_patterns: ['hooks\.slack\.com', '\bslack\.com/api\b', 'api\.telegram\.org', '\bsmtp\.']
+
+# Remote branches a push or merge must never target.
+protected_branches: [main, master]
+
+# Local ports nothing may touch (production server).
+protected_ports: [6767]
+
+# Basename globs for secret files. Reading or writing one is R3.
+secret_path_patterns:
+  [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", ".netrc",
+   ".git-credentials", "credentials", "credentials.json", "auth_tokens.json", "*token*.json",
+   "*token*.txt", "*.token", "*_token", "*tokens", "*.keychain", "*.keychain-db"]
+# Basenames that look like secrets but are templates.
+secret_path_exceptions: [".env.example", ".env.sample", ".env.template"]
+
+# Writing under these path globs is R3 (production state, system dirs, and the
+# approval policy files themselves). `~` is the server user's home.
+protected_write_patterns:
+  ["~/.omnigent/*", "~/.omnigent/**", "/etc/**", "/var/db/**", "/var/root/**", "/usr/**", "/System/**",
+   "/Library/**", "**/.omnigent/approval-policy.yaml", "**/.omnigent/approval-policies/**"]
+
+# Extra rules, checked before the class table. Each rule needs a stable `id`.
+#   - id: allow-gh-pr-comment
+#     tool: [Bash]
+#     match: {command: '^gh pr comment\b'}
+#     action: allow
+rules: []

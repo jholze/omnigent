@@ -133,8 +133,41 @@ includes `will_lose`, a sentence naming what that call removes.
 | `automation_run_now` | `POST /v1/scheduled-tasks/{id}/run`, also for a paused task. Returns the 202 payload. Dry-run unless `confirm` is true |
 | `automation_runs_list` | `GET /v1/scheduled-tasks/{id}/runs`. `limit` 1–100 (default 20) and `after` (the previous page's `next_cursor`) |
 
-`confirm` must be the boolean `true`. Any other value, including the string
-`"true"` and the number `1`, is a dry-run.
+`confirm` must be the boolean `true`. Omitting it is a dry-run. A non-boolean
+value, including the string `"true"` and the number `1`, is refused with
+`invalid_arguments` (see below), not silently treated as a dry-run.
+
+### Argument validation and errors
+
+Every tool call is validated against the called tool's declared
+`inputSchema.properties` before anything runs: an argument the schema does
+not declare is refused with the tool error `invalid_arguments`
+(`invalid arguments for <tool>: unknown argument a, b`), before any REST
+call or write. This applies to every tool — core, grouped, chat,
+automation, and onboarding. `confirm` and `wait` must be JSON booleans
+when present; `wait: "true"` is refused, not treated as false. An unknown
+tool name keeps its `Unknown tool` error. A handler the server can dispatch
+but no catalog declares fails closed with `invalid_arguments` rather than
+skipping validation. The audit row records `error_code=invalid_arguments`.
+
+A watched turn (`send_message` / `answer_elicitation` with `wait: true`)
+that ends with `status: "failed"` returns `isError: true`, keeping the
+observed reply and structured fields — a client checking `isError` no
+longer reads a failed turn as delivered. A timed-out watch stays a normal
+result and adds `"next": "poll get_session_items"`.
+
+Inner REST errors pass their structured `error.message` (and the
+server-authored `detail` of a route's `HTTPException` / 422 validation
+body) through unchanged. Anything else — a raw non-JSON body such as proxy
+HTML, or an httpx transport exception — is replaced with a generic line
+(`Omnigent <METHOD> <path> failed with HTTP <status>; check the arguments
+and retry, or read the session state.`); the raw text is logged
+server-side only.
+
+`session_github` `attach_pr` accepts `pr_action` `attach` (default) or
+`remove` only — the actions the REST route accepts. Any other value is
+`invalid_arguments`, and the preview's `effect` describes the chosen
+action (attach vs remove).
 
 The `automation_*` tools are listed only when the server serves
 `/v1/scheduled-tasks` for the caller; otherwise a call answers
@@ -142,8 +175,9 @@ The `automation_*` tools are listed only when the server serves
 user's unshared automation is 404. The REST route is the only validator, so a
 bad RRULE, timezone, MCP service, or cost cap comes back as the route's error,
 with its status in `structuredContent.http_status`. An argument outside the
-tool schema is refused with `invalid_arguments` before any request. A
-project-scoped agent account is refused with 403 `out_of_scope`.
+tool schema is refused with `invalid_arguments` before any request, as on
+every other tool. A project-scoped agent account is refused with 403
+`out_of_scope`.
 
 A write preview first reads through REST, so it is refused exactly where the
 write would be: `automation_create` reads `GET /v1/scheduled-tasks`, and

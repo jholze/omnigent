@@ -110,6 +110,7 @@ from omnigent.tools.builtins.scheduled_tasks import (
     reminder_rrule,
     resolve_reminder_time,
 )
+from omnigent.tools.builtins.session_answer_child import SysSessionAnswerChildTool
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
@@ -375,6 +376,8 @@ _SESSION_QUERY_TOOLS = frozenset(
 )
 
 _SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name()})
+# A lead answers a direct child's elicitation through the resolve route.
+_SESSION_ANSWER_TOOLS = frozenset({SysSessionAnswerChildTool.name()})
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -569,6 +572,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _COMMENT_TOOLS
     | _SESSION_QUERY_TOOLS
     | _SESSION_SELF_WRITE_TOOLS
+    | _SESSION_ANSWER_TOOLS
     | _PROJECT_TOOLS
     | _UI_TOOLS
     | _ASYNC_INBOX_TOOLS
@@ -1091,6 +1095,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _SESSION_QUERY_TOOLS
     | _SESSION_SELF_WRITE_TOOLS
+    | _SESSION_ANSWER_TOOLS
     | _PROJECT_TOOLS
     | _UI_TOOLS
     | _WEB_FETCH_TOOLS
@@ -6828,6 +6833,8 @@ async def _session_get_info_via_rest(
     snap: _JsonObject = resp.json()
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
+    approvals_value = snap.get("pending_approvals")
+    approvals = approvals_value if isinstance(approvals_value, list) else []
     snap_agent_name = _optional_string(snap.get("agent_name"))
     snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
@@ -6884,6 +6891,9 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            # Tool calls escalated to project bots: no card, state pending_bot.
+            "pending_approvals": approvals,
+            "pending_bot_count": len(approvals),
             **usage,
         }
     )
@@ -9110,6 +9120,10 @@ async def execute_tool(
             from omnigent.runner.session_link_pr import execute_link_pr_tool
 
             output = await execute_link_pr_tool(args, server_client, conversation_id)
+        elif tool_name in _SESSION_ANSWER_TOOLS:
+            from omnigent.runner.session_answer_child import execute_answer_child_tool
+
+            output = await execute_answer_child_tool(args, server_client, conversation_id)
         elif tool_name in _PROJECT_TOOLS:
             from omnigent.runner.session_projects import (
                 execute_project_list,

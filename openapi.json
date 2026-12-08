@@ -14425,6 +14425,15 @@
             "description": "For sub-agent sessions, the parent conversation's id, e.g. `\"conv_parent987\"`. `None` for top-level sessions. Lets clients identify a session as a child and link back to its parent without an extra round-trip \u2014 the same conversation row exposes this via `parent_conversation_id` internally.",
             "title": "Parent Session Id"
           },
+          "pending_approvals": {
+            "description": "Tool calls the approval policy escalated to project member bots (state `pending_bot`); no owner card is shown for them. Sourced from this server process's waiting escalations.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Pending Approvals",
+            "type": "array"
+          },
           "pending_elicitations": {
             "description": "Outstanding approval prompts on this session at the moment the snapshot was built \u2014 the original `response.elicitation_request` event dicts. Lets the UI render the ApprovalCard on cold load, since the live SSE stream has no replay and a prompt emitted before the user opened the chat would otherwise vanish. Empty list when no prompts are outstanding. Sourced from the Omnigent server's in-memory `omnigent.runtime.pending_elicitations` index.",
             "items": {
@@ -19314,6 +19323,52 @@
         ]
       }
     },
+    "/v1/agent-accounts/deliveries": {
+      "get": {
+        "description": "Deliveries of every account the caller may see.",
+        "operationId": "list_all_deliveries_v1_agent_accounts_deliveries_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List All Deliveries V1 Agent Accounts Deliveries Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List All Deliveries",
+        "tags": [
+          "agent_accounts"
+        ]
+      }
+    },
     "/v1/agent-accounts/{account_id}": {
       "delete": {
         "description": "Revoke the account (FR-064). A non-owner receives 404.",
@@ -19396,6 +19451,160 @@
           }
         },
         "summary": "Update Agent Account Scope",
+        "tags": [
+          "agent_accounts"
+        ]
+      }
+    },
+    "/v1/agent-accounts/{account_id}/deliveries": {
+      "get": {
+        "description": "Delivery log of one account: event, status, attempts, last code, next attempt.",
+        "operationId": "list_account_deliveries_v1_agent_accounts__account_id__deliveries_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Account Deliveries V1 Agent Accounts  Account Id  Deliveries Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Account Deliveries",
+        "tags": [
+          "agent_accounts"
+        ]
+      }
+    },
+    "/v1/agent-accounts/{account_id}/deliveries/{event_id}/retry": {
+      "post": {
+        "description": "Move a dead-lettered delivery back to pending.",
+        "operationId": "retry_delivery_v1_agent_accounts__account_id__deliveries__event_id__retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_id",
+            "required": true,
+            "schema": {
+              "title": "Event Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Retry Delivery V1 Agent Accounts  Account Id  Deliveries  Event Id  Retry Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retry Delivery",
+        "tags": [
+          "agent_accounts"
+        ]
+      }
+    },
+    "/v1/agent-accounts/{account_id}/push-secret/rotate": {
+      "post": {
+        "description": "Issue a new signing secret, shown once; the old one signs during the overlap.",
+        "operationId": "rotate_push_secret_v1_agent_accounts__account_id__push_secret_rotate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Rotate Push Secret V1 Agent Accounts  Account Id  Push Secret Rotate Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rotate Push Secret",
         "tags": [
           "agent_accounts"
         ]
@@ -20036,6 +20245,52 @@
         ]
       }
     },
+    "/v1/chat/agent-accounts/deliveries": {
+      "get": {
+        "description": "Deliveries of every account the caller may see.",
+        "operationId": "list_all_deliveries_v1_chat_agent_accounts_deliveries_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List All Deliveries V1 Chat Agent Accounts Deliveries Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List All Deliveries",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/v1/chat/agent-accounts/{account_id}": {
       "delete": {
         "description": "Revoke the account (FR-064). A non-owner receives 404.",
@@ -20118,6 +20373,160 @@
           }
         },
         "summary": "Update Agent Account Scope",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/v1/chat/agent-accounts/{account_id}/deliveries": {
+      "get": {
+        "description": "Delivery log of one account: event, status, attempts, last code, next attempt.",
+        "operationId": "list_account_deliveries_v1_chat_agent_accounts__account_id__deliveries_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Account Deliveries V1 Chat Agent Accounts  Account Id  Deliveries Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Account Deliveries",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/v1/chat/agent-accounts/{account_id}/deliveries/{event_id}/retry": {
+      "post": {
+        "description": "Move a dead-lettered delivery back to pending.",
+        "operationId": "retry_delivery_v1_chat_agent_accounts__account_id__deliveries__event_id__retry_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "event_id",
+            "required": true,
+            "schema": {
+              "title": "Event Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Retry Delivery V1 Chat Agent Accounts  Account Id  Deliveries  Event Id  Retry Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Retry Delivery",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/v1/chat/agent-accounts/{account_id}/push-secret/rotate": {
+      "post": {
+        "description": "Issue a new signing secret, shown once; the old one signs during the overlap.",
+        "operationId": "rotate_push_secret_v1_chat_agent_accounts__account_id__push_secret_rotate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Rotate Push Secret V1 Chat Agent Accounts  Account Id  Push Secret Rotate Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rotate Push Secret",
         "tags": [
           "chat"
         ]

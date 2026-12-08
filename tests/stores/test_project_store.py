@@ -18,6 +18,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.server.test_factory_lifecycle import _AGENT_SCOPE_SELECT
 
 
 # projects.id is a Uuid16 column (16 raw bytes) read back as bare 32-char hex.
@@ -113,14 +114,7 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
         f"AND preferences.{preference_key} = ?",
         "DELETE FROM projects WHERE projects.workspace_id = ? AND projects.id = ?",
         # Fork: drop the project from agent-account allow-lists (ADR-0011).
-        "SELECT chat_agent_accounts.workspace_id, chat_agent_accounts.id, "
-        "chat_agent_accounts.principal_id, chat_agent_accounts.owner_id, "
-        "chat_agent_accounts.display_name, chat_agent_accounts.handle, "
-        "chat_agent_accounts.token_hash, chat_agent_accounts.token_prefix, "
-        "chat_agent_accounts.secret_version, chat_agent_accounts.webhook_url, "
-        "chat_agent_accounts.created_at, chat_agent_accounts.last_seen_at, "
-        "chat_agent_accounts.revoked_at, chat_agent_accounts.project_ids FROM chat_agent_accounts "
-        "WHERE chat_agent_accounts.workspace_id = ? "
+        " ".join(_AGENT_SCOPE_SELECT.split()) + " WHERE chat_agent_accounts.workspace_id = ? "
         "AND chat_agent_accounts.project_ids IS NOT NULL "
         "AND (chat_agent_accounts.project_ids LIKE " + agent_scope_like + ")",
     ]

@@ -293,6 +293,10 @@ class ErrorCode:
     AGENT_ACCOUNTS_UNCONFIGURED = "agent_accounts_unconfigured"
     INVALID_WEBHOOK = "invalid_webhook"
     BOT_SESSION_QUOTA = "bot_session_quota"
+    # Automatic approvals (ADR-0012): a second answer to an escalation, or an
+    # attempt to approve a call the approval policy always denies.
+    ALREADY_RESOLVED = "already_resolved"
+    POLICY_DENIED = "policy_denied"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -377,6 +381,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: 503,
     ErrorCode.INVALID_WEBHOOK: 422,
     ErrorCode.BOT_SESSION_QUOTA: 409,
+    ErrorCode.ALREADY_RESOLVED: 409,
+    ErrorCode.POLICY_DENIED: 409,
 }
 
 
@@ -445,6 +451,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.INVALID_WEBHOOK: ErrorCategory.USER,
     ErrorCode.BOT_SESSION_QUOTA: ErrorCategory.USER,
+    ErrorCode.ALREADY_RESOLVED: ErrorCategory.USER,
+    ErrorCode.POLICY_DENIED: ErrorCategory.USER,
 }
 
 
@@ -516,6 +524,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.INVALID_WEBHOOK: ErrorImpact.BENIGN,
     ErrorCode.BOT_SESSION_QUOTA: ErrorImpact.BENIGN,
+    ErrorCode.ALREADY_RESOLVED: ErrorImpact.BENIGN,
+    ErrorCode.POLICY_DENIED: ErrorImpact.BENIGN,
 }
 
 
@@ -582,6 +592,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorPhase.REQUEST,
     ErrorCode.INVALID_WEBHOOK: ErrorPhase.REQUEST,
     ErrorCode.BOT_SESSION_QUOTA: ErrorPhase.REQUEST,
+    ErrorCode.ALREADY_RESOLVED: ErrorPhase.REQUEST,
+    ErrorCode.POLICY_DENIED: ErrorPhase.REQUEST,
 }
 
 

@@ -1,0 +1,894 @@
+"""Server-side session -> bot push (ADR-0012 3.7).
+
+:func:`publish` writes one ``chat_agent_outbox`` row per event x project member
+bot with a callback (and per matching server-level target). The dispatcher
+task leases due rows and POSTs them; failures back off exponentially with
+jitter and dead-letter after the last attempt. Pull (``approvals_pending``,
+``pending_elicitations``) stays the fallback.
+
+Target types:
+
+* ``omnigent_signed`` (default): JSON envelope with ``X-Omnigent-Event-Id``,
+  ``X-Omnigent-Timestamp`` and ``X-Omnigent-Signature: v1=<hex>`` where the
+  hex is ``HMAC_SHA256(secret, f"{timestamp}.{body}")``. During a rotation
+  overlap the header carries a second ``v1=`` value for the previous secret.
+* ``grokbot_routine``: ``{session, ticket, message, event_id, event_type,
+  project_id, link}`` with ``Authorization: Bearer <callback_auth>``.
+
+Payloads carry ids, classes, tool names and structured argument summaries;
+never model text, tokens, or secrets.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import random
+import re
+import socket
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+
+from omnigent.db.db_models import current_workspace_id
+from omnigent.db.utils import now_epoch_us
+from omnigent.stores.bot_push_store import (
+    DEAD_LETTER,
+    DELIVERED,
+    BotPushStore,
+    NewOutboxRow,
+    OutboxRow,
+    PushAccount,
+)
+
+_logger = logging.getLogger(__name__)
+
+APPROVAL_REQUESTED = "approval.requested"
+APPROVAL_RESOLVED = "approval.resolved"
+AWAITING_DECISION = "session.awaiting_decision"
+SESSION_COMPLETED = "session.completed"
+SESSION_FAILED = "session.failed"
+RESULT_READY = "session.result_ready"
+TEST_EVENT = "bot_push.test"
+EVENT_TYPES = (
+    APPROVAL_REQUESTED,
+    APPROVAL_RESOLVED,
+    AWAITING_DECISION,
+    SESSION_COMPLETED,
+    SESSION_FAILED,
+    RESULT_READY,
+)
+OMNIGENT_SIGNED = "omnigent_signed"
+GROKBOT_ROUTINE = "grokbot_routine"
+CALLBACK_TYPES = (OMNIGENT_SIGNED, GROKBOT_ROUTINE)
+
+#: Receivers reject timestamps further than this from their clock.
+REPLAY_WINDOW_SECONDS = 300
+#: Test-only: lets a callback use ``http://localhost`` or ``127.0.0.1``.
+ALLOW_LOCALHOST_ENV = "OMNIGENT_BOT_PUSH_ALLOW_LOCALHOST"
+
+#: Callback setup shown with the onboarding guide (``onboarding_get_guide``).
+CALLBACK_GUIDE: dict[str, Any] = {
+    "doc": "docs/APPROVAL_POLICY.md#bot-push",
+    "steps": [
+        "Pass callback_url (https, public host) to onboarding_submit_answers. "
+        "Optional: callback_type (omnigent_signed or grokbot_routine), callback_auth "
+        "(Bearer value for grokbot_routine, stored encrypted), events (default: all).",
+        "The first omnigent_signed callback returns signing_secret once. Store it; "
+        "rotate it with bot_push_rotate_secret.",
+        "Verify every delivery: X-Omnigent-Signature is v1=HMAC_SHA256(secret, "
+        "X-Omnigent-Timestamp + '.' + raw body); reject timestamps more than 300 s "
+        "from your clock; drop a repeated X-Omnigent-Event-Id.",
+        "When the owner approves onboarding, one bot_push.test ping is sent to your "
+        "callback; the approve response and bot_push_deliveries show the result.",
+        "Answer approvals with answer_elicitation; approvals_pending is the pull fallback.",
+    ],
+    "events": list(EVENT_TYPES),
+}
+
+_EVENT_ID_NAMESPACE = uuid.UUID("0b6c2f61-6a43-4f6e-9a55-1d3a4c2f7e10")
+_SETTINGS_TTL_SECONDS = 5.0
+_IDLE_POLL_SECONDS = 2.0
+_CLAIM_BATCH_SIZE = 25
+_LEASE_US = 60 * 1_000_000
+# A POST must finish well inside its lease, or another replica may re-deliver it.
+MAX_TIMEOUT_SECONDS = _LEASE_US / 1_000_000 / 2
+_RESULT_BLOCK_RE = re.compile(r"(?m)^\s*(?:[#>*_`\s]*)RESULT\b")
+_TICKETS = {
+    APPROVAL_REQUESTED: "approval",
+    APPROVAL_RESOLVED: "approval_resolved",
+    AWAITING_DECISION: "awaiting_decision",
+    SESSION_COMPLETED: "completed",
+    SESSION_FAILED: "failed",
+    RESULT_READY: "result_ready",
+    TEST_EVENT: "test",
+}
+
+
+@dataclass(frozen=True)
+class ServerTarget:
+    """A server-level ``grokbot_routine`` target from ``bot_push.targets``.
+
+    Inert unless both env vars are set. ``project_ids=None`` matches every project.
+    """
+
+    name: str
+    url_env: str
+    key_env: str
+    project_ids: frozenset[str] | None = None
+    events: frozenset[str] | None = None
+
+    @property
+    def account_id(self) -> str:
+        """Synthetic outbox account id; never a real agent account."""
+        return uuid.uuid5(_EVENT_ID_NAMESPACE, f"server-target:{self.name}").hex
+
+    def endpoint(self) -> tuple[str, str] | None:
+        url = os.environ.get(self.url_env, "").strip()
+        key = os.environ.get(self.key_env, "").strip()
+        return (url, key) if url and key else None
+
+    def wants(self, event_type: str, project_id: str | None) -> bool:
+        if self.events is not None and event_type not in self.events:
+            return False
+        if self.project_ids is None:
+            return True
+        return project_id is not None and project_id in self.project_ids
+
+
+@dataclass(frozen=True)
+class BotPushSettings:
+    """The ``bot_push`` block of the server config."""
+
+    enabled: bool = True
+    max_attempts: int = 10
+    backoff_base_seconds: float = 10.0
+    backoff_cap_seconds: float = 3600.0
+    timeout_seconds: float = 10.0
+    rotation_overlap_seconds: int = 600
+    targets: tuple[ServerTarget, ...] = field(default_factory=tuple)
+
+
+_settings_cache: tuple[float, BotPushSettings] | None = None
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by DB URI; queries scope by workspace
+_stores: dict[str, BotPushStore] = {}
+_stores_lock = threading.Lock()
+_location: str | None = None
+_transport: httpx.AsyncBaseTransport | None = None
+_wake_event: asyncio.Event | None = None
+_wake_loop: asyncio.AbstractEventLoop | None = None
+
+
+# ── Settings and wiring ──────────────────────────────────────────────
+
+
+def settings() -> BotPushSettings:
+    """Read ``bot_push`` from the server config, cached for a few seconds."""
+    global _settings_cache
+    now = time.monotonic()
+    if _settings_cache is not None and now - _settings_cache[0] < _SETTINGS_TTL_SECONDS:
+        return _settings_cache[1]
+    from omnigent.server.server_config import load_server_config
+
+    raw = load_server_config().get("bot_push")
+    parsed = parse_settings(raw if isinstance(raw, Mapping) else {})
+    _settings_cache = (now, parsed)
+    return parsed
+
+
+def _positive_number(raw: Mapping[str, Any], key: str, default: float) -> float:
+    value = raw.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int | float) or value <= 0:
+        _logger.error("bot_push.%s must be a positive number; using %s", key, default)
+        return default
+    return float(value)
+
+
+def _string_set(value: object) -> frozenset[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return frozenset(item for item in value if isinstance(item, str) and item)
+    return None
+
+
+def parse_settings(raw: Mapping[str, Any]) -> BotPushSettings:
+    """Parse a ``bot_push`` mapping. Invalid fields fall back with an error log."""
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        _logger.error("bot_push.enabled must be a boolean; keeping push on")
+        enabled = True
+    targets: list[ServerTarget] = []
+    raw_targets = raw.get("targets") or []
+    for index, item in enumerate(raw_targets if isinstance(raw_targets, list) else []):
+        if not isinstance(item, Mapping) or item.get("type", GROKBOT_ROUTINE) != GROKBOT_ROUTINE:
+            _logger.error("bot_push.targets[%d] must be a grokbot_routine mapping", index)
+            continue
+        url_env, key_env = item.get("url_env"), item.get("key_env")
+        if not isinstance(url_env, str) or not isinstance(key_env, str):
+            _logger.error("bot_push.targets[%d] needs url_env and key_env", index)
+            continue
+        projects = item.get("project_ids", item.get("projects"))
+        targets.append(
+            ServerTarget(
+                name=str(item.get("name") or f"target-{index}"),
+                url_env=url_env,
+                key_env=key_env,
+                project_ids=_string_set(projects),
+                events=_string_set(item.get("events")),
+            )
+        )
+    return BotPushSettings(
+        enabled=enabled,
+        max_attempts=int(_positive_number(raw, "max_attempts", 10)),
+        backoff_base_seconds=_positive_number(raw, "backoff_base_seconds", 10.0),
+        backoff_cap_seconds=_positive_number(raw, "backoff_cap_seconds", 3600.0),
+        timeout_seconds=min(_positive_number(raw, "timeout_seconds", 10.0), MAX_TIMEOUT_SECONDS),
+        rotation_overlap_seconds=int(_positive_number(raw, "rotation_overlap_seconds", 600)),
+        targets=tuple(targets),
+    )
+
+
+def configure(location: str | None) -> None:
+    """Set the database the outbox lives in (server start), or clear it."""
+    global _location
+    _location = location
+
+
+def reset_for_tests() -> None:
+    """Drop caches, the configured location, the transport, and the wake handle."""
+    global _settings_cache, _location, _transport, _wake_event, _wake_loop
+    _settings_cache = None
+    _stores.clear()
+    _location = None
+    _transport = None
+    _wake_event = None
+    _wake_loop = None
+
+
+def set_transport_for_tests(transport: httpx.AsyncBaseTransport | None) -> None:
+    """Route every delivery through *transport* (a mock receiver)."""
+    global _transport
+    _transport = transport
+
+
+def store_for(location: str | None = None) -> BotPushStore | None:
+    """Return the outbox store for *location*, the configured one, or the runtime DB."""
+    target = location or _location
+    if target is None:
+        try:
+            from omnigent.runtime import get_conversation_store
+
+            target = getattr(get_conversation_store(), "storage_location", None)
+        except RuntimeError:
+            return None
+    if not isinstance(target, str) or "://" not in target:
+        return None
+    with _stores_lock:
+        found = _stores.get(target)
+        if found is None:
+            found = BotPushStore(target)
+            _stores[target] = found
+        return found
+
+
+# ── Signing and the reference verifier ──────────────────────────────
+
+
+def sign_v1(secret: str, timestamp: int, body: str) -> str:
+    """Return ``v1=<hex>`` for ``HMAC_SHA256(secret, f"{timestamp}.{body}")``."""
+    message = f"{timestamp}.{body}".encode()
+    return "v1=" + hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def verify_signature(
+    *,
+    secrets: Iterable[str],
+    timestamp: str | int,
+    signature_header: str,
+    body: str | bytes,
+    now: float | None = None,
+    tolerance_seconds: int = REPLAY_WINDOW_SECONDS,
+) -> bool:
+    """Reference receiver check: replay window first, then any ``v1=`` match.
+
+    :param secrets: Every secret the receiver accepts (current and, during a
+        rotation overlap, the previous one).
+    """
+    try:
+        stamp = int(timestamp)
+    except (TypeError, ValueError):
+        return False
+    current = time.time() if now is None else now
+    if abs(current - stamp) > tolerance_seconds:
+        return False
+    text = body.decode("utf-8") if isinstance(body, bytes) else body
+    offered = {part.strip() for part in signature_header.split(",") if part.strip()}
+    for secret in secrets:
+        expected = sign_v1(secret, stamp, text)
+        if any(hmac.compare_digest(expected, candidate) for candidate in offered):
+            return True
+    return False
+
+
+def account_secrets(account: PushAccount, *, now_us: int, overlap_seconds: int) -> list[str]:
+    """Secrets to sign with: current, plus the previous one inside the overlap."""
+    from omnigent.server.agent_account_tokens import derive_push_secret
+
+    if account.push_secret_version is None:
+        return []
+    found = [derive_push_secret(account.account_id, account.push_secret_version)]
+    previous = account.push_secret_previous_version
+    rotated = account.push_secret_rotated_at
+    if (
+        previous is not None
+        and rotated is not None
+        and now_us - rotated <= overlap_seconds * 1_000_000
+    ):
+        found.append(derive_push_secret(account.account_id, previous))
+    return found
+
+
+# ── Publish ──────────────────────────────────────────────────────────
+
+
+def event_id_for(dedupe_key: str, event_type: str, recipient_id: str) -> str:
+    """Stable id per event x recipient, so a redelivery keeps its id."""
+    name = f"{current_workspace_id()}:{event_type}:{dedupe_key}:{recipient_id}"
+    return uuid.uuid5(_EVENT_ID_NAMESPACE, name).hex
+
+
+def _session_link(session_id: str | None, elicitation_id: object = None) -> str | None:
+    """Web link: the approve page for an elicitation, else the session."""
+    from omnigent.util.public_base_url import configured_public_base_url
+
+    base = configured_public_base_url()
+    if not base or not session_id:
+        return None
+    if isinstance(elicitation_id, str) and elicitation_id:
+        return f"{base.rstrip('/')}/approve/{session_id}/{elicitation_id}"
+    return f"{base.rstrip('/')}/c/{session_id}"
+
+
+def _payload(
+    *,
+    target: str,
+    event_type: str,
+    project_id: str | None,
+    session_id: str | None,
+    message: str,
+    data: Mapping[str, Any],
+) -> str:
+    return json.dumps(
+        {
+            "target": target,
+            "event_type": event_type,
+            "project_id": project_id,
+            "session_id": session_id,
+            "message": message[:200],
+            "occurred_at": int(time.time()),
+            "data": dict(data),
+        },
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def publish(
+    *,
+    event_type: str,
+    project_id: str | None,
+    session_id: str | None,
+    data: Mapping[str, Any],
+    dedupe_key: str,
+    message: str = "",
+    location: str | None = None,
+) -> list[str]:
+    """Write one outbox row per member bot with a callback and per server target.
+
+    Sync; run it off the event loop. Bots outside *project_id* get nothing.
+
+    :param message: Short status for ``grokbot_routine`` (an id, never model text).
+    :returns: The inserted event ids.
+    """
+    active = settings()
+    if not active.enabled or event_type not in EVENT_TYPES:
+        return []
+    store = store_for(location)
+    if store is None:
+        return []
+    now_us = now_epoch_us()
+    rows: list[NewOutboxRow] = []
+    if project_id:
+        from omnigent.stores.approval_store import ApprovalStore
+
+        members = ApprovalStore(store.storage_location).project_members(project_id)
+        for member in members:
+            if not member.webhook_url:
+                continue
+            if member.push_events is not None and event_type not in member.push_events:
+                continue
+            rows.append(
+                NewOutboxRow(
+                    event_id=event_id_for(dedupe_key, event_type, member.account_id),
+                    account_id=member.account_id,
+                    event_type=event_type,
+                    payload=_payload(
+                        target="account",
+                        event_type=event_type,
+                        project_id=project_id,
+                        session_id=session_id,
+                        message=message,
+                        data=data,
+                    ),
+                    next_attempt_at=now_us,
+                )
+            )
+    for target in active.targets:
+        if not target.wants(event_type, project_id) or target.endpoint() is None:
+            continue
+        rows.append(
+            NewOutboxRow(
+                event_id=event_id_for(dedupe_key, event_type, target.account_id),
+                account_id=target.account_id,
+                event_type=event_type,
+                payload=_payload(
+                    target=f"server:{target.name}",
+                    event_type=event_type,
+                    project_id=project_id,
+                    session_id=session_id,
+                    message=message,
+                    data=data,
+                ),
+                next_attempt_at=now_us,
+            )
+        )
+    inserted = store.enqueue(rows, now_us=now_us)
+    if inserted:
+        request_delivery()
+    return inserted
+
+
+def session_project(session_id: str) -> tuple[str | None, bool]:
+    """Return ``(root project id, is top-level)`` for *session_id*."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.agent_project_scope import _root_conversation
+
+    try:
+        conversations = get_conversation_store()
+    except RuntimeError:
+        return None, False
+    conversation = conversations.get_conversation(session_id)
+    if conversation is None:
+        return None, False
+    root = _root_conversation(conversations, conversation) or conversation
+    top_level = getattr(root, "id", None) == getattr(conversation, "id", None)
+    return getattr(root, "project_id", None) or None, top_level
+
+
+def publish_session_event(
+    *,
+    session_id: str,
+    event_type: str,
+    data: Mapping[str, Any],
+    dedupe_key: str,
+    message: str = "",
+    top_level_only: bool = False,
+) -> list[str]:
+    """:func:`publish` for a session lifecycle event, resolving the root project."""
+    if not settings().enabled:
+        return []
+    project_id, top_level = session_project(session_id)
+    if top_level_only and not top_level:
+        return []
+    return publish(
+        event_type=event_type,
+        project_id=project_id,
+        session_id=session_id,
+        data=data,
+        dedupe_key=f"{session_id}:{dedupe_key}",
+        message=message,
+    )
+
+
+def has_result_block(text: str | None) -> bool:
+    """Whether a final assistant message contains a ``RESULT`` block."""
+    return bool(text) and _RESULT_BLOCK_RE.search(text or "") is not None
+
+
+# ── Delivery ─────────────────────────────────────────────────────────
+
+
+def backoff_seconds(attempt: int, active: BotPushSettings) -> float:
+    """Full-jitter exponential delay for a 1-based attempt count."""
+    capped = min(active.backoff_cap_seconds, active.backoff_base_seconds * (2 ** (attempt - 1)))
+    return capped * random.uniform(0.5, 1.0)
+
+
+_LOCALHOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _localhost_allowed() -> bool:
+    return os.environ.get(ALLOW_LOCALHOST_ENV, "").strip().lower() in {"1", "true", "yes"}
+
+
+def callback_url_rejected(url: str) -> bool:
+    """FR-065 check; ``http(s)://localhost`` passes only with the test flag."""
+    from omnigent.server.agent_account_tokens import webhook_url_rejected
+
+    if _localhost_allowed():
+        host = urlsplit(url.strip()).hostname
+        if host in _LOCALHOST_NAMES:
+            return False
+    return webhook_url_rejected(url)
+
+
+@dataclass(frozen=True)
+class _Request:
+    url: str
+    body: str
+    headers: dict[str, str]
+    # Set when the URL host was replaced by its validated IP; TLS still uses the name.
+    sni_hostname: str | None = None
+
+
+Resolver = Callable[..., list[Any]]
+
+
+def pin_request(request: _Request, *, resolve: Resolver | None = None) -> _Request | str:
+    """Resolve the callback host once, check every address, and connect to that IP.
+
+    Closes the DNS-rebinding gap between the FR-065 check and the connect: the
+    request goes to the validated address, with the original ``Host`` header and
+    TLS server name, so certificate checks still use the hostname. IP literals
+    and the localhost test hosts are returned unchanged.
+
+    :returns: The pinned request, or an error code (``callback_unresolvable``,
+        ``callback_rejected``).
+    """
+    from omnigent.util.ssrf import host_is_internal
+
+    parsed = urlsplit(request.url)
+    host = parsed.hostname
+    if not host:
+        return "callback_rejected"
+    if _localhost_allowed() and host in _LOCALHOST_NAMES:
+        return request
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return request
+    resolver = resolve or socket.getaddrinfo
+    try:
+        infos = resolver(host, parsed.port or 443, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return "callback_unresolvable"
+    addresses = [str(info[4][0]) for info in infos]
+    if not addresses or any(host_is_internal(address) for address in addresses):
+        return "callback_rejected"
+    address = addresses[0]
+    netloc = f"[{address}]" if ":" in address else address
+    if parsed.port:
+        netloc = f"{netloc}:{parsed.port}"
+    host_header = parsed.netloc.rsplit("@", 1)[-1]
+    return _Request(
+        url=urlunsplit(parsed._replace(netloc=netloc)),
+        body=request.body,
+        headers={**request.headers, "Host": host_header},
+        sni_hostname=host,
+    )
+
+
+def _signed_request(
+    row: OutboxRow, envelope: Mapping[str, Any], url: str, secrets_list: list[str]
+) -> _Request:
+    body = json.dumps(
+        {
+            "event_id": row.event_id,
+            "event_type": row.event_type,
+            "event_version": 1,
+            "project_id": envelope.get("project_id"),
+            "session_id": envelope.get("session_id"),
+            "occurred_at": envelope.get("occurred_at"),
+            "data": envelope.get("data") or {},
+        },
+        separators=(",", ":"),
+        default=str,
+    )
+    timestamp = int(time.time())
+    signature = ", ".join(sign_v1(secret, timestamp, body) for secret in secrets_list)
+    headers = {
+        "Content-Type": "application/json",
+        "X-Omnigent-Event-Id": row.event_id,
+        "X-Omnigent-Event-Type": row.event_type,
+        "X-Omnigent-Delivery-Attempt": str(row.attempts),
+        "X-Omnigent-Timestamp": str(timestamp),
+        "X-Omnigent-Signature": signature,
+    }
+    return _Request(url=url, body=body, headers=headers)
+
+
+def _routine_request(
+    row: OutboxRow, envelope: Mapping[str, Any], url: str, bearer: str
+) -> _Request:
+    data = envelope.get("data") or {}
+    elicitation_id = data.get("elicitation_id") if isinstance(data, Mapping) else None
+    message = envelope.get("message") or elicitation_id
+    body = json.dumps(
+        {
+            "session": envelope.get("session_id"),
+            "ticket": _TICKETS.get(row.event_type, row.event_type),
+            "message": str(message or row.event_type)[:200],
+            "event_id": row.event_id,
+            "event_type": row.event_type,
+            "project_id": envelope.get("project_id"),
+            "link": _session_link(envelope.get("session_id"), elicitation_id),
+        },
+        separators=(",", ":"),
+    )
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {bearer}",
+        "X-Omnigent-Event-Id": row.event_id,
+    }
+    return _Request(url=url, body=body, headers=headers)
+
+
+def _build_request(store: BotPushStore, row: OutboxRow, active: BotPushSettings) -> _Request | str:
+    """Build the HTTP request for *row*, or return an error code."""
+    from omnigent.server.agent_account_tokens import decrypt_callback_auth
+
+    try:
+        envelope = json.loads(row.payload)
+    except ValueError:
+        return "bad_payload"
+    target = envelope.get("target")
+    if isinstance(target, str) and target.startswith("server:"):
+        name = target.removeprefix("server:")
+        found = next((item for item in active.targets if item.name == name), None)
+        endpoint = None if found is None else found.endpoint()
+        if endpoint is None:
+            return "target_unconfigured"
+        url, key = endpoint
+        if callback_url_rejected(url):
+            return "callback_rejected"
+        return _routine_request(row, envelope, url, key)
+    account = store.get_account(row.account_id)
+    if account is None or account.revoked:
+        return "account_revoked"
+    if not account.webhook_url:
+        return "no_callback"
+    if callback_url_rejected(account.webhook_url):
+        return "callback_rejected"
+    if (account.callback_type or OMNIGENT_SIGNED) == GROKBOT_ROUTINE:
+        bearer = decrypt_callback_auth(account.account_id, account.callback_auth)
+        if not bearer:
+            return "callback_auth_missing"
+        return _routine_request(row, envelope, account.webhook_url, bearer)
+    try:
+        secrets_list = account_secrets(
+            account, now_us=now_epoch_us(), overlap_seconds=active.rotation_overlap_seconds
+        )
+    except RuntimeError:
+        return "missing_signing_key"
+    if not secrets_list:
+        return "no_signing_secret"
+    return _signed_request(row, envelope, account.webhook_url, secrets_list)
+
+
+async def deliver_row(
+    client: httpx.AsyncClient,
+    store: BotPushStore,
+    row: OutboxRow,
+    *,
+    max_attempts: int | None = None,
+) -> tuple[str, int | None]:
+    """POST one leased row and record the outcome.
+
+    :returns: ``(status, http_code)`` after the write.
+    """
+    active = settings()
+    limit = max_attempts if max_attempts is not None else active.max_attempts
+    built = await asyncio.to_thread(_build_request, store, row, active)
+    if isinstance(built, _Request):
+        built = await asyncio.to_thread(pin_request, built)
+    http_code: int | None = None
+    if isinstance(built, str):
+        error_code = built
+    else:
+        try:
+            response = await client.post(
+                built.url,
+                content=built.body,
+                headers=built.headers,
+                timeout=min(active.timeout_seconds, MAX_TIMEOUT_SECONDS),
+                extensions={"sni_hostname": built.sni_hostname} if built.sni_hostname else None,
+            )
+        except httpx.HTTPError as exc:
+            error_code = type(exc).__name__
+        else:
+            http_code = response.status_code
+            if 200 <= http_code < 300:
+                await asyncio.to_thread(
+                    store.mark_delivered, row.event_id, http_code=http_code, now_us=now_epoch_us()
+                )
+                _log_attempt(row, "delivered", http_code, None)
+                return DELIVERED, http_code
+            error_code = f"http_{http_code}"
+    dead = row.attempts >= limit
+    next_at = now_epoch_us() + int(backoff_seconds(row.attempts, active) * 1_000_000)
+    await asyncio.to_thread(
+        store.mark_failed,
+        row.event_id,
+        http_code=http_code,
+        error_code=error_code,
+        next_attempt_at=next_at,
+        dead_letter=dead,
+    )
+    _log_attempt(row, "dead_letter" if dead else "retry", http_code, error_code)
+    return (DEAD_LETTER if dead else "pending"), http_code
+
+
+def _log_attempt(row: OutboxRow, outcome: str, http_code: int | None, error: str | None) -> None:
+    """One line per attempt; never the URL, body, signature, or Bearer value."""
+    _logger.info(
+        "bot_push delivery event_id=%s type=%s account=%s attempt=%d outcome=%s http=%s error=%s",
+        row.event_id,
+        row.event_type,
+        row.account_id,
+        row.attempts,
+        outcome,
+        http_code,
+        error,
+    )
+
+
+def _client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(follow_redirects=False, transport=_transport)
+
+
+async def send_test_ping(account_id: str, *, location: str | None = None) -> dict[str, Any]:
+    """Send one signed ``bot_push.test`` to *account_id* only, without retries.
+
+    The row lands in that account's delivery log.
+    """
+    store = store_for(location)
+    if store is None:
+        return {"status": "skipped", "reason": "no_database"}
+    account = await asyncio.to_thread(store.get_account, account_id)
+    if account is None or not account.webhook_url:
+        return {"status": "skipped", "reason": "no_callback"}
+    now_us = now_epoch_us()
+    event_id = uuid.uuid4().hex
+    payload = _payload(
+        target="account",
+        event_type=TEST_EVENT,
+        project_id=None,
+        session_id=None,
+        message="test",
+        data={"account_id": account_id, "handle": account.handle},
+    )
+    await asyncio.to_thread(
+        store.enqueue,
+        [
+            NewOutboxRow(
+                event_id=event_id,
+                account_id=account_id,
+                event_type=TEST_EVENT,
+                payload=payload,
+                next_attempt_at=now_us,
+            )
+        ],
+        now_us=now_us,
+    )
+    row = await asyncio.to_thread(store.lease_one, event_id, now_us=now_us, lease_us=_LEASE_US)
+    if row is None:
+        return {"status": "skipped", "reason": "not_leased", "event_id": event_id}
+    async with _client() as client:
+        status, http_code = await deliver_row(client, store, row, max_attempts=1)
+    stored = await asyncio.to_thread(store.get_row, event_id)
+    return {
+        "status": "delivered" if status == DELIVERED else "failed",
+        "http_code": http_code,
+        "event_id": event_id,
+        "error_code": None if stored is None else stored.last_error_code,
+    }
+
+
+# ── Dispatcher ───────────────────────────────────────────────────────
+
+
+def request_delivery() -> None:
+    """Wake the dispatcher if it runs. Safe from any thread."""
+    event, loop = _wake_event, _wake_loop
+    if event is None or loop is None:
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        event.set()
+        return
+    with suppress(RuntimeError):
+        loop.call_soon_threadsafe(event.set)
+
+
+def batch_size(timeout_seconds: float) -> int:
+    """Rows per claim so sequential POSTs at *timeout_seconds* end inside 80% of the lease."""
+    budget = _LEASE_US / 1_000_000 * 0.8
+    timeout = min(max(timeout_seconds, 0.001), MAX_TIMEOUT_SECONDS)
+    return max(1, min(_CLAIM_BATCH_SIZE, int(budget // timeout)))
+
+
+async def run_once(client: httpx.AsyncClient, store: BotPushStore) -> int:
+    """Lease and deliver one batch. Returns the number of rows claimed."""
+    if not settings().enabled:
+        return 0
+    claimed = await asyncio.to_thread(
+        store.claim_batch,
+        limit=batch_size(settings().timeout_seconds),
+        now_us=now_epoch_us(),
+        lease_us=_LEASE_US,
+    )
+    for row in claimed:
+        await deliver_row(client, store, row)
+    return len(claimed)
+
+
+async def run_dispatcher(store: BotPushStore) -> None:
+    """Deliver until cancelled. Pending rows from before a restart go out first."""
+    global _wake_event, _wake_loop
+    loop = asyncio.get_running_loop()
+    _wake_loop = loop
+    _wake_event = asyncio.Event()
+    try:
+        async with _client() as client:
+            while True:
+                try:
+                    claimed = await run_once(client, store)
+                except Exception:  # one bad cycle must not stop delivery
+                    _logger.exception("bot_push dispatcher cycle failed")
+                    claimed = 0
+                if claimed > 0:
+                    continue
+                try:
+                    await asyncio.wait_for(_wake_event.wait(), timeout=_IDLE_POLL_SECONDS)
+                except TimeoutError:
+                    pass
+                else:
+                    _wake_event.clear()
+    finally:
+        if _wake_loop is loop:
+            _wake_event = None
+            _wake_loop = None
+
+
+def start_dispatcher(location: str) -> asyncio.Task[None] | None:
+    """Configure *location* and start the process-local dispatcher task."""
+    configure(location)
+    store = store_for(location)
+    if store is None:
+        return None
+    return asyncio.create_task(run_dispatcher(store), name="bot-push-dispatcher")
+
+
+async def cancel_dispatcher(task: asyncio.Task[None]) -> None:
+    """Cancel the dispatcher and wait for it."""
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task

@@ -3334,6 +3334,14 @@ class SqlChatAgentAccount(OmnigentBase):
     revoked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # JSON list of allowed project ids. NULL is unscoped; an empty list denies all.
     project_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Bot push (ADR-0012): target type, encrypted Bearer value, JSON event list
+    # (NULL is all events), and the signing-secret derivation versions.
+    callback_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    callback_auth: Mapped[str | None] = mapped_column(Text, nullable=True)
+    push_events: Mapped[str | None] = mapped_column(Text, nullable=True)
+    push_secret_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    push_secret_previous_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    push_secret_rotated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         Index(
@@ -3432,6 +3440,91 @@ class SqlAgentOnboardingAudit(OmnigentBase):
     )
 
 
+class SqlApprovalEscalation(OmnigentBase):
+    """A tool-approval request escalated to project member bots (ADR-0012).
+
+    ``id`` is the elicitation token. ``status`` moves once from
+    ``pending_bot`` to ``accept`` / ``decline`` / ``cancel`` / ``timeout``
+    by a compare-and-set, so the first answer wins. ``args_summary`` is the
+    structured-argument summary sent to bots: no model text, no file contents.
+    Times are epoch seconds.
+    """
+
+    __tablename__ = "approval_escalations"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    session_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    project_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    args_summary: Mapped[str] = mapped_column(CompressedText, nullable=False)
+    risk_class: Mapped[str] = mapped_column(String(4), nullable=False)
+    rule_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    policy_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="pending_bot")
+    decided_by: Mapped[str | None] = mapped_column(String(192), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    deadline_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    decided_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # sha256 of the tool name and canonical input; a reused id with another call reopens.
+    call_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    __table_args__ = (
+        Index(
+            "ix_approval_escalations_status_project",
+            "workspace_id",
+            "status",
+            "project_id",
+        ),
+    )
+
+
+class SqlApprovalAudit(OmnigentBase):
+    """Append-only audit of approval-policy decisions (ADR-0012).
+
+    One row per decision: automatic allow/deny, escalation, bot answer, or
+    timeout. ``decided_by`` is ``policy:<rule_id>``, ``agent:<id>/<handle>``,
+    ``session:<id>``, ``user``, or ``system:timeout``. Never tokens, secrets,
+    or file contents. ``at`` is epoch seconds.
+    """
+
+    __tablename__ = "approval_audit"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    session_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    elicitation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    project_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    risk_class: Mapped[str] = mapped_column(String(4), nullable=False)
+    rule_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    decided_by: Mapped[str] = mapped_column(String(192), nullable=False)
+    policy_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_approval_audit_session",
+            "workspace_id",
+            "session_id",
+            "at",
+        ),
+    )
+
+
 class SqlChatAgentOutbox(OmnigentBase):
     """Transactional outbox of agent-account webhook events.
 
@@ -3460,6 +3553,8 @@ class SqlChatAgentOutbox(OmnigentBase):
     lease_until: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_http_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    delivered_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     __table_args__ = (
         Index(

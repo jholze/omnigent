@@ -253,4 +253,6 @@ Call:
 
 The script posts JSON fields session, ticket, and message. Pass the waiting session id, the literal ticket approval, and the elicitation id as the message. There is no separate type flag.
 
+The server now notifies project member bots automatically, so this script is an optional fallback; keep it. The approval policy (docs/APPROVAL_POLICY.md) approves workspace reads and writes, sends risky calls to the project bots, and pushes them to each bot's onboarding callback. Call the script only for an approval that still waits on a human, or when the project has no bot with a callback. Answer your own child with sys_session_answer_child.
+
 Do not use $(...) command substitutions in git or gh shell commands, including a command a human must approve. Write fixed arguments so the approval card shows the real command.

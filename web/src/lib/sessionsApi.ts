@@ -28,6 +28,7 @@ import type {
   ModelUsage,
   NativeModelOption,
   NestedSessionItem,
+  PendingApproval,
   PendingInput,
   SandboxStatus,
   Session,
@@ -244,6 +245,14 @@ interface SessionResponseWire {
    */
   pending_elicitations?: Record<string, unknown>[];
   /**
+   * Tool calls the approval policy escalated to project member bots
+   * (`pending_bot`, ADR-0012) at snapshot time — the dicts
+   * `approval_gate.escalation_payload` builds. No owner card exists for
+   * them; the chat shows a passive "Waiting for project bots" strip.
+   * Absent on servers that predate the field (read as `[]`).
+   */
+  pending_approvals?: PendingApprovalWire[];
+  /**
    * Un-consumed web-composer user messages on native-terminal sessions
    * at snapshot time, each ``{pending_id, content}``. Replayed so a
    * client that posted then navigated away / rebound re-hydrates the
@@ -344,6 +353,50 @@ function usageByModelFromWire(
   return out;
 }
 
+/**
+ * One `pending_approvals` entry on the wire, mirroring the server's
+ * `approval_gate.escalation_payload`. Only the fields the status strip
+ * renders are typed; the rest (args summary, resolve route) is bot-facing.
+ * `deadline_at` is the server's expiry timestamp (Unix seconds).
+ */
+interface PendingApprovalWire {
+  elicitation_id: string;
+  tool_name: string;
+  risk_class: string;
+  rule_id: string;
+  created_at: number;
+  deadline_at: number;
+}
+
+/**
+ * Parse the snapshot's `pending_approvals` into the camelCase
+ * `PendingApproval` rows the store keeps. Absent (old server) or
+ * malformed entries read as none: an entry without its ids cannot be
+ * keyed or labelled, so it is skipped rather than breaking the chat.
+ */
+function pendingApprovalsFromWire(wire: PendingApprovalWire[] | undefined): PendingApproval[] {
+  const rows: PendingApproval[] = [];
+  for (const p of wire ?? []) {
+    if (
+      typeof p?.elicitation_id !== "string" ||
+      p.elicitation_id === "" ||
+      typeof p.tool_name !== "string" ||
+      typeof p.rule_id !== "string"
+    ) {
+      continue;
+    }
+    rows.push({
+      elicitationId: p.elicitation_id,
+      toolName: p.tool_name,
+      riskClass: typeof p.risk_class === "string" ? p.risk_class : "",
+      ruleId: p.rule_id,
+      createdAt: typeof p.created_at === "number" ? p.created_at : 0,
+      expiresAt: typeof p.deadline_at === "number" ? p.deadline_at : 0,
+    });
+  }
+  return rows;
+}
+
 interface PendingInputWire {
   pending_id: string;
   content: MessageContentBlock[];
@@ -425,6 +478,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     usageByModel: usageByModelFromWire(wire.usage_by_model),
     lastTaskError: wire.last_task_error,
     pendingElicitations: wire.pending_elicitations ?? [],
+    pendingApprovals: pendingApprovalsFromWire(wire.pending_approvals),
     pendingInputs: pendingInputsFromWire(wire.pending_inputs),
     failedInputs: pendingInputsFromWire(wire.failed_inputs),
     permissionLevel: wire.permission_level ?? null,

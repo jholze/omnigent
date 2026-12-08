@@ -200,6 +200,20 @@ def _session_subpath_denial(method: str, rest: str) -> str | None:
     return None
 
 
+def _bot_push_path(method: str, path: str) -> bool:
+    """Bot-push self-service paths under either agent-account prefix (ADR-0012)."""
+    for prefix in ("/v1/chat/agent-accounts/", "/v1/agent-accounts/"):
+        if not path.startswith(prefix):
+            continue
+        parts = path.removeprefix(prefix).split("/")
+        if method in ("GET", "HEAD"):
+            return parts == ["deliveries"] or (len(parts) == 2 and parts[1] == "deliveries")
+        if method == "POST":
+            retry = len(parts) == 4 and parts[1] == "deliveries" and parts[3] == "retry"
+            return retry or parts[1:] == ["push-secret", "rotate"]
+    return False
+
+
 def denial_reason(method: str, path: str, query: dict[str, str]) -> str | None:
     """Return why a scoped account may not call this endpoint, or ``None``.
 
@@ -211,6 +225,9 @@ def denial_reason(method: str, path: str, query: dict[str, str]) -> str | None:
         return None
     if trimmed in ("/health", "/v1/info"):
         return None if read else "unscoped_endpoint"
+    if _bot_push_path(method, trimmed):
+        # Own delivery log, retry, and secret rotation; the route checks the account.
+        return None
     if trimmed == "/v1/chat/agent-accounts" or trimmed.startswith("/v1/chat/agent-accounts/"):
         return "agent_account_management"
     if trimmed == "/v1/chat" or trimmed.startswith("/v1/chat/"):
@@ -219,6 +236,9 @@ def denial_reason(method: str, path: str, query: dict[str, str]) -> str | None:
         return None if method in ("GET", "HEAD", "POST") else "unscoped_endpoint"
     if trimmed == "/v1/sessions/projects":
         return None if read else "project_management"
+    if trimmed == "/v1/approvals/pending":
+        # Membership is checked by the route (ADR-0012).
+        return None if read else "unscoped_endpoint"
     if trimmed.startswith("/v1/sessions/"):
         rest = trimmed.removeprefix("/v1/sessions/").partition("/")[2]
         return _session_subpath_denial(method, rest)

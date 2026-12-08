@@ -158,7 +158,11 @@ _AGENT_SCOPE_SELECT = (
     "chat_agent_accounts.token_hash, chat_agent_accounts.token_prefix, "
     "chat_agent_accounts.secret_version, chat_agent_accounts.webhook_url, "
     "chat_agent_accounts.created_at, chat_agent_accounts.last_seen_at, "
-    "chat_agent_accounts.revoked_at, chat_agent_accounts.project_ids \nFROM chat_agent_accounts \n"
+    "chat_agent_accounts.revoked_at, chat_agent_accounts.project_ids, "
+    "chat_agent_accounts.callback_type, chat_agent_accounts.callback_auth, "
+    "chat_agent_accounts.push_events, chat_agent_accounts.push_secret_version, "
+    "chat_agent_accounts.push_secret_previous_version, "
+    "chat_agent_accounts.push_secret_rotated_at \nFROM chat_agent_accounts \n"
 )
 _AGENT_SCOPE_SCRUB = {
     "sqlite": _AGENT_SCOPE_SELECT
