@@ -50,6 +50,7 @@ import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToo
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
+  PendingBotIndicator,
   SandboxActionBanner,
 } from "@/pages/ChatIndicators";
 import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
@@ -265,6 +266,7 @@ function TranscriptImpl({
   const sandboxFailed = useChatStore((s) => s.sandboxStatus?.stage === "failed");
   const subagentRoutingOverride = useChatStore((s) => s.subagentRoutingOverride);
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
+  const hasPendingApprovals = useChatStore((s) => s.pendingApprovals.length > 0);
   const conversationId = useChatStore((s) => s.conversationId);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
   const tasksToolbarHost = useChatPaneTasksHost(conversationId);
@@ -521,7 +523,10 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
-            {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
+            {display.bubbles.length === 0 &&
+            !showWorkingIndicator &&
+            !display.mcpStartupActive &&
+            !hasPendingApprovals ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />
               ) : (
@@ -574,6 +579,12 @@ function TranscriptImpl({
                     </MessageContent>
                   </Message>
                 ))}
+                {/* Bot escalations (ADR-0012 pending_bot): a passive status
+                strip beside where approval cards float — the owner does not
+                answer these, so it is deliberately not a card. Renders even
+                with no bubbles yet: an escalated first call would otherwise
+                leave the chat looking idle behind the empty state. */}
+                <PendingBotIndicator />
                 {/* Working… shimmer, lit for the whole busy turn. */}
                 <WorkingIndicatorRow
                   key={display.conversationId ?? "landing"}

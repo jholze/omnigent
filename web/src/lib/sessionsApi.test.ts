@@ -229,6 +229,7 @@ describe("createSession", () => {
       shareWorkspaceFiles: false,
       reasoningEffort: undefined,
       pendingElicitations: [],
+      pendingApprovals: [],
       pendingInputs: [],
       failedInputs: [],
       permissionLevel: null,

@@ -11,6 +11,9 @@ Covers:
 - AC-AAP-018: a ``Read`` inside the workspace produces no approval card.
 - AC-AAP-008 (UI side): an R2 call in a project with member bots is
   ``pending_bot`` and no owner card or inbox item appears.
+- AC-AAP-040: the same escalation shows a non-interactive "Waiting for
+  project bots" indicator (tool + rule id); after the bot answers and a
+  reload it is gone.
 - AC-AAP-039: onboarding start -> submit with callback -> approve -> secret shown
   once -> ping delivered -> escalation pushed -> bot answers -> resolved.
 """
@@ -48,6 +51,8 @@ OWNER_EMAIL = "aap-owner@ui.test"
 OWNER = {"X-Forwarded-Email": OWNER_EMAIL}
 APPROVAL_CARD = '[data-testid="approval-card"]'
 INBOX_ITEM = '[data-testid="inbox-item"]'
+PENDING_BOT_INDICATOR = '[data-testid="pending-bot-indicator"]'
+PENDING_BOT_ITEM = '[data-testid="pending-bot-item"]'
 VIEWPORTS = [
     pytest.param({"width": 1280, "height": 800}, id="desktop-1280x800"),
     pytest.param({"width": 390, "height": 844}, id="phone-390x844"),
@@ -315,7 +320,8 @@ def test_ac_aap_018_control_r2_without_member_bots_still_renders_the_owner_card(
 def test_ac_aap_008_r2_with_member_bot_is_pending_bot_and_no_owner_card_or_inbox_item(
     browser: Browser, aap: AapServer, viewport: dict[str, int]
 ) -> None:
-    """AC-AAP-008: R2 in a project with a member bot waits for the bot; the owner sees no card."""
+    """AC-AAP-008/040: R2 with a member bot waits for the bot; the owner sees the
+    passive pending_bot indicator (no card), and it is gone after the answer + reload."""
     bot = aap.create_bot(f"pending-{viewport['width']}")
     session_id = aap.new_session()
     with user_page(browser, headers=OWNER, viewport=viewport) as page:
@@ -324,6 +330,24 @@ def test_ac_aap_008_r2_with_member_bot_is_pending_bot_and_no_owner_card_or_inbox
 
         poll_until(lambda: eid in aap.pending_ids(bot), timeout_s=30)
         _assert_no_card(page)
+        # AC-AAP-040: the escalated call is visible as a passive status strip.
+        # A reload fetches a fresh snapshot, which is how the strip hydrates
+        # for an escalation raised after the page opened.
+        _open_session(page, aap, session_id)
+        indicator = page.locator(PENDING_BOT_INDICATOR)
+        expect(indicator).to_be_visible(timeout=30_000)
+        expect(indicator).to_contain_text("Waiting for project bots")
+        item = page.locator(PENDING_BOT_ITEM)
+        expect(item).to_have_count(1)
+        expect(item.first).to_contain_text("Bash")
+        expect(item.first).to_contain_text("r2.network_command")  # the escalating rule id
+        # Non-interactive: no approve/deny affordance, and still no owner card.
+        expect(indicator.locator("button")).to_have_count(0)
+        expect(page.locator(APPROVAL_CARD)).to_have_count(0)
+        # Fits the viewport without horizontal scroll (phone 390x844 included).
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+        )
         page.goto(f"{aap.server.public_url}/inbox")
         page.wait_for_timeout(1_500)
         expect(page.locator(INBOX_ITEM)).to_have_count(0)
@@ -341,6 +365,11 @@ def test_ac_aap_008_r2_with_member_bot_is_pending_bot_and_no_owner_card_or_inbox
         worker.join(timeout=30)
         assert ok
         assert aap.hook_behavior(sink) == "deny"
+        # AC-AAP-040: after the bot answered, a reload shows no indicator.
+        _open_session(page, aap, session_id)
+        expect(page.locator(PENDING_BOT_INDICATOR)).to_have_count(0)
+        expect(page.locator(PENDING_BOT_ITEM)).to_have_count(0)
+        _assert_no_card(page)
 
 
 # ── AC-AAP-039 (browser half) ────────────────────────────────────────

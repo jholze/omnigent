@@ -5,7 +5,7 @@ import { ErrorBanner } from "@/components/blocks/StatusBlocks";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { SANDBOX_STAGE_LABELS } from "@/lib/sandboxStatus";
-import type { SandboxStatus } from "@/lib/types";
+import type { PendingApproval, SandboxStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { type ConversationState, useChatStore } from "@/store/chatStore";
@@ -243,6 +243,61 @@ export function RunnerStartingIndicator({
         </span>
       </MessageContent>
     </Message>
+  );
+}
+
+/**
+ * Passive status strip for tool calls the approval policy escalated to
+ * project member bots (`pending_bot`, ADR-0012 AC-AAP-040). The owner does
+ * not answer these — no approve/deny affordance, deliberately NOT an
+ * ApprovalCard: just a muted line naming each waiting call's tool and rule.
+ * Snapshot-driven (the store replaces `pendingApprovals` on every refresh),
+ * so it disappears once a bot answers or the escalation times out.
+ */
+export function PendingBotIndicator({
+  approvals,
+  className,
+}: {
+  /** A pane showing another session passes that session's escalations; defaults to the open session's. */
+  approvals?: PendingApproval[];
+  className?: string;
+}) {
+  const openSessionApprovals = useChatStore((s) => s.pendingApprovals);
+  const pendingApprovals = approvals ?? openSessionApprovals;
+  if (pendingApprovals.length === 0) return null;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="pending-bot-indicator"
+      className={cn(
+        // min-w-0 + wrapping keep the strip inside a 390px phone column;
+        // muted text only — no card chrome, no border, no buttons.
+        "flex w-full min-w-0 flex-col gap-1 text-muted-foreground text-ui",
+        className,
+      )}
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <Loader2Icon className="size-3.5 shrink-0 animate-spin" aria-hidden />
+        <span className="min-w-0 break-words">
+          Waiting for project bots · {pendingApprovals.length}
+        </span>
+      </span>
+      <ul className="flex min-w-0 flex-col gap-0.5 pl-6">
+        {pendingApprovals.map((approval) => (
+          <li
+            key={approval.elicitationId}
+            data-testid="pending-bot-item"
+            className="min-w-0 break-words text-sm"
+          >
+            <span className="font-medium">{approval.toolName}</span>
+            {approval.ruleId !== "" && (
+              <span className="text-muted-foreground"> · rule {approval.ruleId}</span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

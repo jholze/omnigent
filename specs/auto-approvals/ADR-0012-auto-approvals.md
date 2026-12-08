@@ -178,6 +178,7 @@ Decision: one durable, server-side delivery path for every project member bot.
 - AC-AAP-037 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] At the end of onboarding the server sends one signed `bot_push.test` ping to the NEW bot's callback only; the result (delivered/failed + HTTP code) is in the onboarding response and in that account's delivery log. No ping to any other account.
 - AC-AAP-038 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] The onboarding guide/doc and the onboarding skill text explain callback setup and how to verify signature, timestamp window and event id dedupe (with sample code).
 - AC-AAP-039 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] API and Playwright tests run the full onboarding (start → submit with callback → approve → secret shown once → test ping delivered to a mock receiver → escalation pushed → bot answers → resolved) on the test instance (port 6798), desktop 1280x800 and phone 390x844 for the UI parts.
+- AC-AAP-040 [NEW v0.44 2026-12-08: Jens, UX gap] A session with a pending_bot escalation shows a non-interactive "Waiting for project bots" indicator with tool and rule id on desktop and phone; it disappears once resolved.
 
 ## 5. Known gaps (found 07.12.)
 
@@ -235,3 +236,4 @@ Decision: one durable, server-side delivery path for every project member bot.
 | 0.41 | 2026-12-07 | 032 | An idempotent onboarding re-submit that changes the callback writes a `callback_changed` audit row (type only, no URL) | A push target change must be auditable | Spec |
 | 0.42 | 2026-12-07 | 011 | A hook still waiting on an id whose row was reopened for another call returns `cancel` and never finalises or claims that row; `claim` also requires the waiter's call fingerprint | Without it, the earlier call took the later call's verdict | Spec |
 | 0.43 | 2026-12-07 | 005 | A resolved path under the macOS data volume (`/System/Volumes/Data/…`, where `/home` links) is matched against the protected-write globs as the path it is linked from, so a user-data write is not `/System/**` R3 | With 0.36, a write to `/home/...` in a session without a workspace was denied on macOS instead of reaching the owner card | Spec |
+| 0.44 | 2026-12-08 | 008 | Web shows a non-interactive pending_bot indicator ("Waiting for project bots" + count, tool name and rule id per item) from the snapshot's `pending_approvals`; no approve/deny affordance, clears on the next snapshot refresh or reload once a bot answers | Tester UX gap: escalated sessions looked idle | Spec |
