@@ -87,7 +87,7 @@ secret_path_exceptions: [".env.example", ".env.sample", ".env.template"]
 # Writing under these path globs is R3 (production state, system dirs, and the
 # approval policy files themselves). `~` is the server user's home.
 protected_write_patterns:
-  ["~/.omnigent/*", "~/.omnigent/**", "/etc/**", "/var/**", "/usr/**", "/System/**",
+  ["~/.omnigent/*", "~/.omnigent/**", "/etc/**", "/var/db/**", "/var/root/**", "/usr/**", "/System/**",
    "/Library/**", "**/.omnigent/approval-policy.yaml", "**/.omnigent/approval-policies/**"]
 
 # Extra rules, checked before the class table. Each rule needs a stable `id`.

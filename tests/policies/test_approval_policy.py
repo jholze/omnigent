@@ -885,3 +885,24 @@ def test_ac_aap_005_data_volume_home_write_stays_non_r3_under_override(
     assert decision.risk_class is RiskClass.R2
     assert decision.rule_id == "r2.path_outside_roots"
     assert decision.outcome == "allow"
+
+
+@pytest.mark.parametrize(
+    ("file_path", "roots", "expected"),
+    [
+        (
+            "/private/var/folders/ab/cd/T/ws/x.txt",
+            ["/private/var/folders/ab/cd/T/ws"],
+            "r1.write_tool",
+        ),
+        ("/private/var/folders/ab/cd/T/x.txt", [], "r2.path_outside_roots"),
+        ("/var/root/.profile", [], "r3.protected_path"),
+        ("/private/var/db/x", [], "r3.protected_path"),
+    ],
+)
+def test_ac_aap_005_macos_temp_dir_is_not_protected(
+    base_policy: ApprovalPolicy, file_path: str, roots: list[str], expected: str
+) -> None:
+    """AC-AAP-005 (0.46): only system state under /var is R3, not the macOS temp dir."""
+    decision = decide(base_policy, "Write", {"file_path": file_path, "content": "x"}, roots)
+    assert decision.rule_id == expected
