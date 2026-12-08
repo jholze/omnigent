@@ -37,6 +37,7 @@ from omnigent.server.mcp_endpoint import (
     _timeout_seconds,
     _watch_posted,
     _with_query,
+    validate_tool_arguments,
 )
 
 NOT_AN_EXTENSION = object()
@@ -192,7 +193,10 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "path": {"type": "string", "description": "File path for a per-file diff."},
                 "pr_url": {"type": "string"},
                 "url": {"type": "string", "description": "Pull request URL for attach_pr."},
-                "pr_action": {"type": "string", "description": "Defaults to attach."},
+                "pr_action": _enum(
+                    ("attach", "remove"),
+                    "attach links the PR (default); remove unlinks it.",
+                ),
                 "account": {"type": "string"},
                 "remote": {"type": "string"},
                 "confirm": _CONFIRM,
@@ -950,17 +954,29 @@ async def _session_github(api: _Api, args: dict[str, Any]) -> Any:
         relative = _optional_str(args.get("path"), "path")
         return await _read(api, "GET", _with_query(_joined(path, relative), {"pr_url": pr_url}))
     if action == "attach_pr":
-        body: dict[str, Any] = {"url": _nonempty(args, "url"), "action": "attach"}
-        pr_action = _optional_str(args.get("pr_action"), "pr_action")
-        if pr_action:
-            body["action"] = pr_action
+        # The REST route (and the runner behind it) accepts attach or remove
+        # only; refuse anything else before building the body or the preview.
+        pr_action = args.get("pr_action")
+        if pr_action is None:
+            pr_action = "attach"
+        if pr_action not in _PR_ACTIONS:
+            raise ToolFailure(
+                "invalid arguments for session_github: pr_action must be attach or remove",
+                code="invalid_arguments",
+            )
+        body: dict[str, Any] = {"url": _nonempty(args, "url"), "action": pr_action}
+        effect = (
+            "Attaches or updates the pull request recorded for this session."
+            if pr_action == "attach"
+            else "Removes the pull request recorded for this session."
+        )
         return await _write(
             api,
             args,
             "POST",
             _session(session_id, "resources", "github", "prs"),
             body,
-            extra={"effect": "Attaches or updates the pull request recorded for this session."},
+            extra={"effect": effect},
         )
     body = {}
     account = _optional_str(args.get("account"), "account")
@@ -1469,10 +1485,9 @@ async def _sharing(api: _Api, args: dict[str, Any]) -> Any:
 
 
 AUTOMATION_TOOL_NAMES = frozenset(tool["name"] for tool in automation_tool_definitions())
-_AUTOMATION_PROPERTIES = {
-    tool["name"]: frozenset(tool["inputSchema"]["properties"])
-    for tool in automation_tool_definitions()
-}
+# Actions POST .../resources/github/prs accepts (routes_resources.py github prs
+# route; the runner answers "Expected attach or remove").
+_PR_ACTIONS = ("attach", "remove")
 # MCP argument name -> REST body field. The REST route validates every value.
 _AUTOMATION_BODY_FIELDS = {
     "name": "name",
@@ -1509,13 +1524,12 @@ _AUTOMATION_COMPACT_FIELDS = (
 
 
 def _automation_args(name: str, args: Mapping[str, Any]) -> None:
-    """Refuse arguments outside the tool schema before any request is made."""
-    unknown = sorted(set(args) - _AUTOMATION_PROPERTIES[name])
-    if unknown:
-        raise ToolFailure(
-            f"invalid arguments for {name}: unknown argument {', '.join(unknown)}",
-            code="invalid_arguments",
-        )
+    """Refuse arguments outside the tool schema before any request is made.
+
+    Delegates to the central validator every tool now runs in ``_perform_call``;
+    kept so a direct handler call is checked the same way.
+    """
+    validate_tool_arguments(name, args)
 
 
 def _automation_path(args: Mapping[str, Any], *parts: str) -> str:

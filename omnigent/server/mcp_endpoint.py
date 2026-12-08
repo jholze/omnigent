@@ -882,6 +882,53 @@ def _tool_result(
     return result
 
 
+def _declared_tool_properties() -> dict[str, frozenset[str]]:
+    """Argument names each tool declares, from the same catalogs ``tools/list`` serves."""
+    from omnigent.server.agent_onboarding import onboarding_tool_definitions
+    from omnigent.server.mcp_chat import chat_tool_definitions
+    from omnigent.server.mcp_extensions import automation_tool_definitions
+
+    tools = [
+        *tool_definitions(),
+        *automation_tool_definitions(),
+        *chat_tool_definitions(),
+        *onboarding_tool_definitions(),
+    ]
+    return {tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools}
+
+
+def validate_tool_arguments(name: str, args: Mapping[str, Any]) -> None:
+    """Refuse arguments outside the called tool's schema before any side effect.
+
+    Every schema says ``additionalProperties: false``; this enforces it for
+    core, extension, chat, automation, and onboarding tools alike (the
+    pattern ``_automation_args`` introduced). ``confirm`` and ``wait`` drive
+    writes, so a non-boolean value (the string ``"true"``, the number 1) is
+    refused instead of being silently treated as false. An unknown tool name
+    is left to ``_call_tool`` so it keeps its own error.
+
+    :param name: Called tool name.
+    :param args: Caller-supplied arguments object.
+    :raises ToolFailure: ``invalid_arguments`` on an unknown key or a
+        non-boolean ``confirm``/``wait``.
+    """
+    properties = _declared_tool_properties().get(name)
+    if properties is None:
+        return
+    unknown = sorted(set(args) - properties)
+    if unknown:
+        raise ToolFailure(
+            f"invalid arguments for {name}: unknown argument {', '.join(unknown)}",
+            code="invalid_arguments",
+        )
+    for field in ("confirm", "wait"):
+        if field in args and not isinstance(args[field], bool):
+            raise ToolFailure(
+                f"invalid arguments for {name}: {field} must be a boolean",
+                code="invalid_arguments",
+            )
+
+
 async def _perform_call(
     request: Request,
     auth_provider: AuthProvider | None,
@@ -929,6 +976,7 @@ async def _perform_call(
         try:
             from omnigent.server.agent_onboarding import reject_blocked_write
 
+            validate_tool_arguments(name, args)
             reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)
         except ToolFailure as exc:
@@ -956,7 +1004,10 @@ async def _perform_call(
             )
         if name in CHAT_TOOL_NAMES and isinstance(data, dict):
             return _chat_success_result(name, data, version)
-        return _tool_result(json.dumps(data, indent=2))
+        # A watched turn that ended failed keeps its observed fields but is
+        # an error result; the marker never reaches the serialized payload.
+        failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
+        return _tool_result(json.dumps(data, indent=2), is_error=failed_turn)
     finally:
         if isinstance(name, str) and name:
             account_id = request.scope.get("mcp_account_id") if agent else None
@@ -1075,8 +1126,19 @@ class _Api:
             note_bot_session_start(account_id, at_us=now_epoch_us())
         if response.status_code >= 400:
             code, retry_after, detail = _error_details(text, response.headers.get("retry-after"))
+            if detail is None:
+                # Raw bodies (proxy HTML, plain-text stacks) can carry internals;
+                # they stay in the server log, never in the tool result.
+                _logger.warning(
+                    "mcp: %s %s answered HTTP %s without a structured error: %s",
+                    method,
+                    path,
+                    response.status_code,
+                    _clip(text, 1500),
+                )
             message = detail or (
-                f"Omnigent {method} {path} returned HTTP {response.status_code}: {_snippet(text)}"
+                f"Omnigent {method} {path} failed with HTTP {response.status_code}; "
+                "check the arguments and retry, or read the session state."
             )
             raise ToolFailure(
                 message,
@@ -1139,7 +1201,13 @@ class _Api:
         except httpx.TimeoutException as exc:
             raise ToolFailure(f"Omnigent {method} {path} timed out") from exc
         except httpx.HTTPError as exc:
-            raise ToolFailure(f"Omnigent {method} {path} failed: {exc}") from exc
+            # Transport exception text can name internal hosts and paths; log it
+            # server-side and give the caller only the generic next step.
+            _logger.warning("mcp: %s %s transport failure: %s", method, path, exc)
+            raise ToolFailure(
+                f"Omnigent {method} {path} failed; "
+                "check the arguments and retry, or read the session state."
+            ) from exc
 
 
 def _forwarded_headers(request: Request, auth_provider: AuthProvider | None) -> dict[str, str]:
@@ -1167,12 +1235,6 @@ def _forwarded_headers(request: Request, auth_provider: AuthProvider | None) -> 
         if value:
             headers[name] = value
     return headers
-
-
-def _snippet(text: str) -> str:
-    if len(text) <= 1500:
-        return text
-    return f"{text[:1500]}…"
 
 
 def _with_query(path: str, params: Mapping[str, Any]) -> str:
@@ -2089,7 +2151,7 @@ class _TurnState:
             self.finish(status)
 
     def to_result(self, accepted: Any, timed_out: bool) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "accepted": accepted,
             "status": self.status,
             "reply": self.reply_text(),
@@ -2100,3 +2162,12 @@ class _TurnState:
             "end_reason": "timeout" if timed_out else self.end_reason,
             "event_count": self.event_count,
         }
+        if self.status == "failed":
+            # A failed turn is an error result (isError), with the observed
+            # reply and fields kept. Popped by _perform_call before serializing.
+            result["_mcp_is_error"] = True
+        if timed_out:
+            # A timeout is not an error: the turn may still finish. Point the
+            # client at the transcript instead of another blocking wait.
+            result["next"] = "poll get_session_items"
+        return result
