@@ -826,11 +826,62 @@ def test_ac_aap_015_classify_signature_has_no_text_input(base_policy, workspace)
         ("/System/Volumes/Data/home/dev/x.txt", "r2.path_outside_roots"),
         ("/System/Volumes/Data/usr/local/x.txt", "r3.protected_path"),
         ("/System/Library/x.plist", "r3.protected_path"),
+        ("/System/Library/x", "r3.protected_path"),
+        ("/System/Volumes/Data/private/etc/hosts", "r3.protected_path"),
+        ("/System/Volumes/Data/private/var/db/x", "r3.protected_path"),
+        ("/private/etc/hosts", "r3.protected_path"),
+        ("/etc/hosts", "r3.protected_path"),
     ],
 )
 def test_ac_aap_005_macos_data_volume_is_judged_by_its_linked_path(
     base_policy: ApprovalPolicy, file_path: str, expected: str
 ) -> None:
-    """AC-AAP-005: a write under the macOS data volume (``/home`` links there) is not /System."""
+    """AC-AAP-005: a data-volume write keeps every linked-path view in the match set.
+
+    ``/home`` links into the data volume, so such a write is not ``/System/**``;
+    but the firmlink aliases of protected roots (``…/Data/private/etc/hosts``
+    is ``/etc/hosts``) stay R3 — the mapped view is added, never a replacement.
+    """
     decision = decide(base_policy, "Write", {"file_path": file_path, "content": "x"}, [])
     assert decision.rule_id == expected
+
+
+@pytest.mark.parametrize(
+    "file_path",
+    [
+        "/System/Volumes/Data/private/etc/hosts",
+        "/System/Volumes/Data/private/var/db/x",
+        "/etc/hosts",
+    ],
+)
+def test_ac_aap_005_firmlink_alias_stays_deny_under_r2_allow_override(
+    base_policy: ApprovalPolicy, file_path: str
+) -> None:
+    """AC-AAP-005: a project ``R2: allow`` override cannot approve a protected alias.
+
+    The data-volume path of a protected system file must classify R3 (deny),
+    not slip to R2 and be auto-approved by an ordinary project override.
+    """
+    policy = apply_project_override(base_policy, "classes:\n  R2: allow\n")
+    decision = decide(policy, "Write", {"file_path": file_path, "content": "x"}, [])
+    assert (decision.risk_class, decision.rule_id, decision.outcome) == (
+        RiskClass.R3,
+        "r3.protected_path",
+        "deny",
+    )
+
+
+def test_ac_aap_005_data_volume_home_write_stays_non_r3_under_override(
+    base_policy: ApprovalPolicy,
+) -> None:
+    """AC-AAP-005: keeping the original path must not make /home writes /System R3."""
+    policy = apply_project_override(base_policy, "classes:\n  R2: allow\n")
+    decision = decide(
+        policy,
+        "Write",
+        {"file_path": "/System/Volumes/Data/home/dev/x.txt", "content": "x"},
+        [],
+    )
+    assert decision.risk_class is RiskClass.R2
+    assert decision.rule_id == "r2.path_outside_roots"
+    assert decision.outcome == "allow"

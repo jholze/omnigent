@@ -525,18 +525,68 @@ def _glob_match(resolved: str, pattern: str) -> bool:
 
 
 _MACOS_DATA_VOLUME = "/System/Volumes/Data/"
+# Root-level firmlink targets (see /usr/share/firmlinks): /etc, /var, and
+# /tmp really live at /private/{etc,var,tmp} on the data volume.
+_MACOS_FIRMLINK_ROOTS = ("etc", "var", "tmp")
+
+
+def _firmlink_root_views(path: str) -> list[str]:
+    """Both spellings of a firmlinked root path: ``/private/etc/x`` and ``/etc/x``.
+
+    macOS firmlinks ``/etc``, ``/var``, and ``/tmp`` to ``/private/{...}`` on
+    the data volume; a protected glob may name either spelling, so both are
+    matched. The original is kept, never replaced.
+    """
+    views = [path]
+    for root in _MACOS_FIRMLINK_ROOTS:
+        private = f"/private/{root}"
+        plain = f"/{root}"
+        if path == private or path.startswith(private + "/"):
+            views.append(plain + path[len(private) :])
+        elif path == plain or path.startswith(plain + "/"):
+            views.append(private + path[len(plain) :])
+    return views
+
+
+def _path_views(path: str) -> list[str]:
+    """Every alias a protected glob must be checked against for *path*.
+
+    A data-volume path (``/System/Volumes/Data/X``) is the same file as
+    ``/X``; that linked view is added, and firmlink root spellings are added
+    for both the original and the linked view. ``/System/Volumes/Data/private/
+    etc/hosts`` therefore matches ``/etc/**`` and stays R3.
+    """
+    views = _firmlink_root_views(path)
+    if path.startswith(_MACOS_DATA_VOLUME):
+        linked = "/" + path[len(_MACOS_DATA_VOLUME) :]
+        views.extend(_firmlink_root_views(linked))
+    return views
 
 
 def _is_protected_write(policy: ApprovalPolicy, *paths: str) -> bool:
-    # macOS links /home and other user data into the writable data volume;
-    # judge such a path by where it is linked from, not as a /System path.
-    views = [
-        "/" + path[len(_MACOS_DATA_VOLUME) :] if path.startswith(_MACOS_DATA_VOLUME) else path
-        for path in paths
-    ]
-    return any(
-        _glob_match(path, pattern) for path in views for pattern in policy.protected_write_patterns
-    )
+    """Whether any view of any path matches a protected-write glob.
+
+    A data-volume path keeps its original resolved form in the match set and
+    gains its linked-path views (never a replacement), so a firmlink alias of
+    a protected system location stays R3. The one exception is ``/System/**``
+    for paths under ``/System/Volumes/Data/``: macOS links user data (e.g.
+    ``/home``) there, so that glob is judged on the mapped views only —
+    otherwise every data-volume write would be R3 again. Every other glob
+    is checked against all views.
+    """
+    for path in paths:
+        under_data = path.startswith(_MACOS_DATA_VOLUME)
+        views = _path_views(path)
+        for pattern in policy.protected_write_patterns:
+            if under_data and _expand_home(pattern) in {"/System/*", "/System/**"}:
+                # Judged on the linked views only: the original /System/...
+                # spelling of user data (e.g. /home) is not a system write.
+                candidates = [view for view in views if not view.startswith(_MACOS_DATA_VOLUME)]
+            else:
+                candidates = views
+            if any(_glob_match(view, pattern) for view in candidates):
+                return True
+    return False
 
 
 def _literal_path(path: str, roots: Sequence[str]) -> str:
