@@ -408,3 +408,97 @@ async def test_pr_preview_effect_follows_the_action(mcp_client: httpx.AsyncClien
     assert removed["dry_run"] is True
     assert removed["body"]["action"] == "remove"
     assert removed["effect"].startswith("Removes")
+
+
+# ── AC-MSF-001: every tool family, and fail-closed dispatch ──────────────────
+
+
+@pytest.fixture()
+def all_families_app(mcp_app: FastAPI) -> FastAPI:
+    """The plain MCP app with team chat and onboarding switched on."""
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    mcp_app.state.feature_flags = FeatureFlags(
+        enabled_features=frozenset({Feature.TEAM_CHAT, Feature.AGENT_ONBOARDING})
+    )
+    return mcp_app
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "has_confirm"),
+    [
+        ("approvals_pending", {}, False),
+        ("bot_push_deliveries", {}, False),
+        ("bot_push_rotate_secret", {}, True),
+        ("chat_list_channels", {}, False),
+        ("onboarding_status", {"project_id": "proj_msf"}, False),
+    ],
+)
+@pytest.mark.parametrize("stray", ["unknown_key", "string_confirm"])
+async def test_every_tool_family_refuses_stray_args_before_any_call(
+    all_families_app: FastAPI,
+    mock_llm: Any,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, Any],
+    has_confirm: bool,
+    stray: str,
+) -> None:
+    """ADR-0012, chat, and onboarding tools refuse stray args before any REST call.
+
+    Parametrized so a future catalog split cannot silently drop a family
+    from the central validation (review-1 minor 4). On read-only tools a
+    stray confirm is an unknown argument; on write tools it is a
+    non-boolean confirm — both invalid_arguments.
+    """
+    from tests.server.conftest import _app_client
+
+    async with _app_client(all_families_app, mock_llm, tmp_path) as client:
+        seen = _record_calls(monkeypatch)
+        payload = dict(arguments)
+        if stray == "unknown_key":
+            payload["definitely_not_declared"] = 1
+            expected = "unknown argument definitely_not_declared"
+        else:
+            payload["confirm"] = "true"
+            expected = "confirm must be a boolean" if has_confirm else "unknown argument confirm"
+        response = await _call(client, tool, payload)
+        result = response.json()["result"]
+        assert result.get("isError") is True, result
+        text = str(result["content"][0]["text"])
+        assert "invalid_arguments" in text or "invalid arguments" in text, text
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            error = structured.get("error", structured)
+            assert error.get("code") == "invalid_arguments", structured
+        assert expected in text
+        assert seen == []
+
+
+async def test_dispatchable_but_undeclared_tool_fails_closed(
+    mcp_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A handler patched in without a declared schema is refused, not skipped.
+
+    validate_tool_arguments must fail closed for any name _call_tool can
+    dispatch (review-1 minor 3); truly unknown names keep Unknown tool.
+    """
+    from omnigent.server import mcp_extensions
+
+    calls: list[str] = []
+
+    async def undeclared(api: Any, args: dict[str, Any]) -> Any:
+        calls.append("ran")
+        return {"ran": True}
+
+    monkeypatch.setitem(mcp_extensions._HANDLERS, "x_undeclared", undeclared)
+    code, text = _error(await _call(mcp_client, "x_undeclared", {"anything": 1}))
+    assert code == "invalid_arguments"
+    assert "declares no argument schema" in text
+    assert calls == []
+
+    # A name no registry dispatches keeps its own error.
+    code, text = _error(await _call(mcp_client, "x_not_registered", {}))
+    assert code != "invalid_arguments"
+    assert text == "Unknown tool: x_not_registered"

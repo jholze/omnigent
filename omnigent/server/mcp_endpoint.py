@@ -481,6 +481,26 @@ def tool_definitions() -> list[dict[str, Any]]:
     return core + extension_tool_definitions()
 
 
+# Names _call_tool dispatches before it reaches the extension registry.
+_CORE_TOOL_NAMES = frozenset(
+    {
+        "health",
+        "info",
+        "list_agents",
+        "list_hosts",
+        "list_harnesses",
+        "list_projects",
+        "list_sessions",
+        "get_session",
+        "get_session_items",
+        "create_session",
+        "send_message",
+        "interrupt_turn",
+        "stop_session",
+    }
+)
+
+
 def create_mcp_router(auth_provider: AuthProvider | None) -> APIRouter:
     """Build the ``/mcp`` router.
 
@@ -913,7 +933,28 @@ def _declared_tool_properties() -> dict[str, frozenset[str]]:
     return {tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools}
 
 
-def validate_tool_arguments(name: str, args: Mapping[str, Any]) -> None:
+def _dispatchable(name: str) -> bool:
+    """Whether ``_call_tool`` would dispatch *name*, catalogs aside.
+
+    Reads the live handler registries, so a handler patched in without a
+    declared schema (a test or plugin tool) is still recognized — and fails
+    closed in :func:`validate_tool_arguments` instead of skipping validation.
+    """
+    from omnigent.server.agent_onboarding import TOOL_NAMES as ONBOARDING_NAMES
+    from omnigent.server.mcp_chat import CHAT_TOOL_NAMES
+    from omnigent.server.mcp_extensions import _HANDLERS
+
+    return (
+        name in _HANDLERS
+        or name in CHAT_TOOL_NAMES
+        or name in ONBOARDING_NAMES
+        or name in _CORE_TOOL_NAMES
+    )
+
+
+def validate_tool_arguments(
+    name: str, args: Mapping[str, Any], *, dispatchable: bool = False
+) -> None:
     """Refuse arguments outside the called tool's schema before any side effect.
 
     Every schema says ``additionalProperties: false``; this enforces it for
@@ -925,11 +966,20 @@ def validate_tool_arguments(name: str, args: Mapping[str, Any]) -> None:
 
     :param name: Called tool name.
     :param args: Caller-supplied arguments object.
-    :raises ToolFailure: ``invalid_arguments`` on an unknown key or a
-        non-boolean ``confirm``/``wait``.
+    :param dispatchable: Whether ``_call_tool`` would dispatch this name even
+        though no catalog declares it (a monkeypatched or plugin handler).
+        Such a name fails closed with ``invalid_arguments`` instead of
+        skipping validation.
+    :raises ToolFailure: ``invalid_arguments`` on an unknown key, a
+        non-boolean ``confirm``/``wait``, or a dispatchable-but-undeclared name.
     """
     properties = _declared_tool_properties().get(name)
     if properties is None:
+        if dispatchable:
+            raise ToolFailure(
+                f"invalid arguments for {name}: tool declares no argument schema",
+                code="invalid_arguments",
+            )
         return
     unknown = sorted(set(args) - properties)
     if unknown:
@@ -992,7 +1042,10 @@ async def _perform_call(
         try:
             from omnigent.server.agent_onboarding import reject_blocked_write
 
-            validate_tool_arguments(name, args)
+            # Fail closed: a name _call_tool can dispatch (e.g. a patched-in
+            # handler) but no catalog declares must not skip validation.
+            # Truly unknown names fall through and keep their Unknown tool error.
+            validate_tool_arguments(name, args, dispatchable=_dispatchable(name))
             reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)
         except ToolFailure as exc:

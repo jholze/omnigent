@@ -146,8 +146,9 @@ not declare is refused with the tool error `invalid_arguments`
 call or write. This applies to every tool — core, grouped, chat,
 automation, and onboarding. `confirm` and `wait` must be JSON booleans
 when present; `wait: "true"` is refused, not treated as false. An unknown
-tool name keeps its `Unknown tool` error. The audit row records
-`error_code=invalid_arguments`.
+tool name keeps its `Unknown tool` error. A handler the server can dispatch
+but no catalog declares fails closed with `invalid_arguments` rather than
+skipping validation. The audit row records `error_code=invalid_arguments`.
 
 A watched turn (`send_message` / `answer_elicitation` with `wait: true`)
 that ends with `status: "failed"` returns `isError: true`, keeping the
