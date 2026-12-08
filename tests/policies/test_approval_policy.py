@@ -818,3 +818,19 @@ def test_ac_aap_015_classify_signature_has_no_text_input(base_policy, workspace)
         roots,
     )
     assert plain == noisy
+
+
+@pytest.mark.parametrize(
+    ("file_path", "expected"),
+    [
+        ("/System/Volumes/Data/home/dev/x.txt", "r2.path_outside_roots"),
+        ("/System/Volumes/Data/usr/local/x.txt", "r3.protected_path"),
+        ("/System/Library/x.plist", "r3.protected_path"),
+    ],
+)
+def test_ac_aap_005_macos_data_volume_is_judged_by_its_linked_path(
+    base_policy: ApprovalPolicy, file_path: str, expected: str
+) -> None:
+    """AC-AAP-005: a write under the macOS data volume (``/home`` links there) is not /System."""
+    decision = decide(base_policy, "Write", {"file_path": file_path, "content": "x"}, [])
+    assert decision.rule_id == expected

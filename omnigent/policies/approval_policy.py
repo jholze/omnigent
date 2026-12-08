@@ -524,9 +524,18 @@ def _glob_match(resolved: str, pattern: str) -> bool:
     return False
 
 
+_MACOS_DATA_VOLUME = "/System/Volumes/Data/"
+
+
 def _is_protected_write(policy: ApprovalPolicy, *paths: str) -> bool:
+    # macOS links /home and other user data into the writable data volume;
+    # judge such a path by where it is linked from, not as a /System path.
+    views = [
+        "/" + path[len(_MACOS_DATA_VOLUME) :] if path.startswith(_MACOS_DATA_VOLUME) else path
+        for path in paths
+    ]
     return any(
-        _glob_match(path, pattern) for path in paths for pattern in policy.protected_write_patterns
+        _glob_match(path, pattern) for path in views for pattern in policy.protected_write_patterns
     )
 
 
