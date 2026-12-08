@@ -5504,11 +5504,11 @@ function pendingElicitationBlocksFromSnapshot(session: Session): AnyBlock[] {
  * elsewhere" — the same end state the `response.elicitation_resolved` SSE
  * event produces. The snapshot's `pendingApprovals` (bot escalations,
  * ADR-0012) replaces the stored list on the same read, so the passive
- * "Waiting for project bots" strip appears and clears on this cadence too. This is the recovery path for a backgrounded tab that
- * missed that event (e.g. the approval was answered in the native-terminal
- * popup while the web tab was hidden). No-op when the session changed mid-
- * fetch, the fetch fails (transient — the next focus retries), or nothing
- * is stale.
+ * "Waiting for project bots" strip appears and clears on this cadence too.
+ * This is the recovery path for a backgrounded tab that missed that event
+ * (e.g. the approval was answered in the native-terminal popup while the
+ * web tab was hidden). No-op when the session changed mid-fetch, the fetch
+ * fails (transient — the next focus retries), or nothing is stale.
  *
  * @param id - Conversation/session id to reconcile.
  */
