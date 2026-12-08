@@ -71,6 +71,10 @@ def _arguments(name: str, session_id: str, *, allow: bool, account_id: str = "")
     if name.startswith("bot_push_"):
         # Explicit id: the default ``self`` is the caller's own account, which
         # the bot has and its human owner does not.
+        if name == "bot_push_deliveries":
+            return {"account_id": account_id}
+        if name == "bot_push_rotate_secret":
+            return {"account_id": account_id, "confirm": True}
         return {"account_id": account_id, "event_id": "missing", "confirm": True}
     if name == "x_debug_dump":
         return {"confirm": True, "allow": allow}
@@ -87,13 +91,14 @@ def _arguments(name: str, session_id: str, *, allow: bool, account_id: str = "")
         "chat_list_channels",
         "chat_unread",
     }:
-        return {"confirm": True}
+        # Read tools declare no confirm; unknown keys are refused (AC-MSF-001).
+        return {}
     if name == "create_session":
         return {"confirm": True, "agent_name": "missing-agent"}
     if name == "send_message":
         return {"session_id": session_id, "text": "hi", "confirm": True}
     if name in {"get_session", "get_session_items"}:
-        return {"session_id": session_id, "confirm": True}
+        return {"session_id": session_id}
     if name == "host_fs":
         return {"action": "list", "host_id": "missing-host", "confirm": True}
     if name == "project":
@@ -109,15 +114,19 @@ def _arguments(name: str, session_id: str, *, allow: bool, account_id: str = "")
         return {"action": "get", "confirm": True}
     if name == "get_extension":
         return {"extension_id": "missing", "confirm": True}
-    if name in {"chat_read", "chat_list_members", "chat_mark_read"}:
-        return {"channel": "missing-channel", "confirm": True}
+    if name in {"chat_read", "chat_list_members"}:
+        return {"channel": "missing-channel"}
+    if name == "chat_mark_read":
+        return {"channel": "missing-channel", "message_id": "missing", "confirm": True}
     if name == "chat_post":
         return {"channel": "missing-channel", "body": "x", "confirm": True}
     if name == "chat_open_dm":
         # An empty list is rejected for the owner and the bot alike. A real
         # DM would differ: the bot must include its owner (FR-067).
         return {"principals": [], "confirm": True}
-    if name == "answer_elicitation" or name == "get_elicitation":
+    if name == "get_elicitation":
+        return {"session_id": session_id, "elicitation_id": "e1"}
+    if name == "answer_elicitation":
         return {
             "session_id": session_id,
             "elicitation_id": "e1",
@@ -326,7 +335,13 @@ async def test_ac_070d_every_tool_matches_the_owner(chat_client, db_uri: str, mo
             {
                 "name": "x_debug_dump",
                 "description": "test tool",
-                "inputSchema": {"type": "object", "properties": {}},
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm": {"type": "boolean"},
+                        "allow": {"type": "boolean"},
+                    },
+                },
             },
         ]
 
@@ -417,8 +432,8 @@ async def test_ac_101a_list_sessions_matches_the_owner(chat_client, db_uri: str)
     jens_a = _seed_session(db_uri, JENS, listed=True)
     jens_b = _seed_session(db_uri, JENS, listed=True)
     anna = _seed_session(db_uri, ANNA, listed=True)
-    bot = await tools_call(chat_client, "list_sessions", {"confirm": True}, token=token)
-    owner = await tools_call(chat_client, "list_sessions", {"confirm": True}, user=JENS)
+    bot = await tools_call(chat_client, "list_sessions", {}, token=token)
+    owner = await tools_call(chat_client, "list_sessions", {}, user=JENS)
     assert _outcome(bot) == ("ok",)
     bot_ids = {row["id"] for row in _rows(bot)}
     owner_ids = {row["id"] for row in _rows(owner)}

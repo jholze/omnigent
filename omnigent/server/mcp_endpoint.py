@@ -831,6 +831,22 @@ def _error_details(
             hint = error.get("retry_after_seconds")
             if isinstance(hint, int) and not isinstance(hint, bool):
                 retry_after = hint
+        if message is None:
+            # Structured route errors that are not the error envelope:
+            # HTTPException's {"detail": "..."} and FastAPI's 422
+            # {"detail": [{"msg": ...}]}. These are server-authored
+            # messages, safe to pass through; raw non-JSON bodies are not.
+            detail = payload.get("detail")
+            if isinstance(detail, str) and detail:
+                message = detail
+            elif isinstance(detail, list) and detail:
+                messages = [
+                    item["msg"].removeprefix("Value error, ")
+                    for item in detail
+                    if isinstance(item, dict) and isinstance(item.get("msg"), str)
+                ]
+                if messages:
+                    message = "; ".join(messages)
     if retry_after is None and retry_header and retry_header.isdigit():
         retry_after = int(retry_header)
     return code, retry_after, message

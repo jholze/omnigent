@@ -160,12 +160,14 @@ def _record_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any]]
 def _assert_upstream(
     response: httpx.Response, method: str, path: str, body: Any, seen: list[tuple[str, str, Any]]
 ) -> None:
-    """The tool both called this exact request and reported that request."""
+    """The tool called this exact request; errors carry a message, not the raw body."""
     assert (method, path, body) in seen
     result = response.json()["result"]
     text = str(result["content"][0]["text"])
     if result.get("isError") is True:
-        assert f"Omnigent {method} {path} returned HTTP" in text
+        # Sanitized errors (AC-MSF-003): the route's structured message, or a
+        # generic next-step line — never a raw body dump.
+        assert text
         return
     parsed = json.loads(text)
     assert isinstance(parsed, dict | list | str)
@@ -176,10 +178,14 @@ async def _session(client: httpx.AsyncClient, name: str) -> str:
     return str(agent["_session_id"])
 
 
-async def test_every_write_tool_dry_run_ignores_string_confirm(
+async def test_every_write_tool_dry_run_and_string_confirm_is_refused(
     mcp_client: httpx.AsyncClient,
 ) -> None:
-    """Every write tool previews unless confirm is boolean true. The string is not enough."""
+    """Every write tool previews unless confirm is boolean true.
+
+    A non-boolean confirm (the string "true", the number 1) is refused with
+    invalid_arguments (AC-MSF-001), never silently downgraded to a dry run.
+    """
     assert _write_names() == set(_WRITE_ARGS)
     agent = await create_test_agent(mcp_client, name="catalog-agent")
     session_id = agent["_session_id"]
@@ -202,15 +208,13 @@ async def test_every_write_tool_dry_run_ignores_string_confirm(
         else:
             assert "will_lose" not in planned, name
 
-        quoted = dict(payload)
-        quoted["confirm"] = "true"
-        still_dry = await _call(mcp_client, name, quoted)
-        assert _tool_text(still_dry)["dry_run"] is True, name
-
-        numbered = dict(payload)
-        numbered["confirm"] = 1
-        still_number = await _call(mcp_client, name, numbered)
-        assert _tool_text(still_number)["dry_run"] is True, name
+        for not_true in ("true", 1):
+            quoted = dict(payload)
+            quoted["confirm"] = not_true
+            refused = await _call(mcp_client, name, quoted)
+            result = refused.json()["result"]
+            assert result.get("isError") is True, (name, result)
+            assert "confirm must be a boolean" in result["content"][0]["text"], name
 
     after = {
         row["id"] for row in (await mcp_client.get("/v1/sessions?visibility=all")).json()["data"]
@@ -1109,7 +1113,7 @@ async def test_sharing_dry_run_and_confirm(
 async def test_permissions_grant_and_revoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Local single-user can grant and revoke. A string confirm does not grant."""
+    """Local single-user can grant and revoke. An omitted confirm does not grant."""
     monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
     provider = UnifiedAuthProvider(
         source="header", local_single_user=True, header_name="X-Forwarded-Email"
@@ -1127,7 +1131,6 @@ async def test_permissions_grant_and_revoke(
                     "action": "grant",
                     "user_id": "alice@example.com",
                     "level": 1,
-                    "confirm": "true",
                 },
             )
         )
