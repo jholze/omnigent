@@ -11,11 +11,13 @@ from dataclasses import replace
 from omnigent.fallback import Entry, TurnPlan
 from omnigent.inner.executor import ExecutorError, ExecutorEvent, TurnComplete
 from omnigent.server.model_availability import AvailabilityRegistry, Target, classify_failure
+from omnigent.spec.types import RetryPolicy
 
 
 class TurnFallback:
     def __init__(self, plan: TurnPlan) -> None:
         self.plan = plan
+        self._defer: int | None = None
         self.registry = AvailabilityRegistry(plan.cooldown)
         self.effect_seen = False
         self.cancelled = False
@@ -26,11 +28,14 @@ class TurnFallback:
     ) -> AsyncIterator[ExecutorEvent]:
         self.cancelled = False
         switches = 0
+        deferred, self._defer = self._defer, None
         for index, entry in enumerate(
             [Entry(provider=self.plan.primary, model=self.plan.model), *self.plan.alternatives]
         ):
             if self.cancelled:
                 return
+            if deferred is not None and index <= deferred:
+                continue
             if index and switches >= self.plan.switches:
                 break
             target = Target("session", entry.provider, entry.provider, entry.model)
@@ -65,12 +70,14 @@ class TurnFallback:
                         yield failure
                         return
                     if reason == "rate_limit" and not retry and not self.effect_seen:
-                        await asyncio.sleep(1)
+                        await asyncio.sleep(RetryPolicy().compute_backoff_delay(1))
                         if self.cancelled:
                             return
                         if not self.effect_seen:
                             continue
                     registry.failure(target, str(time.monotonic_ns()), reason, time.monotonic())
+                    if self.effect_seen and index < len(self.plan.alternatives):
+                        self._defer = index
                     if self.effect_seen or self.plan.retry_only:
                         yield replace(
                             failure,
