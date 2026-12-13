@@ -1,10 +1,11 @@
 """Conversation store — manages conversations and their items."""
 
 import hashlib
+import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -22,6 +23,19 @@ from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
+
+_logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class DeliveryClaim:
+    """Complete a pinned receipt atomically with its destination input."""
+
+    conversation_id: str
+    label_key: str
+    expected: str
+    completed: str
+
 
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
@@ -242,6 +256,18 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
+# labels describe a stuck call only while the stored session is running.
+STUCK_LABEL_KEY = "omnigent.stuck"
+# A receipt or pending destination for one item, never for a later call.
+STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
+
+
+def stuck_tool_call_labels_are_valid(conversation: Conversation) -> bool:
+    """Only a stored running, unarchived session can have an active stuck-call label."""
+    return conversation.live_status == "running" and not conversation.archived
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -251,6 +277,8 @@ CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
 PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
 # Server-owned: creation has reserved the role but can still roll back.
 PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
+FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
+FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
@@ -313,6 +341,10 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    # Pending inputs do not move to forks, so their outstanding caps cannot move either,
+    # and neither does the closure of the source's queue during a continuation.
+    "omnigent.factory_forwarded_caps",
+    "omnigent.factory_inputs_closed",
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -325,6 +357,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
+    STUCK_LABEL_KEY,
+    STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
@@ -347,6 +381,15 @@ class CreatedSession:
 
     conversation: Conversation
     agent: Agent
+
+
+@dataclass(frozen=True)
+class DeletedConversation:
+    """Database session id, project and labels captured before committed deletion."""
+
+    id: str
+    project_id: str | None
+    labels: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -614,6 +657,11 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
+    def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
+        """Find saved inputs among at most 200 sessions in the current workspace."""
+        del session_ids
+        return []
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002
@@ -661,6 +709,9 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     supports_session_recovery = False
+    #: Whether :meth:`replace_label_if` is atomic across concurrent writers. The default
+    #: reads then writes, so only stores that override it atomically set this.
+    atomic_label_cas = False
 
     def admit_session_recovery(self, conversation_id: str, expected: SessionRecovery) -> bool:
         """Order turn admission against new input and the current host/runner binding."""
@@ -713,6 +764,43 @@ class ConversationStore(ABC):
         """
         self.storage_location = storage_location
         self.conversation_storage_location = conversation_storage_location
+        # The app supplies a query-free opt-in while the stuck-call checker is installed.
+        self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
+        self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
+
+    def has_stored_conversation(self, conversation_id: str) -> bool:
+        """Whether a database id emitted to delete hooks exists again.
+
+        Stores with a separate public id form override this read at the storage boundary.
+        """
+        return self.get_conversation(conversation_id) is not None
+
+    def on_delete(
+        self, callback: Callable[[Sequence[DeletedConversation]], None]
+    ) -> Callable[[], None]:
+        """Register a best-effort hook after committed subtree deletion."""
+        if not hasattr(self, "_delete_hooks"):
+            self._delete_hooks = []
+        self._delete_hooks.append(callback)
+
+        def unregister() -> None:
+            if callback in self._delete_hooks:
+                self._delete_hooks.remove(callback)
+
+        return unregister
+
+    def _notify_deleted(self, conversations: Sequence[DeletedConversation]) -> None:
+        from omnigent.db.utils import _shared_read_sessions
+
+        token = _shared_read_sessions.set(None)
+        try:
+            for callback in tuple(getattr(self, "_delete_hooks", ())):
+                try:
+                    callback(conversations)
+                except Exception:
+                    _logger.exception("A session deletion hook failed")
+        finally:
+            _shared_read_sessions.reset(token)
 
     @abstractmethod
     def create_conversation(
@@ -1100,6 +1188,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1120,6 +1210,9 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param delivery_claim: When provided, conditionally complete this receipt in
+            the same transaction as the input save. A lost claim raises CONFLICT
+            without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """
@@ -1391,6 +1484,24 @@ class ConversationStore(ABC):
             if the conversation does not exist.
         """
         ...
+
+    def archive_conversation_if_runner(
+        self,
+        conversation_id: str,
+        *,
+        expected_runner: Conversation,
+        expected_identity: tuple[str, str] | None = None,
+        stopped_by: str | None = None,
+    ) -> Conversation | None:
+        """Archive only while the observed runner/host binding still matches.
+
+        The comparison and archive commit share the runner-binding lock. Return
+        None on a changed or missing session; callers must not schedule teardown
+        then. A matching already archived session is an idempotent success.
+        Stores supporting conditional role Stop must implement this operation,
+        including the ordinary archive labels.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def update_conversation_with_changes(
@@ -1756,7 +1867,7 @@ class ConversationStore(ABC):
     def add_new_sibling(
         self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
     ) -> None:
-        """Assign a freshly created session to its source's family before launch."""
+        """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
 
     def set_session_nest(
@@ -2914,7 +3025,11 @@ class ConversationStore(ABC):
 
     @abstractmethod
     async def delete_conversation(
-        self, conversation_id: str, *, preserve_host_binding: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        preserve_host_binding: str | None = None,
+        run_delete_hooks: bool = True,
     ) -> bool:
         """
         Delete a conversation and all its items.
@@ -2926,6 +3041,8 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param preserve_host_binding: Keep the root's metadata reservation when
             it is bound to this host, for replacement under the same session id.
+        :param run_delete_hooks: Notify registered hooks after deletion. Internal
+            creates that fail or lose the binding can skip these notifications.
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
         """

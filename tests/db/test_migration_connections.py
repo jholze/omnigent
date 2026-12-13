@@ -42,7 +42,14 @@ def test_upstream_sync_20261207_merge_joins_fork_and_upstream_heads() -> None:
     merge = script.get_revision("us3c4d5e6f7a")
     assert merge is not None
     assert set(merge.down_revision) == {"us2b3c4d5e6f", "2f989bb985f7"}
-    assert script.get_heads() == ["ap1a2b3c4d5e"]
+
+
+def test_upstream_sync_v0_25_0_merge_joins_fork_and_upstream_heads() -> None:
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    merge = script.get_revision("us4d5e6f7a8b")
+    assert merge is not None
+    assert set(merge.down_revision) == {"ap1a2b3c4d5e", "6f11a0d98172"}
+    assert script.get_heads() == ["us4d5e6f7a8b"]
 
 
 def test_upgrade_creates_table_downgrade_drops_it(tmp_path: Path) -> None:

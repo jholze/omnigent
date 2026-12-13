@@ -84,6 +84,7 @@ import {
   type DiffReviewCommand,
   FIND_IN_CHANGES_LABEL,
 } from "./diffReviewCommands";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { useDiffFileOrder } from "./diffFileOrderPreference";
 import { useOwnedFilesOnly, writeOwnedFilesOnly } from "./ownedFilesPreference";
 import {
@@ -376,6 +377,7 @@ const SHADOW_CSS = `
 const NO_HIGHLIGHTS: readonly ReviewTextHighlight[] = [];
 const NO_COMMANDS: PaletteCommand[] = [];
 const NO_VIEWED_MARKS: ReadonlyMap<string, string> = new Map();
+const NO_PATHS: ReadonlySet<string> = new Set();
 const NO_SEARCH_LINES: readonly ReviewSearchLine[] = [];
 
 /** Why "Mark all files as viewed" waits: a mark records each file's loaded changes. */
@@ -429,6 +431,8 @@ export function DiffReview<A = undefined>({
 }: DiffReviewProps<A>) {
   // The diff lists its files in the tree's order, so the two read the same top to bottom.
   const [fileOrder, setFileOrder] = useDiffFileOrder();
+  // With Pull Requests v2, a narrow toolbar gathers its filters and toggles into Diff options.
+  const pullRequestsV2 = usePullRequestsV2();
   const files = useMemo(() => treeOrderedFiles(givenFiles, fileOrder), [givenFiles, fileOrder]);
   const viewer = useRef<CodeViewHandle<A>>(null);
   const [shell, setShell] = useState<HTMLDivElement | null>(null);
@@ -547,6 +551,21 @@ export function DiffReview<A = undefined>({
   }, []);
   useEffect(() => markRenderedContextLoads(), [contextLoadsByPath, markRenderedContextLoads]);
 
+  // A viewed file starts collapsed, until its changes differ from the ones marked.
+  const storedViewedMarks = useViewedMarks(reviewScope);
+  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
+  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
+  const viewedPaths = useMemo(() => {
+    const viewed = new Set<string>();
+    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
+    for (const [path, mark] of viewedMarks) {
+      const file = filesByPath.get(path);
+      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
+        viewed.add(path);
+      }
+    }
+    return viewed;
+  }, [filesByPath, contents, viewedMarks]);
   // The opened file stays listed when filters hide it, until the person changes a filter.
   const [pinnedPath, setPinnedPath] = useState(revealPath ?? null);
   const [pinnedFor, setPinnedFor] = useState(revealPath ?? null);
@@ -554,9 +573,19 @@ export function DiffReview<A = undefined>({
     setPinnedFor(revealPath ?? null);
     setPinnedPath(revealPath ?? null);
   }
+  // Files marked viewed during this visit stay listed, folded, until the person changes a
+  // filter, so hiding viewed files doesn't pull the file being read out from under them.
+  const [justMarkedPaths, setJustMarkedPaths] = useState<ReadonlySet<string>>(NO_PATHS);
+  const hiddenViewedPaths = useMemo(
+    () =>
+      justMarkedPaths.size === 0
+        ? viewedPaths
+        : new Set([...viewedPaths].filter((path) => !justMarkedPaths.has(path))),
+    [viewedPaths, justMarkedPaths],
+  );
   const shownFiles = useMemo(
-    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined),
-    [files, filters, pinnedPath],
+    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined, hiddenViewedPaths),
+    [files, filters, pinnedPath, hiddenViewedPaths],
   );
   const shownPaths = useMemo(() => shownFiles.map((file) => file.path), [shownFiles]);
   const searchedPaths = useMemo(
@@ -582,21 +611,6 @@ export function DiffReview<A = undefined>({
   useLayoutEffect(() => {
     committedRich.current = shownRich;
   });
-  // A viewed file starts collapsed, until its changes differ from the ones marked.
-  const storedViewedMarks = useViewedMarks(reviewScope);
-  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
-  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
-  const viewedPaths = useMemo(() => {
-    const viewed = new Set<string>();
-    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
-    for (const [path, mark] of viewedMarks) {
-      const file = filesByPath.get(path);
-      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
-        viewed.add(path);
-      }
-    }
-    return viewed;
-  }, [filesByPath, contents, viewedMarks]);
   const sourceAnnotations = source?.annotations;
   const [previewItemCache] = useState<MarkdownPreviewItemCache>(() => new Map());
   const items = useMemo(
@@ -688,6 +702,7 @@ export function DiffReview<A = undefined>({
   const dispatchFilter = useCallback(
     (action: DiffFilterAction) => {
       setPinnedPath(null);
+      setJustMarkedPaths(NO_PATHS);
       if (action.type === "setOwnedFilesOnly") writeOwnedFilesOnly(reviewScope, action.value);
       if (action.type === "clearFilters") writeOwnedFilesOnly(reviewScope, false);
       setChosen((current) => ({
@@ -739,6 +754,7 @@ export function DiffReview<A = undefined>({
         const fingerprint = viewedFingerprint(file, contents.get(file.path));
         if (fingerprint === null) return;
         markViewed(reviewScope, file.path, fingerprint);
+        setJustMarkedPaths((current) => new Set(current).add(file.path));
       }
       forgetCollapsed([file.path]);
     },
@@ -2094,10 +2110,13 @@ export function DiffReview<A = undefined>({
           ? unavailableBecause(MARK_ALL_VIEWED_LOADING_REASON)
           : AVAILABLE,
         run: () => {
+          const marked = batch.toMark.map(({ path }) => path);
           for (const { path, fingerprint } of batch.toMark) {
             markViewed(reviewScope, path, fingerprint);
           }
-          forgetCollapsed(batch.toMark.map(({ path }) => path));
+          // As marking one file does, they stay listed, folded, until a filter changes.
+          setJustMarkedPaths((current) => new Set([...current, ...marked]));
+          forgetCollapsed(marked);
         },
       });
     }
@@ -2279,6 +2298,14 @@ export function DiffReview<A = undefined>({
         allCollapsed,
         canCollapse: expandablePaths.length > 0,
         toggleAllFiles,
+        // Wherever files can be marked, as the filter menu's Show viewed files row is.
+        ...(viewedMarksOffered && {
+          viewedFiles: {
+            shown: filters.showViewedFiles,
+            count: viewedPaths.size,
+            setShown: (value: boolean) => dispatchFilter({ type: "setShowViewedFiles", value }),
+          },
+        }),
         ...(filterCommands && {
           generatedFiles: {
             shown: filters.showGeneratedFiles,
@@ -2304,6 +2331,8 @@ export function DiffReview<A = undefined>({
       filterCommands,
       listedFiles.length,
       generatedCount,
+      viewedMarksOffered,
+      viewedPaths.size,
       ownedFiles,
       counts,
       treeShown,
@@ -2390,6 +2419,7 @@ export function DiffReview<A = undefined>({
     extra: source?.toolbar,
     status: source?.toolbarStatus,
     compact: reviewToolbarIsCompact(width),
+    gatherIntoOptions: pullRequestsV2,
     treePopover: !wide,
     ...(viewedCount ? { viewed: viewedCount, allFileCount: files.length } : {}),
   };

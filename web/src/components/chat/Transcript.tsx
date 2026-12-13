@@ -38,6 +38,7 @@ import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
+import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -70,7 +71,6 @@ import {
   computeIsWorking,
   extractUserText,
   isSystemBubble,
-  keyboardActiveQuestionId,
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
@@ -268,6 +268,7 @@ function TranscriptImpl({
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
   const hasPendingApprovals = useChatStore((s) => s.pendingApprovals.length > 0);
   const conversationId = useChatStore((s) => s.conversationId);
+  const loadingConversation = useChatStore((s) => s.loadingConversation);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
   const tasksToolbarHost = useChatPaneTasksHost(conversationId);
   // A strip showing the preview keeps room for it as its pane narrows.
@@ -330,10 +331,6 @@ function TranscriptImpl({
   ]);
 
   const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
-  const keyboardActiveElicitationId = useMemo(
-    () => keyboardActiveQuestionId(pendingElicitations),
-    [pendingElicitations],
-  );
   const hideSessionMessages = usePeerSessionMessageDisplay() === "hide";
   const streamBubbles = useMemo(
     () =>
@@ -364,7 +361,6 @@ function TranscriptImpl({
       bubbles,
       streamBubbles,
       pendingElicitations,
-      keyboardActiveElicitationId,
       blockCount: blocks.length,
       committedUserIds,
       hasCommittedAnchor:
@@ -380,7 +376,6 @@ function TranscriptImpl({
       bubbles,
       streamBubbles,
       pendingElicitations,
-      keyboardActiveElicitationId,
       blocks,
       committedUserIds,
       hasTasks,
@@ -523,6 +518,9 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
+            {!hasMoreHistory && !loadingConversation && conversationId && (
+              <FactorySessionIdentity sessionId={conversationId} />
+            )}
             {display.bubbles.length === 0 &&
             !showWorkingIndicator &&
             !display.mcpStartupActive &&
@@ -572,10 +570,7 @@ function TranscriptImpl({
                     data-message-id={item.elicitationId}
                   >
                     <MessageContent className="w-full">
-                      <ElicitationCard
-                        item={item}
-                        keyboardActive={item.elicitationId === display.keyboardActiveElicitationId}
-                      />
+                      <ElicitationCard item={item} />
                     </MessageContent>
                   </Message>
                 ))}
