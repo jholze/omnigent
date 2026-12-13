@@ -101,6 +101,12 @@ for _test_env_name in tuple(os.environ):
     if _test_env_name.startswith("OMNIGENT_DEBUG_LOG_"):
         os.environ.pop(_test_env_name)
 
+# A run started inside an Omnigent session must not hand that session's runner
+# identity, zygote fds or log file to the servers and runners it starts.
+from tests._helpers.session_env import drop_inherited_session_env  # noqa: E402
+
+drop_inherited_session_env(os.environ)
+
 # Skip the synchronous api.litellm.ai/model_catalog HTTP fallback during
 # tests. Hardened CI runners can't reach the public internet, so every
 # workflow startup that misses litellm's local registry would otherwise
