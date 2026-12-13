@@ -120,3 +120,18 @@ def test_observe_only_previews_within_chain(caplog):
     assert monitor.registry.health(replace(first, tenant="other")).state == "closed"
     monitor.registry.reset(first)
     assert monitor.registry.health(first).state == "closed"
+
+
+# AC-20
+def test_portable_failover_documents():
+    import re
+    from pathlib import Path
+
+    docs = Path(__file__).resolve().parents[2] / "docs"
+    private = re.compile(
+        r"/Users/\w|/home/\w|~/\.local|keychain|\b(?:pid|port)\s*[:= ]\s*\d+", re.I
+    )
+    for path in docs.rglob("*.md"):
+        if "provider-failover" in str(path.relative_to(docs)):
+            if private.search(path.read_text()):
+                pytest.fail(f"Local deployment details in {path.name}")
