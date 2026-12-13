@@ -275,6 +275,7 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    fallback_enabled: bool = False
 
 
 class _AcpModelSwitchError(RuntimeError):
@@ -2027,6 +2028,14 @@ class AcpExecutor(Executor):
                     error_msg = response["error"].get("message", "Unknown ACP error")
                     if "Session not found" in error_msg:
                         self._reset_session_state()
+                    if self._config.fallback_enabled:
+                        from omnigent.llms.errors import is_capacity_rejection
+
+                        if is_capacity_rejection(error_msg):
+                            yield ExecutorError(
+                                message=error_msg, code="transient_upstream_error", retryable=True
+                            )
+                            return
                     yield ExecutorError(message=error_msg, retryable=True)
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}

@@ -2014,9 +2014,10 @@ def _build_acp_cli_spawn_env(
     )
 
     row = ACP_CLI_HARNESSES[harness]
+    launch_config = load_config()
     executable = (
         resolve_harness_path(harness)
-        or config_harness_path_override(harness, load_config())
+        or config_harness_path_override(harness, launch_config)
         or resolve_cli_binary(row.binary)
         or row.binary
     )
@@ -2028,6 +2029,13 @@ def _build_acp_cli_spawn_env(
         # Omnigent MCP server.
         "HARNESS_ACP_OMNIGENT_MCP": "1" if row.omnigent_mcp else "0",
     }
+    fallback = launch_config.get("fallback")
+    if (
+        isinstance(fallback, dict)
+        and fallback.get("enabled") is True
+        and fallback.get("mode", "enforce") == "enforce"
+    ):
+        env["HARNESS_ACP_FALLBACK_ENABLED"] = "1"
     # A vendor CLI authenticating from its own key reads it out of the spawn
     # env, which forwards only passthrough-named vars, so a row that
     # advertises one has to name it or the key never reaches the CLI.
