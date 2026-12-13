@@ -1,0 +1,260 @@
+"""Fork repo workflow: labels as code, deterministic triage, fork release tags."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+GITHUB = ROOT / ".github"
+
+
+def _load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sync_labels = _load("fork_sync_labels", GITHUB / "fork/scripts/sync_labels.py")
+auto_label = _load("fork_auto_label", GITHUB / "fork/scripts/auto_label.py")
+fork_version = _load("fork_version", GITHUB / "fork/scripts/fork_version.py")
+
+CONFIG = json.loads((GITHUB / "fork/labels.json").read_text())
+LABEL_NAMES = {label["name"] for label in CONFIG["labels"]}
+
+
+def _label(name: str, color: str = "ededed", description: str = "") -> dict:
+    return {"name": name, "color": color, "description": description}
+
+
+# --- labels.json ---------------------------------------------------------------
+
+
+def test_labels_file_is_consistent() -> None:
+    names = [label["name"].casefold() for label in CONFIG["labels"]]
+    assert len(names) == len(set(names))
+    for label in CONFIG["labels"]:
+        assert re.fullmatch(r"[0-9a-fA-F]{6}", label["color"]), label
+        assert label["source"] in {"upstream", "fork"}
+        assert (label["source"] == "fork") == label["name"].startswith("fork:")
+    assert set(CONFIG["renames"].values()) <= LABEL_NAMES
+    assert not {name.casefold() for name in CONFIG["skipped_upstream"]} & set(names)
+    assert all(CONFIG["skipped_upstream"].values()), "every skipped label needs a reason"
+
+
+def test_every_label_the_automation_uses_is_defined() -> None:
+    areas = json.loads((GITHUB / "areas.json").read_text())["areas"]
+    used = {area["label"] for area in areas}
+    used |= set(auto_label.TYPE_LABELS) | set(auto_label.TRIAGE_DONE)
+    used |= {auto_label.NEEDS_ISSUE, auto_label.NEEDS_TRIAGE, auto_label.UPSTREAM_SYNC}
+    used |= set(auto_label.CONVENTIONAL_TYPES.values())
+    used |= {f"size/{name}" for name in ("XS", "S", "M", "L", "XL")}
+    for path in (GITHUB / "release.yml", GITHUB / "release-drafter.yml"):
+        text = yaml.safe_load(path.read_text())
+        categories = text.get("changelog", text)["categories"]
+        used |= {name for category in categories for name in category["labels"] if name != "*"}
+    assert used <= LABEL_NAMES, used - LABEL_NAMES
+
+
+def test_release_note_categories_match() -> None:
+    generated = yaml.safe_load((GITHUB / "release.yml").read_text())["changelog"]
+    drafter = yaml.safe_load((GITHUB / "release-drafter.yml").read_text())
+    generated_categories = [
+        (category["title"], category["labels"])
+        for category in generated["categories"]
+        if category["labels"] != ["*"]
+    ]
+    drafter_categories = [(c["title"], c["labels"]) for c in drafter["categories"]]
+    assert generated_categories == drafter_categories
+    assert generated["exclude"]["labels"] == drafter["exclude-labels"]
+
+
+# --- sync_labels ---------------------------------------------------------------
+
+
+def test_plan_creates_updates_and_never_deletes_unmanaged() -> None:
+    desired = [_label("Bug", "EB5757", "broken"), _label("size/S", "ededed", "small")]
+    current = [_label("bug", "d73a4a", "old"), _label("custom", "000000")]
+    plan = sync_labels.plan_sync(desired, current, {})
+    assert [label["name"] for label in plan.create] == ["size/S"]
+    assert plan.update == [("bug", desired[0])]
+    assert plan.unmanaged == ["custom"]
+    assert not plan.merge and not plan.rename
+
+
+def test_plan_renames_in_place_or_merges_into_an_existing_target() -> None:
+    desired = [_label("Feature"), _label("Docs")]
+    current = [_label("enhancement"), _label("documentation"), _label("Docs")]
+    plan = sync_labels.plan_sync(
+        desired, current, {"enhancement": "Feature", "documentation": "Docs"}
+    )
+    assert plan.rename == [("enhancement", desired[0])]
+    assert plan.merge == [("documentation", "Docs")]
+    assert not plan.create and not plan.unmanaged
+
+
+def test_plan_is_empty_when_labels_match() -> None:
+    desired = [_label("Bug", "EB5757", "broken")]
+    assert sync_labels.plan_sync(desired, [_label("Bug", "eb5757", "broken")], {}).is_empty()
+
+
+def test_upstream_diff_reports_new_drifted_and_gone_labels() -> None:
+    config = {
+        "labels": [
+            {**_label("Bug", "EB5757", "x"), "source": "upstream"},
+            {**_label("P0-critical", "d73a4a", "y"), "source": "upstream"},
+            {**_label("fork:deploy"), "source": "fork"},
+        ],
+        "skipped_upstream": {"devin": "bot"},
+    }
+    upstream = [_label("Bug", "000000", "x"), _label("devin"), _label("brand-new")]
+    assert sync_labels.upstream_diff(config, upstream) == {
+        "new_upstream": ["brand-new"],
+        "drifted": ["Bug"],
+        "gone_upstream": ["P0-critical"],
+    }
+
+
+# --- auto_label ----------------------------------------------------------------
+
+AREAS = [
+    {"label": "comp:web-ui", "paths": ["web/"]},
+    {"label": "comp:ios", "paths": ["web/ios/"]},
+    {"label": "comp:server", "paths": ["omnigent/server/"]},
+]
+
+
+def test_comp_labels_use_the_last_matching_area_per_file() -> None:
+    files = ["web/ios/App.swift", "omnigent/server/app.py", "README.md"]
+    assert auto_label.comp_labels(files, AREAS) == ["comp:ios", "comp:server"]
+
+
+@pytest.mark.parametrize(
+    "title, branch, expected",
+    [
+        ("feat(ci): live runs", "feat/x", "Feature"),
+        ("fix: crash", "whatever", "Bug"),
+        ("docs(mcp): reference", "x", "Docs"),
+        ("ci(fork): skip pytest", "cursor/abc", "fork:chore"),
+        ("Add a security auditor", "feat/security-auditor", "Feature"),
+        ("Pin vitest", "fix/web-vitest", "Bug"),
+        ("Something", "cursor/abc", None),
+        ("feat!: breaking", "x", "Feature"),
+    ],
+)
+def test_type_label(title: str, branch: str, expected: str | None) -> None:
+    assert auto_label.type_label(title, branch) == expected
+
+
+def test_linked_issues() -> None:
+    body = "Closes #12\nrefs #7, Part of #3\nCloses #\nfixes https://github.com/o/r/issues/44"
+    assert auto_label.linked_issues(body) == [3, 7, 12, 44]
+    assert auto_label.linked_issues(None) == []
+
+
+def _pr(title: str, branch: str, body: str = "", labels: tuple[str, ...] = ()) -> dict:
+    return {
+        "title": title,
+        "head": {"ref": branch},
+        "body": body,
+        "labels": [{"name": name} for name in labels],
+    }
+
+
+def test_pr_labels_add_type_comp_size_and_require_an_issue() -> None:
+    pr = _pr("feat: thing", "feat/thing", labels=("size/XS",))
+    change = auto_label.pr_labels(pr, ["web/a.ts"], "size/M", AREAS)
+    assert change == {
+        "add": ["Feature", "comp:web-ui", "needs-issue", "size/M"],
+        "remove": ["size/XS"],
+        "linked": False,
+    }
+
+
+def test_pr_labels_clear_needs_issue_once_linked_and_keep_manual_type() -> None:
+    pr = _pr("feat: thing", "feat/thing", "Closes #5", labels=("Bug", "needs-issue"))
+    change = auto_label.pr_labels(pr, [], "size/XS", AREAS)
+    assert change == {"add": ["size/XS"], "remove": ["needs-issue"], "linked": True}
+
+
+@pytest.mark.parametrize(
+    "title, branch",
+    [
+        ("chore: tidy", "chore/tidy"),
+        ("docs: guide", "docs/guide"),
+        ("Upstream-Sync: omnigent-ai/omnigent v0.25.0", "sync/upstream-v0.25.0"),
+    ],
+)
+def test_pr_labels_exempt_types_need_no_issue(title: str, branch: str) -> None:
+    change = auto_label.pr_labels(_pr(title, branch), [], "size/S", AREAS)
+    assert change["linked"] is True
+    assert "needs-issue" not in change["add"]
+
+
+def test_upstream_sync_pr_gets_the_sync_label_instead_of_a_type() -> None:
+    change = auto_label.pr_labels(
+        _pr("Sync upstream 2026-12-07", "sync/upstream-1"), [], "size/XL", AREAS
+    )
+    assert "fork:upstream-sync" in change["add"]
+    assert not set(change["add"]) & set(auto_label.TYPE_LABELS)
+
+
+@pytest.mark.parametrize(
+    "title, labels, expected",
+    [
+        ("[Bug] crash", (), ["Bug", "needs-triage"]),
+        ("E2E: login times out", (), ["Bug", "needs-triage"]),
+        ("T-135 [build]: MCP tools", (), ["Feature", "needs-triage"]),
+        ("Epic: CI status", ("Feature",), ["needs-triage"]),
+        ("Spike: evaluate routing", (), ["needs-triage"]),
+        ("[Bug] crash", ("P1-high",), ["Bug"]),
+        ("anything", ("triaged", "Docs"), []),
+    ],
+)
+def test_issue_labels(title: str, labels: tuple[str, ...], expected: list[str]) -> None:
+    issue = {"title": title, "labels": [{"name": name} for name in labels]}
+    assert auto_label.issue_labels(issue) == expected
+
+
+# --- fork_version --------------------------------------------------------------
+
+
+def test_base_from_subjects_takes_the_newest_upstream_sync() -> None:
+    subjects = [
+        "Merge pull request #216 from x/y",
+        "Upstream-Sync: omnigent-ai/omnigent v0.25.0 (19841e2118) + epic (#214)",
+        "Upstream-Sync: omnigent-ai/omnigent v0.24.0 (abc)",
+    ]
+    assert fork_version.base_from_subjects(subjects) == "0.25.0"
+    assert fork_version.base_from_subjects(["Sync upstream 2026-12-07"]) is None
+
+
+def test_next_tag_counts_only_published_releases_of_the_same_base() -> None:
+    releases = [
+        {"tagName": "v0.25.0-fork.3", "isDraft": True},
+        {"tagName": "v0.25.0-fork.2", "isDraft": False},
+        {"tagName": "v0.24.0-fork.9", "isDraft": False},
+        {"tagName": "v0.25.0", "isDraft": False},
+    ]
+    assert fork_version.next_tag("0.25.0", releases) == "v0.25.0-fork.3"
+    assert fork_version.next_tag("0.26.0", releases) == "v0.26.0-fork.1"
+    assert fork_version.previous_tag(releases) == "v0.25.0-fork.2"
+
+
+@pytest.mark.parametrize("raw, expected", [("0.25.0", "0.25.0"), ("v0.25.0", "0.25.0")])
+def test_normalize_base(raw: str, expected: str) -> None:
+    assert fork_version.normalize_base(raw) == expected
+
+
+def test_normalize_base_rejects_dev_versions() -> None:
+    with pytest.raises(ValueError):
+        fork_version.normalize_base("0.26.0.dev20261212")

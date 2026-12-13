@@ -1,8 +1,17 @@
 name: Bug Report
 description: Report a bug or unexpected behavior
 title: "[Bug] "
-labels: ["bug", "needs-triage"]
+labels: ["Bug", "needs-triage"]
 body:
+  - type: markdown
+    attributes:
+      value: >
+        Write in English. Give every acceptance criterion a stable ID (AC-1,
+        AC-2, ...) and never renumber. Mark later edits inline:
+        [NEW vX YYYY-MM-DD: reason], [CHANGED vX YYYY-MM-DD: reason],
+        [REMOVED vX YYYY-MM-DD: reason], and add a row to the changelog table.
+        See .github/fork/README.md.
+
   - type: textarea
     id: description
     attributes:
@@ -129,3 +138,32 @@ body:
         - Other
     validations:
       required: false
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: What must be true once this is fixed, with stable IDs.
+      placeholder: |
+        - **AC-1 ...:** ... [NEW vX.Y.Z-fork.N YYYY-MM-DD: initial]
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: ui-mobile
+    attributes:
+      label: UI and mobile
+      options:
+        - label: This touches the UI; the fix or feature must also work at phone width (390×844), with evidence in the PR.
+
+  - type: textarea
+    id: changelog
+    attributes:
+      label: Changelog
+      description: One row per change to this issue's ACs. Keep the header.
+      value: |
+        | Date | Version | Change | Reason |
+        |---|---|---|---|
+        | YYYY-MM-DD | vX.Y.Z-fork.N | Created | |
+    validations:
+      required: true

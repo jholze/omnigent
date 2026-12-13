@@ -1,0 +1,51 @@
+name: Fork release drafter
+
+# Keeps one draft release v<upstream>-fork.<n> that collects pull requests
+# merged into main since the last published fork release (categories:
+# .github/release-drafter.yml). Drafts only: publishing stays manual, after
+# scripts/fork/deploy-local.sh deployed the commit (see .github/fork/README.md).
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-drafter
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    if: github.repository == 'jholze/omnigent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Compute fork version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(python3 .github/fork/scripts/fork_version.py --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_SHA}")
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "version=${tag#v}" >> "${GITHUB_OUTPUT}"
+      - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+        with:
+          version: ${{ steps.version.outputs.version }}
+          tag: ${{ steps.version.outputs.tag }}
+          name: ${{ steps.version.outputs.tag }}
+          commitish: ${{ github.sha }}
+          publish: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ github.token }}

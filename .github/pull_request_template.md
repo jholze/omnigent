@@ -8,6 +8,14 @@ For AI-written descriptions:
 - Choose exactly one Release notes checkbox; if Yes, write the entry in Changelog.
 - For UI changes (the "UI / frontend change" box below), fill in the Demo
   section: attach a screenshot or screen recording of the new behaviour.
+Fork rules (jholze/omnigent, see .github/fork/README.md):
+- Write in English.
+- Reference the issue (Closes/Fixes/Refs #N); the Fork triage check fails
+  without one, except for docs, chore/CI and upstream-sync PRs.
+- List the acceptance criteria this PR covers by their stable IDs (AC-1, ...).
+  Mark each new, changed or removed AC: [NEW vX YYYY-MM-DD: reason],
+  [CHANGED vX YYYY-MM-DD: reason], [REMOVED vX YYYY-MM-DD: reason].
+- UI changes need a phone-width (390×844) capture as well as desktop.
 -->
 
 ## Related issue
@@ -29,6 +37,22 @@ Closes #
 
 <!-- What changed and why, in 1-3 bullets or a short paragraph. -->
 
+## Acceptance criteria
+
+<!--
+One line per AC this PR covers, by stable ID from the issue. Keep IDs stable;
+never renumber. Example:
+- AC-3 Templates: PR template carries the fork rules. [NEW v0.25.0-fork.1 2026-12-13: initial]
+-->
+
+## AC changelog
+
+<!-- One row per AC added, changed or removed by this PR; delete unused rows. -->
+
+| Date | Version | AC | Change | Reason |
+|---|---|---|---|---|
+| YYYY-MM-DD | vX.Y.Z-fork.N | AC-n | NEW / CHANGED / REMOVED | why |
+
 ## Test Plan
 
 <!-- How was this change tested? Describe the steps, commands, or scenarios used to verify it. Include a screenshot or recording where helpful. -->
@@ -41,6 +65,7 @@ images. For non-visual changes, put reproducible evidence here or in Test Plan.
 -->
 
 - [ ] Visual demo attached below
+- [ ] Phone-width (390×844) capture attached (required for UI / frontend changes)
 - [ ] Non-visual evidence provided below or in Test Plan
 - [ ] Not applicable — no behavioral change
 
@@ -74,7 +99,7 @@ against docs/ux/chat-review-checklist.md. Leave the box unchecked for a
 change that does not touch that surface.
 -->
 
-- [ ] UX-Review-Notiz gegen docs/ux/chat-review-checklist.md
+- [ ] UX review note against docs/ux/chat-review-checklist.md
 
 ## Coverage notes
 

@@ -1,0 +1,71 @@
+name: Fork triage
+
+# Deterministic labels for the fork (.github/fork/scripts/auto_label.py):
+# pull requests get comp:* (areas.json paths), size/*, a type label from the
+# conventional-commit title or branch prefix, and an issue-link check; new
+# issues get needs-triage. Same-repo pull requests only: their pull_request
+# token can label; fork pull requests skip. pull_request_target is not used,
+# and only the default branch's .github is checked out.
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "epic/**"
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  issues:
+    types: [opened, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-triage-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  pull-request:
+    if: >-
+      github.repository == 'jholze/omnigent' &&
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Label and check issue link
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: >-
+          python3 .github/fork/scripts/auto_label.py pr --repo "${GITHUB_REPOSITORY}"
+          --number "${PR_NUMBER}" --apply --require-issue
+
+  issue:
+    if: github.repository == 'jholze/omnigent' && github.event_name == 'issues'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Label issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: >-
+          python3 .github/fork/scripts/auto_label.py issue --repo "${GITHUB_REPOSITORY}"
+          --number "${ISSUE_NUMBER}" --apply
