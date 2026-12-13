@@ -24,9 +24,15 @@ def _load(name: str, path: Path):
     return module
 
 
+# The scripts import their shared helper as a top-level module.
+gh_cli = _load("gh_cli", GITHUB / "fork/scripts/gh_cli.py")
 sync_labels = _load("fork_sync_labels", GITHUB / "fork/scripts/sync_labels.py")
 auto_label = _load("fork_auto_label", GITHUB / "fork/scripts/auto_label.py")
 fork_version = _load("fork_version", GITHUB / "fork/scripts/fork_version.py")
+pr_template_validate = _load(
+    "fork_pr_template_validate", GITHUB / "scripts/pr-template/validate.py"
+)
+PR_TEMPLATE = (GITHUB / "pull_request_template.md").read_text()
 
 CONFIG = json.loads((GITHUB / "fork/labels.json").read_text())
 LABEL_NAMES = {label["name"] for label in CONFIG["labels"]}
@@ -157,8 +163,25 @@ def test_type_label(title: str, branch: str, expected: str | None) -> None:
 
 def test_linked_issues() -> None:
     body = "Closes #12\nrefs #7, Part of #3\nCloses #\nfixes https://github.com/o/r/issues/44"
-    assert auto_label.linked_issues(body) == [3, 7, 12, 44]
+    assert auto_label.linked_issues(body, "o/r") == [3, 7, 12, 44]
     assert auto_label.linked_issues(None) == []
+
+
+def test_linked_issues_ignore_other_repos_comments_and_code() -> None:
+    body = (
+        "fixes https://github.com/upstream/r/issues/5\n"
+        "<!-- e.g. `Closes #123` -->\n"
+        "Use `Closes #9` to link.\n"
+        "```\nCloses #10\n```"
+    )
+    assert auto_label.linked_issues(body, "o/r") == []
+    assert auto_label.linked_issues("Related to #8, does not close it", "o/r") == [8]
+
+
+def test_unedited_pr_template_links_no_issue() -> None:
+    assert auto_label.linked_issues(PR_TEMPLATE, "o/r") == []
+    pr = _pr("feat: thing", "feat/thing", PR_TEMPLATE)
+    assert auto_label.pr_labels(pr, [], "size/XS", AREAS)["linked"] is False
 
 
 def _pr(title: str, branch: str, body: str = "", labels: tuple[str, ...] = ()) -> dict:
@@ -258,3 +281,111 @@ def test_normalize_base(raw: str, expected: str) -> None:
 def test_normalize_base_rejects_dev_versions() -> None:
     with pytest.raises(ValueError):
         fork_version.normalize_base("0.26.0.dev20261212")
+
+
+def test_parse_installed_version() -> None:
+    line = "omnigent 0.25.0 (bece4936, built 2026-12-13T11:12:45Z)"
+    assert fork_version.parse_installed_version(line) == ("0.25.0", "bece4936")
+    with pytest.raises(ValueError):
+        fork_version.parse_installed_version("omnigent unknown")
+
+
+def test_parse_pages_flattens_paginated_output() -> None:
+    assert gh_cli.parse_pages('[{"a": 1}]\n[{"a": 2}, {"a": 3}]\n') == [
+        {"a": 1},
+        {"a": 2},
+        {"a": 3},
+    ]
+    assert gh_cli.parse_pages("") == []
+
+
+def test_rename_to_an_undefined_label_fails_clearly() -> None:
+    with pytest.raises(ValueError, match="not defined"):
+        sync_labels.plan_sync([_label("Bug")], [_label("enhancement")], {"enhancement": "Nope"})
+
+
+# --- workflows and templates ------------------------------------------------------
+
+
+def _workflow(name: str) -> dict:
+    return yaml.safe_load((GITHUB / "workflows" / name).read_text())
+
+
+def _triggers(workflow: dict) -> dict:
+    # PyYAML reads the bare key `on` as True.
+    return workflow.get("on", workflow.get(True))
+
+
+def test_fork_workflows_keep_their_safety_contract() -> None:
+    for name in (
+        "fork-labels.yml",
+        "fork-triage.yml",
+        "fork-stale.yml",
+        "fork-release-drafter.yml",
+    ):
+        workflow = _workflow(name)
+        assert "pull_request_target" not in _triggers(workflow), name
+        assert workflow["permissions"] == {"contents": "read"}, name
+        for job in workflow["jobs"].values():
+            assert "github.repository == 'jholze/omnigent'" in job["if"], name
+
+    triage = _workflow("fork-triage.yml")
+    assert set(_triggers(triage)) == {"pull_request", "issues"}
+    pr_job = triage["jobs"]["pull-request"]
+    assert "head.repo.full_name == github.repository" in pr_job["if"]
+    assert "dependabot[bot]" in pr_job["if"]
+    assert "--require-issue" in pr_job["steps"][-1]["run"]
+
+    labels = _workflow("fork-labels.yml")
+    assert _triggers(labels)["push"]["paths"] == [".github/fork/labels.json"]
+
+    stale = _workflow("fork-stale.yml")["jobs"]["stale"]["steps"][0]["with"]
+    assert stale["days-before-close"] == -1
+
+    drafter_steps = _workflow("fork-release-drafter.yml")["jobs"]["draft"]["steps"]
+    drafter = next(step for step in drafter_steps if "release-drafter" in step.get("uses", ""))
+    assert drafter["with"]["publish"] is False
+    assert drafter["if"] == "steps.version.outputs.pinned != 'true'"
+
+
+def test_release_script_only_creates_drafts() -> None:
+    script = (ROOT / "scripts/fork/release-draft.sh").read_text()
+    commands = [
+        line for line in script.splitlines() if re.search(r"gh release (create|edit)", line)
+    ]
+    assert len(commands) == 2
+    assert all("--draft" in line for line in commands)
+    assert "--draft=false" not in script and "publish" not in script.split("set -euo")[1]
+
+
+def test_pr_template_keeps_upstream_sections_and_fork_rules() -> None:
+    spans = pr_template_validate._heading_spans(PR_TEMPLATE)
+    for heading in (
+        *pr_template_validate.REQUIRED_HEADINGS,
+        "Related issue",
+        "Acceptance criteria",
+        "AC changelog",
+        "Demo",
+    ):
+        assert heading.lower() in spans, heading
+    for section, labels in (
+        ("Type of change", pr_template_validate.TYPE_LABELS),
+        ("Test coverage", pr_template_validate.TEST_LABELS),
+    ):
+        body = pr_template_validate._section(PR_TEMPLATE, spans, section)
+        assert pr_template_validate._missing_labels(body, labels) == []
+    for rule in ("Write in English", "[NEW vX YYYY-MM-DD: reason]", "390×844", "Closes #"):
+        assert rule in PR_TEMPLATE, rule
+
+
+@pytest.mark.parametrize("name", ["bug_report.yml", "feature_request.yml"])
+def test_issue_templates_require_acs_and_a_changelog(name: str) -> None:
+    template = yaml.safe_load((GITHUB / "ISSUE_TEMPLATE" / name).read_text())
+    fields = {field.get("id"): field for field in template["body"]}
+    assert "Write in English" in template["body"][0]["attributes"]["value"]
+    assert fields["acceptance-criteria"]["validations"]["required"] is True
+    assert fields["changelog"]["attributes"]["value"].startswith(
+        "| Date | Version | Change | Reason |"
+    )
+    assert "ui-mobile" in fields
+    assert "needs-triage" in template["labels"]

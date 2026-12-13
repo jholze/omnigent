@@ -10,7 +10,7 @@ For AI-written descriptions:
   section: attach a screenshot or screen recording of the new behaviour.
 Fork rules (jholze/omnigent, see .github/fork/README.md):
 - Write in English.
-- Reference the issue (Closes/Fixes/Refs #N); the Fork triage check fails
+- Reference the issue (Closes/Fixes/Refs/Related to #N); the Fork triage check fails
   without one, except for docs, chore/CI and upstream-sync PRs.
 - List the acceptance criteria this PR covers by their stable IDs (AC-1, ...).
   Mark each new, changed or removed AC: [NEW vX YYYY-MM-DD: reason],

@@ -15,27 +15,26 @@ REPO="${FORK_RELEASE_REPO:-jholze/omnigent}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OMNIGENT_BIN="${OMNIGENT_BIN:-${HOME}/.local/bin/omnigent}"
 
-if [ "$#" -ge 2 ]; then
+VERSION_SCRIPT="${ROOT}/.github/fork/scripts/fork_version.py"
+if [ "$#" -eq 2 ]; then
   sha_input="$1"
-  base="$2"
+  info="$(python3 "${VERSION_SCRIPT}" --repo "${REPO}" --base "$2" --json)"
 elif [ "$#" -eq 0 ]; then
-  # "omnigent 0.25.0 (bece4936, built ...)" from the installed build.
+  # The build deploy-local.sh installed, e.g. "omnigent 0.25.0 (bece4936, built ...)".
   version_line="$("${OMNIGENT_BIN}" --version)"
-  base="$(printf '%s\n' "${version_line}" | sed -nE 's/^omnigent ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p')"
-  sha_input="$(printf '%s\n' "${version_line}" | sed -nE 's/.*\(([0-9a-f]{7,40}),.*/\1/p')"
-  if [ -z "${base}" ] || [ -z "${sha_input}" ]; then
-    echo "cannot read version and commit from: ${version_line}" >&2
-    exit 1
-  fi
+  info="$(python3 "${VERSION_SCRIPT}" --repo "${REPO}" --installed-version "${version_line}" --json)"
+  sha_input=""
 else
   echo "usage: $0 [<SHA> <upstream-version>]" >&2
   exit 2
 fi
 
+field() { printf '%s' "${info}" | python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]] or "")' "$1"; }
+base="$(field base)"
+tag="$(field tag)"
+previous="$(field previous)"
+[ -n "${sha_input}" ] || sha_input="$(field commit)"
 sha="$(gh api "repos/${REPO}/commits/${sha_input}" --jq .sha)"
-info="$(python3 "${ROOT}/.github/fork/scripts/fork_version.py" --repo "${REPO}" --base "${base}" --json)"
-tag="$(printf '%s' "${info}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag"])')"
-previous="$(printf '%s' "${info}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["previous"] or "")')"
 
 notes_args=(-f "tag_name=${tag}" -f "target_commitish=${sha}")
 [ -n "${previous}" ] && notes_args+=(-f "previous_tag_name=${previous}")

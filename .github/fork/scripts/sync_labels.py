@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import quote
+
+from gh_cli import gh, gh_json_pages
 
 LABELS_FILE = Path(__file__).resolve().parents[1] / "labels.json"
 
@@ -56,7 +57,9 @@ def plan_sync(desired: list[dict], current: list[dict], renames: dict[str, str])
         old = current_by_key.get(_key(old_name))
         if old is None or _key(old_name) == _key(new_name):
             continue
-        target = desired_by_key[_key(new_name)]
+        target = desired_by_key.get(_key(new_name))
+        if target is None:
+            raise ValueError(f"rename target {new_name!r} is not defined in labels.json")
         handled.add(_key(old_name))
         if _key(new_name) in current_by_key:
             plan.merge.append((old["name"], target["name"]))
@@ -104,20 +107,8 @@ def upstream_diff(config: dict, upstream: list[dict]) -> dict[str, list[str]]:
     }
 
 
-def _gh(*args: str) -> str:
-    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
-
-
 def fetch_labels(repo: str) -> list[dict]:
-    out = _gh("api", "--paginate", f"repos/{repo}/labels?per_page=100")
-    # --paginate concatenates one JSON array per page.
-    decoder, labels, index = json.JSONDecoder(), [], 0
-    while index < len(out):
-        page, index = decoder.raw_decode(out, index)
-        labels.extend(page)
-        while index < len(out) and out[index].isspace():
-            index += 1
-    return labels
+    return gh_json_pages(f"repos/{repo}/labels?per_page=100")
 
 
 def _label_fields(label: dict) -> list[str]:
@@ -131,7 +122,7 @@ def _label_fields(label: dict) -> list[str]:
 
 def apply_plan(repo: str, plan: SyncPlan) -> None:
     for label in plan.create:
-        _gh(
+        gh(
             "api",
             "-X",
             "POST",
@@ -141,7 +132,7 @@ def apply_plan(repo: str, plan: SyncPlan) -> None:
             *_label_fields(label),
         )
     for old_name, label in [*plan.rename, *plan.update]:
-        _gh(
+        gh(
             "api",
             "-X",
             "PATCH",
@@ -151,15 +142,16 @@ def apply_plan(repo: str, plan: SyncPlan) -> None:
             *_label_fields(label),
         )
     for old_name, new_name in plan.merge:
-        numbers = _gh(
+        numbers = gh(
             "api",
             "--paginate",
             f"repos/{repo}/issues?state=all&per_page=100&labels={quote(old_name)}",
             "--jq",
             ".[].number",
         ).split()
+        print(f"merge   relabelling {len(numbers)} item(s) {old_name} -> {new_name}")
         for number in numbers:
-            _gh(
+            gh(
                 "api",
                 "-X",
                 "POST",
@@ -167,7 +159,7 @@ def apply_plan(repo: str, plan: SyncPlan) -> None:
                 "-f",
                 f"labels[]={new_name}",
             )
-        _gh("api", "-X", "DELETE", f"repos/{repo}/labels/{quote(old_name, safe='')}")
+        gh("api", "-X", "DELETE", f"repos/{repo}/labels/{quote(old_name, safe='')}")
 
 
 def print_plan(plan: SyncPlan) -> None:

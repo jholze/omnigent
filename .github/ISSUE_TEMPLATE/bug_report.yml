@@ -147,7 +147,7 @@ body:
       placeholder: |
         - **AC-1 ...:** ... [NEW vX.Y.Z-fork.N YYYY-MM-DD: initial]
     validations:
-      required: false
+      required: true
 
   - type: checkboxes
     id: ui-mobile

@@ -16,10 +16,11 @@ import argparse
 import importlib.util
 import json
 import re
-import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import quote
+
+from gh_cli import gh, gh_json_pages
 
 GITHUB_DIR = Path(__file__).resolve().parents[2]
 AREAS_FILE = GITHUB_DIR / "areas.json"
@@ -52,8 +53,10 @@ CONVENTIONAL_TITLE = re.compile(r"^(?P<kind>[a-z]+)(?:\([^)]*\))?!?:\s")
 UPSTREAM_SYNC_TITLE = re.compile(r"^(upstream-sync\b|sync upstream\b)", re.IGNORECASE)
 ISSUE_REFERENCE = re.compile(
     r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|part of|related to)\b:?\s+"
-    r"(?:#|https://github\.com/[\w.-]+/[\w.-]+/issues/)(?P<number>\d+)"
+    r"(?:#|https://github\.com/(?P<repo>[\w.-]+/[\w.-]+)/issues/)(?P<number>\d+)"
 )
+# Template guidance and examples must not count as a reference.
+NON_CONTENT = re.compile(r"<!--.*?-->|```.*?```|`[^`\n]*`", re.DOTALL)
 ISSUE_TITLE_TYPES = (
     (re.compile(r"^\[bug\]|^e2e:|^bug:|^fix(\(|:)", re.IGNORECASE), "Bug"),
     (
@@ -99,8 +102,17 @@ def is_upstream_sync(title: str, branch: str) -> bool:
     return bool(UPSTREAM_SYNC_TITLE.match(title.strip())) or branch.startswith("sync/upstream")
 
 
-def linked_issues(body: str | None) -> list[int]:
-    return sorted({int(found.group("number")) for found in ISSUE_REFERENCE.finditer(body or "")})
+def linked_issues(body: str | None, repo: str | None = None) -> list[int]:
+    """Issue numbers the body references; URLs count only when they point at ``repo``."""
+    text = NON_CONTENT.sub(" ", body or "")
+    return sorted(
+        {
+            int(found.group("number"))
+            for found in ISSUE_REFERENCE.finditer(text)
+            if found.group("repo") is None
+            or (repo is not None and found.group("repo").lower() == repo.lower())
+        }
+    )
 
 
 def pr_labels(pr: dict, filenames: list[str], size: str, areas: list[dict]) -> dict:
@@ -118,7 +130,8 @@ def pr_labels(pr: dict, filenames: list[str], size: str, areas: list[dict]) -> d
         if kind:
             wanted.add(kind)
     effective = current | wanted
-    linked = bool(linked_issues(pr.get("body")) or effective & LINK_EXEMPT)
+    repo = pr.get("base", {}).get("repo", {}).get("full_name")
+    linked = bool(linked_issues(pr.get("body"), repo) or effective & LINK_EXEMPT)
     remove = {name for name in current if name.startswith("size/") and name != size}
     if linked:
         remove.add(NEEDS_ISSUE)
@@ -145,21 +158,6 @@ def issue_labels(issue: dict) -> list[str]:
     return sorted(add - current)
 
 
-def _gh(*args: str) -> str:
-    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
-
-
-def _gh_json_pages(path: str) -> list[dict]:
-    out = _gh("api", "--paginate", path)
-    decoder, items, index = json.JSONDecoder(), [], 0
-    while index < len(out):
-        page, index = decoder.raw_decode(out, index)
-        items.extend(page)
-        while index < len(out) and out[index].isspace():
-            index += 1
-    return items
-
-
 def _size_module():
     spec = importlib.util.spec_from_file_location("compute_pr_size", SIZE_SCRIPT)
     assert spec and spec.loader
@@ -173,15 +171,15 @@ def _edit_labels(repo: str, number: int, add: list[str], remove: list[str], appl
     if not apply:
         return
     for name in add:
-        _gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={name}")
+        gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/labels", "-f", f"labels[]={name}")
     for name in remove:
-        _gh("api", "-X", "DELETE", f"repos/{repo}/issues/{number}/labels/{quote(name, safe='')}")
+        gh("api", "-X", "DELETE", f"repos/{repo}/issues/{number}/labels/{quote(name, safe='')}")
 
 
 def label_pr(repo: str, number: int, apply: bool) -> bool:
     """Label one pull request; return whether it references an issue or is exempt."""
-    pr = json.loads(_gh("api", f"repos/{repo}/pulls/{number}"))
-    files = _gh_json_pages(f"repos/{repo}/pulls/{number}/files?per_page=100")
+    pr = json.loads(gh("api", f"repos/{repo}/pulls/{number}"))
+    files = gh_json_pages(f"repos/{repo}/pulls/{number}/files?per_page=100")
     size_module = _size_module()
     size = size_module.size_label(size_module.total_changes(files))
     change = pr_labels(pr, [entry["filename"] for entry in files], size, load_areas())
@@ -190,12 +188,12 @@ def label_pr(repo: str, number: int, apply: bool) -> bool:
 
 
 def label_issue(repo: str, number: int, apply: bool) -> None:
-    issue = json.loads(_gh("api", f"repos/{repo}/issues/{number}"))
+    issue = json.loads(gh("api", f"repos/{repo}/issues/{number}"))
     _edit_labels(repo, number, issue_labels(issue), [], apply)
 
 
 def backfill(repo: str, apply: bool) -> None:
-    for item in _gh_json_pages(f"repos/{repo}/issues?state=open&per_page=100"):
+    for item in gh_json_pages(f"repos/{repo}/issues?state=open&per_page=100"):
         if "pull_request" in item:
             label_pr(repo, item["number"], apply)
         else:

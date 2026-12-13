@@ -55,17 +55,22 @@ writes the upstream diff to its job summary every Monday.
 
 ## Automation (`Fork triage`, `Fork stale`)
 
-Deterministic, no model calls (`scripts/auto_label.py`):
+Deterministic, no model calls (`.github/fork/scripts/auto_label.py`):
 
 - Pull requests (same-repo only): `comp:*` from changed paths, `size/*` from the
   diff, a type from the conventional-commit title (`feat`/`perf` → `Feature`,
   `fix` → `Bug`, `docs` → `Docs`, `chore`/`refactor`/`test`/`ci`/`build` →
   `fork:chore`) or else the branch prefix, and `fork:upstream-sync` for
   `Upstream-Sync:` / `Sync upstream` titles or `sync/upstream*` branches.
-  A manually set type is kept.
+  A type already on the PR is kept, including one set from an earlier title;
+  after a retitle, change the type label by hand.
 - Issue link: the check fails and `needs-issue` is added when the body has no
-  `Closes/Fixes/Resolves/Refs/Part of #N`, unless the PR is `Docs`,
-  `fork:chore`, `fork:upstream-sync` or `dependencies`.
+  `Closes/Fixes/Resolves/Refs/Part of/Related to #N` (or a full URL to an issue of this
+  repo) outside HTML comments and code, unless the PR is `Docs`, `fork:chore`,
+  `fork:upstream-sync` or `dependencies`. Dependabot PRs are skipped (their
+  token cannot label).
+- The workflow runs the scripts from the default branch, so a PR opened before
+  a script change reaches `main` is checked with the old rules.
 - Issues: `needs-triage` until a priority or `triaged` is set; a type when the
   title says so (`[Bug]`, `E2E:`, `fix:` → `Bug`; `[Feature]`, `feat:`,
   `Epic:`, `[build]`/`[prototyping]`/`[polish]` → `Feature`; `docs:` → `Docs`).
@@ -90,7 +95,7 @@ the fork additions; the PR template must keep the headings and checkboxes that
 
 Version: `v<upstream release>-fork.<n>`, e.g. `v0.25.0-fork.1`. `<upstream>` is
 the release the deployed build is based on; `<n>` counts published fork
-releases for that base (`scripts/fork_version.py`). Releases are **drafts
+releases for that base (`.github/fork/scripts/fork_version.py`). Releases are **drafts
 only**; publish by hand on GitHub. Notes are grouped by label
 (`.github/release.yml` for generated notes, `.github/release-drafter.yml` for
 the draft; both use the same categories).
@@ -101,8 +106,10 @@ the draft; both use the same categories).
   tag, targeting the deployed commit. Explicit form:
   `scripts/fork/release-draft.sh <sha> 0.25.0`.
 - The `Fork release drafter` workflow keeps the same draft current on every push
-  to `main` (target: `main`). Re-run `release-draft.sh` after a deploy so the
-  draft points at the deployed commit before publishing.
+  to `main` (target: `main`) until `release-draft.sh` pins it to a deployed
+  commit; a pinned draft (body starts with `Deployed commit:`) is left alone.
+  Re-run `release-draft.sh` after the next deploy to move it.
+- With no published fork release yet, the first draft lists every merged PR.
 
 ## GitHub Actions outage (since 2026-11-21)
 

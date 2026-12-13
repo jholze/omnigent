@@ -4,7 +4,7 @@ name: Fork triage
 # pull requests get comp:* (areas.json paths), size/*, a type label from the
 # conventional-commit title or branch prefix, and an issue-link check; new
 # issues get needs-triage. Same-repo pull requests only: their pull_request
-# token can label; fork pull requests skip. pull_request_target is not used,
+# token can label; fork and Dependabot pull requests (read-only token) skip. pull_request_target is not used,
 # and only the default branch's .github is checked out.
 
 on:
@@ -28,7 +28,8 @@ jobs:
     if: >-
       github.repository == 'jholze/omnigent' &&
       github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

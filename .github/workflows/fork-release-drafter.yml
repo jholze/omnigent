@@ -4,6 +4,8 @@ name: Fork release drafter
 # merged into main since the last published fork release (categories:
 # .github/release-drafter.yml). Drafts only: publishing stays manual, after
 # scripts/fork/deploy-local.sh deployed the commit (see .github/fork/README.md).
+# A draft that scripts/fork/release-draft.sh pinned to a deployed commit is
+# left alone, so a later push to main cannot retarget it.
 
 on:
   push:
@@ -39,7 +41,14 @@ jobs:
           tag=$(python3 .github/fork/scripts/fork_version.py --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_SHA}")
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "version=${tag#v}" >> "${GITHUB_OUTPUT}"
-      - uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
+          body=$(gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json isDraft,body \
+            --jq 'select(.isDraft) | .body' 2>/dev/null || true)
+          if [[ "${body}" == "Deployed commit:"* ]]; then
+            echo "pinned=true" >> "${GITHUB_OUTPUT}"
+            echo "Draft ${tag} is pinned to a deployed commit; not updating it." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+      - if: steps.version.outputs.pinned != 'true'
+        uses: release-drafter/release-drafter@d1a19e60e81a7e650d00a7de9277f87e439117ea # v7.11.0
         with:
           version: ${{ steps.version.outputs.version }}
           tag: ${{ steps.version.outputs.tag }}

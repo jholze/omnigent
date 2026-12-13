@@ -13,11 +13,24 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
+
+from gh_cli import gh
 
 SYNC_SUBJECT = re.compile(r"^Upstream-Sync:.*\bv(?P<version>\d+\.\d+\.\d+)\b")
 RELEASE_VERSION = re.compile(r"^v?(?P<version>\d+\.\d+\.\d+)$")
+# "omnigent 0.25.0 (bece4936, built 2026-12-13T11:12:45Z)"
+INSTALLED_VERSION = re.compile(
+    r"^omnigent (?P<version>\d+\.\d+\.\d+)\S* \((?P<sha>[0-9a-f]{7,40})[,)]"
+)
+
+
+def parse_installed_version(line: str) -> tuple[str, str]:
+    """Upstream base and commit from ``omnigent --version`` output."""
+    found = INSTALLED_VERSION.match(line.strip())
+    if not found:
+        raise ValueError(f"cannot read version and commit from: {line!r}")
+    return found.group("version"), found.group("sha")
 
 
 def base_from_subjects(subjects: list[str]) -> str | None:
@@ -55,20 +68,16 @@ def previous_tag(releases: list[dict]) -> str | None:
     return None
 
 
-def _gh(*args: str) -> str:
-    return subprocess.run(["gh", *args], check=True, capture_output=True, text=True).stdout
-
-
 def fetch_releases(repo: str) -> list[dict]:
     return json.loads(
-        _gh("release", "list", "--repo", repo, "--limit", "200", "--json", "tagName,isDraft")
+        gh("release", "list", "--repo", repo, "--limit", "200", "--json", "tagName,isDraft")
     )
 
 
 def fetch_subjects(repo: str, ref: str, pages: int = 5) -> list[str]:
     subjects: list[str] = []
     for page in range(1, pages + 1):
-        out = _gh(
+        out = gh(
             "api",
             f"repos/{repo}/commits?sha={ref}&per_page=100&page={page}",
             "--jq",
@@ -86,10 +95,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", required=True)
     parser.add_argument("--base", help="upstream release, e.g. 0.25.0")
+    parser.add_argument(
+        "--installed-version",
+        help="`omnigent --version` output; sets --base and adds its commit to --json",
+    )
     parser.add_argument("--ref", default="main", help="branch or SHA to read sync subjects from")
     parser.add_argument("--json", action="store_true", help="print tag, previous tag and base")
     args = parser.parse_args(argv)
 
+    commit = None
+    if args.installed_version:
+        args.base, commit = parse_installed_version(args.installed_version)
     base = args.base or base_from_subjects(fetch_subjects(args.repo, args.ref))
     if not base:
         parser.error("no Upstream-Sync vX.Y.Z subject found; pass --base")
@@ -97,7 +113,11 @@ def main(argv: list[str] | None = None) -> int:
     releases = fetch_releases(args.repo)
     tag = next_tag(base, releases)
     if args.json:
-        print(json.dumps({"base": base, "tag": tag, "previous": previous_tag(releases)}))
+        print(
+            json.dumps(
+                {"base": base, "tag": tag, "previous": previous_tag(releases), "commit": commit}
+            )
+        )
     else:
         print(tag)
     return 0
