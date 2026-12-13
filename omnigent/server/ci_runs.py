@@ -1,7 +1,8 @@
 """Session CI runs: the latest ``ci_run`` reports per session, live over SSE.
 
 Runs live in memory only; a server restart drops them, and the next report
-from a still-running ``omnigent ci run`` brings the run back.
+from a still-running ``omnigent ci run`` brings the run back. Finished runs
+then leave the composer chip, but their transcript card keeps the printed result.
 """
 
 from __future__ import annotations

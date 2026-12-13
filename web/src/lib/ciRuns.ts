@@ -114,6 +114,16 @@ export function isDetachedCiCommand(command: string): boolean {
   return options !== undefined && /(?:^|\s)--detach(?:\s|$)/.test(options);
 }
 
+// `omnigent ci run: NOT CONNECTED — session s on http://x (session): HTTP 401 …`, or the
+// result line's `· NOT CONNECTED to http://x (HTTP 401, 3 reports lost)`.
+const NOT_CONNECTED_RE = /(?:omnigent ci run: NOT CONNECTED — | · NOT CONNECTED to )([^\n]+)/;
+
+/** Why `omnigent ci run` could not report to its session, from its output; else `null`. */
+export function ciNotConnectedReason(output: string | null): string | null {
+  const reason = output ? NOT_CONNECTED_RE.exec(output)?.[1] : undefined;
+  return reason ? reason.replace(/\. The run continues.*$/, "").trim() : null;
+}
+
 /** The run id a detached `omnigent ci run` printed. */
 export function ciRunIdFromOutput(output: string | null): string | null {
   return output ? (/Started CI run (ci_[A-Za-z0-9_-]+)/.exec(output)?.[1] ?? null) : null;

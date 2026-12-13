@@ -1,5 +1,11 @@
 import { useMemo } from "react";
-import { type CiRun, ciRunFromSummary, ciRunIdFromOutput, isDetachedCiCommand } from "@/lib/ciRuns";
+import {
+  type CiRun,
+  ciNotConnectedReason,
+  ciRunFromSummary,
+  ciRunIdFromOutput,
+  isDetachedCiCommand,
+} from "@/lib/ciRuns";
 import type { ToolState } from "@/lib/renderItems";
 import { findCiRun, useCiRunsStore } from "@/store/ciRunsStore";
 import { CiRunCard } from "./CiRunCard";
@@ -49,10 +55,17 @@ export function CiToolRun({
   );
   const summarized = useMemo(() => ciRunFromSummary(output), [output]);
   const detached = isDetachedCiCommand(command);
+  // A report that reached the session proves the connection, whatever the output said.
+  const notConnected = useMemo(
+    () => (reported === null ? ciNotConnectedReason(output) : null),
+    [reported, output],
+  );
   const run =
     reported ??
     summarized ??
-    (state === "input-available" || (detached && runId !== null) ? startingRun(name) : null);
+    (state === "input-available" || (detached && runId !== null) || notConnected !== null
+      ? startingRun(name)
+      : null);
   if (run === null) return null;
-  return <CiRunCard run={run} className="mt-1 mb-1.5" />;
+  return <CiRunCard run={run} notConnected={notConnected} className="mt-1 mb-1.5" />;
 }

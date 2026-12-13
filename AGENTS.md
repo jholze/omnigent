@@ -273,6 +273,8 @@ every brief and read results with sys_read_inbox.
 Run long test suites as `omnigent ci run --detach --name "<suite>" -- <command>`.
 The session shows live progress, and a message with the result wakes you when
 it ends. Do not poll its log with grep or sleep loops.
+If it prints `NOT CONNECTED`, the session will not see the run and no message
+will arrive: read the reason it gives (for example, sign in with `omnigent login`).
 
 ## Approvals
 
