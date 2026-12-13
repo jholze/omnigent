@@ -7,7 +7,7 @@ import { UsageBreakdownCharts } from "@/components/usage/UsageBreakdownCharts";
 import { UsageSessionTable } from "@/components/usage/UsageSessionTable";
 import { useUsageReport } from "@/hooks/useUsageReport";
 import { formatSessionCostUsd } from "@/lib/formatCost";
-import type { DailyCost, SessionUsage } from "@/lib/usageApi";
+import { resetProviderHealth, type DailyCost, type SessionUsage } from "@/lib/usageApi";
 import { cn } from "@/lib/utils";
 
 type RangeKey = "7d" | "30d" | "90d" | "all" | "custom";
@@ -74,6 +74,7 @@ function filterSessions(
 
 export function UsagePage() {
   const { data, isLoading, isError, refetch } = useUsageReport();
+  const [resetError, setResetError] = useState(false);
   const { trackClick } = useOmnigentAnalytics();
 
   const [rangeKey, setRangeKey] = useState<RangeKey>("30d");
@@ -191,6 +192,54 @@ export function UsagePage() {
               </p>
             </div>
 
+            {!!data.providerHealth?.length && (
+              <section className="min-w-0">
+                <h2 className="mb-3 text-sm font-medium">Provider health</h2>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {data.providerHealth.map((row) => (
+                    <article
+                      key={JSON.stringify([row.provider, row.connection, row.model])}
+                      className="min-w-0 rounded-lg border p-4 text-sm [overflow-wrap:anywhere]"
+                    >
+                      <strong>
+                        {row.provider} / {row.model}
+                      </strong>
+                      <p>
+                        {row.connection} · {row.state} {row.reason}
+                      </p>
+                      {(["open_until", "last_success", "last_failure", "last_probe"] as const).map(
+                        (field) => (
+                          <p key={field} className="text-xs text-muted-foreground">
+                            {field.replaceAll("_", " ")} ·{" "}
+                            {row[field] == null
+                              ? "—"
+                              : new Date(row[field] * 1000).toLocaleString()}
+                          </p>
+                        ),
+                      )}
+                      {row.state !== "closed" && (
+                        <button
+                          type="button"
+                          className="mt-3 rounded-md border px-3 py-2 text-xs font-medium hover:bg-muted"
+                          onClick={async () => {
+                            setResetError(false);
+                            try {
+                              await resetProviderHealth(row);
+                              await refetch();
+                            } catch {
+                              setResetError(true);
+                            }
+                          }}
+                        >
+                          Reset breaker
+                        </button>
+                      )}
+                    </article>
+                  ))}
+                </div>
+                {resetError && <p role="alert">Could not reset provider health.</p>}
+              </section>
+            )}
             <section>
               <h2 className="mb-3 text-sm font-medium text-muted-foreground">Daily cost</h2>
               <CostTimelineChart dailyCosts={filteredCosts} />

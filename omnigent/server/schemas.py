@@ -4504,6 +4504,9 @@ class UsageReport(BaseModel):
     :param sessions: Per-session detail, newest activity first.
     """
 
+    provider_health: list[dict[str, str | int | float | None]] = Field(
+        default_factory=list, exclude_if=lambda rows: not rows
+    )
     object: Literal["usage_report"] = "usage_report"
     cost_today: float = 0.0
     cost_last_7d: float = 0.0

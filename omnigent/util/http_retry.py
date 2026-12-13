@@ -88,7 +88,16 @@ def jittered_retry_delay(
 
 
 def _retry_after_seconds(response: httpx.Response) -> float | None:
-    value = response.headers.get("retry-after")
+    return parse_retry_after(response.headers.get("retry-after"))
+
+
+def parse_retry_after(value: str | None) -> float | None:
+    """Return a ``Retry-After`` header value in seconds, or ``None`` when unusable.
+
+    :param value: The header value, delta-seconds or an HTTP date, e.g. ``"3"``.
+    :returns: A positive delay, e.g. ``3.0``; ``None`` for a missing, malformed,
+        zero or past value.
+    """
     if value is None:
         return None
     try:

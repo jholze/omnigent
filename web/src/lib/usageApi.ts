@@ -20,7 +20,20 @@ interface SessionUsageWire {
   agent_name: string | null;
 }
 
+export interface ProviderHealth {
+  provider: string;
+  connection: string;
+  model: string;
+  state: string;
+  reason: string | null;
+  open_until: number | null;
+  last_success: number | null;
+  last_failure: number | null;
+  last_probe: number | null;
+}
+
 interface UsageReportWire {
+  provider_health?: ProviderHealth[];
   cost_today: number;
   cost_last_7d: number;
   cost_last_30d: number;
@@ -50,6 +63,7 @@ export interface SessionUsage {
 }
 
 export interface UsageReport {
+  providerHealth?: ProviderHealth[];
   costToday: number;
   costLast7d: number;
   costLast30d: number;
@@ -65,6 +79,7 @@ export async function fetchUsageReport(): Promise<UsageReport> {
   if (!res.ok) throw new Error(`Usage fetch failed: ${res.status}`);
   const wire: UsageReportWire = await res.json();
   return {
+    providerHealth: wire.provider_health,
     costToday: wire.cost_today,
     costLast7d: wire.cost_last_7d,
     costLast30d: wire.cost_last_30d,
@@ -83,4 +98,12 @@ export async function fetchUsageReport(): Promise<UsageReport> {
       agentName: s.agent_name ?? null,
     })),
   };
+}
+
+export async function resetProviderHealth({ provider, model }: ProviderHealth): Promise<void> {
+  const params = new URLSearchParams({ provider, model });
+  const response = await authenticatedFetch(`/v1/model-availability/reset?${params}`, {
+    method: "POST",
+  });
+  if (!response.ok || (await response.json()) !== true) throw new Error("Reset failed");
 }

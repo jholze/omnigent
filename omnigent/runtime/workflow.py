@@ -2014,9 +2014,10 @@ def _build_acp_cli_spawn_env(
     )
 
     row = ACP_CLI_HARNESSES[harness]
+    launch_config = load_config()
     executable = (
         resolve_harness_path(harness)
-        or config_harness_path_override(harness, load_config())
+        or config_harness_path_override(harness, launch_config)
         or resolve_cli_binary(row.binary)
         or row.binary
     )
@@ -2028,6 +2029,9 @@ def _build_acp_cli_spawn_env(
         # Omnigent MCP server.
         "HARNESS_ACP_OMNIGENT_MCP": "1" if row.omnigent_mcp else "0",
     }
+    from omnigent.fallback import configure_acp_fallback
+
+    configure_acp_fallback(launch_config, env, harness, _resolve_spec_model(spec))
     # A vendor CLI authenticating from its own key reads it out of the spawn
     # env, which forwards only passthrough-named vars, so a row that
     # advertises one has to name it or the key never reaches the CLI.
@@ -2233,6 +2237,10 @@ def _build_acp_spawn_env(
         validate_acp_model(spec, model)
         if model is not None:
             env["HARNESS_ACP_MODEL"] = model
+        if not has_embedded:
+            from omnigent.fallback import configure_acp_fallback
+
+            configure_acp_fallback(load_config(), env, agent.slug, model or agent.model)
     # else: no agent configured — leave HARNESS_ACP_COMMAND unset so the wrap
     # raises a clear request-time error pointing the user at `omnigent setup`.
 
@@ -2344,6 +2352,53 @@ def _set_openai_agents_reasoning_item_id_policy_env(
     env["HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY"] = value
 
 
+def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
+    config = load_config()
+    raw = config.get("fallback")
+    if not isinstance(raw, dict) or raw.get("enabled") is not True:
+        return
+    from omnigent.fallback import Fallback, TurnPlan, candidates
+    from omnigent.onboarding.provider_config import load_providers
+
+    settings = Fallback.model_validate(raw)
+    if primary in settings.deny_providers:
+        raise ValueError("Provider denied by fallback configuration")
+    if settings.mode != "enforce":
+        return
+    model = env["HARNESS_OPENAI_AGENTS_MODEL"]
+    # AC-1, AC-9
+    chain_id, entries = candidates(settings, primary, model)
+    if not entries:
+        return
+    catalog = load_providers(config)
+    alternatives = []
+    for entry in entries:
+        provider = catalog.get(entry.provider)
+        if not provider or provider.kind not in ("key", "gateway", "local"):
+            continue
+        family, error = _optional_provider_family(provider, OPENAI_FAMILY)
+        if error:
+            _logger.warning("Skipping unresolved fallback provider %s", entry.provider)
+            continue
+        if not family or (family.models and entry.model not in family.models.values()):
+            continue
+        binding = {"HARNESS_OPENAI_AGENTS_MODEL": entry.model}
+        _apply_provider_to_openai_agents(binding, family)
+        alternatives.append(entry)
+        for name, value in binding.items():
+            env[f"FALLBACK_{len(alternatives)}_{name}"] = value
+    if not alternatives:
+        return
+    env["HARNESS_OPENAI_AGENTS_FALLBACK"] = TurnPlan(
+        chain_id=chain_id,
+        primary=primary,
+        model=model,
+        cooldown=settings.cooldown,
+        switches=settings.max_switches_per_turn,
+        alternatives=alternatives,
+    ).model_dump_json()
+
+
 def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:
     """
     Build the env-var dict the openai-agents harness wrap reads.
@@ -2402,6 +2457,7 @@ def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:
             env["HARNESS_OPENAI_AGENTS_USE_RESPONSES"] = (
                 "true" if _config_flag_is_true(use_responses) else "false"
             )
+        _configure_sdk_fallback(env, provider.name)
         return env
 
     # Global config auth is only consulted when the spec declares NO

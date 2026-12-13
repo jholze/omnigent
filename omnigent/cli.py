@@ -5297,10 +5297,38 @@ def server(
 
     server_llm = parse_server_llm(cfg.get("llm"))
 
+    provider_monitor = None
+    # AC-1, AC-4
+    raw_fallback = cfg.get("fallback")
+    if isinstance(raw_fallback, dict) and raw_fallback.get("enabled") is True:
+        from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+        from omnigent.fallback import parse_fallback
+        from omnigent.onboarding.acp_auth import acp_agents
+        from omnigent.onboarding.provider_config import load_providers
+
+        providers = load_providers({"providers": cfg.get("providers")})
+        fallback_settings = parse_fallback(
+            raw_fallback,
+            {agent.slug: set() for agent in acp_agents(cfg)}
+            | {slug: set() for slug in ACP_CLI_HARNESSES}
+            | {
+                name: {
+                    model
+                    for family in provider.families.values()
+                    for model in family.models.values()
+                }
+                for name, provider in providers.items()
+            },
+        )
+        if fallback_settings.enabled:
+            from omnigent.server.model_availability import ProviderMonitor
+
+            provider_monitor = ProviderMonitor(fallback_settings)
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
 
     caps = RuntimeCaps(
+        provider_monitor=provider_monitor,
         execution_timeout=int(effective_timeout),
         default_policies=parse_default_policies(cfg.get("policies")),
         llm=server_llm,
@@ -7925,6 +7953,8 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
         return
 
     _render_usage(report, limit)
+    for row in report.get("provider_health", []):
+        click.echo(json.dumps(row))
 
 
 @cli.group("session", invoke_without_command=True)

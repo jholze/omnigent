@@ -22,10 +22,10 @@ import subprocess
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator, Sequence
+from dataclasses import dataclass, replace
 from types import ModuleType
-from typing import Any, Literal, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, cast
 
 import httpx
 
@@ -1317,6 +1317,11 @@ def _is_empty_turn(
     return not final_text and not saw_tool_activity and _count_output_items(new_items) == 0
 
 
+if TYPE_CHECKING:
+    from omnigent.inner.provider_fallback import TurnFallback
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+
+
 class OpenAIAgentsSDKExecutor(Executor):
     """Execute turns using the OpenAI Agents SDK."""
 
@@ -1419,6 +1424,13 @@ class OpenAIAgentsSDKExecutor(Executor):
         self._owns_client = client is None
         self._profile = profile
         self._use_responses = use_responses
+        self._policy_evaluator: (
+            Callable[[str, _JsonObject], Awaitable[PolicyVerdictPayload]] | None
+        ) = None
+        self.fallback: TurnFallback | None = None
+        self.build_alternate: Callable[[int], OpenAIAgentsSDKExecutor] | None = None
+        self._alternate: OpenAIAgentsSDKExecutor | None = None
+        self._binding_index = 0
         self._model_override = model
         self._reasoning_item_id_policy = reasoning_item_id_policy
         self._databricks = _is_databricks_openai_client(self._client)
@@ -1516,6 +1528,9 @@ class OpenAIAgentsSDKExecutor(Executor):
 
     async def close(self) -> None:
         """Release session state and the client created by this executor."""
+        if self._alternate:
+            await self._alternate.close()
+            self._alternate = None
         self._session_states.clear()
         if self._owns_client:
             await self._client.close()
@@ -1553,6 +1568,10 @@ class OpenAIAgentsSDKExecutor(Executor):
             cancel was issued; ``False`` if no active result
             exists for this session.
         """
+        if self.fallback:
+            self.fallback.cancelled = True
+        if self._alternate:
+            return await self._alternate.interrupt_session(session_key)
         state = self._session_states.get(session_key)
         if state is None or state.active_result is None:
             return False
@@ -1677,6 +1696,8 @@ class OpenAIAgentsSDKExecutor(Executor):
                 except (TypeError, json.JSONDecodeError):
                     args = {}
 
+                if self.fallback:
+                    self.fallback.effect_seen = True
                 result = self._tool_executor(_tool_name, args)
                 if hasattr(result, "__await__"):
                     result = await result  # type: ignore[assignment]
@@ -1797,6 +1818,50 @@ class OpenAIAgentsSDKExecutor(Executor):
             queue.put_nowait(_STREAM_DONE)
 
     async def run_turn(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> AsyncIterator[ExecutorEvent]:
+        fallback = self.fallback
+        if fallback is None or self.build_alternate is None:
+            async for event in self._attempt(messages, tools, system_prompt, config):
+                yield event
+            return
+        build = self.build_alternate
+
+        async def attempt(index: int) -> AsyncGenerator[ExecutorEvent]:
+            if self._binding_index != index:
+                if self._alternate:
+                    await self._alternate.close()
+                self._session_states.clear()
+                # AC-9 Only skip construction failures, never execution errors.
+                try:
+                    self._alternate = build(index) if index else None
+                except (KeyError, ValueError, RuntimeError, OSError):
+                    from omnigent.inner.provider_fallback import InvalidBinding
+
+                    self._alternate = None
+                    self._binding_index = 0
+                    raise InvalidBinding from None
+                self._binding_index = index
+            worker = self._alternate or self
+            turn_config = config
+            if self._alternate:
+                worker._tool_executor = self._tool_executor
+                worker.fallback = fallback
+                worker._policy_evaluator = self._policy_evaluator
+                turn_config = replace(
+                    config or ExecutorConfig(), model=fallback.plan.alternatives[index - 1].model
+                )
+            async for event in worker._attempt(messages, tools, system_prompt, turn_config):
+                yield event
+
+        async for event in fallback.run(attempt):
+            yield event
+
+    async def _attempt(
         self,
         messages: list[Message],
         tools: list[ToolSpec],
@@ -2085,7 +2150,20 @@ class OpenAIAgentsSDKExecutor(Executor):
                         redact_log_text(log_detail),
                         redact_log_text(traceback.format_exc()),
                     )
-                    yield ExecutorError(message=f"OpenAI Agents SDK error: {safe_detail}")
+                    # AC-2 Preserve transport metadata at the SDK boundary.
+                    failure = ExecutorError(message=f"OpenAI Agents SDK error: {safe_detail}")
+                    if self.fallback:
+                        from openai import APIConnectionError, APIStatusError
+
+                        from omnigent.util.http_retry import parse_retry_after
+
+                        failure.transport_error = isinstance(exc, APIConnectionError)
+                        if isinstance(exc, APIStatusError):
+                            failure.status_code = exc.status_code
+                            failure.retry_after = parse_retry_after(
+                                exc.response.headers.get("retry-after")
+                            )
+                    yield failure
                 return
             finally:
                 # If the outer generator was aclose'd before the

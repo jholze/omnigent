@@ -9069,6 +9069,17 @@
             "description": "Model the spawning agent asked for and the router overrode, e.g. `\"databricks-gpt-5-5\"` \u2014 an LLM-supplied `args.model` on a child session, or a native spawn's own `requested_model`. `None` when nothing was asked for, or when the router's pick names the same arm as the ask.",
             "title": "Attempted Override"
           },
+          "chain_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chain Id"
+          },
           "decision_id": {
             "anyOf": [
               {
@@ -9080,6 +9091,17 @@
             ],
             "description": "Router decision identifier, e.g. `\"3f1c\u2026\"`. Correlates the transcript item with the routing telemetry event and the child-sessions API row. `None` for decisions made before decision ids existed.",
             "title": "Decision Id"
+          },
+          "from_target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Target"
           },
           "harness": {
             "anyOf": [
@@ -9115,6 +9137,17 @@
             "description": "The router-vocabulary pick before resolution to a servable catalog id, e.g. `\"gpt-5-6-sol\"`. `None` when the pick needed no resolution.",
             "title": "Raw Model"
           },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
           "router_source": {
             "anyOf": [
               {
@@ -9139,6 +9172,17 @@
             "title": "Scope",
             "type": "string"
           },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
           "task_description": {
             "anyOf": [
               {
@@ -9150,6 +9194,17 @@
             ],
             "description": "Human label of the task/spawn this decision governed, e.g. `\"Research auth flows\"` \u2014 what ties a fan-out's decision to its sub-agent when every spawn shares one `agent` type. `None` when the spawn carried none, and on rows written before the field existed.",
             "title": "Task Description"
+          },
+          "would_switch_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Would Switch To"
           }
         },
         "required": [
@@ -15508,6 +15563,17 @@
             ],
             "title": "Attempted Override"
           },
+          "chain_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chain Id"
+          },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
@@ -15536,6 +15602,17 @@
               }
             ],
             "title": "Decision Id"
+          },
+          "from_target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Target"
           },
           "harness": {
             "anyOf": [
@@ -15572,6 +15649,17 @@
             ],
             "title": "Raw Model"
           },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
           "response_id": {
             "description": "ID of the task/response that produced this item.",
             "title": "Response Id",
@@ -15599,6 +15687,17 @@
             "title": "Scope",
             "type": "string"
           },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
           "status": {
             "description": "Item status, e.g. `\"completed\"`.",
             "title": "Status",
@@ -15619,6 +15718,17 @@
             "const": "routing_decision",
             "title": "Type",
             "type": "string"
+          },
+          "would_switch_to": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Would Switch To"
           }
         },
         "required": [
@@ -18984,6 +19094,31 @@
             "default": "usage_report",
             "title": "Object",
             "type": "string"
+          },
+          "provider_health": {
+            "items": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "title": "Provider Health",
+            "type": "array"
           },
           "sessions": {
             "description": "Per-session detail, newest activity first.",
@@ -24142,6 +24277,58 @@
         "summary": "Search Entries",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/v1/model-availability/reset": {
+      "post": {
+        "operationId": "reset_health_v1_model_availability_reset_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "title": "Provider",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "model",
+            "required": true,
+            "schema": {
+              "title": "Model",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Reset Health V1 Model Availability Reset Post",
+                  "type": "boolean"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset Health",
+        "tags": [
+          "usage"
         ]
       }
     },
