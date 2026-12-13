@@ -106,7 +106,15 @@ with `launchctl kickstart -k` while interrupting live sessions.
    `ubuntu-24.04` for pull requests to `main` and pushes to `main`. Groups
    are read from `.github/scripts/ci/python-matrix.json`; groups requiring
    extras or `markexpr` are excluded. Not required for merge.
-4. Merge with a merge commit (`gh pr merge N --merge --match-head-commit SHA`),
+4. **MCP tool or API change gate:** a PR that adds or changes an MCP tool
+   schema or REST API route is not done until a live test against the real
+   connector/endpoint on the target instance has been recorded in the PR.
+   That means: a `tools/list` call showing the new field, plus one real call
+   that exercises it, against the deployed server (e.g. http://127.0.0.1:6767).
+   If the connector shows the old schema after a deploy, that is a client-side
+   cache: reconnect or refresh, then recheck. Record the result in the PR
+   before marking it done or merging.
+5. Merge with a merge commit (`gh pr merge N --merge --match-head-commit SHA`),
    then delete the merged branch.
 
 Merge order:
