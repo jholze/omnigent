@@ -86,7 +86,8 @@ disabled.
 
 `.github/pull_request_template.md` and `.github/ISSUE_TEMPLATE/*` are upstream
 files with fork additions: English, ACs with stable IDs (`AC-1` …), AC markers
-`[NEW|CHANGED|REMOVED vX YYYY-MM-DD: reason]`, a changelog table, phone-width
+`[NEW|CHANGED|REMOVED vX YYYY-MM-DD: reason]`, a changelog table
+(`Version | Date | AC | Change | Reason | Approved by`), phone-width
 evidence for UI changes, and an issue reference. On upstream sync conflicts keep
 the fork additions; the PR template must keep the headings and checkboxes that
 `.github/scripts/pr-template/validate.py` requires.

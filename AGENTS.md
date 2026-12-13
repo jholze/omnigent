@@ -262,6 +262,37 @@ instructions:
 - If framework instructions grow beyond a small ordered list, introduce a
   structured `FrameworkInstructions` value at the prompt-composition boundary.
 
+## Issues, labels and releases (jholze fork)
+
+Fork-only section; keep it when syncing from upstream. Full rules live in
+`.github/fork/README.md`.
+
+- **Issues:** use the templates in `.github/ISSUE_TEMPLATE/`; with `gh issue create`,
+  copy their sections into the body. Write in English. Give every acceptance
+  criterion a stable ID (AC-1, ...); never renumber or reuse an ID.
+- **AC markers:** new ACs get `[NEW vX YYYY-MM-DD: reason]`; changed ACs get
+  `[CHANGED vX YYYY-MM-DD: reason]` with the old text struck through below;
+  removed ACs keep their ID as struck text with `[REMOVED vX YYYY-MM-DD: reason]`.
+- **Changelog:** every issue and PR ends with the table
+  `| Version | Date | AC | Change | Reason | Approved by |`. Each new or changed
+  AC needs a passing test on the final head before merge.
+- **Labels:** only the labels in `.github/fork/labels.json`; do not create new
+  ones. Set one type (`Bug`, `Feature`, `Docs`, `fork:chore`), a priority
+  (`P0-critical` ... `P3-low`), the `comp:*` areas, and `size/*` on PRs. Mark
+  fork-only work with a `fork:*` label (`fork:own-feature`, `fork:upstream-sync`,
+  `fork:upstream-candidate`, `fork:deploy`, `fork:chore`). Replace `needs-triage`
+  with `triaged` once type and priority are set.
+- **Pull requests:** conventional-commit title (`feat:`, `fix:`, `docs:`, `chore:`,
+  ...), the PR template, and `Closes #N` (or `Refs #N`) unless the PR is docs,
+  chore/CI or an upstream sync.
+- **Releases:** drafts only, tagged `v<upstream>-fork.<n>`; after a deploy,
+  `scripts/fork/release-draft.sh` creates or updates the draft. Never publish a
+  release; the owner publishes it by hand.
+- **While the fork's GitHub Actions are disabled** (see the README), the
+  `Fork labels` and `Fork triage` workflows do not run: label new issues and PRs
+  yourself with `gh issue edit --add-label` / `gh pr edit --add-label`, or run
+  `python3 .github/fork/scripts/auto_label.py backfill --repo jholze/omnigent --apply`.
+
 ## Local orchestration (jholze fork)
 
 Fork-only section; keep it when syncing from upstream.

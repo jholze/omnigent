@@ -15,6 +15,8 @@ Fork rules (jholze/omnigent, see .github/fork/README.md):
 - List the acceptance criteria this PR covers by their stable IDs (AC-1, ...).
   Mark each new, changed or removed AC: [NEW vX YYYY-MM-DD: reason],
   [CHANGED vX YYYY-MM-DD: reason], [REMOVED vX YYYY-MM-DD: reason].
+  Keep the old text struck through below a changed AC; a removed AC keeps its
+  ID as struck text. Each new or changed AC needs a passing test on the final head.
 - UI changes need a phone-width (390×844) capture as well as desktop.
 -->
 
@@ -49,9 +51,9 @@ never renumber. Example:
 
 <!-- One row per AC added, changed or removed by this PR; delete unused rows. -->
 
-| Date | Version | AC | Change | Reason |
-|---|---|---|---|---|
-| YYYY-MM-DD | vX.Y.Z-fork.N | AC-n | NEW / CHANGED / REMOVED | why |
+| Version | Date | AC | Change | Reason | Approved by |
+|---|---|---|---|---|---|
+| vX.Y.Z-fork.N | YYYY-MM-DD | AC-n | NEW / CHANGED / REMOVED | why | name |
 
 ## Test Plan
 

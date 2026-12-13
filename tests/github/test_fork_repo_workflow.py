@@ -374,8 +374,31 @@ def test_pr_template_keeps_upstream_sections_and_fork_rules() -> None:
     ):
         body = pr_template_validate._section(PR_TEMPLATE, spans, section)
         assert pr_template_validate._missing_labels(body, labels) == []
-    for rule in ("Write in English", "[NEW vX YYYY-MM-DD: reason]", "390×844", "Closes #"):
+    for rule in (
+        "Write in English",
+        "[NEW vX YYYY-MM-DD: reason]",
+        "390×844",
+        "Closes #",
+        "| Version | Date | AC | Change | Reason | Approved by |",
+    ):
         assert rule in PR_TEMPLATE, rule
+
+
+def test_agent_guide_points_sessions_at_the_fork_workflow() -> None:
+    guide = (ROOT / "AGENTS.md").read_text()
+    section = guide.split("## Issues, labels and releases (jholze fork)", 1)[1].split("\n## ", 1)[
+        0
+    ]
+    for rule in (
+        ".github/ISSUE_TEMPLATE/",
+        ".github/fork/labels.json",
+        "fork:own-feature",
+        "[CHANGED vX YYYY-MM-DD: reason]",
+        "| Version | Date | AC | Change | Reason | Approved by |",
+        "release-draft.sh",
+        "auto_label.py backfill",
+    ):
+        assert rule in section, rule
 
 
 @pytest.mark.parametrize("name", ["bug_report.yml", "feature_request.yml"])
@@ -385,7 +408,7 @@ def test_issue_templates_require_acs_and_a_changelog(name: str) -> None:
     assert "Write in English" in template["body"][0]["attributes"]["value"]
     assert fields["acceptance-criteria"]["validations"]["required"] is True
     assert fields["changelog"]["attributes"]["value"].startswith(
-        "| Date | Version | Change | Reason |"
+        "| Version | Date | AC | Change | Reason | Approved by |"
     )
     assert "ui-mobile" in fields
     assert "needs-triage" in template["labels"]
