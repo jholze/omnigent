@@ -35,7 +35,7 @@ import socket
 from typing import Any
 
 from omnigent.inner import _proc
-from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
+from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR, ZYGOTE_HARNESS_PID_ENV_VAR
 
 logger = logging.getLogger(__name__)
 
@@ -147,12 +147,19 @@ class HarnessZygoteClient:
         :returns: A client when this runner was zygote-forked, else ``None``
             (a direct ``Popen``-launched runner has no zygote channel).
         """
-        raw = os.environ.get(ZYGOTE_HARNESS_FD_ENV_VAR)
+        # Consume both so terminals and other exec'd children never inherit them.
+        raw = os.environ.pop(ZYGOTE_HARNESS_FD_ENV_VAR, None)
+        owner_pid = os.environ.pop(ZYGOTE_HARNESS_PID_ENV_VAR, None)
         if not raw:
             return None
         try:
             fd = int(raw)
+            owner = int(owner_pid or "")
         except ValueError:
+            return None
+        # An inherited number names an unrelated fd here (e.g. the event
+        # loop's self-pipe); only the zygote-forked process owns the socket.
+        if owner != os.getpid():
             return None
         try:
             return cls(fd)
