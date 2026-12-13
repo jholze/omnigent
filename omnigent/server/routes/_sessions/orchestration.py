@@ -238,6 +238,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
+    SEED_RESPONSE_ID,
+    UNSENT_SEED_LABEL_KEY,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -3925,6 +3927,13 @@ async def _persist_external_conversation_item_unlocked(
         )
     if drained is not None:
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
+    # The echo of a seed stored before it was typed in lands on that item.
+    echoes_saved_item = False
+    if drained is not None and drained.stable_id is not None:
+        saved = await asyncio.to_thread(conversation_store.get_item, session_id, drained.stable_id)
+        echoes_saved_item = saved is not None and saved.response_id == SEED_RESPONSE_ID
+        if echoes_saved_item:
+            item = item.model_copy(update={"stable_id": drained.stable_id})
     # Build the batch: skipped entries first (their positions must precede
     # the matched item to match broadcast order), then the anchor. Each
     # skipped entry gets a pair of items (user message + error) with stable
@@ -3953,7 +3962,7 @@ async def _persist_external_conversation_item_unlocked(
         )
         raise
     persisted = persisted_items[len(skipped_new_items)]
-    if persisted.deduplicated:
+    if persisted.deduplicated and not echoes_saved_item:
         # A re-post of an already-committed item: nothing new to render or
         # title. Every pending entry consumed above belongs to a LATER user
         # message.
@@ -9593,6 +9602,110 @@ async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
         return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
 
 
+# Held while a seed is claimed and dispatched, so a racing message waits behind it.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session ids
+_seed_delivery_locks: dict[str, asyncio.Lock] = {}
+
+
+async def deliver_unsent_seed(
+    conv: Conversation,
+    runner_client: httpx.AsyncClient,
+    conversation_store: ConversationStore,
+    *,
+    runner_router: RunnerRouter | None = None,
+    file_store: FileStore | None = None,
+    artifact_store: ArtifactStore | None = None,
+    host_store: HostStore | None = None,
+) -> bool:
+    """
+    Dispatch a native session's seed message as its first turn, at most once.
+
+    A seed stored before the session had a runner is only history, and a
+    native runner replays no history. The label naming it is the claim: the
+    caller that removes it dispatches, and a failed dispatch puts it back.
+    The transcript echo of the seed is folded into the stored item by its id.
+
+    :param conv: The session, with its labels, bound to *runner_client*'s runner.
+    :param runner_client: Client for the session's connected runner.
+    :param conversation_store: Store holding the seed item and the label.
+    :returns: Whether this call dispatched the seed.
+    """
+    seed_id = conv.labels.get(UNSENT_SEED_LABEL_KEY)
+    if seed_id is None:
+        return False
+    lock = _seed_delivery_locks.setdefault(conv.id, asyncio.Lock())
+    try:
+        async with lock:
+            return await _claim_and_dispatch_seed(
+                conv,
+                seed_id,
+                runner_client,
+                conversation_store,
+                runner_router=runner_router,
+                file_store=file_store,
+                artifact_store=artifact_store,
+                host_store=host_store,
+            )
+    finally:
+        if not lock.locked():
+            _seed_delivery_locks.pop(conv.id, None)
+
+
+async def _claim_and_dispatch_seed(
+    conv: Conversation,
+    seed_id: str,
+    runner_client: httpx.AsyncClient,
+    conversation_store: ConversationStore,
+    *,
+    runner_router: RunnerRouter | None,
+    file_store: FileStore | None,
+    artifact_store: ArtifactStore | None,
+    host_store: HostStore | None,
+) -> bool:
+    """Claim the seed *seed_id* by its label and dispatch it; see :func:`deliver_unsent_seed`."""
+    claimed = await asyncio.to_thread(
+        conversation_store.replace_label_if,
+        conv.id,
+        UNSENT_SEED_LABEL_KEY,
+        expected=seed_id,
+        value=None,
+    )
+    if not claimed:
+        return False
+    seed = await asyncio.to_thread(conversation_store.get_item, conv.id, seed_id)
+    if seed is None or not isinstance(seed.data, MessageData) or seed.data.role != "user":
+        return False
+    event = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": seed.data.content, "stable_id": seed_id},
+    )
+    try:
+        await _dispatch_session_event_to_runner(
+            conv.id,
+            conv,
+            event,
+            conversation_store,
+            runner_client,
+            agent_name=None,
+            file_store=file_store,
+            artifact_store=artifact_store,
+            created_by=seed.created_by,
+            runner_router=runner_router,
+            host_store=host_store,
+        )
+    except BaseException:
+        # Not delivered: the next runner connect tries again.
+        await asyncio.to_thread(
+            conversation_store.replace_label_if,
+            conv.id,
+            UNSENT_SEED_LABEL_KEY,
+            expected=None,
+            value=seed_id,
+        )
+        raise
+    return True
+
+
 def _codex_side_chat_thread_id(conv: Conversation) -> str | None:
     """Return the parent app-server thread that runs a Codex child's turns, if forwardable."""
     from omnigent.server.routes._sessions.common import (
@@ -14850,11 +14963,23 @@ async def _create_session_from_existing_agent(
             # synthetic ``"seed"`` response id. The runner overwrites
             # this on first turn via a normal append path.
             new_items = [
-                _build_new_item(item, "seed", created_by=_attribution_user(user_id))
+                _build_new_item(item, SEED_RESPONSE_ID, created_by=_attribution_user(user_id))
                 for item in items
             ]
             # Joined, so a create undone after a cancellation deletes these items too.
-            await to_thread_joined(conversation_store.append, target.id, new_items)
+            persisted = await to_thread_joined(conversation_store.append, target.id, new_items)
+            last = persisted[-1] if persisted else None
+            if (
+                last is not None
+                and target.host_id is not None
+                and isinstance(last.data, MessageData)
+                and last.data.role == "user"
+                and _is_native_terminal_session(target)
+            ):
+                # A native runner replays no history, so the seed is sent once it connects.
+                await to_thread_joined(
+                    conversation_store.set_labels, target.id, {UNSENT_SEED_LABEL_KEY: last.id}
+                )
         else:
             await _ensure_runner_relay_ready(
                 target.id,

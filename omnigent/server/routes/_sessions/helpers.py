@@ -12265,6 +12265,13 @@ def _reject_server_reserved_label_seed(
             f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
+
+    if UNSENT_SEED_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {UNSENT_SEED_LABEL_KEY!r} is server-internal and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
     from omnigent.session_level_cap import reject_level_cap_labels
 
     if _TURN_ACTOR_LABEL in labels:

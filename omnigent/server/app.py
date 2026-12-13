@@ -6216,10 +6216,12 @@ def create_app(
             restore_active_children,
         )
         from omnigent.server.routes._sessions.common import (
+            UNSENT_SEED_LABEL_KEY,
             _session_sandbox_status_cache,
             _session_status_cache,
         )
         from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
+        from omnigent.server.routes._sessions.orchestration import deliver_unsent_seed
         from omnigent.server.routes.sessions import (
             _ensure_runner_relay,
             _publish_runner_recovered_status,
@@ -6268,6 +6270,7 @@ def create_app(
                 status != "idle"
                 or pending > 0
                 or _last_task_error_from_labels(conv.labels) is not None
+                or UNSENT_SEED_LABEL_KEY in conv.labels
             )
 
         by_id = {conv.id: conv for conv in convs}
@@ -6500,6 +6503,15 @@ def create_app(
                         if is_session_agent_removed(response):
                             return
                         response.raise_for_status()
+                        await deliver_unsent_seed(
+                            conv,
+                            client,
+                            conversation_store,
+                            runner_router=runner_router,
+                            file_store=file_store,
+                            artifact_store=artifact_store,
+                            host_store=host_store,
+                        )
                     prefetch_session_routing_catalogs(conv.id, conv, client)
                     # Clear only a root's disconnect failure, after successful init.
                     # Children retain interruption evidence until continuation runs.
