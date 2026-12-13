@@ -9,6 +9,7 @@ import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
 // reducer never seeing certain events, which the reducer's tests can't
 // catch — please add an SSE-parser test when you touch this.
 
+import { parseCiRun } from "./ciRuns";
 import { assistantMessagePhase, terminalCommandSubmission } from "./conversationItems";
 import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
@@ -66,6 +67,7 @@ import type {
   SessionSandboxStatusEvent,
   McpServerStartup,
   SessionMcpStartupEvent,
+  SessionCiRunEvent,
   SessionTerminalPendingEvent,
   SessionUsageEvent,
   SlashCommand,
@@ -849,6 +851,12 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       conversationId,
       servers,
     } satisfies SessionMcpStartupEvent;
+  }
+  if (eventType === "session.ci_run") {
+    const conversationId = data.conversation_id;
+    const run = parseCiRun(data.run);
+    if (typeof conversationId !== "string" || !conversationId || run === null) return null;
+    return { type: "session_ci_run", conversationId, run } satisfies SessionCiRunEvent;
   }
   if (eventType === "session.input.consumed") {
     // Nested envelope: `{type, data: {item_id, type, data}}`.

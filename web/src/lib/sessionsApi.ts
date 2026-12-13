@@ -11,6 +11,7 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
 // helpers below convert at the boundary so callers never see raw
 // wire fields.
 
+import { parseCiRuns } from "./ciRuns";
 import { isMessageItem, type ConversationItem } from "./conversationItems";
 import type { SideChatModelSettings } from "./sideChat";
 import type { MessageContentBlock } from "./blocks";
@@ -306,6 +307,8 @@ interface SessionResponseWire {
    */
   sandbox_status?: SandboxStatus | null;
   mcp_startup?: Record<string, McpServerStartup> | null;
+  /** Test runs `omnigent ci run` reported, oldest first (wire shape). */
+  ci_runs?: unknown[];
   /**
    * Response id of the turn currently in flight, or absent/null when
    * idle. Lets a client reconnecting mid-turn reopen a streaming
@@ -498,6 +501,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     sandboxStatus: wire.sandbox_status ?? null,
     sandboxProfile: wire.sandbox_profile ?? null,
     mcpStartup: wire.mcp_startup ?? null,
+    ciRuns: parseCiRuns(wire.ci_runs),
     activeResponseId: wire.active_response_id ?? null,
   };
 }

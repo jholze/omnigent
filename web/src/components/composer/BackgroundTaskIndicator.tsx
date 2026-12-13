@@ -4,11 +4,14 @@ import { ChevronRightIcon, Loader2Icon, SquareTerminalIcon } from "lucide-react"
 import { useAgentTurnActive } from "@/components/chat/chatBubbleParts";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { ciRunNameFromCommand } from "@/lib/ciRuns";
 import type { BackgroundTaskInfo } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
 
 function taskLabel(task: BackgroundTaskInfo): string {
+  const ciName = task.command ? ciRunNameFromCommand(task.command) : null;
+  if (ciName !== null) return `CI · ${ciName}`;
   const description = task.description?.trim();
   if (description) return description;
   const command = task.command?.trim();

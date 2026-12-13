@@ -26,6 +26,7 @@ from fastapi.routing import APIRoute
 from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
+from omnigent.ci_runs.model import CI_RUN_EVENT_TYPE
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
@@ -123,6 +124,8 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
     schedule_background_child_task_summary,
 )
+from omnigent.server.ci_runs import forget_session as forget_ci_runs
+from omnigent.server.ci_runs import record_ci_run_event
 from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
@@ -1861,6 +1864,7 @@ def register_events_routes(
         # has no payload; approval's MCP-shape payload is validated
         # inside ``_dispatch_approval``).
         if body.type not in (
+            CI_RUN_EVENT_TYPE,
             _INTERRUPT_TYPE,
             _APPROVAL_TYPE,
             _MCP_ELICITATION_TYPE,
@@ -3483,6 +3487,9 @@ def register_events_routes(
         if body.type == _EXTERNAL_PULL_REQUESTS_TYPE:
             await _store_reported_pull_requests(request, session_id, conv, user_id, body)
             return {"queued": False}
+        if body.type == CI_RUN_EVENT_TYPE:
+            await record_ci_run_event(session_id, body.data)
+            return {"queued": False}
         if body.type == _EXTERNAL_SESSION_USAGE_TYPE:
             # Persist the harness-reported cumulative usage so the
             # tool-call cost gate can read the running
@@ -4942,6 +4949,7 @@ def register_events_routes(
         # for reload visibility while the session exists, so a session
         # whose MCP startup never settled clean would leak its entry.
         _session_mcp_startup_cache.pop(session_id, None)
+        forget_ci_runs(session_id)
         # Same for the extension-pushed model catalog: kept across reloads
         # while the session exists (the extension only pushes on start), so a
         # deleted session would otherwise leak its entry for the process life.

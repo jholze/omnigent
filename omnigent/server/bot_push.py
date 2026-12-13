@@ -61,6 +61,7 @@ AWAITING_DECISION = "session.awaiting_decision"
 SESSION_COMPLETED = "session.completed"
 SESSION_FAILED = "session.failed"
 RESULT_READY = "session.result_ready"
+CI_RUN_FINISHED = "ci.run_finished"
 TEST_EVENT = "bot_push.test"
 EVENT_TYPES = (
     APPROVAL_REQUESTED,
@@ -69,6 +70,7 @@ EVENT_TYPES = (
     SESSION_COMPLETED,
     SESSION_FAILED,
     RESULT_READY,
+    CI_RUN_FINISHED,
 )
 OMNIGENT_SIGNED = "omnigent_signed"
 GROKBOT_ROUTINE = "grokbot_routine"

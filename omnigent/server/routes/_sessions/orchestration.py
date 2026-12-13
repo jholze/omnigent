@@ -168,6 +168,7 @@ from omnigent.server.bundles import (
     uploaded_agent_for,
     validate_agent_bundle,
 )
+from omnigent.server.ci_runs import ci_runs_for
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.factory_turn_cap import enabled as _forwarded_caps_enabled
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
@@ -1983,6 +1984,7 @@ def _build_session_response(
         # Replay harness MCP-server startup state (codex-native) so a
         # client opening the session mid-startup sees the startup band.
         mcp_startup=_session_mcp_startup_cache.get(conv.id),
+        ci_runs=ci_runs_for(conv.id),
         # In-flight turn id so a mid-turn reconnect can reopen a streaming
         # ``activeResponse`` (the turn-start ``running`` edge that carried it
         # is not replayed on the SSE stream). Populated for native-terminal

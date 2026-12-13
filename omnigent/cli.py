@@ -2295,6 +2295,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "agy",
         "antigravity",
         "attach",
+        "ci",
         "claude",
         "codex",
         "config",
@@ -15865,6 +15866,10 @@ _register_manager_webhook_commands(cli)
 from omnigent.cli_admin import register_admin_commands as _register_admin_commands  # noqa: E402
 
 _register_admin_commands(cli)
+
+from omnigent.cli_ci import register_ci_commands as _register_ci_commands  # noqa: E402
+
+_register_ci_commands(cli)
 
 
 if __name__ == "__main__":

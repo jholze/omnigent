@@ -28,6 +28,7 @@ from omnigent._wrapper_labels import (
     ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
     WRAPPER_LABEL_KEY,
 )
+from omnigent.ci_runs.model import CI_RUN_EVENT_TYPE
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.conversation import (
@@ -598,6 +599,8 @@ CLIENT_SESSION_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.key
     _RETRY_SESSION_TYPE,
     # The web posts this when the user closes its /btw side chat.
     _EXTERNAL_BTW_DISMISS_TYPE,
+    # ``omnigent ci run`` posts test-run progress with the user's credentials.
+    CI_RUN_EVENT_TYPE,
 }
 
 

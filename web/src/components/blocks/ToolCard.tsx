@@ -61,6 +61,8 @@ import {
   WrapTextButton,
   getOutputPreview,
 } from "./ToolCodePanel";
+import { CiToolRun } from "@/components/ci/CiToolRun";
+import { ciRunNameFromCommand } from "@/lib/ciRuns";
 import { ToolValueView } from "./ToolValueView";
 import { type ToolBodyProps, type ToolView, toolViewFor } from "./toolViews";
 
@@ -157,13 +159,21 @@ export function ToolCard({
   duration,
 }: ToolCardProps) {
   const view = toolViewFor(name);
+  const ciShell = useMemo(() => {
+    const shell = shellToolCall(name, args);
+    const ciName = shell === null ? null : ciRunNameFromCommand(shell.command);
+    return ciName === null || shell === null ? null : { name: ciName, command: shell.command };
+  }, [name, args]);
   const call = useMemo<ToolCall>(
     () => ({ name, args, output, state }),
     [name, args, output, state],
   );
-  const title = useMemo(
-    () => view?.title?.(args) ?? formatToolTitle(name, args),
-    [view, name, args],
+  const title = useMemo<ToolTitle>(
+    () =>
+      ciShell !== null
+        ? { verb: "CI", body: ciShell.name, toolName: name }
+        : (view?.title?.(args) ?? formatToolTitle(name, args)),
+    [ciShell, view, name, args],
   );
   const lineCounts = useMemo(() => view?.lineCounts?.(call) ?? null, [view, call]);
   const agentRequestStatus = useMemo(() => {
@@ -202,6 +212,9 @@ export function ToolCard({
         agentRequestStatus={agentRequestStatus}
         onBodyClick={onBodyClick}
       />
+      {ciShell !== null && (
+        <CiToolRun name={ciShell.name} command={ciShell.command} output={output} state={state} />
+      )}
       {/* The whole body, code panels included, sits on the Interface font's caption step. */}
       {bodyMounted && (
         <CollapsibleContent

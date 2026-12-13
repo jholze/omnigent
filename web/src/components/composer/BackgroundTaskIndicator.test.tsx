@@ -775,4 +775,12 @@ describe("BackgroundTaskIndicator command previews", () => {
       expect(screen.getAllByText(longCommand, { normalizer: (text) => text })).toHaveLength(1);
     },
   );
+  it("names a CI run instead of showing its wrapper command", async () => {
+    setBackground(1, [
+      { id: "t1", command: 'omnigent ci run --name "Fork-CI · DB" -- just test-db' },
+    ]);
+    render(<BackgroundTaskIndicator />);
+    await userEvent.click(badge());
+    expect(await screen.findByText("CI · Fork-CI · DB")).toBeInTheDocument();
+  });
 });

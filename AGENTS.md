@@ -270,6 +270,10 @@ Leads follow agents/lead/config.yaml (R1–R4). Spawn helpers only via
 sys_session_create with an agent_id from that file. Pin the commit SHA in
 every brief and read results with sys_read_inbox.
 
+Run long test suites as `omnigent ci run --detach --name "<suite>" -- <command>`.
+The session shows live progress, and a message with the result wakes you when
+it ends. Do not poll its log with grep or sleep loops.
+
 ## Approvals
 
 Fork-only section; keep it when syncing from upstream.

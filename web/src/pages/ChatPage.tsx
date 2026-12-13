@@ -1,4 +1,5 @@
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
+import { CiStatusChip } from "@/components/ci/CiStatusChip";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
@@ -5105,7 +5106,15 @@ function ComposerImpl(
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
           {(composerGit) =>
-            !isMobile && (
+            isMobile ? (
+              <MobileHeaderControlPortal sessionId={composerSessionId}>
+                <CiStatusChip
+                  compact
+                  pullRequests={composerGit.prs}
+                  className="h-11 rounded-full px-2.5"
+                />
+              </MobileHeaderControlPortal>
+            ) : (
               <ComposerWorkspaceBar
                 data-testid="composer-workspace-controls"
                 className={cn(
@@ -5134,6 +5143,7 @@ function ComposerImpl(
                   }
                   conversationId={composerSessionId ?? undefined}
                 />
+                <CiStatusChip pullRequests={composerGit.prs} />
                 <div className="ml-auto flex min-w-0 shrink-0 items-center gap-1">
                   <div
                     data-testid="composer-task-indicators"
