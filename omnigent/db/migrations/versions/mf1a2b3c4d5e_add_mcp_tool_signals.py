@@ -5,7 +5,7 @@ Revises: us4d5e6f7a8b
 Create Date: 2026-12-13 12:00:00.000000
 
 Failed and unconfirmed ``/mcp`` tool calls plus agent feedback. Rows hold
-argument names and redacted text only, never argument values or tokens.
+declared argument names and redacted, capped text only.
 """
 
 from __future__ import annotations

@@ -36,7 +36,6 @@ from omnigent.stores.mcp_signal_store import (
     KIND_DIGEST_DELIVERED,
     KIND_DRY_RUN_ONLY,
     KIND_FEEDBACK,
-    SOURCE_SERVER,
     SOURCE_SYS_TOOL,
     McpSignal,
     McpSignalStore,
@@ -298,12 +297,17 @@ def owner_digest(
     *,
     days: int,
     now: int | None = None,
+    account_id: str | None = None,
 ) -> dict[str, Any]:
-    """The digest for one owner: stored signals plus mined ``sys_*`` errors."""
+    """The digest for one owner: stored signals plus mined ``sys_*`` errors.
+
+    :param account_id: For an agent-account caller: only its own signals, and no
+        mining, since the owner's sessions may lie outside the bot's scope.
+    """
     stamp = int(time.time()) if now is None else now
     since = stamp - days * 86_400
-    signals = store.list_since(owner_key, since)
-    if conversation_store is not None:
+    signals = store.list_since(owner_key, since, account_id=account_id)
+    if conversation_store is not None and account_id is None:
         try:
             signals.extend(mine_sys_tool_errors(conversation_store, owner_key, since))
         except Exception:  # mining is best effort; stored signals still count
@@ -384,7 +388,18 @@ class DeliveryTargets:
     permission_store: Any = None
 
 
+def _any_target(targets: DeliveryTargets) -> bool:
+    """Whether Spaces or Inbox can take a digest now; else skip the mining work."""
+    if targets.space_store is not None and targets.spaces_available is not None:
+        if deployment_gate_enabled(targets.spaces_available, "spaces"):
+            return True
+    if targets.inbox_item_store is not None and targets.inbox_available is not None:
+        return deployment_gate_enabled(targets.inbox_available, "user_inbox")
+    return False
+
+
 def _deliver_space(targets: DeliveryTargets, owner_key: str, digest: dict[str, Any]) -> bool:
+    from omnigent.spaces.access import workspace_registrations
     from omnigent.spaces.service import SpaceService, SpaceViewer
 
     if targets.space_store is None or targets.space_access is None:
@@ -393,9 +408,7 @@ def _deliver_space(targets: DeliveryTargets, owner_key: str, digest: dict[str, A
         targets.spaces_available, "spaces"
     ):
         return False
-    registration = None
-    if targets.permission_store is not None:
-        registration = targets.permission_store.account_registrations([owner_key]).get(owner_key)
+    registration = workspace_registrations(targets.permission_store, [owner_key])[owner_key]
     service = SpaceService(
         targets.space_store, targets.space_access, SpaceViewer(owner_key, registration)
     )
@@ -489,16 +502,24 @@ def deliver_due_digests(
     """
     stamp = int(time.time()) if now is None else now
     store.prune(stamp - RETENTION_S)
-    delivered = []
+    delivered: list[str] = []
+    if not _any_target(targets):
+        return delivered
     for owner_key in (
         owners if owners is not None else store.owners_since(stamp - DELIVERY_INTERVAL_S)
     ):
+        if owner_key.startswith("agent:"):
+            continue  # a bot without an owner has no Space or Inbox
         last = store.last_delivery(owner_key)
         if last is not None and stamp - last < DELIVERY_INTERVAL_S:
             continue
         digest = owner_digest(store, conversation_store, owner_key, days=7, now=stamp)
         if not digest["groups"]:
             continue
+        period = time.strftime("%G-W%V", time.gmtime(stamp))
+        marker_id = store.claim_delivery(owner_key, period, stamp)
+        if marker_id is None:
+            continue  # another process delivered this period
         try:
             space = _deliver_space(targets, owner_key, digest)
         except Exception:  # try the Inbox anyway and retry next pass
@@ -512,19 +533,8 @@ def deliver_due_digests(
             _logger.warning("mcp feedback: Inbox delivery failed", exc_info=True)
             inbox = False
         if not (space or inbox):
+            store.release_delivery(marker_id)
             continue
-        store.record(
-            McpSignal(
-                kind=KIND_DIGEST_DELIVERED,
-                source=SOURCE_SERVER,
-                tool="-",
-                principal_kind="server",
-                owner_key=owner_key,
-                fingerprint="",
-                created_at=stamp,
-                error_code=f"space={int(space)},inbox={int(inbox)}",
-            )
-        )
         delivered.append(owner_key)
     return delivered
 
@@ -577,13 +587,15 @@ def create_mcp_feedback_router(auth_provider: Any) -> APIRouter:
             raise OmnigentError("days must be from 1 to 30", code=ErrorCode.INVALID_INPUT)
         user_id = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         owner = request.scope.get("mcp_owner_id")
-        owner_key = owner if isinstance(owner, str) and owner else user_id
+        account = request.scope.get("mcp_account_id")
+        is_bot = isinstance(owner, str) and bool(owner)
         return await asyncio.to_thread(
             owner_digest,
             state.mcp_signal_store,
             getattr(state, "mcp_feedback_conversation_store", None),
-            owner_key,
+            owner if is_bot else user_id,
             days=days,
+            account_id=account if is_bot and isinstance(account, str) else None,
         )
 
     return router

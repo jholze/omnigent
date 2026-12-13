@@ -76,10 +76,13 @@ def test_scrub_text_caps_length_and_drops_non_strings() -> None:
 
 
 def test_argument_names_keep_names_only_and_skip_intent() -> None:
-    assert argument_names({"title": "secret title", "confirm": True, "intent": "x"}) == (
+    declared = frozenset({"title", "confirm"})
+    assert argument_names({"title": "secret title", "confirm": True, "intent": "x"}, declared) == (
         "confirm,title"
     )
-    assert argument_names({}) is None
+    assert argument_names({"title": "x", "made-up": 1}, declared) == "<unknown>,title"
+    assert argument_names({"title": "x"}, None) == "<unknown>"
+    assert argument_names({}, declared) is None
 
 
 def test_with_intent_adds_the_optional_field_without_touching_the_input() -> None:
@@ -118,7 +121,11 @@ async def test_observe_call_writes_errors_and_expired_dry_runs(db_uri: str) -> N
             error_code="not_found" if outcome == "error" else None,
             error_message="session abc not found" if outcome == "error" else None,
             confirm=confirm,
-            write_tool=tool in {"create_session", "send_message"},
+            declared_args=(
+                frozenset({"session_id", "title", "confirm"})
+                if tool in {"create_session", "send_message"}
+                else frozenset({"session_id", "title"})
+            ),
             now=now,
         )
 
@@ -160,7 +167,7 @@ async def test_observe_call_never_raises_when_the_store_fails() -> None:
         error_code="internal",
         error_message="RuntimeError",
         confirm=False,
-        write_tool=False,
+        declared_args=frozenset(),
     )
 
 
@@ -344,3 +351,129 @@ async def test_delivery_check_runs_at_most_hourly_and_only_with_the_flag(db_uri:
     second = digest_module.maybe_deliver_digests(state, now=10.0 + 3_600)
     assert second is not None
     await second
+
+
+@pytest.mark.asyncio
+async def test_observe_call_stores_no_agent_chosen_names_or_echoed_values(db_uri: str) -> None:
+    """AC-7: undeclared tool and argument names, odd session ids and echoed values stay out."""
+    state = SimpleNamespace(mcp_signal_store=McpSignalStore(db_uri))
+    await observe_call(
+        state,
+        _CALLER,
+        tool="bob@corp.example.com",
+        args={"sk-live-1234567890abcdefgh": 1, "session_id": "Acme Payroll"},
+        intent=None,
+        outcome="error",
+        error_code="invalid_arguments",
+        error_message="Unknown tool: bob@corp.example.com",
+        confirm=False,
+        declared_args=None,
+    )
+    await observe_call(
+        state,
+        _CALLER,
+        tool="get_session",
+        args={"session_id": "Acme-Payroll", "extra": "x"},
+        intent=None,
+        outcome="error",
+        error_code="not_found",
+        error_message="session 'Acme-Payroll' not found in reports/q3/payroll.csv",
+        confirm=False,
+        declared_args=frozenset({"session_id"}),
+    )
+
+    rows = state.mcp_signal_store.list_since(_OWNER, 0)
+    stored = json.dumps([row.__dict__ for row in rows])
+    for planted in ("bob@corp", "sk-live-1234567890", "Acme", "Payroll", "reports/q3"):
+        assert planted not in stored, planted
+    unknown = next(row for row in rows if row.tool == "<unknown_tool>")
+    assert unknown.arg_keys == "<unknown>"
+    assert all(row.session_id is None for row in rows)
+    known = next(row for row in rows if row.tool == "get_session")
+    assert known.arg_keys == "<unknown>,session_id"
+    assert known.error_template == "session <value> not found in <path>"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_confirm_still_clears_the_pending_dry_run(db_uri: str) -> None:
+    state = SimpleNamespace(mcp_signal_store=McpSignalStore(db_uri))
+    declared = frozenset({"session_id", "confirm"})
+
+    async def call(confirm: bool, outcome: str, now: int) -> None:
+        await observe_call(
+            state,
+            _CALLER,
+            tool="stop_session",
+            args={"confirm": confirm},
+            intent=None,
+            outcome=outcome,
+            error_code="forbidden" if outcome == "error" else None,
+            error_message="forbidden" if outcome == "error" else None,
+            confirm=confirm,
+            declared_args=declared,
+            now=now,
+        )
+
+    await call(False, "ok", 1_000)
+    await call(True, "error", 1_100)
+    await call(False, "error", 5_000)
+
+    kinds = sorted(row.kind for row in state.mcp_signal_store.list_since(_OWNER, 0))
+    assert kinds == [KIND_CALL_ERROR, KIND_CALL_ERROR]
+
+
+def test_bot_digest_shows_only_its_own_signals(db_uri: str) -> None:
+    """AC-6: the owner sees every bot; a bot sees only itself and mines nothing."""
+    store = McpSignalStore(db_uri)
+    store.record(replace(_SIGNAL, created_at=1_000))
+    store.record(replace(_SIGNAL, account_id="acct-2", fingerprint="fp-2", tool="list_hosts"))
+    conversations = _FakeConversations()
+
+    owner = digest_module.owner_digest(store, conversations, _OWNER, days=7, now=2_000)
+    bot = digest_module.owner_digest(
+        store, conversations, _OWNER, days=7, now=2_000, account_id="acct-2"
+    )
+
+    assert {group["tool"] for group in owner["groups"]} == {"get_session", "list_hosts"}
+    assert [group["tool"] for group in bot["groups"]] == ["list_hosts"]
+    assert conversations.calls == [f"list:{_OWNER}:updated_at"]
+
+
+class _FailingInbox(_FakeInbox):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail = True
+
+    def create(self, item: Any, *, retire_item_id: str | None = None) -> Any:
+        if self.fail:
+            raise RuntimeError("inbox down")
+        return super().create(item)
+
+
+def test_failed_delivery_is_retried_and_a_period_is_claimed_once(db_uri: str) -> None:
+    """AC-8: a failed delivery leaves no marker; a second process cannot claim the week."""
+    store = McpSignalStore(db_uri)
+    store.record(replace(_SIGNAL, created_at=1_000))
+    conversations = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=1_000, agent_id="a-1")]
+    )
+    inbox = _FailingInbox()
+    targets = DeliveryTargets(inbox_item_store=inbox, inbox_available=lambda: True)
+
+    assert deliver_due_digests(store, conversations, targets, now=2_000) == []
+    assert store.last_delivery(_OWNER) is None
+    inbox.fail = False
+    assert deliver_due_digests(store, conversations, targets, now=5_600) == [_OWNER]
+    assert len(inbox.items) == 1
+    assert store.claim_delivery(_OWNER, "2026-W50", 6_000) is not None
+    assert store.claim_delivery(_OWNER, "2026-W50", 6_001) is None
+
+
+def test_bots_without_an_owner_get_no_delivery(db_uri: str) -> None:
+    store = McpSignalStore(db_uri)
+    store.record(replace(_SIGNAL, owner_key="agent:acct-9", created_at=1_000))
+    inbox = _FakeInbox()
+    targets = DeliveryTargets(inbox_item_store=inbox, inbox_available=lambda: True)
+
+    assert deliver_due_digests(store, _FakeConversations(), targets, now=2_000) == []
+    assert inbox.items == []

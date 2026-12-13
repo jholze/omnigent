@@ -138,6 +138,7 @@ async def test_ac1_send_feedback_is_capped_per_day(
     ]
     assert [result.get("isError") is True for result in results] == [False, False, True]
     assert "rate_limited" in json.dumps(results[2])
+    assert [row.kind for row in _rows(_db(feedback_client))] == [KIND_FEEDBACK, KIND_FEEDBACK]
 
 
 async def test_ac2_intent_is_advertised_accepted_and_never_forwarded(
@@ -305,7 +306,7 @@ async def test_ac7_no_stored_field_holds_secrets_or_argument_values(
         feedback_client,
         "send_feedback",
         {
-            "tool": "general",
+            "tool": planted["email"],
             "tried": f"Authorization: Bearer {planted['token']} at {planted['path']}",
             "happened": f"api_key={planted['key']} mailed {planted['email']}",
             "suggestion": planted["path"],
@@ -333,7 +334,9 @@ async def test_feature_off_records_nothing_and_hides_tools(
     )
     route = await plain_client.get("/v1/mcp-feedback/digest", headers=headers_for(JENS))
 
+    with_intent = await tools_call(plain_client, "health", {"intent": "why"}, user=JENS)
     assert tool_result(hidden).get("isError") is True
+    assert "unknown argument intent" in json.dumps(tool_result(with_intent))
     assert route.status_code == 404
     assert _rows(db_uri) == []
 
@@ -344,3 +347,22 @@ def _db(client: httpx.AsyncClient) -> str:
     uri = _client_db_uri(client)
     assert uri is not None
     return uri
+
+
+async def test_ac6_a_bot_digest_shows_only_that_bot(
+    feedback_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    first = (await create_account(feedback_client, JENS, "grok-one")).json()
+    second = (await create_account(feedback_client, JENS, "grok-two")).json()
+    await tools_call(
+        feedback_client, "get_session", {"session_id": "conv_gone"}, token=first["token"]
+    )
+    await tools_call(feedback_client, "list_hosts", {"bogus": 1}, token=second["token"])
+
+    async def groups(**who: str) -> list[dict]:
+        called = await tools_call(feedback_client, "feedback_digest", {}, **who)
+        return json.loads(tool_result(called)["content"][0]["text"])["groups"]
+
+    assert [group["tool"] for group in await groups(token=first["token"])] == ["get_session"]
+    assert [group["tool"] for group in await groups(token=second["token"])] == ["list_hosts"]
+    assert {group["tool"] for group in await groups(user=JENS)} == {"get_session", "list_hosts"}

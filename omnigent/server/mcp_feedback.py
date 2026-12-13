@@ -4,8 +4,8 @@ Behind :attr:`Feature.MCP_FEEDBACK`. With it on, ``/mcp`` records failed and
 rate-limited calls, write-tool dry runs never confirmed within
 :data:`DRY_RUN_CONFIRM_WINDOW_S`, and ``send_feedback`` reports in
 ``mcp_tool_signals``; every tool accepts an optional ``intent``; and
-``feedback_digest`` summarizes the owner's signals. Rows keep argument names,
-never values, and text is redacted and capped before it is stored.
+``feedback_digest`` summarizes the owner's signals. Rows keep declared argument
+names only, and text is redacted and capped before it is stored.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -66,6 +66,14 @@ _PREFIXED_ID = re.compile(r"\b(?:conv|sess|call|resp|msg|item|run|task)_[A-Za-z0
 _ABS_PATH = re.compile(r"(?<![\w.:/])(?:~|/)(?:[\w.@+-]+/)+[\w.@+-]*")
 _LONG_NUMBER = re.compile(r"\b\d{5,}\b")
 _WHITESPACE = re.compile(r"\s+")
+# Only for error messages: they may quote an argument value back.
+_QUOTED = re.compile(r"'[^'\n]{1,200}'|\"[^\"\n]{1,200}\"|`[^`\n]{1,200}`")
+_WINDOWS_PATH = re.compile(r"\b[A-Za-z]:\\[^\s\"']+")
+_RELATIVE_PATH = re.compile(r"(?<![\w<])(?:\.{1,2}/|[\w.-]+/)[\w./-]*[\w-]")
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SESSION_ID = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$")
+UNKNOWN_TOOL = "<unknown_tool>"
+UNKNOWN_ARG = "<unknown>"
 
 
 def feedback_enabled(app_state: Any) -> bool:
@@ -79,16 +87,27 @@ def feedback_enabled(app_state: Any) -> bool:
     return deployment_gate_enabled(lambda: enabled(Feature.MCP_FEEDBACK), "mcp_feedback")
 
 
-def scrub_text(value: Any, max_chars: int) -> str | None:
+def scrub_text(
+    value: Any, max_chars: int, *, argument_values: Iterable[Any] | None = None
+) -> str | None:
     """Redact secrets, replace ids, emails, URLs, paths and long numbers, and cap length.
 
     :param value: Free text from an agent or an error message; non-strings give ``None``.
     :param max_chars: Length cap after normalizing, e.g. ``300``.
+    :param argument_values: For an error message: the call's argument values. Each one,
+        and every quoted or relative-path fragment, becomes ``<value>``/``<path>``.
     :returns: The scrubbed text, or ``None`` when nothing is left.
     """
     if not isinstance(value, str):
         return None
-    text = redact_log_text(value, include_whitespace_credentials=True)
+    text = value
+    if argument_values is not None:
+        for argument in sorted(_strings(argument_values), key=len, reverse=True):
+            text = text.replace(argument, "<value>")
+        text = _QUOTED.sub("<value>", text)
+        text = _WINDOWS_PATH.sub("<path>", text)
+        text = _RELATIVE_PATH.sub("<path>", text)
+    text = redact_log_text(text, include_whitespace_credentials=True)
     text = _OGC_TOKEN.sub("<token>", text)
     text = _EMAIL.sub("<email>", text)
     text = _URL.sub(_scrub_url, text)
@@ -103,19 +122,51 @@ def scrub_text(value: Any, max_chars: int) -> str | None:
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
 
 
+def _strings(values: Iterable[Any]) -> set[str]:
+    """String leaves of argument values that are long enough to recognize in a message."""
+    found: set[str] = set()
+    for value in values:
+        if isinstance(value, str) and len(value) >= 3:
+            found.add(value)
+        elif isinstance(value, Mapping):
+            found |= _strings(value.values())
+        elif isinstance(value, list | tuple):
+            found |= _strings(value)
+    return found
+
+
 def _scrub_url(match: re.Match[str]) -> str:
     # Keep scheme, host and path shape; queries and fragments often carry tokens.
     url = match.group(0).split("?", 1)[0].split("#", 1)[0]
     return _UUID.sub("<id>", url)
 
 
-def argument_names(args: Mapping[str, Any]) -> str | None:
-    """Sorted argument names without values or ``intent``, capped."""
-    names = sorted(str(key) for key in args if key != INTENT_ARG)
+def argument_names(args: Mapping[str, Any], declared: frozenset[str] | None = None) -> str | None:
+    """Sorted argument names without values or ``intent``, capped.
+
+    :param declared: The tool's declared names; any other key (agent-chosen text)
+        is stored as ``<unknown>``, every key when ``None``.
+    """
+    names = sorted(
+        {
+            str(key) if _known_name(str(key), declared) else UNKNOWN_ARG
+            for key in args
+            if key != INTENT_ARG
+        }
+    )
     joined = ",".join(names)
     if not joined:
         return None
     return joined[:ARG_KEYS_MAX_CHARS]
+
+
+def _known_name(name: str, declared: frozenset[str] | None) -> bool:
+    return declared is not None and name in declared
+
+
+def safe_tool_name(name: str, declared: frozenset[str] | None) -> str:
+    """*name* when the server declares that tool, else ``<unknown_tool>``."""
+    return name[:64] if declared is not None else UNKNOWN_TOOL
 
 
 def fingerprint(*parts: str | None) -> str:
@@ -275,35 +326,48 @@ async def observe_call(
     error_code: str | None,
     error_message: str | None,
     confirm: bool,
-    write_tool: bool,
+    declared_args: frozenset[str] | None,
     now: int | None = None,
 ) -> None:
     """Record what one ``tools/call`` says about friction. Never raises.
 
     A failed call writes a ``call_error`` row; a successful write-tool dry run
-    waits in the tracker; a confirmed call clears it. Expired dry runs are
-    written as ``dry_run_only`` rows on every pass.
+    waits in the tracker; any ``confirm:true`` call clears it. Expired dry runs
+    are written as ``dry_run_only`` rows on every pass. The feedback tools
+    themselves are not recorded.
+
+    :param declared_args: The tool's declared argument names; ``None`` for a tool
+        the server does not declare, whose agent-chosen name is not stored.
     """
     try:
         store: McpSignalStore = app_state.mcp_signal_store
         stamp = int(time.time()) if now is None else now
         tracker = dry_run_tracker(app_state)
+        write_tool = declared_args is not None and "confirm" in declared_args
+        if write_tool and confirm:
+            tracker.confirm(caller, tool)
+        rows: list[McpSignal] = []
+        if tool in FEEDBACK_TOOL_NAMES:
+            rows.extend(tracker.expired(stamp))
+            for row in rows:
+                await asyncio.to_thread(store.record, row)
+            return
+        tool = safe_tool_name(tool, declared_args)
         base = McpSignal(
             kind=KIND_CALL_ERROR,
             source=SOURCE_MCP_HTTP,
-            tool=tool[:64],
+            tool=tool,
             principal_kind=caller.principal_kind,
             owner_key=caller.owner_key,
             account_id=caller.account_id,
             fingerprint="",
             created_at=stamp,
-            arg_keys=argument_names(args),
+            arg_keys=argument_names(args, declared_args),
             intent=scrub_text(intent, INTENT_MAX_CHARS),
             session_id=_session_arg(args),
         )
-        rows: list[McpSignal] = []
         if outcome == "error":
-            template = scrub_text(error_message, TEMPLATE_MAX_CHARS)
+            template = scrub_text(error_message, TEMPLATE_MAX_CHARS, argument_values=args.values())
             rows.append(
                 replace(
                     base,
@@ -312,9 +376,7 @@ async def observe_call(
                     fingerprint=fingerprint(tool, error_code, template),
                 )
             )
-        elif write_tool and confirm:
-            tracker.confirm(caller, tool)
-        elif write_tool:
+        elif write_tool and not confirm:
             tracker.note(
                 caller,
                 tool,
@@ -333,8 +395,9 @@ async def observe_call(
 
 
 def _session_arg(args: Mapping[str, Any]) -> str | None:
+    """``session_id`` only when it has the shape of a session id."""
     value = args.get("session_id")
-    if isinstance(value, str) and 0 < len(value) <= 64:
+    if isinstance(value, str) and _SESSION_ID.match(value):
         return value
     return None
 
@@ -370,7 +433,8 @@ async def send_feedback(
     """
     from omnigent.server.mcp_endpoint import ToolFailure
 
-    tool = _required_text(args, "tool").strip()[:64]
+    raw_tool = _required_text(args, "tool").strip()
+    tool = raw_tool if _SAFE_NAME.match(raw_tool) else "general"
     tried = _required_text(args, "tried")
     happened = _required_text(args, "happened")
     suggestion = args.get("suggestion")

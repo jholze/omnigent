@@ -3616,8 +3616,9 @@ class SqlMcpToolSignal(OmnigentBase):
     """One agent-friction signal from ``/mcp``: a failed call, an unconfirmed dry run,
     agent feedback, or a digest delivery marker.
 
-    Successful calls are never stored. Argument values never are either: only their
-    names, plus redacted, length-capped text. Times are epoch seconds.
+    Successful calls are never stored. Arguments are stored by declared name only;
+    error text has argument values, quoted strings, secrets, ids, emails and paths
+    replaced, and every text field is capped. Times are epoch seconds.
     """
 
     __tablename__ = "mcp_tool_signals"

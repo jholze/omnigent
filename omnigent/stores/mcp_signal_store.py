@@ -10,6 +10,7 @@ import uuid
 from dataclasses import dataclass
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlMcpToolSignal, current_workspace_id
@@ -95,19 +96,24 @@ class McpSignalStore:
                 statement = statement.where(SqlMcpToolSignal.account_id == account_id)
             return int(session.execute(statement).scalar_one())
 
-    def list_since(self, owner_key: str, since: int) -> list[McpSignal]:
-        """Signals (not delivery markers) for *owner_key* at or after *since*, newest first."""
+    def list_since(
+        self, owner_key: str, since: int, *, account_id: str | None = None
+    ) -> list[McpSignal]:
+        """Signals (not delivery markers) for *owner_key* at or after *since*, newest first.
+
+        :param account_id: Only that agent account's signals; ``None`` reads them all.
+        """
         with self._session("list_mcp_signals_for_digest") as session:
+            statement = select(SqlMcpToolSignal).where(
+                SqlMcpToolSignal.workspace_id == current_workspace_id(),
+                SqlMcpToolSignal.owner_key == owner_key,
+                SqlMcpToolSignal.created_at >= since,
+                SqlMcpToolSignal.kind.in_(SIGNAL_KINDS),
+            )
+            if account_id is not None:
+                statement = statement.where(SqlMcpToolSignal.account_id == account_id)
             rows = session.execute(
-                select(SqlMcpToolSignal)
-                .where(
-                    SqlMcpToolSignal.workspace_id == current_workspace_id(),
-                    SqlMcpToolSignal.owner_key == owner_key,
-                    SqlMcpToolSignal.created_at >= since,
-                    SqlMcpToolSignal.kind.in_(SIGNAL_KINDS),
-                )
-                .order_by(SqlMcpToolSignal.created_at.desc())
-                .limit(MAX_SIGNALS_READ)
+                statement.order_by(SqlMcpToolSignal.created_at.desc()).limit(MAX_SIGNALS_READ)
             ).scalars()
             return [_to_signal(row) for row in rows]
 
@@ -135,6 +141,46 @@ class McpSignalStore:
                     SqlMcpToolSignal.kind == KIND_DIGEST_DELIVERED,
                 )
             ).scalar_one_or_none()
+
+    def claim_delivery(self, owner_key: str, period: str, now: int) -> str | None:
+        """Insert the delivery marker for *owner_key* and *period* (e.g. ``2026-W50``).
+
+        The id is derived from both, so only one process wins a period; the loser gets
+        ``None``. Call :meth:`release_delivery` when the delivery then fails.
+        """
+        marker_id = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"omnigent:mcp-digest:{current_workspace_id()}:{owner_key}:{period}",
+        ).hex
+        try:
+            self.record(
+                McpSignal(
+                    id=marker_id,
+                    kind=KIND_DIGEST_DELIVERED,
+                    source=SOURCE_SERVER,
+                    tool="-",
+                    principal_kind="server",
+                    owner_key=owner_key,
+                    fingerprint=period,
+                    created_at=now,
+                )
+            )
+        except IntegrityError:
+            return None
+        return marker_id
+
+    def release_delivery(self, marker_id: str) -> None:
+        """Remove a claimed marker so the next pass retries the delivery."""
+
+        def _write(session: Session) -> None:
+            session.execute(
+                delete(SqlMcpToolSignal).where(
+                    SqlMcpToolSignal.workspace_id == current_workspace_id(),
+                    SqlMcpToolSignal.id == marker_id,
+                )
+            )
+
+        run_write_transaction(self._session, "release_mcp_digest_delivery", _write)
 
     def prune(self, before: int) -> int:
         """Delete rows older than *before*; returns how many were removed."""

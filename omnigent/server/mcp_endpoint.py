@@ -933,8 +933,12 @@ def _tool_result(
     return result
 
 
-def _declared_tool_properties() -> dict[str, frozenset[str]]:
-    """Argument names each tool declares, from the same catalogs ``tools/list`` serves."""
+def _declared_tool_properties(*, feedback: bool = False) -> dict[str, frozenset[str]]:
+    """Argument names each tool declares, from the same catalogs ``tools/list`` serves.
+
+    :param feedback: Whether ``mcp_feedback`` is on: adds its tools and the
+        optional ``intent`` to every tool, as ``tools/list`` then advertises.
+    """
     from omnigent.server.agent_onboarding import onboarding_tool_definitions
     from omnigent.server.mcp_chat import chat_tool_definitions
     from omnigent.server.mcp_extensions import automation_tool_definitions
@@ -944,12 +948,14 @@ def _declared_tool_properties() -> dict[str, frozenset[str]]:
         *automation_tool_definitions(),
         *chat_tool_definitions(),
         *onboarding_tool_definitions(),
-        *feedback_tool_definitions(),
     ]
-    # ``intent`` is accepted everywhere and stripped before dispatch.
+    if not feedback:
+        return {
+            tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools
+        }
     return {
         tool["name"]: frozenset({*tool["inputSchema"].get("properties", {}), INTENT_ARG})
-        for tool in tools
+        for tool in [*tools, *feedback_tool_definitions()]
     }
 
 
@@ -973,7 +979,7 @@ def _dispatchable(name: str) -> bool:
 
 
 def validate_tool_arguments(
-    name: str, args: Mapping[str, Any], *, dispatchable: bool = False
+    name: str, args: Mapping[str, Any], *, dispatchable: bool = False, feedback: bool = False
 ) -> None:
     """Refuse arguments outside the called tool's schema before any side effect.
 
@@ -990,10 +996,11 @@ def validate_tool_arguments(
         though no catalog declares it (a monkeypatched or plugin handler).
         Such a name fails closed with ``invalid_arguments`` instead of
         skipping validation.
+    :param feedback: Whether ``mcp_feedback`` is on, so ``intent`` and its tools exist.
     :raises ToolFailure: ``invalid_arguments`` on an unknown key, a
         non-boolean ``confirm``/``wait``, or a dispatchable-but-undeclared name.
     """
-    properties = _declared_tool_properties().get(name)
+    properties = _declared_tool_properties(feedback=feedback).get(name)
     if properties is None:
         if dispatchable:
             raise ToolFailure(
@@ -1033,6 +1040,7 @@ async def _perform_call(
     error_message: str | None = None
     confirm = False
     intent: Any = None
+    feedback_on = feedback_enabled(request.app.state)
     try:
         if not isinstance(name, str) or not name:
             outcome, error_code = "error", "validation_error"
@@ -1043,6 +1051,8 @@ async def _perform_call(
             outcome, error_code = "error", "validation_error"
             return _tool_result("arguments must be an object", is_error=True)
         confirm = args.get("confirm") is True
+        if feedback_on:
+            intent = args.get(INTENT_ARG)
         if getattr(request.state, "mcp_rate_limited", False):
             retry = int(getattr(request.state, "mcp_retry_after", 1))
             outcome, error_code = "error", "rate_limited"
@@ -1068,9 +1078,11 @@ async def _perform_call(
             # Fail closed: a name _call_tool can dispatch (e.g. a patched-in
             # handler) but no catalog declares must not skip validation.
             # Truly unknown names fall through and keep their Unknown tool error.
-            validate_tool_arguments(name, args, dispatchable=_dispatchable(name))
-            intent = args.get(INTENT_ARG)
-            args = {key: value for key, value in args.items() if key != INTENT_ARG}
+            validate_tool_arguments(
+                name, args, dispatchable=_dispatchable(name), feedback=feedback_on
+            )
+            if feedback_on:
+                args = {key: value for key, value in args.items() if key != INTENT_ARG}
             reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)
         except ToolFailure as exc:
@@ -1122,20 +1134,24 @@ async def _perform_call(
                 outcome=outcome,
                 error_code=error_code,
             )
-            if feedback_enabled(request.app.state) and isinstance(args, dict):
-                await observe_call(
-                    request.app.state,
-                    _signal_caller(agent, user_id, account_id, owner_id),
-                    tool=name,
-                    args=args,
-                    intent=intent,
-                    outcome=outcome,
-                    error_code=error_code,
-                    error_message=error_message,
-                    confirm=confirm,
-                    write_tool="confirm" in _declared_tool_properties().get(name, frozenset()),
-                )
-                maybe_deliver_digests(request.app.state)
+            if feedback_on and isinstance(args, dict):
+                try:
+                    await observe_call(
+                        request.app.state,
+                        _signal_caller(agent, user_id, account_id, owner_id),
+                        tool=name,
+                        args=args,
+                        intent=intent,
+                        outcome=outcome,
+                        error_code=error_code,
+                        error_message=error_message,
+                        confirm=confirm,
+                        declared_args=_declared_tool_properties(feedback=True).get(name),
+                    )
+                    maybe_deliver_digests(request.app.state)
+                except Exception:
+                    # Feedback is best effort; it must not replace the tool result.
+                    _logger.warning("mcp feedback: observing a call failed", exc_info=True)
 
 
 def _agent_identity(
@@ -1731,6 +1747,7 @@ async def _call_feedback_tool(
             getattr(state, "mcp_feedback_conversation_store", None),
             caller.owner_key,
             days=days,
+            account_id=caller.account_id,
         )
     session_id = args.get("session_id")
     readable = False
