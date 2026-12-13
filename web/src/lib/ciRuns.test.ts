@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ciRun } from "@/test/ciRunFixtures";
 import {
+  ciNotConnectedReason,
   ciRunFromSummary,
   ciRunIdFromOutput,
   ciRunNameFromCommand,
@@ -50,6 +51,22 @@ describe("ciRunNameFromCommand", () => {
     expect(isDetachedCiCommand("omnigent ci run --detach --name a -- x")).toBe(true);
     expect(isDetachedCiCommand("omnigent ci run --name a -- x --detach")).toBe(false);
     expect(ciRunIdFromOutput("Started CI run ci_ab12 (a) in the background.")).toBe("ci_ab12");
+  });
+});
+
+describe("ciNotConnectedReason", () => {
+  it("reads the start warning and the result line", () => {
+    expect(
+      ciNotConnectedReason(
+        "omnigent ci run: NOT CONNECTED — session s1 on http://a (session): HTTP 404. " +
+          "The run continues, but the session will not show it.",
+      ),
+    ).toBe("session s1 on http://a (session): HTTP 404");
+    const result = "CI u: passed — 3 passed in 1s · NOT CONNECTED to http://a (HTTP 404)";
+    expect(ciNotConnectedReason(result)).toBe("http://a (HTTP 404)");
+    expect(ciRunFromSummary(result)?.status).toBe("passed");
+    expect(ciNotConnectedReason("CI u: passed — 3 passed in 1s")).toBeNull();
+    expect(ciNotConnectedReason(null)).toBeNull();
   });
 });
 

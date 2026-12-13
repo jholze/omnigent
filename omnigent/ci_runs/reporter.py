@@ -165,6 +165,7 @@ def run_and_report(
     log_path: Path | None = None,
     notify_agent: bool = False,
     echo: IO[str] | None = None,
+    banner: str | None = None,
     clock: Callable[[], float] = time.time,
 ) -> tuple[int, CiRun]:
     """Run *command*, tee it to the log, report progress; returns its exit code and last state.
@@ -172,6 +173,7 @@ def run_and_report(
     :param post: Sends a session event; ``None`` runs without reporting.
     :param notify_agent: Post a wake message with the result when the run ends.
     :param echo: Where to copy the command's output, e.g. ``sys.stdout``.
+    :param banner: A line written at the top of the log, e.g. a connection warning.
     """
     run_id = run_id or new_run_id()
     log_path = log_path or default_log_path(run_id)
@@ -192,6 +194,8 @@ def run_and_report(
         log_path.open("w", encoding="utf-8") as log,
         events_path.open("r", encoding="utf-8") as events,
     ):
+        if banner:
+            log.write(banner + "\n")
         try:
             process = subprocess.Popen(
                 list(command),

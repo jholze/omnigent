@@ -9,6 +9,8 @@ from pathlib import Path
 
 import click
 
+from omnigent.ci_runs.connection import NOT_CONNECTED, SessionReporter
+
 # The session an agent's shell belongs to, in order of preference.
 SESSION_ENV_VARS = ("OMNIGENT_TERMINAL_LAUNCH_SESSION_ID", "OMNIGENT_RUNNER_PRIMARY_SESSION_ID")
 
@@ -22,42 +24,50 @@ def session_from_environment(environ: dict[str, str] | None = None) -> str | Non
     return None
 
 
-def _make_poster(server: str | None, session_id: str):  # type: ignore[no-untyped-def]
-    """A poster for *session_id*'s events, or ``None`` when no server is reachable."""
+def _make_reporter(server: str | None, session_id: str) -> SessionReporter | None:
+    """A reporter for *session_id* on its own server, or ``None`` when none is found."""
     import httpx
 
     from omnigent.chat import _remote_headers
-    from omnigent.cli import _load_effective_config, _resolve_attach_server, _trust_env_for
+    from omnigent.ci_runs.connection import SessionReporter, resolve_server
+    from omnigent.cli import _load_effective_config, _trust_env_for
+    from omnigent.host.local_server import local_server_url_if_healthy
 
-    base_url = _resolve_attach_server(server, _load_effective_config().get("server"))
-    if base_url is None:
-        click.echo(
-            "omnigent ci run: no Omnigent server found; running without reporting.", err=True
-        )
+    resolved = resolve_server(
+        explicit=server,
+        environ=os.environ,
+        in_session=session_from_environment() == session_id,
+        configured=lambda: _load_effective_config().get("server"),
+        local=local_server_url_if_healthy,
+    )
+    if resolved is None:
         return None
     client = httpx.Client(
-        base_url=base_url.rstrip("/"),
-        headers=_remote_headers(server_url=base_url, host_id=None),
+        base_url=resolved.url,
+        headers=_remote_headers(server_url=resolved.url, host_id=None),
         timeout=10.0,
-        trust_env=_trust_env_for(base_url),
+        trust_env=_trust_env_for(resolved.url),
     )
-    warned = False
+    return SessionReporter(server=resolved, session_id=session_id, client=client)
 
-    def post(event_type: str, data: dict[str, object]) -> bool:
-        nonlocal warned
-        try:
-            response = client.post(
-                f"/v1/sessions/{session_id}/events", json={"type": event_type, "data": data}
-            )
-            response.raise_for_status()
-            return True
-        except httpx.HTTPError as exc:
-            if not warned:
-                warned = True
-                click.echo(f"omnigent ci run: could not report to the session ({exc}).", err=True)
-            return False
 
-    return post
+def _connect(server: str | None, session_id: str | None) -> SessionReporter | None:
+    """Resolve and check the session's server, printing a loud warning on failure."""
+    if session_id is None:
+        click.echo("omnigent ci run: not in a session (no session id); the run is not shown.")
+        return None
+    reporter = _make_reporter(server, session_id)
+    if reporter is None:
+        click.echo(
+            f"omnigent ci run: {NOT_CONNECTED} — no Omnigent server found for session "
+            f"{session_id}; the run is not shown."
+        )
+        return None
+    if not reporter.check():
+        message = reporter.warning()
+        click.echo(message)
+        click.echo(message, err=True)
+    return reporter
 
 
 def register_ci_commands(cli: click.Group) -> None:
@@ -84,7 +94,11 @@ def register_ci_commands(cli: click.Group) -> None:
     )
     @click.option("--log", "log_path", type=click.Path(path_type=Path), default=None)
     @click.option("--session", "session_id", default=None, help="Session id (default: current).")
-    @click.option("--server", default=None, help="Omnigent server URL (default: configured).")
+    @click.option(
+        "--server",
+        default=None,
+        help="Omnigent server URL (default: the session's own server, else configured).",
+    )
     @click.option("--run-id", default=None, hidden=True)
     @click.option("--quiet", is_flag=True, hidden=True, help="Do not echo the command's output.")
     @click.argument("command", nargs=-1, type=click.UNPROCESSED, required=True)
@@ -120,10 +134,12 @@ def register_ci_commands(cli: click.Group) -> None:
         run_id = run_id or new_run_id()
         log_path = (log_path or default_log_path(run_id)).expanduser().resolve()
         session_id = session_id or session_from_environment()
+        reporter = _connect(server, session_id)
         if detach:
             extra = [
                 *(["--session", session_id] if session_id else []),
-                *(["--server", server] if server else []),
+                # The background run reports where this check went.
+                *(["--server", reporter.server.url] if reporter else []),
             ]
             if notify is False:
                 extra.append("--no-notify")
@@ -137,21 +153,26 @@ def register_ci_commands(cli: click.Group) -> None:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            wake = "You get a message with the result when it ends; no need to poll the log."
+            if reporter is not None and reporter.connected and notify is not False:
+                after = "You get a message with the result when it ends; no need to poll the log."
+            else:
+                after = f"No message will arrive when it ends; check the log. {NOT_CONNECTED}."
             click.echo(
-                f"Started CI run {run_id} ({name}) in the background. Log: {log_path}. "
-                + (wake if session_id and notify is not False else "")
+                f"Started CI run {run_id} ({name}) in the background. Log: {log_path}. {after}"
             )
             return
-        post = _make_poster(server, session_id) if session_id else None
         exit_code, final = run_and_report(
             name=name,
             command=command,
-            post=post,
+            post=reporter,
+            banner=None if reporter is None or reporter.connected else reporter.warning(),
             run_id=run_id,
             log_path=log_path,
             notify_agent=bool(notify),
             echo=None if quiet else sys.stdout,
         )
-        click.echo(summary_line(final))
+        suffix = "" if reporter is None else reporter.summary_suffix()
+        if reporter is None and session_id is not None:
+            suffix = f" · {NOT_CONNECTED} (no server found)"
+        click.echo(summary_line(final) + suffix)
         sys.exit(exit_code)

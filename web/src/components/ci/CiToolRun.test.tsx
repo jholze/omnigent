@@ -29,6 +29,53 @@ describe("ToolCard for omnigent ci run", () => {
     expect(screen.getByTestId("ci-run-card")).toHaveAttribute("data-status", "passed");
   });
 
+  it("says so instead of spinning when the run cannot reach the session", () => {
+    const warning =
+      "omnigent ci run: NOT CONNECTED — session s1 on http://a.example (config): HTTP 401. " +
+      "The run continues, but the session will not show it.\nStarted CI run ci_ab12 (unit) " +
+      "in the background.";
+    render(
+      <ToolCard
+        name="Bash"
+        arguments={{ command: command.replace("run", "run --detach") }}
+        output={warning}
+        state="output-available"
+      />,
+    );
+    const card = screen.getByTestId("ci-run-card");
+    expect(card).toHaveAttribute("data-connected", "false");
+    expect(screen.getByTestId("ci-status-tag")).toHaveTextContent("Not connected");
+    expect(screen.getByTestId("ci-not-connected")).toHaveTextContent(
+      "session s1 on http://a.example (config): HTTP 401",
+    );
+  });
+
+  it("trusts a report that reached the session over a stale warning", () => {
+    useCiRunsStore.setState({ byConversation: { c1: [ciRun({ runId: "ci_ab12" })] } });
+    render(
+      <ToolCard
+        name="Bash"
+        arguments={{ command }}
+        output="omnigent ci run: NOT CONNECTED — x. Started CI run ci_ab12 (unit)"
+        state="output-available"
+      />,
+    );
+    expect(screen.getByTestId("ci-run-card")).toHaveAttribute("data-connected", "true");
+  });
+
+  it("shows a run the agent typed into a terminal", () => {
+    useCiRunsStore.setState({ byConversation: { c1: [ciRun({ failed: 1 })] } });
+    render(
+      <ToolCard
+        name="sys_terminal_send"
+        arguments={{ terminal: "zsh", session: "ci", text: command }}
+        output="{}"
+        state="output-available"
+      />,
+    );
+    expect(screen.getByTestId("ci-run-card")).toHaveTextContent("1failed");
+  });
+
   it("leaves other shell rows alone", () => {
     render(
       <ToolCard
