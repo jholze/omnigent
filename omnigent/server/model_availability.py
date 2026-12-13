@@ -23,9 +23,9 @@ def classify_failure(
 ) -> Reason | None:
     if code == "budget_exhausted":
         return "budget"
-    text = f"{code} {message}".lower().replace("_", " ")
+    text = f"{message} {code}".lower().replace("_", " ")
     if status is None and (
-        match := re.search(r"\b(?:http|status|error code)[: ]+(401|402|403|429)\b", text)
+        match := re.search(r"\b(?:(?:http|status|error code)[: ]+|^)(401|402|403|429)\b", text)
     ):
         status = int(match[1])
     if status in (401, 403):
@@ -150,6 +150,12 @@ class AvailabilityRegistry:
             row.state = "half_open"
             row.last_probe = now
             return True
+
+    def release_probe(self, target: Target) -> None:
+        with self._lock:
+            row = self._effective(target)
+            if row.state == "half_open":
+                row.state = "open"
 
     def success(self, target: Target, now: float) -> None:
         with self._lock:
