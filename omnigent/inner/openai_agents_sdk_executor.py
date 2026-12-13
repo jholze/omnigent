@@ -1836,7 +1836,15 @@ class OpenAIAgentsSDKExecutor(Executor):
                 if self._alternate:
                     await self._alternate.close()
                 self._session_states.clear()
-                self._alternate = build(index) if index else None
+                # AC-9 Only skip construction failures, never execution errors.
+                try:
+                    self._alternate = build(index) if index else None
+                except (KeyError, ValueError, RuntimeError, OSError):
+                    from omnigent.inner.provider_fallback import InvalidBinding
+
+                    self._alternate = None
+                    self._binding_index = 0
+                    raise InvalidBinding from None
                 self._binding_index = index
             worker = self._alternate or self
             turn_config = config
@@ -2142,7 +2150,20 @@ class OpenAIAgentsSDKExecutor(Executor):
                         redact_log_text(log_detail),
                         redact_log_text(traceback.format_exc()),
                     )
-                    yield ExecutorError(message=f"OpenAI Agents SDK error: {safe_detail}")
+                    # AC-2 Preserve transport metadata at the SDK boundary.
+                    failure = ExecutorError(message=f"OpenAI Agents SDK error: {safe_detail}")
+                    if self.fallback:
+                        from openai import APIConnectionError, APIStatusError
+
+                        from omnigent.util.http_retry import parse_retry_after
+
+                        failure.transport_error = isinstance(exc, APIConnectionError)
+                        if isinstance(exc, APIStatusError):
+                            failure.status_code = exc.status_code
+                            failure.retry_after = parse_retry_after(
+                                exc.response.headers.get("retry-after")
+                            )
+                    yield failure
                 return
             finally:
                 # If the outer generator was aclose'd before the

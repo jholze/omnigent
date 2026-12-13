@@ -118,6 +118,12 @@ class ExecutorEvent:
     """Base class for events from an executor."""
 
 
+# AC-13
+@dataclass
+class FallbackDecision(ExecutorEvent):
+    item: dict[str, str | bool]
+
+
 @dataclass
 class ExecutorWait(ExecutorEvent):
     """A checked external prerequisite is still pending before input delivery.
@@ -426,6 +432,10 @@ class ExecutorError(ExecutorEvent):
     title: str | None = None
     remediation: str | None = None
     undelivered: bool = False
+    # AC-2
+    retry_after: float | None = None
+    status_code: int | None = None
+    transport_error: bool = False
     runtime_connection: ExecutorRuntimeConnection | None = None
 
 

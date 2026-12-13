@@ -5263,14 +5263,20 @@ def server(
     server_llm = parse_server_llm(cfg.get("llm"))
 
     provider_monitor = None
-    if "fallback" in cfg:
+    # AC-1, AC-4
+    raw_fallback = cfg.get("fallback")
+    if isinstance(raw_fallback, dict) and raw_fallback.get("enabled") is True:
+        from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
         from omnigent.fallback import parse_fallback
+        from omnigent.onboarding.acp_auth import acp_agents
         from omnigent.onboarding.provider_config import load_providers
 
         providers = load_providers({"providers": cfg.get("providers")})
         fallback_settings = parse_fallback(
-            cfg["fallback"],
-            {
+            raw_fallback,
+            {agent.slug: set() for agent in acp_agents(cfg)}
+            | {slug: set() for slug in ACP_CLI_HARNESSES}
+            | {
                 name: {
                     model
                     for family in provider.families.values()
