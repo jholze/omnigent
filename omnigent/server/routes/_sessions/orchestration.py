@@ -3786,6 +3786,9 @@ async def _persist_external_conversation_item_unlocked(
     if is_peer_wake_marker and isinstance(item.data, MessageData):
         # The wire marker is hidden so older servers also preserve pending uploads.
         item = item.model_copy(update={"data": item.data.model_copy(update={"is_meta": False})})
+    if item.stable_id is not None and (session_id, item.stable_id) in _folded_seed_echoes:
+        # A forwarder retry of a seed echo, which was folded into the seed item.
+        return _folded_seed_echoes[(session_id, item.stable_id)][0]
     if item.stable_id is not None and drains_pending_inputs:
         # A forwarder retry of a mirror already persisted under its source-derived
         # id: nothing to drain, persist or publish. Draining again could match a
@@ -3933,6 +3936,11 @@ async def _persist_external_conversation_item_unlocked(
         seed_echo_id is not None and (session_id, seed_echo_id) in _dispatched_seed_ids
     )
     if echoes_saved_item:
+        if item.stable_id is not None:
+            _folded_seed_echoes[(session_id, item.stable_id)] = (
+                cast("str", seed_echo_id),
+                time.monotonic(),
+            )
         item = item.model_copy(update={"stable_id": seed_echo_id})
     # Build the batch: skipped entries first (their positions must precede
     # the matched item to match broadcast order), then the anchor. Each
@@ -3963,7 +3971,7 @@ async def _persist_external_conversation_item_unlocked(
         raise
     persisted = persisted_items[len(skipped_new_items)]
     if echoes_saved_item:
-        _dispatched_seed_ids.discard((session_id, persisted.id))
+        _dispatched_seed_ids.pop((session_id, persisted.id), None)
     if persisted.deduplicated and not echoes_saved_item:
         # A re-post of an already-committed item: nothing new to render or
         # title. Every pending entry consumed above belongs to a LATER user
@@ -7810,6 +7818,7 @@ async def _persist_native_terminal_failure(
     *,
     created_by: str | None,
     failure_context: FailureContext | None = None,
+    adopt_stable_id: bool = False,
 ) -> str:
     """
     Persist a consumed user message and terminal-start error.
@@ -7841,10 +7850,14 @@ async def _persist_native_terminal_failure(
     :param created_by: Authenticated posting actor, e.g.
         ``"alice@example.com"``; ``None`` in single-user mode.
     :param failure_context: Normalized cause metadata from the runner's ensure response.
+    :param adopt_stable_id: Save the message under its ``stable_id``, so a message
+        already stored under that id (a seed) is reused rather than copied.
     :returns: Store-assigned id of the consumed user message item.
     """
     turn_id = generate_task_id()
-    user_item = _build_new_item(body, turn_id, created_by=created_by)
+    user_item = _build_new_item(
+        body, turn_id, created_by=created_by, adopt_stable_id=adopt_stable_id
+    )
     persisted_items = await asyncio.to_thread(
         conversation_store.append,
         session_id,
@@ -9608,17 +9621,41 @@ async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
 # message waits behind it, and how many callers use that lock.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session ids
 _seed_delivery_locks: dict[str, tuple[asyncio.Lock, int]] = {}
-# (session id, seed item id) of dispatched seeds whose transcript echo is still due.
+# Dispatched seeds whose transcript echo may still arrive: (session id, seed item id)
+# to when it was dispatched (monotonic).
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique item ids
-_dispatched_seed_ids: set[tuple[str, str]] = set()
-# Failures after which the runner may already hold the seed: sending it again
-# could run it twice, so these leave the seed claimed.
-_SEED_MAYBE_DELIVERED_ERRORS = (
-    httpx.ReadTimeout,
-    httpx.WriteTimeout,
-    httpx.ReadError,
-    httpx.RemoteProtocolError,
-)
+_dispatched_seed_ids: dict[tuple[str, str], float] = {}
+# Echoes folded into their seed: (session id, the echo's own stable id) to
+# (seed item id, when folded), so a forwarder retry of the echo lands there too.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique item ids
+_folded_seed_echoes: dict[tuple[str, str], tuple[str, float]] = {}
+# Matches the pending-input TTL: no echo is matched to a dispatch after it.
+_SEED_ECHO_TTL_S = 600.0
+
+
+def _forget_stale_seed_echoes() -> None:
+    """Drop dispatch and echo records older than :data:`_SEED_ECHO_TTL_S`."""
+    cutoff = time.monotonic() - _SEED_ECHO_TTL_S
+    for key in [key for key, at in _dispatched_seed_ids.items() if at < cutoff]:
+        del _dispatched_seed_ids[key]
+    for key in [key for key, (_, at) in _folded_seed_echoes.items() if at < cutoff]:
+        del _folded_seed_echoes[key]
+
+
+def _seed_may_have_reached_runner(exc: BaseException) -> bool:
+    """Whether a failed seed dispatch may still have delivered the message.
+
+    The native forward wraps transport errors, so the cause chain is searched.
+    Only a failure to connect proves the runner never got it.
+    """
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+            return False
+        if isinstance(cause, (httpx.TransportError, ConnectionError)):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 async def deliver_unsent_seed(
@@ -9695,39 +9732,53 @@ async def _claim_and_dispatch_seed(
             value=seed_id,
         )
 
-    claimed = await asyncio.to_thread(
-        conversation_store.replace_label_if,
-        conv.id,
-        UNSENT_SEED_LABEL_KEY,
-        expected=seed_id,
-        value=None,
-    )
-    if not claimed:
-        return False
-    seed = await asyncio.to_thread(conversation_store.get_item, conv.id, seed_id)
-    if seed is None or not isinstance(seed.data, MessageData) or seed.data.role != "user":
-        return False
-    event = SessionEventInput(
-        type="message",
-        data={"role": "user", "content": seed.data.content, "stable_id": seed_id},
+    claim = asyncio.ensure_future(
+        asyncio.to_thread(
+            conversation_store.replace_label_if,
+            conv.id,
+            UNSENT_SEED_LABEL_KEY,
+            expected=seed_id,
+            value=None,
+        )
     )
     try:
-        # Checked here, not in the dispatch, which would save a failed copy of the seed.
+        claimed = await asyncio.shield(claim)
+    except asyncio.CancelledError:
+        # Cancelled while the claim was written: give back a claim it made.
+        if await claim:
+            await unclaim()
+        raise
+    if not claimed:
+        return False
+    try:
+        seed = await asyncio.to_thread(conversation_store.get_item, conv.id, seed_id)
+        if seed is None or not isinstance(seed.data, MessageData) or seed.data.role != "user":
+            return False
+        event = SessionEventInput(
+            type="message",
+            data={"role": "user", "content": seed.data.content, "stable_id": seed_id},
+        )
+        # Checked here, not in the dispatch, so a failure turn reuses the stored seed.
         ready = await _ensure_native_terminal_ready(
             runner_client, conv.id, conv, runner_router=runner_router
         )
         if ready.error is not None:
-            _logger.warning(
-                "Seed of session %s waits for its terminal: %s",
+            await _persist_native_terminal_failure(
                 conv.id,
-                ready.error.message,
-                extra={"session_id": conv.id},
+                conv,
+                event,
+                conversation_store,
+                ready.error,
+                runner_router,
+                created_by=seed.created_by,
+                failure_context=ready.failure_context,
+                adopt_stable_id=True,
             )
-            await unclaim()
             return False
         if ready.policy_notice is not None:
             await _persist_native_policy_notice(conv.id, conversation_store, ready.policy_notice)
-        _dispatched_seed_ids.add((conv.id, seed_id))
+        _forget_stale_seed_echoes()
+        _dispatched_seed_ids[(conv.id, seed_id)] = time.monotonic()
         await _dispatch_session_event_to_runner(
             conv.id,
             conv,
@@ -9742,11 +9793,11 @@ async def _claim_and_dispatch_seed(
             native_terminal_ready=True,
             host_store=host_store,
         )
-    except _SEED_MAYBE_DELIVERED_ERRORS:
-        raise
-    except BaseException:
-        _dispatched_seed_ids.discard((conv.id, seed_id))
-        await unclaim()
+    except BaseException as exc:
+        if not _seed_may_have_reached_runner(exc):
+            # Not delivered: the next runner connect or message sends it.
+            _dispatched_seed_ids.pop((conv.id, seed_id), None)
+            await unclaim()
         raise
     return True
 

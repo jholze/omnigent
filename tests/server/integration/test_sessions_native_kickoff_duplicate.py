@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities.conversation import ErrorData
@@ -198,6 +199,9 @@ async def test_unsent_native_seed_is_sent_once_and_its_echo_lands_on_it(
     assert refreshed is not None and UNSENT_SEED_LABEL_KEY not in refreshed.labels
 
     await _simulate_transcript_forwarder_echo(client, session_id, KICKOFF, source_id=source_id)
+    if source_id is not None:
+        # The forwarder retries a post whose response it lost.
+        await _simulate_transcript_forwarder_echo(client, session_id, KICKOFF, source_id=source_id)
 
     assert await _kickoff_message_count(client, session_id, KICKOFF_MARKER) == 1
     assert store.get_item(session_id, seed_id) is not None
@@ -206,61 +210,53 @@ async def test_unsent_native_seed_is_sent_once_and_its_echo_lands_on_it(
     assert snapshot["pending_inputs"] == []
 
 
-async def test_failed_seed_dispatch_keeps_the_seed_unsent(
-    client: httpx.AsyncClient,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    store = SqlAlchemyConversationStore(db_uri)
-    session_id, seed_id = await _native_session_with_unsent_seed(client, store)
-    conv = store.get_conversation(session_id)
-    assert conv is not None
+class _RunnerDroppingSeed(_StubRunner):
+    """Answers the terminal check but fails the seed's forward with *fault*."""
 
-    async def _runner_gone(*args: Any, **kwargs: Any) -> None:
-        raise httpx.ConnectError("runner went away")
+    def __init__(self, fault: Exception) -> None:
+        super().__init__()
+        self.fault = fault
 
-    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", _runner_gone)
-    with pytest.raises(httpx.ConnectError):
-        await deliver_unsent_seed(conv, _StubRunner(), store)  # type: ignore[arg-type]
-
-    # The next runner connect tries again.
-    refreshed = store.get_conversation(session_id)
-    assert refreshed is not None
-    assert refreshed.labels.get(UNSENT_SEED_LABEL_KEY) == seed_id
+    async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+        if KICKOFF_MARKER in json.dumps(kwargs.get("json") or {}):
+            raise self.fault
+        return await super().post(*args, **kwargs)
 
 
-async def test_seed_waits_for_a_terminal_that_is_not_ready(
+@pytest.mark.parametrize(
+    "fault,sent_again",
+    [
+        (httpx.ConnectError("runner unreachable"), True),
+        (httpx.ReadTimeout("runner took it but never answered"), False),
+        (ConnectionError("tunnel closed mid-request"), False),
+    ],
+    ids=["not-delivered", "response-lost", "tunnel-closed"],
+)
+async def test_failed_seed_forward_is_retried_only_when_it_never_arrived(
     client: httpx.AsyncClient,
     bound_runner: _StubRunner,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
+    fault: Exception,
+    sent_again: bool,
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     session_id, seed_id = await _native_session_with_unsent_seed(client, store)
     conv = store.get_conversation(session_id)
     assert conv is not None
 
-    async def _not_ready(*args: Any, **kwargs: Any) -> _NativeTerminalEnsureOutcome:
-        return _NativeTerminalEnsureOutcome(
-            error=ErrorData(
-                source="execution", code="terminal_unavailable", message="terminal is starting"
-            )
-        )
+    # The native forward reports any transport failure as a 502.
+    with pytest.raises(HTTPException):
+        await deliver_unsent_seed(conv, _RunnerDroppingSeed(fault), store)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", _not_ready)
-
-    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
-
-    # Nothing was sent or saved; the seed stays unsent for the next attempt.
-    assert not any(KICKOFF_MARKER in json.dumps(post) for post in bound_runner.posts)
-    assert await _kickoff_message_count(client, session_id, KICKOFF_MARKER) == 1
     refreshed = store.get_conversation(session_id)
     assert refreshed is not None
-    assert refreshed.labels.get(UNSENT_SEED_LABEL_KEY) == seed_id
+    # Unsent again only when the runner never got it; otherwise it could run twice.
+    assert refreshed.labels.get(UNSENT_SEED_LABEL_KEY) == (seed_id if sent_again else None)
 
 
-async def test_seed_maybe_delivered_is_not_sent_again(
+async def test_seed_whose_terminal_cannot_start_fails_visibly_once(
     client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -269,17 +265,22 @@ async def test_seed_maybe_delivered_is_not_sent_again(
     conv = store.get_conversation(session_id)
     assert conv is not None
 
-    async def _ready(*args: Any, **kwargs: Any) -> _NativeTerminalEnsureOutcome:
-        return _NativeTerminalEnsureOutcome(error=None)
+    async def _cannot_start(*args: Any, **kwargs: Any) -> _NativeTerminalEnsureOutcome:
+        return _NativeTerminalEnsureOutcome(
+            error=ErrorData(
+                source="execution", code="terminal_unavailable", message="sign-in required"
+            )
+        )
 
-    async def _response_lost(*args: Any, **kwargs: Any) -> None:
-        raise httpx.ReadTimeout("runner took the message but never answered")
+    monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", _cannot_start)
 
-    monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", _ready)
-    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", _response_lost)
-    with pytest.raises(httpx.ReadTimeout):
-        await deliver_unsent_seed(conv, _StubRunner(), store)  # type: ignore[arg-type]
+    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
 
+    # Nothing reached the runner; the failure turn reuses the stored seed.
+    assert not any(KICKOFF_MARKER in json.dumps(post) for post in bound_runner.posts)
+    assert await _kickoff_message_count(client, session_id, KICKOFF_MARKER) == 1
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert [item["message"] for item in items if item["type"] == "error"] == ["sign-in required"]
     refreshed = store.get_conversation(session_id)
     assert refreshed is not None and UNSENT_SEED_LABEL_KEY not in refreshed.labels
 

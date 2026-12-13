@@ -4494,6 +4494,7 @@ def register_events_routes(
             }
         if body.type == "message":
             # A message racing the runner's first connect goes after the seed it follows.
+            # If the seed can't be sent, this send fails too; a retry sends both.
             await deliver_unsent_seed(
                 conv,
                 runner_client,
