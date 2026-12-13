@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,6 +12,7 @@ from fastapi import APIRouter, Request
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities import Conversation
 from omnigent.errors import restart_on_stale_cursor
+from omnigent.runtime import get_caps
 from omnigent.runtime.policies.builder import load_session_usage_and_tree
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -261,11 +263,36 @@ def create_usage_router(
         ``None`` only when auth is disabled — the single-user / local case).
         """
         user_id = require_user(request, auth_provider)
-        return await asyncio.to_thread(
+        report = await asyncio.to_thread(
             _build_usage_report,
             conversation_store,
             user_id,
             include_page_details=flags.enabled(Feature.USAGE_PAGE),
         )
+
+        monitor = get_caps().provider_monitor
+        if monitor is not None:
+            report.provider_health = [
+                dict(
+                    provider=target.provider,
+                    connection=target.connection,
+                    model=target.model,
+                    **asdict(monitor.registry.health(target)),
+                )
+                for target in monitor.targets(user_id or RESERVED_USER_LOCAL)
+            ]
+        return report
+
+    # AC-15
+    @router.post("/model-availability/reset")
+    async def reset_health(request: Request, provider: str, model: str) -> bool:
+        tenant = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        monitor = get_caps().provider_monitor
+        if monitor is not None:
+            for target in monitor.targets(tenant):
+                if target.provider == provider and target.model == model:
+                    monitor.registry.reset(target)
+                    return True
+        return False
 
     return router

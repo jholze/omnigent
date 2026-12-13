@@ -3159,3 +3159,28 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+# AC-2
+@pytest.mark.asyncio
+async def test_acp_capacity_error_is_transient():
+    from omnigent.server.model_availability import classify_failure
+
+    executor = AcpExecutor(AcpAgentConfig(command="unused", name="grok", omnigent_mcp=False))
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "acp-session"
+
+    async def send(message):
+        executor._pending[message["id"]].set_result(
+            {"error": {"message": "429 resource-exhausted / model at capacity"}}
+        )
+
+    executor._send = send
+    events = [
+        event
+        async for event in executor.run_turn([{"role": "user", "content": "hello"}], [], "system")
+    ]
+    error = events[-1]
+    assert isinstance(error, ExecutorError) and error.retryable
+    assert classify_failure(error.message) == "rate_limit"

@@ -1172,6 +1172,13 @@ def load_providers(config: dict[str, object]) -> dict[str, ProviderEntry]:
             )
             continue
         result[str(name)] = _parse_provider(str(name), raw)
+    # AC-5 Filter before default, explicit and first-available lookups.
+    fallback = config.get("fallback")
+    if isinstance(fallback, dict) and fallback.get("enabled") is True:
+        from omnigent.fallback import Fallback
+
+        for denied in Fallback.model_validate(fallback).deny_providers:
+            result.pop(denied, None)
     return result
 
 
