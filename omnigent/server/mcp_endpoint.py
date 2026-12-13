@@ -354,7 +354,9 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "Optional sub_agent_name is a sub-agent declared on the bound agent. "
                 "The dry-run body includes parent_session_id and sub_agent_name when set. "
                 "Optional message is stored as initial_items. To wait for the reply, "
-                "create without a message, then call send_message with wait."
+                "create without a message, then call send_message with wait. "
+                "Optional git creates or binds a git worktree so the session runs on its "
+                "own branch. Requires host_id. See docs/mcp.md for the full git workflow."
             ),
             "inputSchema": {
                 "type": "object",
@@ -410,6 +412,50 @@ def tool_definitions() -> list[dict[str, Any]]:
                         ),
                     },
                     "message": {"type": "string", "description": "Optional first user message."},
+                    "git": {
+                        "type": "object",
+                        "description": (
+                            "Git worktree options. Requires host_id. "
+                            "Two modes: create (default) and bind (existing_worktree: true). "
+                            "Create mode: the server creates a worktree on a new branch and "
+                            "runs the session there; workspace is the source repo directory. "
+                            "Bind mode: workspace is already a worktree; branch_name is "
+                            "recorded as git_branch with no worktree created."
+                        ),
+                        "properties": {
+                            "branch_name": {
+                                "type": "string",
+                                "description": (
+                                    "In create mode, the new branch to create. "
+                                    "In bind mode, the branch already checked out."
+                                ),
+                            },
+                            "base_branch": {
+                                "type": "string",
+                                "description": (
+                                    "Base ref to branch from, e.g. 'main'. "
+                                    "Create mode only; invalid with existing_worktree."
+                                ),
+                            },
+                            "existing_branch": {
+                                "type": "boolean",
+                                "description": (
+                                    "When true, branch_name already exists; the host "
+                                    "checks it out into a fresh worktree. "
+                                    "Invalid with existing_worktree or base_branch."
+                                ),
+                            },
+                            "existing_worktree": {
+                                "type": "boolean",
+                                "description": (
+                                    "When true, bind to the pre-existing worktree at "
+                                    "workspace; no worktree is created."
+                                ),
+                            },
+                        },
+                        "required": ["branch_name"],
+                        "additionalProperties": False,
+                    },
                     "confirm": {"type": "boolean", "description": _CONFIRM_HELP},
                 },
             },
@@ -1783,6 +1829,33 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         raise ToolFailure("host_id must be omitted when host_type is managed")
     if host_id and not workspace:
         raise ToolFailure("workspace is required when host_id is set")
+    git_raw = args.get("git")
+    git_body: dict[str, Any] | None = None
+    if git_raw is not None:
+        if not isinstance(git_raw, dict):
+            raise ToolFailure("git must be an object")
+        branch_name = git_raw.get("branch_name")
+        if not isinstance(branch_name, str) or not branch_name:
+            raise ToolFailure("git.branch_name is required and must be a non-empty string")
+        git_body = {"branch_name": branch_name}
+        if "base_branch" in git_raw:
+            base_branch = git_raw["base_branch"]
+            if base_branch is not None:
+                if not isinstance(base_branch, str) or not base_branch:
+                    raise ToolFailure("git.base_branch must be a non-empty string when set")
+                git_body["base_branch"] = base_branch
+        existing_branch = git_raw.get("existing_branch")
+        if existing_branch is not None:
+            if existing_branch is not True:
+                raise ToolFailure("git.existing_branch must be a boolean true when set")
+            git_body["existing_branch"] = True
+        existing_worktree = git_raw.get("existing_worktree")
+        if existing_worktree is not None:
+            if existing_worktree is not True:
+                raise ToolFailure("git.existing_worktree must be a boolean true when set")
+            git_body["existing_worktree"] = True
+        if not host_id:
+            raise ToolFailure("git requires host_id")
     body: dict[str, Any] = {"agent_id": agent_id}
     if host_type:
         body["host_type"] = host_type
@@ -1800,6 +1873,8 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         body["sub_agent_name"] = sub_agent_name
     if message:
         body["initial_items"] = [_user_message_event(message)]
+    if git_body is not None:
+        body["git"] = git_body
     return body
 
 

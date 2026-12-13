@@ -579,6 +579,29 @@ arguments.
 | `action` | string | `"deny"` | Verdict for gated commands (`deny` or `ask`) |
 | `shell_tools` | string[] | `["sys_os_shell"]` | Shell tools to parse |
 
+#### Isolating a session to its worktree
+
+Use `block_working_dir_changes` with `block_worktree: true` and `block_cd: false` to let
+the agent run any git command and `cd` freely inside the workspace, while blocking
+`git worktree add`, `move`, and `remove`. This prevents agents from creating worktrees
+behind Omnigent's back while `cd` and ordinary git commands (`git status`, `git commit`,
+`git push`, etc.) still work. Pair it with `create_session git` (see `docs/mcp.md`) so
+each session runs on its own branch from the start.
+
+```yaml
+# In an agent spec or as a session-level policy
+policies:
+  block_worktree_switches:
+    type: function
+    handler: omnigent.policies.builtins.working_dir.block_working_dir_changes
+    factory_params:
+      block_cd: false
+      block_worktree: true
+      action: deny
+```
+
+You can also apply it at the session level via the `policy` MCP tool or `POST /v1/sessions/{id}/policies`.
+
 ### Risk score
 
 #### `risk_score_policy`

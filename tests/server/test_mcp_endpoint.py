@@ -1710,3 +1710,293 @@ async def test_wait_stops_when_the_client_disconnects() -> None:
     assert time.monotonic() - started < 2
     assert api.calls == [("GET", "/v1/sessions/sess-disconnect?include_items=false")]
     assert request.drop is True
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# create_session git passthrough
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+async def test_create_session_git_schema_exposed(mcp_client: httpx.AsyncClient) -> None:
+    """The create_session tool catalog includes the git object with branch_name required.
+
+    A missing git property means the MCP schema is stale and clients cannot
+    discover the worktree option.
+    """
+    catalog = await mcp_client.post("/mcp", json=_rpc_body("tools/list"))
+    tools = {tool["name"]: tool for tool in catalog.json()["result"]["tools"]}
+    git_schema = tools["create_session"]["inputSchema"]["properties"].get("git")
+    assert git_schema is not None, "git property missing from create_session schema"
+    assert git_schema.get("type") == "object"
+    assert "branch_name" in git_schema.get("required", [])
+    props = git_schema.get("properties", {})
+    assert "branch_name" in props
+    assert "base_branch" in props
+    assert "existing_branch" in props
+    assert "existing_worktree" in props
+    assert git_schema.get("additionalProperties") is False
+
+
+async def test_dry_run_includes_git_create_mode(mcp_client: httpx.AsyncClient) -> None:
+    """Dry-run preview includes the git object exactly as it would be sent (create mode).
+
+    AC-12: the preview body must include git so callers can inspect what will be
+    POSTed before confirming.
+    """
+    agent = await create_test_agent(mcp_client, name="git-preview-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {"branch_name": "feat/my-task", "base_branch": "main"},
+                    # no confirm → dry-run
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["method"] == "POST"
+    assert body["path"] == "/v1/sessions"
+    assert body["body"]["git"] == {"branch_name": "feat/my-task", "base_branch": "main"}
+
+
+async def test_dry_run_git_bind_mode(mcp_client: httpx.AsyncClient) -> None:
+    """Dry-run shows the git object in bind mode (existing_worktree: true)."""
+    agent = await create_test_agent(mcp_client, name="git-bind-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo-worktrees/feat-x",
+                    "git": {"branch_name": "feat/x", "existing_worktree": True},
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["body"]["git"] == {"branch_name": "feat/x", "existing_worktree": True}
+
+
+async def test_dry_run_git_existing_branch(mcp_client: httpx.AsyncClient) -> None:
+    """Dry-run shows the git object when existing_branch is set."""
+    agent = await create_test_agent(mcp_client, name="git-existing-branch-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {"branch_name": "feat/x", "existing_branch": True},
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["body"]["git"] == {"branch_name": "feat/x", "existing_branch": True}
+
+
+async def test_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None:
+    """Without git, the body is identical to today — no git key added."""
+    agent = await create_test_agent(mcp_client, name="no-git-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert "git" not in body["body"]
+
+
+async def test_git_without_host_id_is_error(mcp_client: httpx.AsyncClient) -> None:
+    """git without host_id is refused as a tool failure before the preview."""
+    agent = await create_test_agent(mcp_client, name="git-no-host-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "git": {"branch_name": "feat/x"},
+                    # no host_id
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    assert "host_id" in result["content"][0]["text"]
+
+
+async def test_git_existing_worktree_with_base_branch_rejected(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """existing_worktree + base_branch is rejected by the server (422).
+
+    The server validates SessionGitOptions and returns 422 for invalid combinations.
+    The MCP layer surfaces this as a tool failure so the caller can fix the call.
+    """
+    agent = await create_test_agent(mcp_client, name="git-invalid-combo-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        "existing_worktree": True,
+                        "base_branch": "main",
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert "base_branch" in err or "existing_worktree" in err
+
+
+async def test_git_existing_branch_with_existing_worktree_rejected(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """existing_branch + existing_worktree is rejected by the server (422)."""
+    agent = await create_test_agent(mcp_client, name="git-both-existing-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        "existing_branch": True,
+                        "existing_worktree": True,
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert "existing_branch" in err or "existing_worktree" in err
+
+
+async def test_git_existing_branch_with_base_branch_rejected(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """existing_branch + base_branch is rejected by the server (422).
+
+    The SessionGitOptions validator on the server forbids base_branch when
+    existing_branch is set, because there is nothing to branch from.
+    """
+    agent = await create_test_agent(mcp_client, name="git-existing-branch-base-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        "existing_branch": True,
+                        "base_branch": "main",
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert "base_branch" in err or "existing_branch" in err
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("existing_branch", "false"),
+        ("existing_branch", 1),
+        ("existing_worktree", "false"),
+        ("existing_worktree", 0),
+    ],
+)
+async def test_git_non_boolean_flag_rejected(
+    mcp_client: httpx.AsyncClient,
+    flag: str,
+    value: object,
+) -> None:
+    """Non-boolean values for existing_branch / existing_worktree are rejected.
+
+    Python truthiness would otherwise coerce a string "false" to True and
+    silently select the wrong worktree mode.
+    """
+    agent = await create_test_agent(mcp_client, name=f"git-nonbool-{flag}-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        flag: value,
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert flag in err or "boolean" in err
