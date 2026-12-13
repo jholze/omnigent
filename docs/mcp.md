@@ -107,7 +107,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `list_sessions` | Compact rows: `id`, `title`, `status`, `agent_name`, `project_id`, `working_directory`, `updated_at`, `stalled`. `project` / `project_id` filters to one project (an id from `list_projects`, or the project name). `working_directory` is parsed from the `omnigent.composer_context.v1.0` label |
 | `get_session` | One session, without the embedded transcript |
 | `get_session_items` | Newest 30 items by default, text truncated |
-| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), and `message`. Dry-run unless `confirm` is true |
+| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), `model_override` (LLM model for the session), and `message`. Dry-run unless `confirm` is true |
 | `send_message` | `POST /v1/sessions/{id}/events` with `type: "message"` and an `input_text` block. `wait: true` reads the live stream until `session.status` is `idle` or `failed`, an elicitation arrives (`needs_input`), or `timeout_seconds` (default 120) |
 | `interrupt_turn`, `stop_session` | `{type: "interrupt"}` / `{type: "stop_session"}` on the events route. Dry-run unless `confirm` is true |
 | `get_elicitation` | `GET .../elicitations/{elicitation_id}` |
@@ -255,6 +255,79 @@ Dry-run response (body includes `git` exactly as it would be sent):
   }
 }
 ```
+
+### model_override on create_session
+
+`create_session` accepts an optional `model_override` string that tells the server
+which LLM to use for the session. It maps to the `model_override` field of
+`POST /v1/sessions`. Blank or omitted uses the server default.
+
+Example dry-run call with `model_override`:
+
+```json
+{
+  "name": "create_session",
+  "arguments": {
+    "agent_name": "claude",
+    "model_override": "claude-sonnet-4-6"
+  }
+}
+```
+
+Dry-run response (body includes `model_override` exactly as it would be sent):
+
+```json
+{
+  "dry_run": true,
+  "method": "POST",
+  "path": "/v1/sessions",
+  "body": {
+    "agent_id": "ag_abc123",
+    "model_override": "claude-sonnet-4-6"
+  }
+}
+```
+
+`model_override` and `git` can be combined freely in the same call.
+
+After the session is created, `manage_session` with action `update` and
+`model_override` changes the model. `reset_model` clears it back to the server
+default only when the session's current `model_override` still matches the
+`expected_model_override` you supply; see the `manage_session` reference below
+for the full conditional-update semantics.
+
+### Schema refresh after deploy
+
+MCP clients and connectors fetch `tools/list` at connect time and may
+cache the result for the lifetime of the connection. After a server deploy
+that changes tool schemas, reconnect or refresh the client so it fetches
+the updated list.
+
+To verify the server is serving the current schema directly (bypassing any
+client cache), send a `tools/list` call straight to the server. The `/mcp`
+endpoint is stateless — no `initialize` call is required first. On a
+single-user local server:
+
+```bash
+curl -s http://127.0.0.1:6767/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | python3 -c "
+import json, sys
+tools = {t['name']: t for t in json.load(sys.stdin)['result']['tools']}
+props = tools['create_session']['inputSchema']['properties']
+print(sorted(props.keys()))
+"
+```
+
+If your server requires authentication (a session cookie or
+`Authorization: Bearer <token>`), add the appropriate header. A field
+present in the server code but absent from the curl response indicates an
+endpoint issue, not a client-side cache.
+
+If the same `tools/list` via curl shows the new field but the connector
+UI does not, the connector is showing a cached schema and needs a
+reconnect.
 
 ### Stall detection
 
