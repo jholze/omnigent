@@ -1,5 +1,8 @@
 # Fork workflow (jholze/omnigent)
 
+For the full index of features this fork adds on top of upstream, see
+[docs/fork-features.md](fork-features.md).
+
 How changes reach the fork's `main` and the local server on Jens's Mac.
 `origin` is the fork. `upstream` (omnigent-ai/omnigent) is fetch-only:
 its push URL is set to `DISABLED_no_push_to_upstream`. Nothing is ever pushed
