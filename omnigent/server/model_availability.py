@@ -167,42 +167,69 @@ class AvailabilityRegistry:
 
 
 # AC-13, AC-15
+@dataclass(frozen=True)
+class SwitchPreview:
+    chain_id: str
+    reason: Reason
+    current: Entry
+    candidate: Entry
+
+    def verdict(self) -> dict[str, str | bool]:
+        origin = f"{self.current.provider}/{self.current.model}"
+        destination = f"{self.candidate.provider}/{self.candidate.model}"
+        return {
+            "router_source": "fallback",
+            "source": "fallback",
+            "applied": False,
+            "reason": self.reason,
+            "chain_id": self.chain_id,
+            "from_target": origin,
+            "would_switch_to": destination,
+            "rationale": f"{self.chain_id} · {self.reason} · {origin} → {destination}",
+        }
+
+
 class ProviderMonitor:
     def __init__(self, settings: Fallback) -> None:
         self.settings = settings
         self.registry = AvailabilityRegistry(settings.cooldown)
-        self.chains = [
-            chain if isinstance(chain, list) else chain.entries
-            for chain in settings.chains.values()
-        ]
+        self.chains = {
+            name: chain if isinstance(chain, list) else chain.entries
+            for name, chain in settings.chains.items()
+        }
 
     def targets(self, tenant: str) -> list[Target]:
         return list(
             dict.fromkeys(
                 Target(tenant, entry.provider, entry.provider, entry.model)
-                for chain in self.chains
+                for chain in self.chains.values()
                 for entry in chain
             )
         )
 
     def observe(
-        self, target: Target, attempt: str, reason: Reason | None, now: float
-    ) -> Entry | None:
+        self,
+        target: Target,
+        attempt: str,
+        reason: Reason | None,
+        now: float,
+        retry_after: float = 0,
+    ) -> SwitchPreview | None:
         if target not in self.targets(target.tenant):
             return None
         if reason is None:
             self.registry.success(target, now)
             return None
         if (
-            not self.registry.failure(target, attempt, reason, now)
+            not self.registry.failure(target, attempt, reason, now, retry_after)
             or not self.settings.max_switches_per_turn
         ):
             return None
         current = Entry(provider=target.provider, model=target.model)
-        matches = [chain for chain in self.chains if current in chain]
+        matches = [name for name, chain in self.chains.items() if current in chain]
         if len(matches) != 1 or self.settings.provider_allowlist:
             return None
-        chain = matches[0]
+        chain = self.chains[matches[0]]
         for entry in chain[chain.index(current) + 1 :]:
             if entry.provider in self.settings.deny_providers or (
                 reason == "credit" and entry.provider == target.provider
@@ -216,5 +243,5 @@ class ProviderMonitor:
                     entry.provider,
                     entry.model,
                 )
-                return entry
+                return SwitchPreview(matches[0], reason, current, entry)
         return None

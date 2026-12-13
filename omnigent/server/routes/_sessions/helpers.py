@@ -9721,6 +9721,9 @@ async def _emit_server_routing_decision(
             router_source if isinstance(router_source, str) and router_source else None
         ),
     }
+    if router_source == "fallback":
+        for key in ("source", "reason", "chain_id", "from_target", "would_switch_to"):
+            item_data[key] = verdict.get(key)
     if agent is not None:
         item_data["agent"] = agent
     try:

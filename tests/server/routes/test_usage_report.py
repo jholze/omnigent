@@ -264,6 +264,7 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
 
 # AC-1, AC-13, AC-15
 def test_health_report_and_reset(db_uri, monkeypatch):
+    import asyncio
     from types import SimpleNamespace
 
     from fastapi import FastAPI
@@ -285,7 +286,14 @@ def test_health_report_and_reset(db_uri, monkeypatch):
     assert "provider_health" not in client.get("/usage").json()
     target = {"provider": "primary", "model": "small"}
     monitor = ProviderMonitor(
-        parse_fallback({"enabled": True, "chains": {"simple": [target]}}, {"primary": set()})
+        parse_fallback(
+            {
+                "enabled": True,
+                "mode": "observe",
+                "chains": {"simple": [target, dict(target, provider="secondary")]},
+            },
+            {"primary": set(), "secondary": set()},
+        )
     )
     monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
     monkeypatch.setattr(
@@ -293,7 +301,7 @@ def test_health_report_and_reset(db_uri, monkeypatch):
         "_resolve_session_provider_entry",
         lambda conv: SimpleNamespace(name="primary"),
     )
-    orchestration._observe_provider_result(
+    preview = orchestration._observe_provider_result(
         store,
         session.id,
         "attempt",
@@ -302,6 +310,15 @@ def test_health_report_and_reset(db_uri, monkeypatch):
             "response": {"usage": {"model": "small"}, "error": {"message": "HTTP 402"}},
         },
     )
+    assert preview is not None
+    asyncio.run(
+        orchestration._emit_server_routing_decision(
+            session.id, store, preview.candidate.model, preview.verdict()
+        )
+    )
+    decision = store.list_items(session.id, type="routing_decision").data[0].data
+    assert decision.source == "fallback" and not decision.applied
+    assert decision.chain_id == "simple" and decision.would_switch_to == "secondary/small"
     assert client.get("/usage").json()["provider_health"][0]["reason"] == "credit"
     with workspace_scope(2):
         assert monitor.registry.health(monitor.targets(RESERVED_USER_LOCAL)[0]).state == "closed"
