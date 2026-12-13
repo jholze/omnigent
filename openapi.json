@@ -1958,6 +1958,190 @@
         "title": "ChildSessionSummary",
         "type": "object"
       },
+      "CiRun": {
+        "description": "Latest known state of one test run in a session.",
+        "properties": {
+          "command": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Command"
+          },
+          "errors": {
+            "default": 0,
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Errors",
+            "type": "integer"
+          },
+          "eta_seconds": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Estimated seconds left, from progress and elapsed time.",
+            "title": "Eta Seconds"
+          },
+          "exit_code": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exit Code"
+          },
+          "failed": {
+            "default": 0,
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Failed",
+            "type": "integer"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "first_failure": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Id of the first failing test, e.g. `\"tests/a.py::test_b\"`.",
+            "title": "First Failure"
+          },
+          "log_path": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Absolute path of the full log on the session's host.",
+            "title": "Log Path"
+          },
+          "name": {
+            "description": "Label the agent gave the run, e.g. `\"Fork-CI \u00b7 unit\"`.",
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "passed": {
+            "default": 0,
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Passed",
+            "type": "integer"
+          },
+          "percent": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 100.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Progress 0-100 from the runner's own counter, when known.",
+            "title": "Percent"
+          },
+          "run_id": {
+            "description": "Stable id the reporter picks, e.g. `\"ci_1a2b3c\"`.",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "skipped": {
+            "default": 0,
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "started_at": {
+            "format": "double",
+            "minimum": 0.0,
+            "title": "Started At",
+            "type": "number"
+          },
+          "status": {
+            "description": "`running` until the command exits, then its outcome.",
+            "enum": [
+              "running",
+              "passed",
+              "failed",
+              "error",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tests collected, when known.",
+            "title": "Total"
+          },
+          "updated_at": {
+            "format": "double",
+            "minimum": 0.0,
+            "title": "Updated At",
+            "type": "number"
+          }
+        },
+        "required": [
+          "run_id",
+          "name",
+          "status",
+          "started_at",
+          "updated_at"
+        ],
+        "title": "CiRun",
+        "type": "object"
+      },
       "ClearCodexGoalResponse": {
         "description": "Response body for `DELETE /v1/sessions/{id}/codex_goal`.",
         "properties": {
@@ -9995,6 +10179,7 @@
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
             "session.changed_files.invalidated": "#/components/schemas/SessionChangedFilesInvalidatedEvent",
             "session.child_session.updated": "#/components/schemas/SessionChildSessionUpdatedEvent",
+            "session.ci_run": "#/components/schemas/SessionCiRunEvent",
             "session.codex_approval_mode": "#/components/schemas/SessionCodexApprovalModeEvent",
             "session.collaboration_mode": "#/components/schemas/SessionCollaborationModeEvent",
             "session.created": "#/components/schemas/SessionCreatedEvent",
@@ -10070,6 +10255,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionMcpStartupEvent"
+          },
+          {
+            "$ref": "#/components/schemas/SessionCiRunEvent"
           },
           {
             "$ref": "#/components/schemas/SessionModelOptionsEvent"
@@ -10448,6 +10636,46 @@
           "child"
         ],
         "title": "SessionChildSessionUpdatedEvent",
+        "type": "object"
+      },
+      "SessionCiRunEvent": {
+        "description": "One test run's latest state, as `omnigent ci run` reported it.",
+        "properties": {
+          "conversation_id": {
+            "description": "Session identifier, e.g. `\"conv_abc123\"`.",
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "run": {
+            "$ref": "#/components/schemas/CiRun",
+            "description": "The run's state, replacing any earlier state with its `run_id`. Category: **transient** (SSE + snapshot cache). Not persisted; a client seeds from the session snapshot's `ci_runs` field."
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "type": {
+            "const": "session.ci_run",
+            "description": "Always `\"session.ci_run\"`.",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "run"
+        ],
+        "title": "SessionCiRunEvent",
         "type": "object"
       },
       "SessionCodexApprovalModeEvent": {
@@ -14534,6 +14762,13 @@
             ],
             "description": "Per-shell detail for the running tally above, so a reload can restore each shell's description/command. `None` when none are tracked (or when an older runner reported only the count).",
             "title": "Background Tasks"
+          },
+          "ci_runs": {
+            "items": {
+              "$ref": "#/components/schemas/CiRun"
+            },
+            "title": "Ci Runs",
+            "type": "array"
           },
           "context_window": {
             "anyOf": [

@@ -1,4 +1,5 @@
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
+import type { CiRun } from "./ciRuns";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
@@ -702,6 +703,13 @@ export interface SessionBackgroundTasksEvent {
   backgroundTasks: BackgroundTaskInfo[];
 }
 
+/** `session.ci_run` — the latest state of one `omnigent ci run` test run. */
+export interface SessionCiRunEvent {
+  type: "session_ci_run";
+  conversationId: string;
+  run: CiRun;
+}
+
 /**
  * `session.agent_changed`: the session's bound agent changed (e.g. its
  * MCP servers were edited).
@@ -1096,6 +1104,7 @@ export type StreamEvent =
   | SessionTerminalPendingEvent
   | SessionSandboxStatusEvent
   | SessionMcpStartupEvent
+  | SessionCiRunEvent
   | SessionInputConsumedEvent
   | SessionInterruptedEvent
   | SessionCreatedEvent

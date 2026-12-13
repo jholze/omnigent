@@ -579,3 +579,18 @@ describe("parseEvent — response.elicitation_resolved", () => {
     } satisfies ElicitationResolved);
   });
 });
+
+describe("parseEvent — session.ci_run", () => {
+  it("maps the run and drops malformed frames", () => {
+    const ev = parseEvent("session.ci_run", {
+      conversation_id: "c1",
+      run: { run_id: "ci_1", name: "unit", status: "running", percent: 5, started_at: 1 },
+    });
+    expect(ev).toMatchObject({
+      type: "session_ci_run",
+      conversationId: "c1",
+      run: { runId: "ci_1", name: "unit", percent: 5 },
+    });
+    expect(parseEvent("session.ci_run", { conversation_id: "c1", run: { name: "x" } })).toBeNull();
+  });
+});

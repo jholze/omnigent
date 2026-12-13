@@ -27,6 +27,7 @@ from pydantic import (
 )
 from pydantic.json_schema import SkipJsonSchema
 
+from omnigent.ci_runs.model import CiRun
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
     USER_SESSION_TITLE_MAX_CHARS,
@@ -2713,6 +2714,8 @@ class SessionResponse(BaseModel):
     # ``_session_mcp_startup_cache`` at snapshot build time so a client
     # opening the session mid-startup sees the startup band.
     mcp_startup: dict[str, McpServerStartup] | None = None
+    # Test runs ``omnigent ci run`` reported for this session, oldest first.
+    ci_runs: list[CiRun] = Field(default_factory=list)
     active_response_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
     # unfiled. Distinct from the legacy ``omni_project`` label (surfaced in
@@ -5104,6 +5107,23 @@ class SessionMcpStartupEvent(_SSEEventBase):
     servers: dict[str, McpServerStartup]
 
 
+class SessionCiRunEvent(_SSEEventBase):
+    """
+    One test run's latest state, as ``omnigent ci run`` reported it.
+
+    :param type: Always ``"session.ci_run"``.
+    :param conversation_id: Session identifier, e.g. ``"conv_abc123"``.
+    :param run: The run's state, replacing any earlier state with its ``run_id``.
+
+    Category: **transient** (SSE + snapshot cache). Not persisted; a client
+    seeds from the session snapshot's ``ci_runs`` field.
+    """
+
+    type: Literal["session.ci_run"]
+    conversation_id: str
+    run: CiRun
+
+
 class SessionModelOptionsEvent(_SSEEventBase):
     """
     Signal that a native session's model catalog has resolved.
@@ -6423,6 +6443,7 @@ ServerStreamEvent = Annotated[
     | SessionTerminalPendingEvent
     | SessionSandboxStatusEvent
     | SessionMcpStartupEvent
+    | SessionCiRunEvent
     | SessionModelOptionsEvent
     | SessionInputConsumedEvent
     | SessionInterruptedEvent

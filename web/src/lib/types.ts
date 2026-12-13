@@ -11,6 +11,7 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
 // mirror `omnigent/server/schemas.py` (`SessionResponse`,
 // `SessionEventInput`, `SessionStatusEvent.status`).
 
+import type { CiRun } from "./ciRuns";
 import type { ConversationItem } from "./conversationItems";
 import type { McpServerStartup } from "./events";
 import type { MessageContentBlock } from "./blocks";
@@ -611,6 +612,8 @@ export interface Session {
    * a client opening the session mid-startup sees the startup band.
    */
   mcpStartup?: Record<string, McpServerStartup> | null;
+  /** Test runs `omnigent ci run` reported for this session, oldest first. */
+  ciRuns?: CiRun[];
   /**
    * Response id of the turn currently in flight, or `null`/absent when
    * the session is idle. Sourced from the server's

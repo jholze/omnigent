@@ -45,6 +45,7 @@
 import { getCachedServerInfo } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
+import { useCiRunsStore } from "./ciRunsStore";
 import type {
   AnyBlock,
   ElicitationBlock,
@@ -6045,6 +6046,7 @@ async function bindStream(
       withDeadline: (read, attempt) => withReadTimeout(read, snapshotLoadDeadlineMs(attempt)),
     });
     if (isConversationDisposed(id)) return;
+    useCiRunsStore.getState().seed(id, session.ciRuns ?? []);
     const items = page.items;
     const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
     snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
@@ -6537,6 +6539,7 @@ function reconnectStatusPatch(
   patch.backgroundTaskCount = session.backgroundTaskCount ?? 0;
   patch.backgroundTasks = session.backgroundTasks ?? [];
   patch.backgroundAgents = snapshotBackgroundAgents(session);
+  useCiRunsStore.getState().seed(session.id, session.ciRuns ?? []);
   if (session.contextWindow != null) patch.contextWindow = session.contextWindow;
   if (session.lastTotalTokens != null) patch.tokensUsed = session.lastTotalTokens;
   if (session.costHidden) {
@@ -9980,6 +9983,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // Guard by conversation id so a late frame from an aborted stream
       // cannot paint Plan mode onto the newly-opened conversation.
       applyToNamedConversation(event.conversationId, { codexPlanMode: event.mode === "plan" });
+      return;
+    case "session_ci_run":
+      useCiRunsStore.getState().upsert(event.conversationId, event.run);
       return;
     case "session_background_tasks":
       // Tasks that changed between turns (codex-native background terminals).

@@ -3619,3 +3619,96 @@ main[data-shell-header="hidden"] .extension-view-status {
 ::highlight(diff-review-find-current) {
   background-color: color-mix(in oklch, var(--warning) 70%, transparent);
 }
+
+/* CI run micro-interactions (components/ci/CiMotion.tsx), adapted from interior.dev (MIT). */
+@keyframes ci-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+@keyframes ci-sheen {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(320%);
+  }
+}
+@keyframes ci-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+@keyframes ci-pop {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.08);
+  }
+}
+@keyframes ci-roll-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.6em);
+    filter: blur(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+}
+@keyframes ci-flash-out {
+  to {
+    background-color: transparent;
+  }
+}
+@keyframes ci-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.ci-indeterminate {
+  animation: ci-indeterminate 1.25s ease-in-out infinite;
+}
+.ci-sheen {
+  animation: ci-sheen 1.4s linear infinite;
+}
+.ci-draw {
+  stroke-dasharray: 1;
+  animation: ci-draw 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.ci-pop {
+  animation: ci-pop 340ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.ci-roll-in {
+  animation: ci-roll-in 280ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+.ci-flash {
+  animation:
+    ci-roll-in 280ms cubic-bezier(0.23, 1, 0.32, 1) both,
+    ci-flash-out 900ms ease-out 300ms forwards;
+}
+.ci-row-in {
+  animation: ci-row-in 220ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ci-motion,
+  .ci-motion * {
+    animation: none !important;
+    transition-duration: 0s !important;
+  }
+}
