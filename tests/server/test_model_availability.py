@@ -135,3 +135,39 @@ def test_portable_failover_documents():
         if "provider-failover" in str(path.relative_to(docs)):
             if private.search(path.read_text()):
                 pytest.fail(f"Local deployment details in {path.name}")
+
+
+# AC-2, AC-3
+@pytest.mark.asyncio
+@pytest.mark.parametrize("honor", [True, False])
+async def test_enforcing_retry_after(monkeypatch, honor):
+    from unittest.mock import AsyncMock, Mock
+
+    from omnigent.fallback import TurnPlan
+    from omnigent.inner import provider_fallback
+    from omnigent.inner.executor import ExecutorError, TurnComplete
+
+    plan = TurnPlan.model_validate(
+        {
+            "chain_id": "pool",
+            "primary": "first",
+            "model": "small",
+            "switches": 1,
+            "alternatives": [{"provider": "reserve", "model": "small"}],
+            "cooldown": {"rate_limit": {"base_s": 5, "honor_retry_after": honor}},
+        }
+    )
+    fallback = provider_fallback.TurnFallback(plan)
+    sleep = AsyncMock()
+    monkeypatch.setattr(provider_fallback, "asyncio", Mock(sleep=sleep))
+    monkeypatch.setattr(provider_fallback, "time", Mock(monotonic=lambda: 0))
+
+    async def attempt(index):
+        yield TurnComplete() if index else ExecutorError(message="HTTP 429", retry_after=30)
+
+    events = [event async for event in fallback.run(attempt)]
+    assert isinstance(events[-1], TurnComplete)
+    assert (sleep.await_args.args[0] == 30) == honor
+    assert fallback.registry.health(Target("session", "first", "first", "small")).open_until == (
+        30 if honor else 5
+    )

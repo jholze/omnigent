@@ -1,74 +1,41 @@
-# Provider failover in core
+# Provider failover
 
-## Extension inventory (AC-19)
+## Configuration (AC-1, AC-4, AC-5, AC-20)
 
-Paths below are relative to `omnigent/`. The runner knows what executed. The server owns selection. An external supervisor cannot reliably reconstruct either fact from a terminal message.
-
-| Capability | Verdict and boundary |
-| --- | --- |
-| Native hooks in `harnesses/*/hook.py` | Use Claude and Codex prompt/tool gates and available tool failure observations, Kimi pre-tool and Devin lifecycle signals. Stop and post-tool notifications arrive too late to prevent effects. Treat other CLI families including Qwen and Pi as opaque unless they supply equivalent evidence. No portable hook can intercept every provider failure, replace credentials or start a replacement turn. |
-| `server/session_hooks.py` | Use for optional telemetry only. The bounded asynchronous turn-end queue can drop events. |
-| `policies/types.py`, `policies/builtins/cost.py` | Use prompt, tool call, tool result and output checks where supported. ALLOW, ASK, DENY and permitted label writes give custom Python modules state across evaluations. Neither label mutation nor a stateful factory provides a provider redirect. Hard budget denial ends selection. |
-| `server/scheduled/workflow_automations.py`, `runtime/workflow.py` | Use scheduling for future resumes. Workflow step failure, branching and retry concern whole tasks and cannot certify safe model request replay. |
-| `session_create_cli.py`, `server/routes/sessions/routes_core.py`, `routes_events.py` | Use scripted creation, fork, resume and event stream for orchestration and visibility. A model edit or resending the last input cannot atomically replace a live provider binding or prove the previous attempt harmless. |
-| `spec/types.py`, `onboarding/provider_config.py` | Extend agent provider/auth resolution and model overrides with a validated complete binding. Keep secrets in existing resolvers. |
-| `runner/launch_failure.py` | Extend native terminal classification. CLI retries are opaque and remain on the same binding. |
-| `runtime/harnesses/_executor_adapter.py` | Extend final SDK errors after SDK retries. Executor event translation must preserve status and retry delay and identify one terminal attempt. |
-| `runtime/llm_retry.py` | Use in-process same-target retries. Report once after exhaustion and charge all layers to a shared deadline. |
-| `server/smart_routing.py`, `runner/turn_routing.py` | Extend candidate selection, routing decisions and pre-execution replay. External router preference is advisory. |
-| `server/model_availability.py`, `server/model_fallback.py` | New registry on `runtime/caps.py` and ordered selector. Router outage latches lack account scope and recovery. |
-
-## Configuration and recovery
-
-`fallback.enabled` defaults to false. `mode` defaults to `enforce`. `observe` records `would_switch_to` without redirecting. Explicit `deny_providers` applies whenever enabled, including defaults, inherited, spawn, unrouted and error paths. Reject denied entries and warn and skip unknown catalog entries. `chains` maps IDs to ordered provider/model pairs or `{strict, entries}`. `purposes` maps labels to chain IDs. Optional project/agent `provider_allowlist` restricts context transfer. Provider `budgets` are soft caps only.
-
-Scope each closed breaker by tenant, provider, connection/account and model. Share quota windows only within an explicitly named account pool. Deduplicate attempt IDs under the same lock as updates. Record failures, reason, last success/failure/probe and open_until. Open on rate pressure (exponential 60–900 seconds respecting Retry-After), exhausted window (18000 seconds), credit (86400 seconds with 900-second probe opportunities), or auth/disabled endpoint (reset or config change). Configure durations under `cooldown`. At expiry atomically lease one half-open probe. Success closes, failure reopens. User/session budget blocks expire at period end outside provider state.
-
-## Routing and safety
-
-Persist purpose and chain ID at selection alongside session overrides. Never infer them from a model. Resolve purpose before complexity, intersect allowed chain with policy and capability constraints, filter availability, then consider an in-chain router preference. Strict chains wait or ask on missing required labels, timeout, empty set or registry failure. Ordinary routing can retain a permitted default. Check deny rules again at binding.
-
-Respect manual pins unless `model_fallback_override` is on (off disables switching, null inherits). Recheck all policies, tool support, context size, structured output and wire compatibility. Bind provider, connection, auth, endpoint, protocol and harness together. Lock running sessions to their family. `cross_harness` defaults to `subagents`, with `never` and `always` limited to creation boundaries.
-
-Replay only with positive evidence that no tool or side effect ran. Otherwise ASK. Persist attempted targets, counters and pending resumes. Never revisit failed targets. Bound retries by deadline and `max_switches_per_turn` (2). WAIT until recovery with a six-hour configurable unattended ceiling, ASK interactively or STOP on denial or exhaustion.
-
-## Review units
-
-1. Observation, denial, health and reset (AC-1 through AC-5, AC-13 previews, AC-15, AC-19, AC-20). No automatic redirects.
-2. Durable state and strict proactive routing (AC-6 through AC-8, AC-18). Separate schema review before activation.
-3. Same-family rebinding, replay, policy and override enforcement (AC-9 through AC-14, AC-16, AC-17). Depends on durable attempt evidence.
-4. Creation-time family changes, provider budgets, balance probes and explicit handoff as separate follow-ups.
-
-## Trying observation (AC-20)
-
-Start the server with `-c` pointing at a configuration that already declares the providers below. Replace the example names and model IDs with catalog entries. Keep the cheap pool separate from the review pool.
+Fallback is off unless `fallback.enabled` is true. Configure the server and the runner with the same settings. Plans are built at harness launch. The following example assumes two configured OpenAI-compatible providers. Substitute their catalog names and model IDs.
 
 ```yaml
 fallback:
   enabled: true
-  mode: observe
+  mode: enforce
   max_switches_per_turn: 2
-  cross_harness: subagents
   deny_providers: [excluded]
+  chains:
+    economy:
+      - {provider: primary, model: small}
+      - {provider: reserve, model: compact}
   cooldown:
     rate_limit: {base_s: 60, max_s: 900, honor_retry_after: true}
     usage_limit: {s: 18000}
     credit: {s: 86400, probe_every_s: 900}
-    budget: {until: period_end}
-  chains:
-    simple:
-      - {provider: primary, model: small}
-      - {provider: secondary, model: small}
-    review:
-      strict: true
-      entries: [{provider: reviewer, model: large}]
-  purposes: {review: review}
-  provider_allowlist: {}
-  budgets: {}
 ```
 
-For a named `primary` session using `small`, an HTTP 402 opens the credit breaker. The transcript previews `primary/small → secondary/small` if the secondary breaker is closed. A closed breaker means no known outage. It does not verify a positive balance. With multiple matching chains or a configured privacy allowlist, the preview is suppressed until selection has the required context. A budget denial produces no preview.
+`enforce` is the default mode. `observe` records advisory decisions without switching. Denial applies in both modes. The server rejects denied chain entries and skips unknown catalog entries. Provider names and ACP slugs share the denial namespace. A chain accepts a list or an object with `entries`. An eligible primary must match exactly one chain position. Switching follows later distinct providers in order. List only destinations allowed to receive the conversation. Price and account balances are not queried.
 
-Inspect `omnigent usage --json` or `GET /v1/usage` for `provider_health`. Use **Usage → Provider health → Reset breaker** or `POST /v1/model-availability/reset?provider=primary&model=small` after correcting a credential. Health is held in the server process. An observed success after the cooldown clears a timed breaker. Reset clears it immediately.
+The OpenAI Agents SDK uses named providers with a compatible OpenAI family, endpoint, wire API and credentials. For ACP, name the primary by built-in harness slug or configured agent slug. Destinations must be configured ACP agents with compatible MCP and prompt settings and support the requested model. Embedded ACP commands and other harnesses have no automatic switch. With zero switches, ambiguous membership or no usable alternative the normal executor runs unchanged.
 
-The current observation phase does not redirect turns, issue background balance requests or enforce purpose routing. The switch limit, family policy and provider budgets are reserved for the selection and replay phases. Provider exclusion applies even during observation. Keep fallback disabled to preserve existing resolution.
+## How a turn runs (AC-2, AC-3, AC-9, AC-11, AC-13)
+
+With a plan, the executor owns retries. Rate limits including capacity errors get one retry with jitter before switching. Transport errors and 5xx responses get one same-target retry and then surface their error. This replaces the SDK retry count for planned turns. A valid Retry-After sets a minimum delay when enabled. If it exceeds the remaining 60-second sleep budget the executor skips that retry. Credit and quota failures advance immediately. Policy denial ends the attempt. Exhaustion returns a non-retryable error including provider messages.
+
+Any emitted executor item, observed ACP tool or permission request, or instrumented tool invocation prevents replay. A qualifying failure then ends the turn and defers selection until the next turn. ACP retries start a fresh session with replayed history. Opaque CLI activity outside these signals cannot be detected. Applied and deferred choices produce routing decisions and log entries. Server previews are observe-only.
+
+Each session executor holds an independent in-memory breaker. Rate cooldown doubles up to the configured cap. Credit uses the shorter of the credit and probe intervals. After expiry the next eligible turn probes the provider. The last candidate is tried even during cooldown so a stale breaker cannot prevent every request. No background probes run. Restarting the executor loses health and pending deferrals. Concurrent sessions can probe independently.
+
+**Usage → Provider health** shows a separate server-side registry based on attributable terminal results. It can miss intermediate failures or attribute a switched result to the session binding. Reset clears only that server record. It cannot clear executor cooldowns. Starting a fresh session gives a fresh executor.
+
+## Boundaries and extension points (AC-19)
+
+`omnigent/runtime/workflow.py` resolves launch bindings. `inner/provider_fallback.py` controls attempts and `runtime/harnesses/_executor_adapter.py` forwards decisions for transcript storage. `server/model_availability.py` implements classification and registry operations. Native hooks, custom policy modules, automations, workflows, scripted sessions and session API edits do not own this replay loop. Policies can deny work but do not redirect it.
+
+There is no durable breaker or chain selection, shared probe lease, WAIT/ASK scheduler, cross-harness handoff, purpose routing, strict routing or budget enforcement by this feature. `purposes`, `strict`, `cross_harness`, `budgets` and `provider_allowlist` are reserved. A nonempty allowlist disables switching. Do not rely on these settings for access control.

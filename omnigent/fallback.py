@@ -66,6 +66,17 @@ def parse_fallback(raw: object, catalog: dict[str, set[str]]) -> Fallback:
     settings = Fallback.model_validate(raw)
     if set(settings.purposes.values()) - settings.chains.keys():
         raise ValueError("Unknown fallback purpose chain")
+    if (
+        settings.budgets
+        or settings.provider_allowlist
+        or settings.purposes
+        or settings.cross_harness != "subagents"
+        or any(isinstance(chain, Chain) and chain.strict for chain in settings.chains.values())
+    ):
+        logging.getLogger(__name__).warning(
+            "Fallback budgets, provider_allowlist, purposes, cross_harness and strict "
+            "routing are unsupported. provider_allowlist disables switching"
+        )
     pressure = settings.cooldown.rate_limit
     if pressure.base_s > pressure.max_s:
         raise ValueError("Invalid rate limit cooldown range")
@@ -96,7 +107,7 @@ class AcpBinding(Entry):
 class TurnPlan(Settings):
     primary: str
     model: str
-    retry_only: bool = False
+    chain_id: str
     cooldown: Cooldown
     switches: NonNegativeInt
     alternatives: list[Entry]
@@ -120,9 +131,10 @@ def configure_acp_fallback(
         return
     from omnigent.onboarding.acp_auth import resolve_acp_agent
 
-    env["HARNESS_ACP_FALLBACK_ENABLED"] = "1"
+    # AC-1 Only install a plan after resolving an eligible alternative.
     alternatives = []
-    for entry in candidates(settings, provider, model):
+    chain_id, entries = candidates(settings, provider, model)
+    for entry in entries:
         agent = resolve_acp_agent(entry.provider, config)
         if not agent or (not agent.send_model and agent.model != entry.model):
             continue
@@ -141,8 +153,12 @@ def configure_acp_fallback(
                 env_passthrough=list(agent.env_passthrough),
             )
         )
+    if not alternatives:
+        return
+    env["HARNESS_ACP_FALLBACK_ENABLED"] = "1"
     env["HARNESS_ACP_FALLBACK_PLAN"] = AcpPlan(
         primary=provider,
+        chain_id=chain_id,
         cooldown=settings.cooldown,
         switches=settings.max_switches_per_turn,
         model=model or provider,
@@ -151,23 +167,31 @@ def configure_acp_fallback(
     ).model_dump_json()
 
 
-def candidates(settings: Fallback, provider: str, model: str | None) -> list[Entry]:
+# AC-4, AC-5
+def candidates(settings: Fallback, provider: str, model: str | None) -> tuple[str, list[Entry]]:
+    if not settings.max_switches_per_turn or settings.provider_allowlist:
+        return "", []
     chains = [
         chain if isinstance(chain, list) else chain.entries for chain in settings.chains.values()
     ]
     matches = [
-        chain[index + 1 :]
-        for chain in chains
+        (name, chain[index + 1 :])
+        for name, chain in zip(settings.chains, chains, strict=True)
         for index, entry in enumerate(chain)
         if entry.provider == provider and (not model or entry.model == model)
     ]
-    if len(matches) != 1 or settings.provider_allowlist:
-        return []
+    if len(matches) != 1:
+        if matches:
+            logging.getLogger(__name__).warning(
+                "Ambiguous fallback chain for %s; switching disabled", provider
+            )
+        return "", []
+    name, tail = matches[0]
     alternatives: list[Entry] = []
     seen = {provider}
-    for entry in matches[0]:
+    for entry in tail:
         if entry.provider in seen or entry.provider in settings.deny_providers:
             continue
         seen.add(entry.provider)
         alternatives.append(entry)
-    return alternatives
+    return name, alternatives

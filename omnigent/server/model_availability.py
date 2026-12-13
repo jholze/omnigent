@@ -228,6 +228,8 @@ class ProviderMonitor:
             return None
         if (
             not self.registry.failure(target, attempt, reason, now, retry_after)
+            # AC-13 Only observation mode predicts a target.
+            or self.settings.mode != "observe"
             or not self.settings.max_switches_per_turn
         ):
             return None
