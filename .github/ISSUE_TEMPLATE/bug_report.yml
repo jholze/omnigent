@@ -10,6 +10,8 @@ body:
         AC-2, ...) and never renumber. Mark later edits inline:
         [NEW vX YYYY-MM-DD: reason], [CHANGED vX YYYY-MM-DD: reason],
         [REMOVED vX YYYY-MM-DD: reason], and add a row to the changelog table.
+        Keep the old text struck through below a changed AC; a removed AC
+        keeps its ID as struck text.
         See .github/fork/README.md.
 
   - type: textarea
@@ -162,8 +164,8 @@ body:
       label: Changelog
       description: One row per change to this issue's ACs. Keep the header.
       value: |
-        | Date | Version | Change | Reason |
-        |---|---|---|---|
-        | YYYY-MM-DD | vX.Y.Z-fork.N | Created | |
+        | Version | Date | AC | Change | Reason | Approved by |
+        |---|---|---|---|---|---|
+        | vX.Y.Z-fork.N | YYYY-MM-DD | all | Created | | |
     validations:
       required: true
