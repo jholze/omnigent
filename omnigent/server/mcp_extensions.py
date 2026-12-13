@@ -37,6 +37,7 @@ from omnigent.server.mcp_endpoint import (
     _timeout_seconds,
     _watch_posted,
     _with_query,
+    validate_tool_arguments,
 )
 
 NOT_AN_EXTENSION = object()
@@ -84,6 +85,47 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "confirm": _CONFIRM,
             },
             ["session_id", "elicitation_id", "action"],
+        ),
+        _tool(
+            "approvals_pending",
+            "List tool approvals escalated to the project bots you are a member of "
+            "(state pending_bot). Answer one with answer_elicitation; the first answer wins. "
+            "GET /v1/approvals/pending.",
+            {"project_id": {"type": "string", "description": "Only this project."}},
+            [],
+        ),
+        _tool(
+            "bot_push_deliveries",
+            "Bot-push delivery log: event, status, attempts, last HTTP code, next attempt. "
+            "A bot sees its own account; an owner its accounts; an admin all. No payloads.",
+            {
+                "account_id": {
+                    "type": "string",
+                    "description": "Account id, or self. Omit for every visible account.",
+                },
+                "limit": {"type": "integer"},
+            },
+            [],
+        ),
+        _tool(
+            "bot_push_retry",
+            "Move a dead-lettered bot-push delivery back to pending. Needs confirm.",
+            {
+                "event_id": {"type": "string"},
+                "account_id": {"type": "string", "description": "Account id; default self."},
+                "confirm": _CONFIRM,
+            },
+            ["event_id"],
+        ),
+        _tool(
+            "bot_push_rotate_secret",
+            "Rotate the bot-push signing secret. The new value is shown once; the old one "
+            "still signs during a short overlap. Needs confirm.",
+            {
+                "account_id": {"type": "string", "description": "Account id; default self."},
+                "confirm": _CONFIRM,
+            },
+            [],
         ),
         _tool(
             "session_files",
@@ -151,7 +193,10 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "path": {"type": "string", "description": "File path for a per-file diff."},
                 "pr_url": {"type": "string"},
                 "url": {"type": "string", "description": "Pull request URL for attach_pr."},
-                "pr_action": {"type": "string", "description": "Defaults to attach."},
+                "pr_action": _enum(
+                    ("attach", "remove"),
+                    "attach links the PR (default); remove unlinks it.",
+                ),
                 "account": {"type": "string"},
                 "remote": {"type": "string"},
                 "confirm": _CONFIRM,
@@ -680,6 +725,48 @@ async def _get_elicitation(api: _Api, args: dict[str, Any]) -> Any:
     )
 
 
+async def _approvals_pending(api: _Api, args: dict[str, Any]) -> Any:
+    project_id = _optional_str(args.get("project_id"), "project_id")
+    path = "/v1/approvals/pending"
+    if project_id:
+        path = _with_query(path, {"project_id": _require_id(project_id, "project_id")})
+    return await _read(api, "GET", path)
+
+
+def _push_account(args: Mapping[str, Any]) -> str:
+    account_id = _optional_str(args.get("account_id"), "account_id") or "self"
+    return _require_id(account_id, "account_id")
+
+
+async def _bot_push_deliveries(api: _Api, args: dict[str, Any]) -> Any:
+    account_id = _optional_str(args.get("account_id"), "account_id")
+    path = "/v1/agent-accounts/deliveries"
+    if account_id:
+        path = f"/v1/agent-accounts/{_require_id(account_id, 'account_id')}/deliveries"
+    limit = _optional_int(args.get("limit"), "limit", 1, 500)
+    if limit is not None:
+        path = _with_query(path, {"limit": limit})
+    return await _read(api, "GET", path)
+
+
+async def _bot_push_retry(api: _Api, args: dict[str, Any]) -> Any:
+    event_id = _part(args, "event_id")
+    path = f"/v1/agent-accounts/{_push_account(args)}/deliveries/{event_id}/retry"
+    return await _write(api, args, "POST", path, {})
+
+
+async def _bot_push_rotate_secret(api: _Api, args: dict[str, Any]) -> Any:
+    path = f"/v1/agent-accounts/{_push_account(args)}/push-secret/rotate"
+    return await _write(
+        api,
+        args,
+        "POST",
+        path,
+        {},
+        extra={"effect": "Issues a new signing secret; the current one expires after overlap."},
+    )
+
+
 async def _answer_elicitation(api: _Api, args: dict[str, Any]) -> Any:
     raw = args.get("action")
     if raw not in _ELICIT_ACTIONS:
@@ -867,17 +954,29 @@ async def _session_github(api: _Api, args: dict[str, Any]) -> Any:
         relative = _optional_str(args.get("path"), "path")
         return await _read(api, "GET", _with_query(_joined(path, relative), {"pr_url": pr_url}))
     if action == "attach_pr":
-        body: dict[str, Any] = {"url": _nonempty(args, "url"), "action": "attach"}
-        pr_action = _optional_str(args.get("pr_action"), "pr_action")
-        if pr_action:
-            body["action"] = pr_action
+        # The REST route (and the runner behind it) accepts attach or remove
+        # only; refuse anything else before building the body or the preview.
+        pr_action = args.get("pr_action")
+        if pr_action is None:
+            pr_action = "attach"
+        if pr_action not in _PR_ACTIONS:
+            raise ToolFailure(
+                "invalid arguments for session_github: pr_action must be attach or remove",
+                code="invalid_arguments",
+            )
+        body: dict[str, Any] = {"url": _nonempty(args, "url"), "action": pr_action}
+        effect = (
+            "Attaches or updates the pull request recorded for this session."
+            if pr_action == "attach"
+            else "Removes the pull request recorded for this session."
+        )
         return await _write(
             api,
             args,
             "POST",
             _session(session_id, "resources", "github", "prs"),
             body,
-            extra={"effect": "Attaches or updates the pull request recorded for this session."},
+            extra={"effect": effect},
         )
     body = {}
     account = _optional_str(args.get("account"), "account")
@@ -1386,10 +1485,9 @@ async def _sharing(api: _Api, args: dict[str, Any]) -> Any:
 
 
 AUTOMATION_TOOL_NAMES = frozenset(tool["name"] for tool in automation_tool_definitions())
-_AUTOMATION_PROPERTIES = {
-    tool["name"]: frozenset(tool["inputSchema"]["properties"])
-    for tool in automation_tool_definitions()
-}
+# Actions POST .../resources/github/prs accepts (routes_resources.py github prs
+# route; the runner answers "Expected attach or remove").
+_PR_ACTIONS = ("attach", "remove")
 # MCP argument name -> REST body field. The REST route validates every value.
 _AUTOMATION_BODY_FIELDS = {
     "name": "name",
@@ -1426,13 +1524,12 @@ _AUTOMATION_COMPACT_FIELDS = (
 
 
 def _automation_args(name: str, args: Mapping[str, Any]) -> None:
-    """Refuse arguments outside the tool schema before any request is made."""
-    unknown = sorted(set(args) - _AUTOMATION_PROPERTIES[name])
-    if unknown:
-        raise ToolFailure(
-            f"invalid arguments for {name}: unknown argument {', '.join(unknown)}",
-            code="invalid_arguments",
-        )
+    """Refuse arguments outside the tool schema before any request is made.
+
+    Delegates to the central validator every tool now runs in ``_perform_call``;
+    kept so a direct handler call is checked the same way.
+    """
+    validate_tool_arguments(name, args)
 
 
 def _automation_path(args: Mapping[str, Any], *parts: str) -> str:
@@ -1584,6 +1681,10 @@ async def _automation_runs_list(api: _Api, args: dict[str, Any]) -> Any:
 _HANDLERS: dict[str, _Handler] = {
     "get_elicitation": _get_elicitation,
     "answer_elicitation": _answer_elicitation,
+    "approvals_pending": _approvals_pending,
+    "bot_push_deliveries": _bot_push_deliveries,
+    "bot_push_retry": _bot_push_retry,
+    "bot_push_rotate_secret": _bot_push_rotate_secret,
     "session_files": _session_files,
     "session_workspace": _session_workspace,
     "session_github": _session_github,

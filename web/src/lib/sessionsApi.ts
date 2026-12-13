@@ -28,6 +28,7 @@ import type {
   ModelUsage,
   NativeModelOption,
   NestedSessionItem,
+  PendingApproval,
   PendingInput,
   SandboxStatus,
   Session,
@@ -244,6 +245,14 @@ interface SessionResponseWire {
    */
   pending_elicitations?: Record<string, unknown>[];
   /**
+   * Tool calls the approval policy escalated to project member bots
+   * (`pending_bot`, ADR-0012) at snapshot time — the dicts
+   * `approval_gate.escalation_payload` builds. No owner card exists for
+   * them; the chat shows a passive "Waiting for project bots" strip.
+   * Absent on servers that predate the field (read as `[]`).
+   */
+  pending_approvals?: PendingApprovalWire[];
+  /**
    * Un-consumed web-composer user messages on native-terminal sessions
    * at snapshot time, each ``{pending_id, content}``. Replayed so a
    * client that posted then navigated away / rebound re-hydrates the
@@ -344,6 +353,50 @@ function usageByModelFromWire(
   return out;
 }
 
+/**
+ * One `pending_approvals` entry on the wire, mirroring the server's
+ * `approval_gate.escalation_payload`. Only the fields the status strip
+ * renders are typed; the rest (args summary, resolve route) is bot-facing.
+ * `deadline_at` is the server's expiry timestamp (Unix seconds).
+ */
+interface PendingApprovalWire {
+  elicitation_id: string;
+  tool_name: string;
+  risk_class: string;
+  rule_id: string;
+  created_at: number;
+  deadline_at: number;
+}
+
+/**
+ * Parse the snapshot's `pending_approvals` into the camelCase
+ * `PendingApproval` rows the store keeps. Absent (old server) or
+ * malformed entries read as none: an entry without its ids cannot be
+ * keyed or labelled, so it is skipped rather than breaking the chat.
+ */
+function pendingApprovalsFromWire(wire: PendingApprovalWire[] | undefined): PendingApproval[] {
+  const rows: PendingApproval[] = [];
+  for (const p of wire ?? []) {
+    if (
+      typeof p?.elicitation_id !== "string" ||
+      p.elicitation_id === "" ||
+      typeof p.tool_name !== "string" ||
+      typeof p.rule_id !== "string"
+    ) {
+      continue;
+    }
+    rows.push({
+      elicitationId: p.elicitation_id,
+      toolName: p.tool_name,
+      riskClass: typeof p.risk_class === "string" ? p.risk_class : "",
+      ruleId: p.rule_id,
+      createdAt: typeof p.created_at === "number" ? p.created_at : 0,
+      expiresAt: typeof p.deadline_at === "number" ? p.deadline_at : 0,
+    });
+  }
+  return rows;
+}
+
 interface PendingInputWire {
   pending_id: string;
   content: MessageContentBlock[];
@@ -425,6 +478,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     usageByModel: usageByModelFromWire(wire.usage_by_model),
     lastTaskError: wire.last_task_error,
     pendingElicitations: wire.pending_elicitations ?? [],
+    pendingApprovals: pendingApprovalsFromWire(wire.pending_approvals),
     pendingInputs: pendingInputsFromWire(wire.pending_inputs),
     failedInputs: pendingInputsFromWire(wire.failed_inputs),
     permissionLevel: wire.permission_level ?? null,
@@ -1703,6 +1757,115 @@ export async function getSessionUsage(
     totalCostUsd: wire.total_cost_usd ?? null,
     costHidden: wire.cost_hidden === true,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
+  };
+}
+
+/** How an attachment reaches the model: sent inline, saved to disk, or not delivered. */
+export type ContextAttachmentDelivery = "inline" | "workspace" | "missing";
+
+export interface ContextBreakdownAttachment {
+  fileId: string | null;
+  filename: string | null;
+  contentType: string | null;
+  bytes: number | null;
+  delivery: ContextAttachmentDelivery;
+  /** Estimated tokens; null when the type has no reliable estimate or it is not inline. */
+  estimatedTokens: number | null;
+}
+
+export type ContextCategoryKind =
+  "system_prompt" | "skills" | "tools" | "attachments" | "history" | "message" | "other" | "free";
+
+/** Whether a figure is the provider's report, a size-based estimate, or absent. */
+export type ContextCategorySource = "measured" | "estimated" | "unknown";
+
+/** One row of the breakdown, resolved by the server. */
+export interface ContextBreakdownCategory {
+  kind: ContextCategoryKind;
+  /** Null when the row has no figure. */
+  tokens: number | null;
+  source: ContextCategorySource;
+  /** Who produced the row: the server from stored content, or the runner from its request. */
+  origin: "runner" | "server";
+  /** Items the row covers, e.g. attachments; null when a count does not apply. */
+  count: number | null;
+  detail: string | null;
+}
+
+/** What fills a session's context window: the measured total and the rows it splits into. */
+export interface SessionContextBreakdown {
+  /** The provider-reported usage read with this breakdown; null before any report. */
+  measured: { totalTokens: number; contextWindow: number | null } | null;
+  /** Rows in display order, including the remainder and free space. */
+  categories: ContextBreakdownCategory[];
+  /** The itemized estimates add up to more than the measured total. */
+  estimatesExceedMeasured: boolean;
+  attachments: ContextBreakdownAttachment[];
+  /** Ratio behind the text estimates, e.g. 4. */
+  bytesPerToken: number;
+}
+
+interface ContextBreakdownAttachmentWire {
+  file_id?: string | null;
+  filename?: string | null;
+  content_type?: string | null;
+  bytes?: number | null;
+  delivery: ContextAttachmentDelivery;
+  estimated_tokens?: number | null;
+}
+
+interface ContextBreakdownCategoryWire {
+  kind: ContextCategoryKind;
+  tokens?: number | null;
+  source: ContextCategorySource;
+  origin?: "runner" | "server";
+  count?: number | null;
+  detail?: string | null;
+}
+
+interface SessionContextBreakdownWire {
+  measured?: { total_tokens: number; context_window?: number | null } | null;
+  categories?: ContextBreakdownCategoryWire[];
+  estimates_exceed_measured?: boolean;
+  attachments?: ContextBreakdownAttachmentWire[];
+  bytes_per_token?: number;
+}
+
+/** Fetch what fills a session's context window (system prompt, tools, attachments, history). */
+export async function getSessionContextBreakdown(
+  sessionId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<SessionContextBreakdown> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/context-breakdown`,
+    { signal: options.signal },
+  );
+  const wire = await readJsonOrThrow<SessionContextBreakdownWire>(res);
+  return {
+    measured: wire.measured
+      ? {
+          totalTokens: wire.measured.total_tokens,
+          contextWindow: wire.measured.context_window ?? null,
+        }
+      : null,
+    categories: (wire.categories ?? []).map((category) => ({
+      kind: category.kind,
+      tokens: category.tokens ?? null,
+      source: category.source,
+      origin: category.origin ?? "server",
+      count: category.count ?? null,
+      detail: category.detail ?? null,
+    })),
+    estimatesExceedMeasured: wire.estimates_exceed_measured ?? false,
+    attachments: (wire.attachments ?? []).map((attachment) => ({
+      fileId: attachment.file_id ?? null,
+      filename: attachment.filename ?? null,
+      contentType: attachment.content_type ?? null,
+      bytes: attachment.bytes ?? null,
+      delivery: attachment.delivery,
+      estimatedTokens: attachment.estimated_tokens ?? null,
+    })),
+    bytesPerToken: wire.bytes_per_token ?? 4,
   };
 }
 

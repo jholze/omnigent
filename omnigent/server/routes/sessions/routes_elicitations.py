@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import (
@@ -10,11 +11,14 @@ from fastapi import (
     Request,
 )
 
+from omnigent.entities import Conversation
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import approval_gate
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -25,6 +29,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import (
     LEVEL_EDIT,
+    LEVEL_READ,
     AuthProvider,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -49,7 +54,9 @@ from omnigent.server.schemas import (
     ElicitationResult,
 )
 from omnigent.stores import AgentStore, ConversationStore
+from omnigent.stores.approval_store import PENDING_BOT, ApprovalStore, Escalation
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import normalize_uuid
 
 # Level needed to view or answer an elicitation. Elicitations carry
 # collaborative prompts (``AskUserQuestion``, plan review, MCP forms) as
@@ -58,6 +65,29 @@ from omnigent.stores.permission_store import PermissionStore
 # two paths must stay at the same level. Raising it to owner is a product
 # decision that needs a "waiting for the owner" UI state first.
 ELICITATION_RESOLVE_LEVEL: int = LEVEL_EDIT
+
+
+@dataclass(frozen=True)
+class _Answer:
+    """Who may answer an elicitation, and how the answer is attributed.
+
+    :param conversation: The session that owns the elicitation.
+    :param decider: Audit identity: ``agent:<id>/<handle>``,
+        ``session:<parent_id>``, or the user id.
+    :param escalation: The ``pending_bot`` escalation behind the id, if any.
+    :param store: Approval store holding *escalation*.
+    :param restricted: True for bots and parent sessions, which may never
+        approve an R3 call.
+    :param fail_closed: True for parent sessions: with no parked tool call to
+        classify, an accept is refused.
+    """
+
+    conversation: Conversation
+    decider: str | None
+    escalation: Escalation | None
+    store: ApprovalStore | None
+    restricted: bool
+    fail_closed: bool = False
 
 
 def register_elicitations_routes(
@@ -70,6 +100,145 @@ def register_elicitations_routes(
     permission_store: PermissionStore | None = None,
 ) -> None:
     """Register the elicitations routes on router."""
+
+    async def _authorize_answer(
+        request: Request, session_id: str, elicitation_id: str, user_id: str | None
+    ) -> _Answer:
+        """Apply the session ACL, or the project-member ACL for bots (ADR-0012)."""
+        store = approval_gate.store_for(conversation_store)
+        escalation = (
+            await asyncio.to_thread(store.get_escalation, elicitation_id)
+            if store is not None
+            else None
+        )
+        if escalation is not None and escalation.session_id != normalize_uuid(session_id):
+            escalation = None
+        if (
+            escalation is not None
+            and store is not None
+            and not await approval_gate.expire_overdue(store, [escalation])
+        ):
+            # Overdue with nobody waiting (e.g. after a restart): now a timeout.
+            escalation = await asyncio.to_thread(store.get_escalation, elicitation_id)
+        account_id = approval_gate.caller_account_id(request)
+        member = None
+        if account_id is not None and store is not None:
+            project_id = (
+                escalation.project_id
+                if escalation is not None
+                else await asyncio.to_thread(
+                    approval_gate.session_project_id, conversation_store, session_id
+                )
+            )
+            if project_id:
+                member = await asyncio.to_thread(store.member_for_account, account_id, project_id)
+            if escalation is not None and member is None:
+                # A bot outside the project must not learn the request exists.
+                raise OmnigentError("Elicitation not found", code=ErrorCode.NOT_FOUND)
+        # Project membership answers escalations only; any other card (AskUserQuestion,
+        # ExitPlanMode, a policy ASK) needs the caller's own session grant.
+        if member is not None and escalation is not None:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is None:
+                raise _session_not_found()
+            return _Answer(conv, approval_gate.agent_decider(member), escalation, store, True)
+        access = await _require_access_and_level(
+            user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
+        )
+        conv = access.conversation
+        if conv is None:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is None:
+                raise _session_not_found()
+        via_session = request.query_params.get("via_session")
+        if via_session:
+            if normalize_uuid(conv.parent_conversation_id) != normalize_uuid(via_session):
+                raise OmnigentError(
+                    "Only the direct parent session may answer this elicitation.",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            # The caller must also be able to drive the parent it claims to act for.
+            await _require_access_and_level(
+                user_id,
+                via_session,
+                ELICITATION_RESOLVE_LEVEL,
+                permission_store,
+                conversation_store,
+            )
+            return _Answer(conv, f"session:{via_session}", escalation, store, True, True)
+        return _Answer(conv, user_id, escalation, store, account_id is not None)
+
+    async def _reject_r3_answer(
+        session_id: str, elicitation_id: str, *, fail_closed: bool
+    ) -> None:
+        """409 ``policy_denied`` unless the parked call is known not to be R3.
+
+        With *fail_closed* (parent sessions), a card without a parked tool call
+        or a known class cannot be accepted.
+        """
+        parked = _harness_parked_elicitations.get(elicitation_id)
+        if parked is None or not parked.tool_name:
+            if fail_closed:
+                raise approval_gate.policy_denied("no parked tool call to check")
+            return
+        risk_class = await asyncio.to_thread(
+            approval_gate.risk_class_for,
+            conversation_store,
+            session_id,
+            parked.tool_name,
+            parked.tool_input,
+        )
+        if risk_class is None:
+            if fail_closed:
+                raise approval_gate.policy_denied("the call's risk class is unknown")
+            return
+        approval_gate.require_r3_not_approved(risk_class, "accept")
+
+    @router.get(
+        "/approvals/pending",
+        # Bot pull path for escalated approvals; hidden like the other elicitation routes.
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def list_pending_approvals(request: Request) -> dict[str, Any]:
+        """
+        List escalated approvals waiting for a project member bot (ADR-0012).
+
+        A bot sees the ``pending_bot`` requests of every project it is a
+        member of. A human sees those of sessions they can read. The
+        optional ``project_id`` query narrows the list; a project the bot
+        is not a member of answers 404.
+
+        :param request: The inbound request.
+        :returns: ``{"data": [approval, ...]}``, oldest first.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        store = approval_gate.store_for(conversation_store)
+        if store is None:
+            return {"data": []}
+        wanted = request.query_params.get("project_id") or None
+        account_id = approval_gate.caller_account_id(request)
+        if account_id is not None:
+            projects = await asyncio.to_thread(store.member_project_ids, account_id)
+            if wanted is not None:
+                if wanted not in projects:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                projects = [wanted]
+            rows = await asyncio.to_thread(store.list_pending, projects)
+            rows = await approval_gate.expire_overdue(store, rows)
+        else:
+            rows = []
+            candidates = await asyncio.to_thread(store.list_pending_for_any_project, wanted)
+            candidates = await approval_gate.expire_overdue(store, candidates)
+            for row in candidates:
+                try:
+                    await _require_access_and_level(
+                        user_id, row.session_id, LEVEL_READ, permission_store, conversation_store
+                    )
+                except OmnigentError:
+                    continue
+                rows.append(row)
+        return {"data": [approval_gate.escalation_payload(row) for row in rows]}
 
     @router.post(
         "/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
@@ -120,24 +289,35 @@ def register_elicitations_routes(
             optional form ``content``.
         :returns: ``{"queued": False}`` — resolution is synchronous
             and persists no conversation item.
-        :raises OmnigentError: 404 if no session exists.
+        A project member bot (ADR-0012) may answer any session in its
+        project without a session grant. An escalated approval is resolved
+        by compare-and-set: the first answer wins and later ones get 409
+        ``already_resolved``. A bot or a parent session (``via_session``)
+        can never approve an R3 call (409 ``policy_denied``).
+
+        :raises OmnigentError: 404 if no session exists, or the caller is a
+            bot outside the project of an escalated approval.
         """
         user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
-        )
-        conv = access.conversation
-        if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            if conv is None:
-                raise _session_not_found()
+        answer = await _authorize_answer(request, session_id, elicitation_id, user_id)
+        conv = answer.conversation
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
+        if answer.escalation is not None:
+            approval_gate.require_r3_not_approved(answer.escalation.risk_class, body.action)
+            status = body.action if body.action in ("accept", "decline") else "cancel"
+            claimed = await approval_gate.finalize(
+                answer.store, answer.escalation, status=status, decided_by=answer.decider or "user"
+            )
+            if not claimed:
+                raise approval_gate.already_resolved()
+        elif answer.restricted and body.action == "accept":
+            await _reject_r3_answer(session_id, elicitation_id, fail_closed=answer.fail_closed)
         await _resolve_elicitation(
             session_id,
             _resolve_data,
             runner_router,
             conversation_store,
-            decided_by=user_id,
+            decided_by=answer.decider,
         )
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.
@@ -181,13 +361,18 @@ def register_elicitations_routes(
         :raises OmnigentError: 404 if the session does not exist.
         """
         user_id = _get_user_id(request, auth_provider)
-        access = await _require_access_and_level(
-            user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
-        )
-        if access.conversation is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            if conv is None:
-                raise _session_not_found()
+        answer = await _authorize_answer(request, session_id, elicitation_id, user_id)
+        if answer.escalation is not None:
+            if answer.escalation.status != PENDING_BOT:
+                return {"status": "resolved"}
+            return {
+                "status": "pending",
+                "state": PENDING_BOT,
+                "message": f"Approval requested for **{answer.escalation.tool_name}**",
+                "phase": "pre_tool_use",
+                "policy_name": "approval_policy",
+                "approval": approval_gate.escalation_payload(answer.escalation),
+            }
 
         found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
         if found is None:

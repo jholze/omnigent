@@ -322,7 +322,8 @@ async def test_dry_run_writes_change_nothing(mcp_client: httpx.AsyncClient) -> N
                     "agent_name": "dry-run-agent",
                     "title": "not created",
                     "message": "do not send",
-                    "confirm": "true",
+                    # A string confirm is refused outright (AC-MSF-001);
+                    # omitting confirm is the dry run.
                 },
             },
         ),
@@ -629,8 +630,10 @@ async def test_confirmed_create_and_send(
         )
         assert sent.status_code == 200, sent.text
         envelope = sent.json()["result"]
-        assert envelope.get("isError") is not True, envelope
         outcome = json.loads(envelope["content"][0]["text"])
+        # A failed turn is now an error result (AC-MSF-002); a completed or
+        # timed-out watch stays a normal result.
+        assert (envelope.get("isError") is True) == (outcome.get("status") == "failed")
         print(
             "MCP_TURN",
             json.dumps(
@@ -922,7 +925,7 @@ async def test_confirmed_interrupt_and_stop_reach_the_runner(
                 "/mcp",
                 json=_rpc_body(
                     "tools/call",
-                    {"name": name, "arguments": {"session_id": session_id, "confirm": "true"}},
+                    {"name": name, "arguments": {"session_id": session_id}},
                 ),
             )
             assert _tool_text(dry)["dry_run"] is True

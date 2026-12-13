@@ -74,7 +74,9 @@ class _FakeFactory:
     def session_active(self, conversation: Any, owner: Any) -> bool:
         return True
 
-    async def preflight_tool_request(self, request: Any, *args: Any) -> str | None:
+    async def preflight_tool_request(
+        self, request: Any, *args: Any, gate_only: bool = False
+    ) -> str | None:
         self.preflight_calls.append(args)
         return self.tool_error
 
@@ -107,7 +109,9 @@ async def test_factory_authorize_returns_preflight_error_and_actor(
 ) -> None:
     """Factory authorization carries the preflight refusal, actor and registry user."""
     actor = {"run_as": "alice", "extra": "x"}
-    monkeypatch.setattr(mcp_policy_adapter, "runner_authorized", lambda request, conv: True)
+    monkeypatch.setattr(
+        mcp_policy_adapter, "runner_authorized", lambda request, conv, bound_only=False: True
+    )
     monkeypatch.setattr(
         mcp_policy_adapter, "mcp_policy_actor", lambda request, conv, caller: actor
     )

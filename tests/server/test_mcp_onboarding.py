@@ -1133,7 +1133,7 @@ async def test_write_gate_follows_the_session_root_project(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A session write is gated on its root's project; extra project args are ignored."""
+    """A session write is gated on its root's project; stray project args are refused."""
     del runtime_init
     project_p = uuid.uuid4().hex
     project_q = uuid.uuid4().hex
@@ -1254,14 +1254,15 @@ async def test_write_gate_follows_the_session_root_project(
 
     gate_codes = {"onboarding_required", "suspended", "host_offline"}
     assert into_q == "onboarding_required"
-    assert into_q_named_p == "onboarding_required"
-    assert into_q_alias_p == "onboarding_required"
+    # send_message declares no project args: refused before the gate (AC-MSF-001).
+    assert into_q_named_p == "invalid_arguments"
+    assert into_q_alias_p == "invalid_arguments"
     assert into_child == "onboarding_required"
     assert under_q == "onboarding_required"
     assert under_q_named_p == "onboarding_required"
     assert under_p_named_p not in gate_codes
     assert under_p_named_q == "onboarding_required"
     assert into_p not in gate_codes
-    assert into_p_named_q not in gate_codes
+    assert into_p_named_q == "invalid_arguments"
     assert move_p_into_q == "onboarding_required"
     assert move_p_into_p not in gate_codes

@@ -706,18 +706,20 @@ async def test_ac_aut_021_confirmed_delete_removes_task_but_keeps_run_sessions(
 
 
 @pytest.mark.parametrize("not_true", ["true", 1], ids=["string", "one"])
-async def test_ac_aut_022_delete_with_non_boolean_confirm_stays_a_preview(
+async def test_ac_aut_022_delete_with_non_boolean_confirm_is_refused(
     client: httpx.AsyncClient, agent_id: str, not_true: object
 ) -> None:
+    """AC-MSF-001: a non-boolean confirm is invalid_arguments, not a silent dry run."""
     task = await _rest_create(client, agent_id)
 
-    result = _ok(
+    error = _fail(
         await _call(
             client, "automation_delete", {"automation_id": task["id"], "confirm": not_true}
         )
     )
 
-    assert result["dry_run"] is True
+    assert error["code"] == "invalid_arguments"
+    assert "confirm must be a boolean" in error["message"]
     assert (await _rest_get(client, task["id"])).status_code == 200
 
 

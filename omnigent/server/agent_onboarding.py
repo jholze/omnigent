@@ -133,6 +133,10 @@ class OnboardingService:
         payload = guide_payload(guide, project_id, delta=delta)
         if record is not None:
             payload["status"] = record.status
+        # Outside the guide file, so it does not change guide_hash.
+        from omnigent.server.bot_push import CALLBACK_GUIDE
+
+        payload["bot_push"] = CALLBACK_GUIDE
         return payload
 
     def status(
@@ -220,9 +224,14 @@ class OnboardingService:
         project_id: str,
         guide_hash: str,
         answers: dict[str, str],
+        callback: CallbackInput | None = None,
         now_us: int | None = None,
     ) -> dict[str, Any]:
-        """Store answers for the caller's own account, or reject a secret."""
+        """Store answers for the caller's own account, or reject a secret.
+
+        An optional callback (ADR-0012) becomes the account's bot-push target;
+        the signing secret is issued and returned once, on the first callback.
+        """
         account = self._require_subject(caller)
         if account.project_ids is None or project_id not in account.project_ids:
             raise OnboardingError("not_found")
@@ -246,15 +255,12 @@ class OnboardingService:
         if missing:
             raise OnboardingError("incomplete: " + ", ".join(missing))
         digest = _answers_hash(answers)
-        if record.answers_hash == digest and record.status in {
+        idempotent = record.answers_hash == digest and record.status in {
             "submitted",
             "awaiting_owner",
             "active",
-        }:
-            view = self._view(caller, account, record, guide)
-            view["idempotent"] = True
-            return view
-        if record.status not in {
+        }
+        if not idempotent and record.status not in {
             "invited",
             "access_ok",
             "rework",
@@ -262,6 +268,23 @@ class OnboardingService:
             "refresh_required",
         }:
             raise OnboardingError("invalid_status")
+        # Store the callback only once the record may take this submission.
+        push = self._apply_callback(account, _merge_callback(callback, answers))
+        if idempotent:
+            view = self._view(caller, account, record, guide)
+            view["idempotent"] = True
+            if push is not None:
+                view["bot_push"] = push
+                if push.get("callback_changed"):
+                    # A changed target is audited even when the answers are unchanged.
+                    self._audit(
+                        caller,
+                        record,
+                        "callback_changed",
+                        now,
+                        {"callback_changed": True, "callback_type": push["callback_type"]},
+                    )
+            return view
         findings = _plausibility(guide, questions, answers)
         record.answers = dict(answers)
         record.answers_hash = digest
@@ -272,14 +295,82 @@ class OnboardingService:
         record.guide_version = guide.version
         record.status = "awaiting_owner" if record.status == "refresh_required" else "submitted"
         saved = self._store.save(record)
-        self._audit(
-            caller,
-            saved,
-            "submit",
-            now,
-            {"answers_hash": digest, "finding_count": len(findings)},
+        detail: dict[str, Any] = {"answers_hash": digest, "finding_count": len(findings)}
+        if push is not None:
+            detail["callback_set"] = True
+            detail["callback_type"] = push["callback_type"]
+            detail["callback_changed"] = bool(push.get("callback_changed"))
+            detail["signing_secret_issued"] = "signing_secret" in push
+        self._audit(caller, saved, "submit", now, detail)
+        view = self._view(caller, account, saved, guide)
+        if push is not None:
+            view["bot_push"] = push
+        return view
+
+    def _apply_callback(
+        self, account: AccountRef, callback: CallbackInput | None
+    ) -> dict[str, Any] | None:
+        """Validate and store a callback; issue the signing secret on first use.
+
+        :returns: The bot-push view, with ``signing_secret`` only when issued now.
+        """
+        from omnigent.server import bot_push
+        from omnigent.server.agent_account_tokens import (
+            derive_push_secret,
+            encrypt_callback_auth,
         )
-        return self._view(caller, account, saved, guide)
+
+        url = None if callback is None else callback.url
+        if callback is None or url is None:
+            return None
+        if bot_push.callback_url_rejected(url):
+            raise OnboardingError("invalid_webhook", "callback_url is invalid")
+        callback_type = callback.callback_type or bot_push.OMNIGENT_SIGNED
+        if callback_type not in bot_push.CALLBACK_TYPES:
+            raise OnboardingError("invalid_callback_type", "unknown callback_type")
+        events = callback.events
+        if events is not None and (not events or set(events) - set(bot_push.EVENT_TYPES)):
+            raise OnboardingError("invalid_events", "events must name bot-push event types")
+        store = bot_push.store_for(self._store.storage_location)
+        if store is None:
+            raise OnboardingError("unavailable")
+        current = store.get_account(account.id)
+        if current is None or current.revoked:
+            raise OnboardingError("not_found")
+        sealed = None
+        if callback.auth:
+            try:
+                sealed = encrypt_callback_auth(account.id, callback.auth)
+            except RuntimeError:
+                raise OnboardingError("unavailable", "callback_auth cannot be stored") from None
+        if callback_type == bot_push.GROKBOT_ROUTINE and not (sealed or current.callback_auth):
+            raise OnboardingError("callback_auth_required", "grokbot_routine needs callback_auth")
+        store.set_callback(
+            account.id,
+            webhook_url=url,
+            callback_type=callback_type,
+            callback_auth=sealed,
+            push_events=events,
+        )
+        view: dict[str, Any] = {
+            "callback_changed": (current.webhook_url or "") != url
+            or (current.callback_type or bot_push.OMNIGENT_SIGNED) != callback_type,
+            "callback_type": callback_type,
+            "events": list(events) if events is not None else list(bot_push.EVENT_TYPES),
+            "callback_auth_stored": bool(sealed or current.callback_auth),
+        }
+        if callback_type == bot_push.OMNIGENT_SIGNED:
+            version = store.issue_push_secret(account.id)
+            if version is not None:
+                try:
+                    view["signing_secret"] = derive_push_secret(account.id, version)
+                except RuntimeError:
+                    raise OnboardingError("unavailable") from None
+                view["signing_secret_version"] = version
+                view["signing_secret_notice"] = "Shown once. Rotate with bot_push_rotate_secret."
+            else:
+                view["signing_secret_version"] = current.push_secret_version
+        return view
 
     def review(
         self,
@@ -863,11 +954,32 @@ def onboarding_tool_definitions() -> list[dict[str, Any]]:
         _tool(
             "onboarding_submit_answers",
             "Submit questionnaire answers for the caller's own account. "
-            "A secret is rejected and not stored. Dry-run unless confirm is true.",
+            "A secret in answers is rejected and not stored. Optional callback_url "
+            "(https, public host) receives bot pushes: approvals, decisions, session "
+            "results. The first callback returns the signing secret once. "
+            "Dry-run unless confirm is true.",
             {
                 "project_id": project,
                 "guide_hash": {"type": "string"},
                 "answers": {"type": "object", "additionalProperties": {"type": "string"}},
+                "callback_url": {
+                    "type": "string",
+                    "description": "https URL for bot pushes; also accepted as an answer.",
+                },
+                "callback_type": {
+                    "type": "string",
+                    "enum": ["omnigent_signed", "grokbot_routine"],
+                    "description": "Default omnigent_signed (HMAC v1 signature).",
+                },
+                "callback_auth": {
+                    "type": "string",
+                    "description": "Bearer value for grokbot_routine. Encrypted; never returned.",
+                },
+                "events": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Event subscriptions; omitted means all events.",
+                },
                 "now_us": now,
                 "confirm": confirm,
             },
@@ -1081,14 +1193,36 @@ async def call_onboarding_tool(
         body = {
             key: value
             for key, value in args.items()
-            if key not in {"answers", "findings", "reason", "confirm"}
+            if key not in {"answers", "findings", "reason", "confirm", "callback_auth"}
         }
         return _preview("ONBOARDING", f"/mcp/{name}", body)
     try:
-        return _dispatch(request, auth_provider, name, args)
+        result = _dispatch(request, auth_provider, name, args)
     except OnboardingError as exc:
         _logger.info("onboarding tool=%s code=%s", name, exc.code)
         raise ToolFailure(str(exc), code=exc.code) from None
+    if name == "onboarding_approve" and result.get("status") == "active":
+        if not result.get("idempotent"):
+            result["push_test"] = await _send_activation_ping(request, args)
+    return result
+
+
+async def _send_activation_ping(request: Any, args: Mapping[str, Any]) -> dict[str, Any]:
+    """Send one signed ``bot_push.test`` to the newly active bot only (ADR-0012)."""
+    from omnigent.server import bot_push
+
+    store = _store_for_request(request)
+    account_ref = _text(args.get("account"))
+    if store is None or account_ref is None:
+        return {"status": "skipped", "reason": "no_account"}
+    account = store.account_by_ref(account_ref, include_revoked=False)
+    if account is None:
+        return {"status": "skipped", "reason": "no_account"}
+    try:
+        return await bot_push.send_test_ping(account.id, location=store.storage_location)
+    except Exception:  # the approval already happened; report, do not fail it
+        _logger.exception("bot_push test ping failed for account %s", account.id)
+        return {"status": "failed", "reason": "internal_error"}
 
 
 def read_onboarding_resource(request: Any, auth_provider: Any, uri: str) -> dict[str, Any]:
@@ -1148,6 +1282,7 @@ def _dispatch(request: Any, auth_provider: Any, name: str, args: dict[str, Any])
             project_id=project_id,
             guide_hash=_required_str(args, "guide_hash"),
             answers=_string_map(args.get("answers")),
+            callback=_callback_args(args),
             now_us=now_us,
         )
     if name == "onboarding_review":
@@ -1350,6 +1485,45 @@ def _plausibility(
                 }
             )
     return findings
+
+
+@dataclass(frozen=True)
+class CallbackInput:
+    """Bot-push callback settings from ``onboarding_submit_answers`` (ADR-0012)."""
+
+    url: str | None = None
+    callback_type: str | None = None
+    auth: str | None = None
+    events: tuple[str, ...] | None = None
+
+
+def _callback_args(args: Mapping[str, Any]) -> CallbackInput | None:
+    events = args.get("events")
+    parsed = CallbackInput(
+        url=_text(args.get("callback_url")),
+        callback_type=_text(args.get("callback_type")),
+        auth=_text(args.get("callback_auth")),
+        events=tuple(_string_list(events)) if events is not None else None,
+    )
+    return None if parsed == CallbackInput() else parsed
+
+
+def _merge_callback(
+    callback: CallbackInput | None, answers: Mapping[str, str]
+) -> CallbackInput | None:
+    """Tool arguments win; ``callback_url``/``callback_type`` answers fill gaps."""
+    given = callback or CallbackInput()
+    url = given.url or _text(answers.get("callback_url"))
+    if url is None:
+        if given != CallbackInput():
+            raise OnboardingError("invalid_webhook", "callback settings need callback_url")
+        return None
+    return CallbackInput(
+        url=url,
+        callback_type=given.callback_type or _text(answers.get("callback_type")),
+        auth=given.auth,
+        events=given.events,
+    )
 
 
 def _answers_hash(answers: Mapping[str, str]) -> str:

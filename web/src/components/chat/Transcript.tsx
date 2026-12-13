@@ -38,6 +38,7 @@ import { TranscriptScrollbar } from "@/pages/TranscriptScrollbar";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
+import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -50,6 +51,7 @@ import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToo
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
+  PendingBotIndicator,
   SandboxActionBanner,
 } from "@/pages/ChatIndicators";
 import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
@@ -69,7 +71,6 @@ import {
   computeIsWorking,
   extractUserText,
   isSystemBubble,
-  keyboardActiveQuestionId,
   reorderCommittedRequestElicitations,
   shouldShowWorkingIndicator,
   stripGatedSubagentRoutingChips,
@@ -265,7 +266,9 @@ function TranscriptImpl({
   const sandboxFailed = useChatStore((s) => s.sandboxStatus?.stage === "failed");
   const subagentRoutingOverride = useChatStore((s) => s.subagentRoutingOverride);
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
+  const hasPendingApprovals = useChatStore((s) => s.pendingApprovals.length > 0);
   const conversationId = useChatStore((s) => s.conversationId);
+  const loadingConversation = useChatStore((s) => s.loadingConversation);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
   const tasksToolbarHost = useChatPaneTasksHost(conversationId);
   // A strip showing the preview keeps room for it as its pane narrows.
@@ -328,10 +331,6 @@ function TranscriptImpl({
   ]);
 
   const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
-  const keyboardActiveElicitationId = useMemo(
-    () => keyboardActiveQuestionId(pendingElicitations),
-    [pendingElicitations],
-  );
   const hideSessionMessages = usePeerSessionMessageDisplay() === "hide";
   const streamBubbles = useMemo(
     () =>
@@ -362,7 +361,6 @@ function TranscriptImpl({
       bubbles,
       streamBubbles,
       pendingElicitations,
-      keyboardActiveElicitationId,
       blockCount: blocks.length,
       committedUserIds,
       hasCommittedAnchor:
@@ -378,7 +376,6 @@ function TranscriptImpl({
       bubbles,
       streamBubbles,
       pendingElicitations,
-      keyboardActiveElicitationId,
       blocks,
       committedUserIds,
       hasTasks,
@@ -521,7 +518,13 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
-            {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
+            {!hasMoreHistory && !loadingConversation && conversationId && (
+              <FactorySessionIdentity sessionId={conversationId} />
+            )}
+            {display.bubbles.length === 0 &&
+            !showWorkingIndicator &&
+            !display.mcpStartupActive &&
+            !hasPendingApprovals ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />
               ) : (
@@ -567,13 +570,16 @@ function TranscriptImpl({
                     data-message-id={item.elicitationId}
                   >
                     <MessageContent className="w-full">
-                      <ElicitationCard
-                        item={item}
-                        keyboardActive={item.elicitationId === display.keyboardActiveElicitationId}
-                      />
+                      <ElicitationCard item={item} />
                     </MessageContent>
                   </Message>
                 ))}
+                {/* Bot escalations (ADR-0012 pending_bot): a passive status
+                strip beside where approval cards float — the owner does not
+                answer these, so it is deliberately not a card. Renders even
+                with no bubbles yet: an escalated first call would otherwise
+                leave the chat looking idle behind the empty state. */}
+                <PendingBotIndicator />
                 {/* Working… shimmer, lit for the whole busy turn. */}
                 <WorkingIndicatorRow
                   key={display.conversationId ?? "landing"}

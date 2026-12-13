@@ -56,6 +56,7 @@ import type {
   UserMessageBlock,
 } from "@/lib/blocks";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
+import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   itemIdsShownBy,
@@ -189,6 +190,7 @@ import type {
   ContentBlock,
   ModelUsage,
   NativeModelOption,
+  PendingApproval,
   PendingInput,
   SandboxStatus,
   Session,
@@ -1258,6 +1260,16 @@ export interface ConversationState {
    * "Not delivered" bubbles the user can start a new session from.
    */
   failedInputs: PendingInput[];
+  /**
+   * Tool calls the approval policy escalated to project member bots
+   * (`pending_bot`, ADR-0012), from the snapshot's `pending_approvals`.
+   * Replaced wholesale on every snapshot load/refresh; an id the server
+   * stopped waiting on drops out (bot answered, timed out, superseded).
+   * The chat renders these as a passive "Waiting for project bots" strip —
+   * never an ApprovalCard: the owner does not answer them. Empty when
+   * nothing is escalated and on servers that predate the field.
+   */
+  pendingApprovals: PendingApproval[];
   /**
    * Native MCP startup progress, cleared when startup settles or live
    * assistant text arrives. Failures/cancellations stay in host diagnostics,
@@ -2640,6 +2652,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sandboxActionDismissed: null,
   startupPending: false,
   failedInputs: [],
+  pendingApprovals: [],
   mcpStartup: null,
   mcpStartupLaunch: { pending: false, dismissed: false },
   abortController: null,
@@ -4188,8 +4201,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 nativeDelivery: { ...b.nativeDelivery, state: "sending", action },
                 response: responseValue,
+                sendFailure: null,
               }
-            : { ...b, status: "responded", response: responseValue }
+            : { ...b, status: "responded", response: responseValue, sendFailure: null }
           : b,
       ),
     }));
@@ -4224,16 +4238,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
-    } catch {
+    } catch (error) {
       cancelLocalElicitationResolution(elicitationId, holdToken);
-      // Roll back to pending so the user can retry. Surfacing the
-      // error is a future affordance — for now, the buttons
-      // reappear and the user can try again.
+      // Back to pending with the verdict kept, so the card can say it wasn't sent and offer Retry.
       //
       // Targets the conversation whose card this is: the approval POST can
       // outlive a switch away, and rolling back the VISIBLE conversation would
       // reopen an unrelated chat's card while leaving this one wrongly
       // answered.
+      const sendFailure: ApprovalSendFailure = {
+        reason: approvalSendFailureReason(error),
+        action,
+        ...(content === undefined ? {} : { content }),
+        ...(meta === undefined ? {} : { meta }),
+      };
       write((s) => ({
         blocks: s.blocks.map((b) =>
           b.type === "elicitation" &&
@@ -4243,6 +4261,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 ...b,
                 status: "pending",
                 response: null,
+                sendFailure,
                 ...(b.nativeDelivery ? { nativeDelivery: originalBlock?.nativeDelivery } : {}),
               }
             : b,
@@ -5490,11 +5509,13 @@ function pendingElicitationBlocksFromSnapshot(session: Session): AnyBlock[] {
  * Re-fetches the session and flips any still-shown elicitation card whose
  * id is no longer in the snapshot's `pendingElicitations` to "resolved
  * elsewhere" — the same end state the `response.elicitation_resolved` SSE
- * event produces. This is the recovery path for a backgrounded tab that
- * missed that event (e.g. the approval was answered in the native-terminal
- * popup while the web tab was hidden). No-op when the session changed mid-
- * fetch, the fetch fails (transient — the next focus retries), or nothing
- * is stale.
+ * event produces. The snapshot's `pendingApprovals` (bot escalations,
+ * ADR-0012) replaces the stored list on the same read, so the passive
+ * "Waiting for project bots" strip appears and clears on this cadence too.
+ * This is the recovery path for a backgrounded tab that missed that event
+ * (e.g. the approval was answered in the native-terminal popup while the
+ * web tab was hidden). No-op when the session changed mid-fetch, the fetch
+ * fails (transient — the next focus retries), or nothing is stale.
  *
  * @param id - Conversation/session id to reconcile.
  */
@@ -5521,8 +5542,12 @@ async function reconcilePendingElicitations(id: string): Promise<void> {
       .map((e) => (typeof e.elicitation_id === "string" ? e.elicitation_id : null))
       .filter((x): x is string => x !== null),
   );
+  const approvals = session.pendingApprovals ?? [];
   setterFor(id)((s) => {
     let changed = false;
+    const approvalPatch = samePendingApprovals(s.pendingApprovals, approvals)
+      ? {}
+      : { pendingApprovals: approvals };
     const blocks = s.blocks.map((b) => {
       if (
         b.type === "elicitation" &&
@@ -5539,8 +5564,16 @@ async function reconcilePendingElicitations(id: string): Promise<void> {
       }
       return b;
     });
-    return changed ? { blocks } : {};
+    return changed ? { ...approvalPatch, blocks } : approvalPatch;
   });
+}
+
+/** Whether two bot-escalation lists carry the same rows, so a refresh can skip the write. */
+function samePendingApprovals(a: PendingApproval[], b: PendingApproval[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((row, i) => row.elicitationId === b[i]?.elicitationId && row.ruleId === b[i]?.ruleId)
+  );
 }
 
 /**
@@ -5645,6 +5678,7 @@ function sessionBindingPatch(
   | "sandboxActionDismissed"
   | "startupPending"
   | "failedInputs"
+  | "pendingApprovals"
   | "mcpStartup"
   | "mcpStartupLaunch"
 > {
@@ -5684,6 +5718,9 @@ function sessionBindingPatch(
     sandboxActionDismissed:
       session.sandboxStatus?.stage === "action_required" ? state.sandboxActionDismissed : null,
     ...startupInputsPatch(session),
+    // Snapshot-owned, replaced wholesale: a bot's answer removes the row
+    // from the server's waiting set, so the next refresh drops the strip.
+    pendingApprovals: session.pendingApprovals ?? [],
     ...mcpStartupSnapshotPatch(session, state, launchBeforeFetch),
   };
 }
@@ -6490,6 +6527,10 @@ function reconnectStatusPatch(
     ...snapshotModelPatch(session, s),
     // A launch that failed during the gap still shows what it never delivered.
     failedInputs: session.failedInputs ?? [],
+    // Bot escalations are snapshot-owned: a reconnect/periodic reconcile
+    // replaces the list, so an escalation raised or answered during the gap
+    // shows (or clears) without a page refresh.
+    pendingApprovals: session.pendingApprovals ?? [],
   };
   // Recover the background-shell tally across the gap too, so the spinner
   // returns to "N background tasks still running" rather than vanishing on reconnect.
@@ -10766,6 +10807,19 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     case "elicitation_resolved":
       // Without a verdict the card can reopen if the prompt re-parks, so keep its draft.
       if (event.action) clearAskUserQuestionDraft(event.elicitationId);
+      // A bot answering an escalated call (ADR-0012 pending_bot) publishes
+      // the same resolved signal; drop that row from the passive strip at
+      // once instead of waiting for the next snapshot refresh. Ids not in
+      // the list (ordinary owner cards) leave it untouched.
+      applyToConversation((s) =>
+        s.pendingApprovals.some((a) => a.elicitationId === event.elicitationId)
+          ? {
+              pendingApprovals: s.pendingApprovals.filter(
+                (a) => a.elicitationId !== event.elicitationId,
+              ),
+            }
+          : {},
+      );
       // Match by id, not first-pending — the `pending` guard keeps
       // a user-delivered verdict from being overwritten by a later
       // duplicate-resolve.

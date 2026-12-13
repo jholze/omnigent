@@ -179,6 +179,9 @@ const fetchMock = vi.fn();
 let sessionSnapshots: Map<string, ConversationItem[]>;
 let sessionItems: Map<string, ConversationItem[]>;
 let sessionPendingElicitations: Map<string, Record<string, unknown>[]>;
+// Per-session bot escalations (ADR-0012 pending_bot) the GET snapshot handler
+// serves. An absent key omits the wire field entirely — the old-server shape.
+let sessionPendingApprovals: Map<string, Record<string, unknown>[]>;
 let sessionPendingInputs: Map<
   string,
   { pending_id: string; content: unknown[]; created_by?: string }[]
@@ -342,6 +345,10 @@ function defaultFetchHandler(input: RequestInfo | URL, init?: RequestInit): Resp
       items: sessionSnapshots.get(sessionId) ?? [],
       labels: sessionLabels.get(sessionId) ?? {},
       pending_elicitations: sessionPendingElicitations.get(sessionId) ?? [],
+      // Absent key: omit the field, like a server that predates it.
+      ...(sessionPendingApprovals.has(sessionId)
+        ? { pending_approvals: sessionPendingApprovals.get(sessionId) }
+        : {}),
       pending_inputs: sessionPendingInputs.get(sessionId) ?? [],
       cost_control_mode_override: sessionCostControlOverrides.get(sessionId) ?? null,
       subagent_routing_override: sessionSubagentRoutingOverrides.get(sessionId) ?? null,
@@ -445,6 +452,7 @@ beforeEach(() => {
   sessionSnapshots = new Map();
   sessionItems = new Map();
   sessionPendingElicitations = new Map();
+  sessionPendingApprovals = new Map();
   sessionPendingInputs = new Map();
   sessionCostControlOverrides = new Map();
   sessionSubagentRoutingOverrides = new Map();
@@ -525,6 +533,10 @@ function seedPendingElicitations(id: string, events: Record<string, unknown>[]):
   sessionPendingElicitations.set(id, events);
 }
 
+function seedPendingApprovals(id: string, rows: Record<string, unknown>[]): void {
+  sessionPendingApprovals.set(id, rows);
+}
+
 function seedPendingInputs(
   id: string,
   inputs: { pending_id: string; content: unknown[]; created_by?: string; origin?: string }[],
@@ -593,6 +605,7 @@ export {
   regionSignature,
   saveRegionDraft,
   seedConversationsCache,
+  seedPendingApprovals,
   seedPendingElicitations,
   seedPendingInputs,
   seedSession,

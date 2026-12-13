@@ -8,6 +8,8 @@ Policies are declarative gates that enforce rules on agent behavior. They evalua
 
 Policies compose: multiple policies can be active at once. The engine evaluates them in declaration order. A DENY from any policy short-circuits the rest.
 
+Native harness permission cards that carry a tool name (Claude Code, Cursor, and others; not Codex or Antigravity) pass one more server-side gate before they are shown: the approval policy. It approves workspace reads and writes, sends risky calls to the project's bots, and denies dangerous calls. See [Approval policy and bot push](APPROVAL_POLICY.md).
+
 ## Who configures policies
 
 Policies are set at three levels. Each level serves a different persona:

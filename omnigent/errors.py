@@ -249,6 +249,7 @@ class ErrorCode:
     INVALID_INPUT = "invalid_input"
     ALREADY_EXISTS = "already_exists"
     CONFLICT = "conflict"
+    FACTORY_ROLE_AGENT_REQUIRED = "factory_role_agent_required"
     FACTORY_ROUTER_UNAVAILABLE = "factory_router_unavailable"
     INTERNAL_ERROR = "internal_error"
     STORAGE_UNAVAILABLE = "storage_unavailable"
@@ -293,6 +294,10 @@ class ErrorCode:
     AGENT_ACCOUNTS_UNCONFIGURED = "agent_accounts_unconfigured"
     INVALID_WEBHOOK = "invalid_webhook"
     BOT_SESSION_QUOTA = "bot_session_quota"
+    # Automatic approvals (ADR-0012): a second answer to an escalation, or an
+    # attempt to approve a call the approval policy always denies.
+    ALREADY_RESOLVED = "already_resolved"
+    POLICY_DENIED = "policy_denied"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -315,6 +320,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.INVALID_INPUT: 400,
     ErrorCode.ALREADY_EXISTS: 409,
     ErrorCode.CONFLICT: 409,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: 400,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: 409,
     ErrorCode.INTERNAL_ERROR: 500,
     ErrorCode.STORAGE_UNAVAILABLE: 503,
@@ -377,6 +383,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: 503,
     ErrorCode.INVALID_WEBHOOK: 422,
     ErrorCode.BOT_SESSION_QUOTA: 409,
+    ErrorCode.ALREADY_RESOLVED: 409,
+    ErrorCode.POLICY_DENIED: 409,
 }
 
 
@@ -393,6 +401,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.INVALID_INPUT: ErrorCategory.USER,
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
     ErrorCode.CONFLICT: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorCategory.USER,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
@@ -445,6 +454,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.INVALID_WEBHOOK: ErrorCategory.USER,
     ErrorCode.BOT_SESSION_QUOTA: ErrorCategory.USER,
+    ErrorCode.ALREADY_RESOLVED: ErrorCategory.USER,
+    ErrorCode.POLICY_DENIED: ErrorCategory.USER,
 }
 
 
@@ -490,6 +501,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorImpact.BENIGN,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorImpact.BENIGN,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
@@ -516,6 +528,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.INVALID_WEBHOOK: ErrorImpact.BENIGN,
     ErrorCode.BOT_SESSION_QUOTA: ErrorImpact.BENIGN,
+    ErrorCode.ALREADY_RESOLVED: ErrorImpact.BENIGN,
+    ErrorCode.POLICY_DENIED: ErrorImpact.BENIGN,
 }
 
 
@@ -542,6 +556,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorPhase.REQUEST,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
@@ -582,6 +597,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorPhase.REQUEST,
     ErrorCode.INVALID_WEBHOOK: ErrorPhase.REQUEST,
     ErrorCode.BOT_SESSION_QUOTA: ErrorPhase.REQUEST,
+    ErrorCode.ALREADY_RESOLVED: ErrorPhase.REQUEST,
+    ErrorCode.POLICY_DENIED: ErrorPhase.REQUEST,
 }
 
 
@@ -772,11 +789,13 @@ class WrongReplicaError(OmnigentError):
     :param host_id: The host whose tunnel serves the request, e.g.
         ``"a1b2c3d4..."``. Stored in the bare-hex form the host dials with,
         since ingress routes on the literal key.
+    :param replay_safe: Whether this refusal is certified to precede every write.
     """
 
-    def __init__(self, message: str, *, host_id: str) -> None:
+    def __init__(self, message: str, *, host_id: str, replay_safe: bool = False) -> None:
         super().__init__(message, code=ErrorCode.WRONG_REPLICA)
         self.host_id = normalize_uuid(host_id)
+        self.replay_safe = replay_safe
 
 
 # Full-enumeration attempts before a persistently stale cursor propagates.

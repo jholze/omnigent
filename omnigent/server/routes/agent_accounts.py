@@ -26,6 +26,7 @@ from omnigent.server.agent_account_tokens import (
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.stores.bot_push_store import BotPushStore, PushAccount
 from omnigent.stores.chat_store import AccountStatus, ChatAgentAccount, ChatStore
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
@@ -349,6 +350,166 @@ def register_agent_account_routes(
         caller = resolve_caller(request)
         _require_human(caller)
         await _revoke(caller, account_id)
+
+    register_bot_push_routes(
+        router,
+        chat_store,
+        base_path=base_path,
+        resolve_caller=resolve_caller,
+        audit_attrs=audit_attrs,
+    )
+
+
+def _push_store(chat_store: ChatStore) -> BotPushStore:
+    from omnigent.server import bot_push
+
+    store = bot_push.store_for(chat_store.storage_location)
+    if store is None:
+        raise OmnigentError("bot push is not available", code=ErrorCode.NOT_FOUND)
+    return store
+
+
+async def _is_admin(request: Request, caller: str) -> bool:
+    from omnigent.server.auth import local_single_user_enabled
+
+    if principal_kind(caller) == "agent_account" or local_single_user_enabled():
+        return False
+    permission_store = getattr(request.app.state, "permission_store", None)
+    is_admin = getattr(permission_store, "is_admin", None)
+    if not callable(is_admin):
+        return False
+    return bool(await asyncio.to_thread(is_admin, caller))
+
+
+async def _accessible_account(
+    request: Request, store: BotPushStore, caller: str, account_id: str
+) -> PushAccount:
+    """Resolve ``self`` and check access: the bot itself, its owner, or an admin.
+
+    Anything else is 404, so account ids are not probeable.
+    """
+    if account_id == "self":
+        own = request.scope.get("mcp_account_id")
+        if not isinstance(own, str) or not own:
+            raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
+        account_id = own
+    account = None
+    if _PROJECT_ID_RE.fullmatch(account_id):
+        account = await asyncio.to_thread(store.get_account, account_id)
+    if account is None:
+        raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
+    if caller in (account.principal_id, account.owner_id):
+        return account
+    if await _is_admin(request, caller):
+        return account
+    raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
+
+
+def register_bot_push_routes(
+    router: APIRouter,
+    chat_store: ChatStore,
+    *,
+    base_path: str,
+    resolve_caller: CallerResolver,
+    audit_attrs: AuditAttrs = _default_audit_attrs,
+) -> None:
+    """Delivery log, retry, and push-secret rotation (ADR-0012 3.7).
+
+    A bot sees only its own account (``self`` or its id); an owner sees the
+    accounts it owns; an admin sees every account. No payloads or secrets are
+    listed. The rotated secret is returned once and never audited.
+    """
+
+    @router.get(base_path + "/deliveries")
+    async def list_all_deliveries(request: Request, limit: int = 100) -> dict[str, object]:
+        """Deliveries of every account the caller may see."""
+        caller = resolve_caller(request)
+        store = _push_store(chat_store)
+        account_ids: list[str] | None
+        if principal_kind(caller) == "agent_account":
+            own = request.scope.get("mcp_account_id")
+            account_ids = [own] if isinstance(own, str) and own else []
+        elif await _is_admin(request, caller):
+            account_ids = None
+        else:
+            accounts = await asyncio.to_thread(chat_store.list_active_agent_accounts)
+            account_ids = [account.id for account in accounts if account.owner_id == caller]
+        rows = await asyncio.to_thread(store.list_deliveries, account_ids=account_ids, limit=limit)
+        return {"data": [row.log_view() for row in rows]}
+
+    @router.get(base_path + "/{account_id}/deliveries")
+    async def list_account_deliveries(
+        request: Request, account_id: str, limit: int = 100
+    ) -> dict[str, object]:
+        """Delivery log of one account: event, status, attempts, last code, next attempt."""
+        caller = resolve_caller(request)
+        store = _push_store(chat_store)
+        account = await _accessible_account(request, store, caller, account_id)
+        rows = await asyncio.to_thread(
+            store.list_deliveries, account_ids=[account.account_id], limit=limit
+        )
+        return {
+            "account_id": account.account_id,
+            "callback_type": account.callback_type or "omnigent_signed",
+            "callback_configured": bool(account.webhook_url),
+            "data": [row.log_view() for row in rows],
+        }
+
+    @router.post(base_path + "/{account_id}/deliveries/{event_id}/retry")
+    async def retry_delivery(
+        request: Request, account_id: str, event_id: str
+    ) -> dict[str, object]:
+        """Move a dead-lettered delivery back to pending."""
+        from omnigent.db.utils import now_epoch_us
+        from omnigent.server.bot_push import request_delivery
+
+        caller = resolve_caller(request)
+        store = _push_store(chat_store)
+        account = await _accessible_account(request, store, caller, account_id)
+        retried = await asyncio.to_thread(
+            store.retry, event_id, account_ids=[account.account_id], now_us=now_epoch_us()
+        )
+        if not retried:
+            raise OmnigentError("no dead-lettered delivery with that id", code=ErrorCode.NOT_FOUND)
+        request_delivery()
+        audit_attrs(
+            action="chat.agent_account.push_retry",
+            account_id=account.account_id,
+            owner_id=account.owner_id,
+            outcome="retried",
+        )
+        return {"event_id": event_id, "status": "pending"}
+
+    @router.post(base_path + "/{account_id}/push-secret/rotate")
+    async def rotate_push_secret(request: Request, account_id: str) -> dict[str, object]:
+        """Issue a new signing secret, shown once; the old one signs during the overlap."""
+        from omnigent.db.utils import now_epoch_us
+        from omnigent.server import bot_push
+        from omnigent.server.agent_account_tokens import derive_push_secret
+
+        caller = resolve_caller(request)
+        store = _push_store(chat_store)
+        account = await _accessible_account(request, store, caller, account_id)
+        if caller not in (account.principal_id, account.owner_id):
+            raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
+        _require_agent_secret()
+        version = await asyncio.to_thread(
+            store.rotate_push_secret, account.account_id, now_us=now_epoch_us()
+        )
+        if version is None:
+            raise OmnigentError("agent account is revoked", code=ErrorCode.CONFLICT)
+        audit_attrs(
+            action="chat.agent_account.push_secret_rotate",
+            account_id=account.account_id,
+            owner_id=account.owner_id,
+            outcome="rotated",
+        )
+        return {
+            "account_id": account.account_id,
+            "signing_secret": derive_push_secret(account.account_id, version),
+            "signing_secret_version": version,
+            "previous_valid_seconds": bot_push.settings().rotation_overlap_seconds,
+        }
 
 
 def create_agent_accounts_router(

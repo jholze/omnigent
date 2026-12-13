@@ -79,6 +79,28 @@ export interface PendingInput {
   origin?: string;
 }
 
+/**
+ * One tool call the approval policy escalated to project member bots
+ * (`pending_bot`, ADR-0012). Parsed from the session snapshot's
+ * `pending_approvals` (see `approval_gate.escalation_payload` on the
+ * server). The owner never answers these — they render as a passive
+ * status strip, not an ApprovalCard.
+ */
+export interface PendingApproval {
+  /** Elicitation/approval id, e.g. ``"elicit_claude_a1b2"``; the item's key. */
+  elicitationId: string;
+  /** Gated tool name, e.g. ``"Bash"``. */
+  toolName: string;
+  /** Policy risk class, e.g. ``"R2"``. */
+  riskClass: string;
+  /** Id of the policy rule that escalated the call, e.g. ``"r2.network"``. */
+  ruleId: string;
+  /** Unix seconds when the escalation was created. */
+  createdAt: number;
+  /** Unix seconds when the escalation times out (server declines then). */
+  expiresAt: number;
+}
+
 /** Token usage statistics for a completed response. */
 export interface Usage {
   inputTokens: number;
@@ -490,6 +512,16 @@ export interface Session {
    * back into the block stream.
    */
   pendingElicitations?: Record<string, unknown>[];
+  /**
+   * Tool calls the approval policy escalated to project member bots
+   * (`pending_bot`, ADR-0012). No owner card is shown for them — the
+   * owner does not answer these — so the chat renders a non-interactive
+   * "Waiting for project bots" status strip instead. `[]` when nothing
+   * is escalated and on servers that predate the field. Optional like the
+   * other snapshot-derived fields (older fixtures omit it); the parser
+   * always fills it, and readers treat absent as `[]`.
+   */
+  pendingApprovals?: PendingApproval[];
   /**
    * Un-consumed web-composer user messages on native-terminal
    * sessions at snapshot time. Replayed so a client that posted then
