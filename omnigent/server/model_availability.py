@@ -5,11 +5,13 @@ from __future__ import annotations
 import logging
 import re
 from collections import OrderedDict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import Literal
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.fallback import Cooldown, Entry, Fallback
+from omnigent.llms.errors import is_capacity_rejection
 from omnigent.runner.launch_failure import classify_native_turn_error
 
 Reason = Literal["rate_limit", "usage_limit", "credit", "auth", "endpoint_disabled", "budget"]
@@ -51,7 +53,7 @@ def classify_failure(
     ):
         return "usage_limit"
     # AC-2 ACP capacity errors can carry a bare status or a symbolic code.
-    if re.search(r"\b(?:resource[- ]exhausted|model (?:is )?at capacity)\b", text):
+    if is_capacity_rejection(text):
         return "rate_limit"
     native = classify_native_turn_error(code, message)
     if native == "model_endpoint_disabled":
@@ -70,6 +72,7 @@ class Target:
     connection: str
     model: str
     quota_pool: str | None = None
+    workspace: int = field(default_factory=current_workspace_id)
 
 
 @dataclass
@@ -152,7 +155,7 @@ class AvailabilityRegistry:
         with self._lock:
             for key in {target, self._pool(target)}:
                 row = self._rows.setdefault(key, Health())
-                if row.state != "open":
+                if row.state != "open" or (row.open_until is not None and now >= row.open_until):
                     self._rows[key] = Health(
                         last_success=now, last_probe=row.last_probe, last_failure=row.last_failure
                     )

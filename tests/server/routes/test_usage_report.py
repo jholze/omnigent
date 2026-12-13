@@ -260,3 +260,50 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
     assert store.sum_daily_cost("alice", "0000-00-00") == 7.0  # all-time
     assert store.sum_daily_cost("alice", "2026-08-01") == 0.0  # nothing in range
     assert store.sum_daily_cost("nobody", "0000-00-00") == 0.0
+
+
+# AC-1, AC-13, AC-15
+def test_health_report_and_reset(db_uri, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.usage import create_usage_router
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(title="example", agent_id=_AGENT_ID)
+    app = FastAPI()
+    app.include_router(create_usage_router(store))
+    client = TestClient(app)
+    monkeypatch.setattr(get_caps(), "provider_monitor", None)
+    assert "provider_health" not in client.get("/usage").json()
+    target = {"provider": "primary", "model": "small"}
+    monitor = ProviderMonitor(
+        parse_fallback({"enabled": True, "chains": {"simple": [target]}}, {"primary": set()})
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    monkeypatch.setattr(
+        orchestration,
+        "_resolve_session_provider_entry",
+        lambda conv: SimpleNamespace(name="primary"),
+    )
+    orchestration._observe_provider_result(
+        store,
+        session.id,
+        "attempt",
+        {
+            "type": "response.failed",
+            "response": {"usage": {"model": "small"}, "error": {"message": "HTTP 402"}},
+        },
+    )
+    assert client.get("/usage").json()["provider_health"][0]["reason"] == "credit"
+    with workspace_scope(2):
+        assert monitor.registry.health(monitor.targets(RESERVED_USER_LOCAL)[0]).state == "closed"
+    assert client.post("/model-availability/reset", params=target).json() is True
+    assert client.get("/usage").json()["provider_health"][0]["state"] == "closed"
