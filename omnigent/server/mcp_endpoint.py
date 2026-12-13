@@ -36,10 +36,23 @@ from fastapi.responses import JSONResponse, Response
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.agent_account_tokens import consume_mcp_request
-from omnigent.server.auth import LEVEL_EDIT, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.event_retry import retry_same_key
 from omnigent.server.feature_flags import Feature
+from omnigent.server.mcp_feedback import (
+    FEEDBACK_DIGEST,
+    FEEDBACK_TOOL_NAMES,
+    INTENT_ARG,
+    SignalCaller,
+    digest_days,
+    feedback_enabled,
+    feedback_tool_definitions,
+    observe_call,
+    send_feedback,
+    with_intent,
+)
+from omnigent.server.mcp_feedback_digest import maybe_deliver_digests, owner_digest
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
@@ -761,6 +774,8 @@ def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list
             *tools,
             *chat_tool_definitions(include_output_schema=include_schema),
         ]
+    if feedback_enabled(request.app.state):
+        tools = with_intent([*tools, *feedback_tool_definitions()])
     return tools
 
 
@@ -929,8 +944,13 @@ def _declared_tool_properties() -> dict[str, frozenset[str]]:
         *automation_tool_definitions(),
         *chat_tool_definitions(),
         *onboarding_tool_definitions(),
+        *feedback_tool_definitions(),
     ]
-    return {tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools}
+    # ``intent`` is accepted everywhere and stripped before dispatch.
+    return {
+        tool["name"]: frozenset({*tool["inputSchema"].get("properties", {}), INTENT_ARG})
+        for tool in tools
+    }
 
 
 def _dispatchable(name: str) -> bool:
@@ -1010,7 +1030,9 @@ async def _perform_call(
     user_id = _caller_id(request, auth_provider)
     outcome = "ok"
     error_code: str | None = None
+    error_message: str | None = None
     confirm = False
+    intent: Any = None
     try:
         if not isinstance(name, str) or not name:
             outcome, error_code = "error", "validation_error"
@@ -1024,6 +1046,7 @@ async def _perform_call(
         if getattr(request.state, "mcp_rate_limited", False):
             retry = int(getattr(request.state, "mcp_retry_after", 1))
             outcome, error_code = "error", "rate_limited"
+            error_message = "rate limit exceeded"
             return _chat_failure_result(
                 "rate limit exceeded",
                 code="rate_limited",
@@ -1046,11 +1069,13 @@ async def _perform_call(
             # handler) but no catalog declares must not skip validation.
             # Truly unknown names fall through and keep their Unknown tool error.
             validate_tool_arguments(name, args, dispatchable=_dispatchable(name))
+            intent = args.get(INTENT_ARG)
+            args = {key: value for key, value in args.items() if key != INTENT_ARG}
             reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)
         except ToolFailure as exc:
             code = exc.code or ("validation_error" if name in CHAT_TOOL_NAMES else None)
-            outcome, error_code = "error", code
+            outcome, error_code, error_message = "error", code, str(exc)
             if code == "bot_session_quota" or name in CHAT_TOOL_NAMES:
                 return _chat_failure_result(
                     str(exc),
@@ -1076,18 +1101,17 @@ async def _perform_call(
         # A watched turn that ended failed keeps its observed fields but is
         # an error result; the marker never reaches the serialized payload.
         failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
+        if failed_turn:
+            outcome, error_code, error_message = "error", "turn_failed", "watched turn failed"
         return _tool_result(json.dumps(data, indent=2), is_error=failed_turn)
+    except Exception as exc:
+        # _handle_post turns this into an error response; the audit must not say ok.
+        code = exc.code if isinstance(exc, OmnigentError) else "internal"
+        outcome, error_code, error_message = "error", str(code), type(exc).__name__
+        raise
     finally:
         if isinstance(name, str) and name:
-            account_id = request.scope.get("mcp_account_id") if agent else None
-            if (
-                agent
-                and not isinstance(account_id, str)
-                and isinstance(user_id, str)
-                and user_id.startswith("agent:")
-            ):
-                account_id = user_id.removeprefix("agent:")
-            owner_id = request.scope.get("mcp_owner_id") if agent else None
+            account_id, owner_id = _agent_identity(request, agent, user_id)
             add_audit_attrs(
                 action="mcp.tools_call",
                 tool=name,
@@ -1098,6 +1122,47 @@ async def _perform_call(
                 outcome=outcome,
                 error_code=error_code,
             )
+            if feedback_enabled(request.app.state) and isinstance(args, dict):
+                await observe_call(
+                    request.app.state,
+                    _signal_caller(agent, user_id, account_id, owner_id),
+                    tool=name,
+                    args=args,
+                    intent=intent,
+                    outcome=outcome,
+                    error_code=error_code,
+                    error_message=error_message,
+                    confirm=confirm,
+                    write_tool="confirm" in _declared_tool_properties().get(name, frozenset()),
+                )
+                maybe_deliver_digests(request.app.state)
+
+
+def _agent_identity(
+    request: Request, agent: bool, user_id: str | None
+) -> tuple[str | None, str | None]:
+    """``(account_id, owner_id)`` of an agent-account caller; ``(None, None)`` for a user."""
+    if not agent:
+        return None, None
+    account_id = request.scope.get("mcp_account_id")
+    if not isinstance(account_id, str) and isinstance(user_id, str):
+        if user_id.startswith("agent:"):
+            account_id = user_id.removeprefix("agent:")
+    owner_id = request.scope.get("mcp_owner_id")
+    return (
+        account_id if isinstance(account_id, str) else None,
+        owner_id if isinstance(owner_id, str) else None,
+    )
+
+
+def _signal_caller(
+    agent: bool, user_id: str | None, account_id: str | None, owner_id: str | None
+) -> SignalCaller:
+    """Who a feedback signal belongs to: a bot's owner, or the calling user."""
+    if agent:
+        owner_key = owner_id or f"agent:{account_id or 'unknown'}"
+        return SignalCaller("agent_account", owner_key, account_id)
+    return SignalCaller("user", user_id or RESERVED_USER_LOCAL, None)
 
 
 def _rpc_error(rpc_id: Any, code: int, message: str, *, status: int = 200) -> JSONResponse:
@@ -1525,6 +1590,8 @@ async def _call_tool(
     from omnigent.server.agent_onboarding import NOT_ONBOARDING, call_onboarding_tool
     from omnigent.server.mcp_chat import NOT_A_CHAT_TOOL, call_chat_tool
 
+    if name in FEEDBACK_TOOL_NAMES and feedback_enabled(request.app.state):
+        return await _call_feedback_tool(request, auth_provider, api, name, args)
     onboarding_result = await call_onboarding_tool(request, auth_provider, name, args)
     if onboarding_result is not NOT_ONBOARDING:
         return onboarding_result
@@ -1642,6 +1709,38 @@ async def _call_tool(
     if extended is not NOT_AN_EXTENSION:
         return extended
     raise ToolFailure(f"Unknown tool: {name}")
+
+
+async def _call_feedback_tool(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    api: _Api,
+    name: str,
+    args: dict[str, Any],
+) -> Any:
+    """``send_feedback`` and ``feedback_digest`` for the authenticated caller."""
+    user_id = _caller_id(request, auth_provider)
+    agent = _caller_is_agent(request, auth_provider)
+    caller = _signal_caller(agent, user_id, *_agent_identity(request, agent, user_id))
+    state = request.app.state
+    if name == FEEDBACK_DIGEST:
+        days = digest_days(args)
+        return await asyncio.to_thread(
+            owner_digest,
+            state.mcp_signal_store,
+            getattr(state, "mcp_feedback_conversation_store", None),
+            caller.owner_key,
+            days=days,
+        )
+    session_id = args.get("session_id")
+    readable = False
+    if isinstance(session_id, str) and session_id:
+        try:
+            await api.call("GET", _session_path(_require_id(session_id, "session_id")))
+            readable = True
+        except ToolFailure:
+            readable = False
+    return await send_feedback(state, caller, args, session_readable=readable)
 
 
 def _require_present_str(value: Any, name: str) -> str:

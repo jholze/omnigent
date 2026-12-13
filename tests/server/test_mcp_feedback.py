@@ -1,0 +1,346 @@
+"""MCP feedback loop over ``POST /mcp``: send_feedback, intent, failed-call capture, digest."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import SqlMcpToolSignal
+from omnigent.db.utils import get_or_create_engine
+from omnigent.server import mcp_endpoint, mcp_feedback
+from omnigent.server.chat_rate_limit import reset_chat_rate_limits
+from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.stores.mcp_signal_store import (
+    KIND_CALL_ERROR,
+    KIND_DRY_RUN_ONLY,
+    KIND_FEEDBACK,
+)
+from tests.server.chat_testkit import (
+    AGENT_SECRET,
+    JENS,
+    build_chat_app,
+    create_account,
+    ensure_live_user,
+    headers_for,
+    rpc,
+    tool_result,
+    tools_call,
+)
+
+_SECRET = "sk-live1234567890abcdefXYZ"
+
+
+async def _client(db_uri: str, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+    reset_chat_rate_limits()
+    transport = httpx.ASGITransport(app=build_chat_app(db_uri, tmp_path))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        yield client
+    reset_chat_rate_limits()
+
+
+@pytest_asyncio.fixture()
+async def feedback_client(
+    db_uri: str, runtime_init: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[httpx.AsyncClient]:
+    """``/mcp`` with team chat and mcp_feedback on."""
+    del runtime_init
+    monkeypatch.setenv(FEATURES_ENV_VAR, "team_chat,mcp_feedback")
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
+    async for client in _client(db_uri, tmp_path):
+        yield client
+
+
+@pytest_asyncio.fixture()
+async def plain_client(
+    db_uri: str, runtime_init: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[httpx.AsyncClient]:
+    """``/mcp`` with team chat on and mcp_feedback off."""
+    del runtime_init
+    monkeypatch.setenv(FEATURES_ENV_VAR, "team_chat")
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
+    async for client in _client(db_uri, tmp_path):
+        yield client
+
+
+def _rows(db_uri: str) -> list[SqlMcpToolSignal]:
+    with Session(get_or_create_engine(db_uri)) as session:
+        rows = list(session.execute(select(SqlMcpToolSignal)).scalars())
+        for row in rows:
+            session.expunge(row)
+        return rows
+
+
+def _dump(rows: list[SqlMcpToolSignal]) -> str:
+    return json.dumps(
+        [
+            {key: value for key, value in vars(row).items() if not key.startswith("_")}
+            for row in rows
+        ],
+        default=str,
+    )
+
+
+async def _tool_names(client: httpx.AsyncClient, **who: str) -> dict[str, dict]:
+    listed = await rpc(client, "tools/list", protocol="2025-11-25", **who)
+    return {tool["name"]: tool for tool in tool_result(listed)["tools"]}
+
+
+async def test_ac1_send_feedback_records_without_confirm_and_fills_identity(
+    feedback_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    created = await create_account(feedback_client, JENS, "grok-jens")
+    account = created.json()["account"]
+    token = created.json()["token"]
+    assert "send_feedback" in await _tool_names(feedback_client, token=token)
+
+    called = await tools_call(
+        feedback_client,
+        "send_feedback",
+        {
+            "tool": "create_session",
+            "tried": "seed a session with message",
+            "happened": "the message was stored but no turn ran",
+            "severity": "high",
+            "suggestion": "dispatch the seed message",
+            "session_id": "conv_not_mine",
+        },
+        token=token,
+    )
+
+    payload = json.loads(tool_result(called)["content"][0]["text"])
+    assert payload["recorded"] is True and payload["id"]
+    (row,) = _rows(db_uri)
+    assert row.kind == KIND_FEEDBACK
+    assert row.tool == "create_session"
+    assert row.severity == "high"
+    assert row.principal_kind == "agent_account"
+    assert row.account_id == account["id"]
+    assert row.owner_key == JENS
+    assert row.session_id is None  # unreadable session ids are dropped
+
+
+async def test_ac1_send_feedback_is_capped_per_day(
+    feedback_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_feedback, "FEEDBACK_PER_DAY", 2)
+    ensure_live_user(_db(feedback_client), JENS)
+    arguments = {"tool": "general", "tried": "x", "happened": "y"}
+    results = [
+        tool_result(await tools_call(feedback_client, "send_feedback", arguments, user=JENS))
+        for _ in range(3)
+    ]
+    assert [result.get("isError") is True for result in results] == [False, False, True]
+    assert "rate_limited" in json.dumps(results[2])
+
+
+async def test_ac2_intent_is_advertised_accepted_and_never_forwarded(
+    feedback_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_live_user(_db(feedback_client), JENS)
+    tools = await _tool_names(feedback_client, user=JENS)
+    assert all("intent" in tool["inputSchema"]["properties"] for tool in tools.values())
+    assert tools["health"]["inputSchema"]["additionalProperties"] is False
+
+    forwarded: list[dict] = []
+    real = mcp_endpoint._call_tool
+
+    async def spy(request, auth_provider, name, args):  # type: ignore[no-untyped-def]
+        forwarded.append(dict(args))
+        return await real(request, auth_provider, name, args)
+
+    monkeypatch.setattr(mcp_endpoint, "_call_tool", spy)
+    called = await tools_call(
+        feedback_client, "health", {"intent": "check the server is up"}, user=JENS
+    )
+
+    assert tool_result(called).get("isError") is not True
+    assert forwarded == [{}]
+
+
+async def test_ac3_failed_calls_write_one_row_and_successes_none(
+    feedback_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    ensure_live_user(db_uri, JENS)
+    ok = await tools_call(feedback_client, "health", {}, user=JENS)
+    assert tool_result(ok).get("isError") is not True
+    assert _rows(db_uri) == []
+
+    failed = await tools_call(
+        feedback_client,
+        "get_session",
+        {"session_id": "conv_missing", "intent": "read my last session"},
+        user=JENS,
+    )
+
+    assert tool_result(failed).get("isError") is True
+    (row,) = _rows(db_uri)
+    assert row.kind == KIND_CALL_ERROR
+    assert row.tool == "get_session"
+    assert row.error_code
+    assert row.intent == "read my last session"
+    assert row.arg_keys == "session_id"
+    assert row.owner_key == JENS and row.principal_kind == "user"
+
+
+@pytest.mark.parametrize("feature_on", [False, True])
+async def test_ac3_unexpected_exception_is_audited_as_internal_error(
+    feature_on: bool,
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: an exception other than ToolFailure was audited as outcome=ok."""
+    del runtime_init
+    monkeypatch.setenv(FEATURES_ENV_VAR, "team_chat,mcp_feedback" if feature_on else "team_chat")
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
+    ensure_live_user(db_uri, JENS)
+    seen: list[dict] = []
+    real_audit = mcp_endpoint.add_audit_attrs
+
+    def spy(**attrs: object) -> None:
+        seen.append(dict(attrs))
+        real_audit(**attrs)
+
+    async def explode(request, auth_provider, name, args):  # type: ignore[no-untyped-def]
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(mcp_endpoint, "add_audit_attrs", spy)
+    monkeypatch.setattr(mcp_endpoint, "_call_tool", explode)
+    async for client in _client(db_uri, tmp_path):
+        response = await tools_call(client, "health", {}, user=JENS)
+
+    assert response.json()["error"]["message"] == "Internal error"
+    attrs = next(row for row in seen if row.get("action") == "mcp.tools_call")
+    assert attrs["outcome"] == "error"
+    assert attrs["error_code"] == "internal"
+    rows = _rows(db_uri)
+    if feature_on:
+        assert [(row.kind, row.error_code, row.error_template) for row in rows] == [
+            (KIND_CALL_ERROR, "internal", "RuntimeError")
+        ]
+    else:
+        assert rows == []
+
+
+async def test_ac4_dry_run_without_confirm_becomes_a_signal(
+    feedback_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ensure_live_user(db_uri, JENS)
+    clock = {"now": 1_000_000.0}
+    monkeypatch.setattr(mcp_feedback.time, "time", lambda: clock["now"])
+    preview = await tools_call(
+        feedback_client, "interrupt_turn", {"session_id": "conv_1"}, user=JENS
+    )
+    assert tool_result(preview).get("isError") is not True
+    assert _rows(db_uri) == []
+
+    clock["now"] += mcp_feedback.DRY_RUN_CONFIRM_WINDOW_S
+    await tools_call(feedback_client, "health", {}, user=JENS)
+
+    (row,) = _rows(db_uri)
+    assert (row.kind, row.tool, row.arg_keys) == (
+        KIND_DRY_RUN_ONLY,
+        "interrupt_turn",
+        "session_id",
+    )
+
+
+async def test_ac6_digest_tool_and_route_show_the_owner_top_groups(
+    feedback_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    created = await create_account(feedback_client, JENS, "grok-jens")
+    token = created.json()["token"]
+    for _ in range(2):
+        await tools_call(feedback_client, "get_session", {"session_id": "conv_gone"}, token=token)
+
+    via_tool = await tools_call(feedback_client, "feedback_digest", {"days": 7}, token=token)
+    digest = json.loads(tool_result(via_tool)["content"][0]["text"])
+    via_route = await feedback_client.get(
+        "/v1/mcp-feedback/digest", params={"days": 7}, headers=headers_for(JENS)
+    )
+
+    assert via_route.status_code == 200, via_route.text
+    assert via_route.json()["groups"] == digest["groups"]
+    (group,) = digest["groups"]
+    assert (group["tool"], group["count"], len(group["agents"])) == ("get_session", 2, 1)
+    assert group["fix_hint"]
+    other = await feedback_client.get(
+        "/v1/mcp-feedback/digest", headers=headers_for("other@example.com")
+    )
+    assert other.json()["groups"] == []
+
+
+async def test_ac7_no_stored_field_holds_secrets_or_argument_values(
+    feedback_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    ensure_live_user(db_uri, JENS)
+    planted = {
+        "token": "ogc_abcdefABCDEF0123456789",
+        "key": _SECRET,
+        "email": "someone.private@example.com",
+        "path": "/Users/someone/private/notes.txt",
+        "title": "MY-PRIVATE-TITLE",
+    }
+    await tools_call(
+        feedback_client,
+        "interrupt_turn",
+        {"session_id": "conv_1", "intent": f"use {planted['token']} as {planted['email']}"},
+        user=JENS,
+    )
+    await tools_call(
+        feedback_client,
+        "list_sessions",
+        {"visibility": planted["title"], "intent": f"key {planted['key']}"},
+        user=JENS,
+    )
+    await tools_call(
+        feedback_client,
+        "send_feedback",
+        {
+            "tool": "general",
+            "tried": f"Authorization: Bearer {planted['token']} at {planted['path']}",
+            "happened": f"api_key={planted['key']} mailed {planted['email']}",
+            "suggestion": planted["path"],
+        },
+        user=JENS,
+    )
+
+    stored = _dump(_rows(db_uri))
+    assert len(_rows(db_uri)) == 2
+    for value in planted.values():
+        assert value not in stored, value
+
+
+async def test_feature_off_records_nothing_and_hides_tools(
+    plain_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    ensure_live_user(db_uri, JENS)
+    tools = await _tool_names(plain_client, user=JENS)
+    assert "send_feedback" not in tools and "feedback_digest" not in tools
+    assert "intent" not in tools["health"]["inputSchema"]["properties"]
+
+    await tools_call(plain_client, "get_session", {"session_id": "conv_missing"}, user=JENS)
+    hidden = await tools_call(
+        plain_client, "send_feedback", {"tool": "x", "tried": "y", "happened": "z"}, user=JENS
+    )
+    route = await plain_client.get("/v1/mcp-feedback/digest", headers=headers_for(JENS))
+
+    assert tool_result(hidden).get("isError") is True
+    assert route.status_code == 404
+    assert _rows(db_uri) == []
+
+
+def _db(client: httpx.AsyncClient) -> str:
+    from tests.server.chat_testkit import _client_db_uri
+
+    uri = _client_db_uri(client)
+    assert uri is not None
+    return uri

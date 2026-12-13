@@ -3610,3 +3610,45 @@ class SqlChatUserPref(OmnigentBase):
     principal_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     default_project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlMcpToolSignal(OmnigentBase):
+    """One agent-friction signal from ``/mcp``: a failed call, an unconfirmed dry run,
+    agent feedback, or a digest delivery marker.
+
+    Successful calls are never stored. Argument values never are either: only their
+    names, plus redacted, length-capped text. Times are epoch seconds.
+    """
+
+    __tablename__ = "mcp_tool_signals"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    tool: Mapped[str] = mapped_column(String(64), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_template: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    arg_keys: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    intent: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    severity: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    tried: Mapped[str | None] = mapped_column(Text, nullable=True)
+    happened: Mapped[str | None] = mapped_column(Text, nullable=True)
+    suggestion: Mapped[str | None] = mapped_column(Text, nullable=True)
+    principal_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    account_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    owner_key: Mapped[str] = mapped_column(String(160), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fingerprint: Mapped[str] = mapped_column(String(40), nullable=False)
+
+    __table_args__ = (
+        Index("ix_mcp_tool_signals_owner_time", "workspace_id", "owner_key", "created_at"),
+        Index("ix_mcp_tool_signals_time", "workspace_id", "created_at"),
+    )

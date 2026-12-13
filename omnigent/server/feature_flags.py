@@ -90,6 +90,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    MCP_FEEDBACK = "mcp_feedback"
 
 
 class FeatureIntent(StrEnum):
@@ -599,6 +600,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Color terminal panes from the active theme, including custom themes",
         owner="web",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.MCP_FEEDBACK,
+        description=(
+            "Record failed and unconfirmed /mcp tool calls and agent feedback locally, "
+            "and deliver a weekly digest of the top issues"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.TERMINAL_FILE_UPLOAD,

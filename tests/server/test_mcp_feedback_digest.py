@@ -1,0 +1,346 @@
+"""MCP feedback: scrubbing, dry-run detection, digest ranking, sys_* mining, weekly delivery."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from omnigent.server import mcp_feedback_digest as digest_module
+from omnigent.server.mcp_feedback import (
+    DryRunTracker,
+    SignalCaller,
+    argument_names,
+    observe_call,
+    scrub_text,
+    with_intent,
+)
+from omnigent.server.mcp_feedback_digest import (
+    UNCLASSIFIED,
+    DeliveryTargets,
+    build_digest,
+    deliver_due_digests,
+    mine_sys_tool_errors,
+)
+from omnigent.stores.mcp_signal_store import (
+    KIND_CALL_ERROR,
+    KIND_DRY_RUN_ONLY,
+    KIND_FEEDBACK,
+    SOURCE_MCP_HTTP,
+    McpSignal,
+    McpSignalStore,
+)
+
+_OWNER = "owner@example.com"
+_CALLER = SignalCaller("agent_account", _OWNER, "acct-1")
+_SIGNAL = McpSignal(
+    kind=KIND_CALL_ERROR,
+    source=SOURCE_MCP_HTTP,
+    tool="get_session",
+    principal_kind="agent_account",
+    owner_key=_OWNER,
+    account_id="acct-1",
+    fingerprint="fp-not-found",
+    created_at=1_000,
+    error_code="not_found",
+    error_template="session <id> not found",
+)
+
+
+@pytest.mark.parametrize(
+    ("raw", "planted"),
+    [
+        ("Authorization: Bearer ogc_abcDEF123456789xyz failed", "ogc_abcDEF123456789xyz"),
+        ("api_key=sk-live1234567890abcdef rejected", "sk-live1234567890abcdef"),
+        ("mail jens.doe@example.com about it", "jens.doe@example.com"),
+        ("wrote /Users/someone/private/notes.txt", "/Users/someone/private"),
+        ("GET https://example.com/cb?token=s3cr3t&x=1", "s3cr3t"),
+        ("session 9f1c2b3a-4d5e-4f60-8a7b-1c2d3e4f5a6b gone", "9f1c2b3a-4d5e"),
+        ("order 123456789 failed", "123456789"),
+    ],
+)
+def test_scrub_text_removes_secrets_ids_and_personal_data(raw: str, planted: str) -> None:
+    scrubbed = scrub_text(raw, 300)
+    assert scrubbed is not None
+    assert planted not in scrubbed
+
+
+def test_scrub_text_caps_length_and_drops_non_strings() -> None:
+    assert scrub_text(None, 10) is None
+    assert scrub_text(42, 10) is None
+    capped = scrub_text("word " * 100, 20)
+    assert capped is not None and len(capped) == 20 and capped.endswith("…")
+
+
+def test_argument_names_keep_names_only_and_skip_intent() -> None:
+    assert argument_names({"title": "secret title", "confirm": True, "intent": "x"}) == (
+        "confirm,title"
+    )
+    assert argument_names({}) is None
+
+
+def test_with_intent_adds_the_optional_field_without_touching_the_input() -> None:
+    tools = [{"name": "t", "inputSchema": {"type": "object", "properties": {"a": {}}}}]
+    updated = with_intent(tools)
+    assert set(updated[0]["inputSchema"]["properties"]) == {"a", "intent"}
+    assert "intent" not in tools[0]["inputSchema"]["properties"]
+    assert "intent" not in updated[0]["inputSchema"].get("required", [])
+
+
+def test_dry_run_tracker_expires_unconfirmed_and_clears_confirmed() -> None:
+    tracker = DryRunTracker(window_s=600)
+    pending = replace(_SIGNAL, kind=KIND_DRY_RUN_ONLY, tool="create_session")
+    tracker.note(_CALLER, "create_session", pending)
+    tracker.note(_CALLER, "send_message", replace(pending, tool="send_message"))
+    tracker.confirm(_CALLER, "send_message")
+
+    assert tracker.expired(1_000 + 599) == []
+    assert [signal.tool for signal in tracker.expired(1_000 + 600)] == ["create_session"]
+    assert tracker.expired(10_000) == []
+
+
+@pytest.mark.asyncio
+async def test_observe_call_writes_errors_and_expired_dry_runs(db_uri: str) -> None:
+    """AC-3, AC-4: a failed call writes a row; a dry run without confirm writes one later."""
+    state = SimpleNamespace(mcp_signal_store=McpSignalStore(db_uri))
+
+    async def observe(tool: str, outcome: str, confirm: bool, now: int, **extra: Any) -> None:
+        await observe_call(
+            state,
+            _CALLER,
+            tool=tool,
+            args={"session_id": "abc", "title": "private words", **extra},
+            intent="look up the session",
+            outcome=outcome,
+            error_code="not_found" if outcome == "error" else None,
+            error_message="session abc not found" if outcome == "error" else None,
+            confirm=confirm,
+            write_tool=tool in {"create_session", "send_message"},
+            now=now,
+        )
+
+    await observe("get_session", "error", False, 1_000)
+    await observe("health", "ok", False, 1_000)
+    await observe("create_session", "ok", False, 1_000)
+    await observe("send_message", "ok", False, 1_000)
+    await observe("send_message", "ok", True, 1_100)
+    assert [row.kind for row in state.mcp_signal_store.list_since(_OWNER, 0)] == [KIND_CALL_ERROR]
+
+    await observe("get_session", "ok", False, 1_000 + 601)
+    rows = state.mcp_signal_store.list_since(_OWNER, 0)
+
+    assert sorted((row.kind, row.tool) for row in rows) == [
+        (KIND_CALL_ERROR, "get_session"),
+        (KIND_DRY_RUN_ONLY, "create_session"),
+    ]
+    error = next(row for row in rows if row.kind == KIND_CALL_ERROR)
+    assert error.intent == "look up the session"
+    assert error.arg_keys == "session_id,title"
+    assert error.error_code == "not_found"
+    assert "private words" not in json.dumps([row.__dict__ for row in rows])
+
+
+@pytest.mark.asyncio
+async def test_observe_call_never_raises_when_the_store_fails() -> None:
+    class Broken:
+        def record(self, signal: McpSignal) -> str:
+            raise RuntimeError("database is gone")
+
+    state = SimpleNamespace(mcp_signal_store=Broken())
+    await observe_call(
+        state,
+        _CALLER,
+        tool="get_session",
+        args={},
+        intent=None,
+        outcome="error",
+        error_code="internal",
+        error_message="RuntimeError",
+        confirm=False,
+        write_tool=False,
+    )
+
+
+def test_build_digest_ranks_by_weight_and_hints_each_group() -> None:
+    """AC-6: grouped by fingerprint, weighted, sampled, with a fix hint per group."""
+    signals = [
+        *(replace(_SIGNAL, created_at=1_000 + n) for n in range(3)),
+        replace(
+            _SIGNAL,
+            kind=KIND_FEEDBACK,
+            tool="create_session",
+            fingerprint="fp-feedback",
+            error_code=None,
+            error_template=None,
+            severity="blocker",
+            tried="seed a session",
+            happened="message never ran",
+        ),
+        replace(
+            _SIGNAL,
+            kind=KIND_DRY_RUN_ONLY,
+            tool="stop_session",
+            fingerprint="fp-dry",
+            error_code="dry_run_only",
+            account_id="acct-2",
+        ),
+        replace(_SIGNAL, tool="list_hosts", fingerprint="fp-odd", error_code="weird"),
+    ]
+
+    digest = build_digest(signals, now=9_999, days=7)
+
+    assert digest["total_signals"] == 6
+    assert [group["tool"] for group in digest["groups"]] == [
+        "create_session",
+        "get_session",
+        "stop_session",
+        "list_hosts",
+    ]
+    top = digest["groups"][0]
+    assert top["rule"] == "create_session_seed_message"
+    assert "send_message" in top["fix_hint"]
+    not_found = digest["groups"][1]
+    assert not_found["count"] == 3
+    assert not_found["weight"] == 3
+    assert not_found["first_seen"] == 1_000 and not_found["last_seen"] == 1_002
+    assert len(not_found["samples"]) == 2
+    assert not_found["rule"] == "not_found"
+    assert digest["groups"][2]["rule"] == "dry_run_only"
+    assert "confirm" in digest["groups"][2]["fix_hint"]
+    assert digest["groups"][3]["fix_hint"] == UNCLASSIFIED
+
+
+def test_build_digest_keeps_the_top_groups_only() -> None:
+    signals = [replace(_SIGNAL, fingerprint=f"fp-{n}", tool=f"tool_{n}") for n in range(15)]
+    assert len(build_digest(signals, now=0, days=7)["groups"]) == 10
+
+
+@dataclass
+class _Page:
+    data: list[Any]
+
+
+@dataclass
+class _FakeConversations:
+    """Two sessions: one with a sys_* error, one too old to read."""
+
+    conversations: list[Any] = field(default_factory=list)
+    items: dict[tuple[str, str], list[Any]] = field(default_factory=dict)
+    calls: list[str] = field(default_factory=list)
+
+    def list_conversations(self, **kwargs: Any) -> _Page:
+        self.calls.append(f"list:{kwargs['owned_by']}:{kwargs['sort_by']}")
+        return _Page(self.conversations)
+
+    def list_items(self, conversation_id: str, **kwargs: Any) -> _Page:
+        return _Page(self.items.get((conversation_id, kwargs["type"]), []))
+
+
+def _item(created_at: int, **data: Any) -> Any:
+    return SimpleNamespace(created_at=created_at, data=SimpleNamespace(**data))
+
+
+def test_mine_sys_tool_errors_reads_error_outputs_of_owned_sessions() -> None:
+    """AC-5: stored {"error": ...} outputs of sys_* tools become call_error signals."""
+    store = _FakeConversations(
+        conversations=[
+            SimpleNamespace(id="s-new", updated_at=5_000, agent_id="a-1"),
+            SimpleNamespace(id="s-old", updated_at=100, agent_id="a-1"),
+        ],
+        items={
+            ("s-new", "function_call"): [
+                _item(4_000, call_id="c1", name="sys_session_send"),
+                _item(4_000, call_id="c2", name="sys_session_list"),
+                _item(4_000, call_id="c3", name="web_search"),
+            ],
+            ("s-new", "function_call_output"): [
+                _item(
+                    4_001,
+                    call_id="c1",
+                    output=json.dumps({"error": "session sk-abc1234567890xyz buffered"}),
+                ),
+                _item(4_001, call_id="c2", output=json.dumps({"data": []})),
+                _item(4_001, call_id="c3", output=json.dumps({"error": "not ours"})),
+            ],
+            ("s-old", "function_call"): [_item(50, call_id="c9", name="sys_session_send")],
+            ("s-old", "function_call_output"): [
+                _item(50, call_id="c9", output=json.dumps({"error": "old"}))
+            ],
+        },
+    )
+
+    mined = mine_sys_tool_errors(store, _OWNER, since=1_000)
+
+    assert store.calls == [f"list:{_OWNER}:updated_at"]
+    assert [(signal.tool, signal.session_id) for signal in mined] == [
+        ("sys_session_send", "s-new")
+    ]
+    assert mined[0].error_template is not None
+    assert "sk-abc1234567890xyz" not in mined[0].error_template
+    assert build_digest(mined, now=5_000, days=7)["groups"][0]["rule"] == "buffered_send"
+
+
+class _FakeInbox:
+    def __init__(self) -> None:
+        self.items: list[Any] = []
+
+    def create(self, item: Any, *, retire_item_id: str | None = None) -> Any:
+        self.items.append(item)
+        return item
+
+
+def test_weekly_delivery_posts_once_per_week_and_prunes(db_uri: str) -> None:
+    """AC-8, AC-9: an Inbox card at most weekly per owner; rows past 30 days are removed."""
+    store = McpSignalStore(db_uri)
+    now = 100 * 86_400
+    store.record(replace(_SIGNAL, created_at=now - 31 * 86_400))
+    store.record(replace(_SIGNAL, created_at=now - 3_600))
+    conversations = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=now, agent_id="a-1")]
+    )
+    inbox = _FakeInbox()
+    targets = DeliveryTargets(inbox_item_store=inbox, inbox_available=lambda: True)
+
+    assert deliver_due_digests(store, conversations, targets, now=now) == [_OWNER]
+    assert deliver_due_digests(store, conversations, targets, now=now + 86_400) == []
+    store.record(replace(_SIGNAL, created_at=now + 6 * 86_400))
+    assert deliver_due_digests(store, conversations, targets, now=now + 7 * 86_400) == [_OWNER]
+
+    assert len(inbox.items) == 2
+    card = inbox.items[0]
+    assert card.user_id == _OWNER
+    assert card.source_session_id == "s-1" and card.agent_id == "a-1"
+    assert card.dedupe_key.startswith("server:mcp-feedback:")
+    assert "get_session" in card.body_md and "Fix:" in card.body_md
+    assert all(row.created_at > now - 30 * 86_400 for row in store.list_since(_OWNER, 0))
+
+
+def test_delivery_skips_when_no_target_is_available(db_uri: str) -> None:
+    store = McpSignalStore(db_uri)
+    store.record(replace(_SIGNAL, created_at=1_000))
+    targets = DeliveryTargets(inbox_item_store=_FakeInbox(), inbox_available=lambda: False)
+
+    assert deliver_due_digests(store, _FakeConversations(), targets, now=2_000) == []
+    assert store.last_delivery(_OWNER) is None
+
+
+@pytest.mark.asyncio
+async def test_delivery_check_runs_at_most_hourly_and_only_with_the_flag(db_uri: str) -> None:
+    flags = SimpleNamespace(on=False)
+    state = SimpleNamespace(
+        mcp_signal_store=McpSignalStore(db_uri),
+        feature_flags=SimpleNamespace(enabled=lambda feature: flags.on),
+    )
+
+    assert digest_module.maybe_deliver_digests(state, now=0.0) is None
+    flags.on = True
+    first = digest_module.maybe_deliver_digests(state, now=10.0)
+    assert first is not None
+    await first
+    assert digest_module.maybe_deliver_digests(state, now=10.0 + 3_599) is None
+    second = digest_module.maybe_deliver_digests(state, now=10.0 + 3_600)
+    assert second is not None
+    await second

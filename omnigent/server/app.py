@@ -7009,6 +7009,28 @@ def create_app(
 
     app.state.mcp_enabled = mcp_endpoint_enabled(resolved_server_config)
     app.include_router(create_mcp_router(auth_provider))
+    # MCP friction signals; every read and write is gated on Feature.MCP_FEEDBACK.
+    from omnigent.server.mcp_feedback_digest import DeliveryTargets, create_mcp_feedback_router
+    from omnigent.stores.mcp_signal_store import McpSignalStore
+
+    # An Omnigent-side table: it lives with session_permissions, which may not
+    # share a database with the conversation tables.
+    signal_location = getattr(permission_store, "storage_location", None) or getattr(
+        conversation_store, "storage_location", None
+    )
+    app.state.mcp_signal_store = (
+        McpSignalStore(signal_location) if isinstance(signal_location, str) else None
+    )
+    app.state.mcp_feedback_conversation_store = conversation_store
+    app.state.mcp_feedback_targets = DeliveryTargets(
+        space_store=space_store,
+        space_access=getattr(app.state, "space_access", None),
+        spaces_available=app.state.spaces_available,
+        inbox_item_store=inbox_item_store,
+        inbox_available=inbox_items_available,
+        permission_store=permission_store,
+    )
+    app.include_router(create_mcp_feedback_router(auth_provider), prefix="/v1")
     _logger.info("mcp: POST /mcp %s", "enabled" if app.state.mcp_enabled else "disabled")
 
     web_ui_dist = _WEB_UI_DIST
