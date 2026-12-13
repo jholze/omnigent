@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from omnigent.server.model_availability import ProviderMonitor
     from omnigent.server.routing_backend import RoutingBackends
     from omnigent.server.smart_routing import RoutingClient, RoutingSettings
     from omnigent.spec.types import LLMConfig, PolicySpec
@@ -118,6 +119,7 @@ class RuntimeCaps:
     # YAML (router name, extraction model, scenario menus, subagent fail mode).
     # Always present so consumers read one value object instead of re-parsing
     # config; the defaults describe an unconfigured deployment.
+    provider_monitor: ProviderMonitor | None = None
     routing_settings: RoutingSettings = field(default_factory=_default_routing_settings)
     # Per-request so a managed deployment can resolve it per workspace.
     native_hook_allow_cache_seconds: Callable[[], float] | None = None

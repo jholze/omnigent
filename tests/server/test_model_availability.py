@@ -57,3 +57,64 @@ def test_ac_3_retry_and_reset():
     assert not registry.reserve_probe(TARGET, 999999)
     registry.reset(TARGET)
     assert registry.health(TARGET).state == "closed"
+
+
+# AC-1, AC-5
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_provider_exclusion(enabled):
+    from omnigent.onboarding.provider_config import first_available_provider, get_default_provider
+
+    config = {"providers": {"primary": {"kind": "subscription", "cli": "codex", "default": True}}}
+    if enabled is not None:
+        config["fallback"] = {"enabled": enabled, "deny_providers": ["primary"]}
+    for resolve in (get_default_provider, first_available_provider):
+        assert (resolve(config, "openai") is None) == bool(enabled)
+
+
+# AC-4
+def test_chain_validation(caplog):
+    from omnigent.fallback import parse_fallback
+
+    raw = {
+        "chains": {
+            "review": {"strict": True, "entries": [{"provider": "primary", "model": "small"}]}
+        },
+        "purposes": {"review": "review"},
+    }
+    settings = parse_fallback(raw, {})
+    assert settings.chains["review"].entries == []
+    assert "Skipping unknown target" in caplog.text
+    with pytest.raises(ValueError, match="Denied"):
+        parse_fallback(dict(raw, deny_providers=["primary"]), {})
+    with pytest.raises(ValueError, match="purpose"):
+        parse_fallback(dict(raw, purposes={"review": "unknown"}), {})
+
+
+# AC-13, AC-15
+def test_observe_only_previews_within_chain(caplog):
+    from omnigent.fallback import parse_fallback
+    from omnigent.server.model_availability import ProviderMonitor
+
+    settings = parse_fallback(
+        {
+            "enabled": True,
+            "mode": "observe",
+            "chains": {
+                "simple": [
+                    {"provider": name, "model": "small"} for name in ("primary", "secondary")
+                ]
+            },
+        },
+        {"primary": set(), "secondary": set()},
+    )
+    monitor = ProviderMonitor(settings)
+    first, second = monitor.targets("owner")
+    with caplog.at_level("INFO"):
+        assert monitor.observe(first, "attempt", "credit", 1).provider == "secondary"
+    assert "would_switch_to=secondary/small" in caplog.text
+    assert monitor.observe(first, "attempt", "credit", 2) is None
+    assert monitor.observe(second, "next", "credit", 3) is None
+    assert monitor.registry.health(first).failures == 1
+    assert monitor.registry.health(replace(first, tenant="other")).state == "closed"
+    monitor.registry.reset(first)
+    assert monitor.registry.health(first).state == "closed"
