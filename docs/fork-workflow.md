@@ -111,7 +111,7 @@ with `launchctl kickstart -k` while interrupting live sessions.
 5. **MCP tool or API change gate:** a PR that adds or changes an MCP tool
    schema or REST API route may be merged, but the change is **not reported
    done** and the linked issue stays open until after a local deploy
-   (`scripts/fork/deploy-local.sh`) a live test has been recorded as a PR
+   (`scripts/fork/deploy-local.sh`), a live test has been recorded as a PR
    comment: a `tools/list` call confirming the new field is present, plus
    one real call exercising it, against the deployed server
    (e.g. http://127.0.0.1:6767). If the connector shows the old schema

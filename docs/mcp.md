@@ -291,8 +291,10 @@ Dry-run response (body includes `model_override` exactly as it would be sent):
 `model_override` and `git` can be combined freely in the same call.
 
 After the session is created, `manage_session` with action `update` and
-`model_override` changes the model, and `reset_model` clears it back to the
-server default.
+`model_override` changes the model. `reset_model` clears it back to the server
+default only when the session's current `model_override` still matches the
+`expected_model_override` you supply; see the `manage_session` reference below
+for the full conditional-update semantics.
 
 ### Schema refresh after deploy
 
