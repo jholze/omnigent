@@ -5,7 +5,12 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from omnigent.ci_runs.connection import ResolvedServer, SessionReporter, resolve_server
+from omnigent.ci_runs.connection import (
+    ResolvedServer,
+    SessionReporter,
+    resolve_server,
+    result_suffix,
+)
 
 
 def _resolve(
@@ -76,3 +81,37 @@ def test_lost_reports_are_counted_in_the_result_line() -> None:
         reporter.summary_suffix()
         == " · NOT CONNECTED to http://s.example (ConnectError, 2 reports lost)"
     )
+
+
+def test_a_report_that_arrives_clears_an_earlier_timeout() -> None:
+    answers = iter([httpx.ReadTimeout("slow"), httpx.Response(200, json={})])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    client = httpx.Client(base_url="http://s.example", transport=httpx.MockTransport(handle))
+    reporter = SessionReporter(ResolvedServer("http://s.example", "session"), "s1", client)
+    assert not reporter.check() and reporter("ci_run", {})
+    assert reporter.connected and reporter.summary_suffix() == ""
+
+
+def test_an_unreachable_server_is_not_asked_again() -> None:
+    calls: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise httpx.ConnectError("refused")
+
+    client = httpx.Client(base_url="http://s.example", transport=httpx.MockTransport(handle))
+    reporter = SessionReporter(ResolvedServer("http://s.example", "session"), "s1", client)
+    assert not reporter.check()
+    assert not any(reporter("ci_run", {}) for _ in range(5))
+    assert len(calls) == 1 and reporter.lost == 5
+
+
+def test_result_suffix_without_a_reporter() -> None:
+    assert result_suffix(None, None) == ""
+    assert result_suffix(None, "s1") == " · NOT CONNECTED (no server found)"

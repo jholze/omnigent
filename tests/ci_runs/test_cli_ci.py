@@ -115,7 +115,7 @@ def test_make_reporter_prefers_the_session_server_over_config(
 
 @pytest.mark.parametrize(
     ("status", "promise"),
-    [(200, "no need to poll"), (401, "No message will arrive when it ends")],
+    [(200, "no need to poll"), (401, "A message may not arrive when it ends")],
 )
 def test_detach_hands_the_checked_server_to_the_background_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, promise: str
@@ -151,3 +151,30 @@ def test_detach_hands_the_checked_server_to_the_background_run(
     assert "--notify" in args and args[args.index("--session") + 1] == "s9"
     assert args[args.index("--server") + 1] == "http://session.example"
     assert started[0]["start_new_session"] is True
+
+
+def test_plain_terminal_run_prints_nothing_extra(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.cli import cli
+
+    for name in cli_ci.SESSION_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    result = CliRunner().invoke(
+        cli,
+        [
+            "ci",
+            "run",
+            "--name",
+            "unit",
+            "--log",
+            str(tmp_path / "l.log"),
+            "--",
+            sys.executable,
+            "-c",
+            "print('3 passed in 0.01s')",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines()[0] == "3 passed in 0.01s"
+    assert "NOT CONNECTED" not in result.output and "session" not in result.output

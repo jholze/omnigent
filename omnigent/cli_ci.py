@@ -9,7 +9,12 @@ from pathlib import Path
 
 import click
 
-from omnigent.ci_runs.connection import NOT_CONNECTED, SessionReporter
+from omnigent.ci_runs.connection import (
+    NOT_CONNECTED,
+    REQUEST_TIMEOUT,
+    SessionReporter,
+    result_suffix,
+)
 
 # The session an agent's shell belongs to, in order of preference.
 SESSION_ENV_VARS = ("OMNIGENT_TERMINAL_LAUNCH_SESSION_ID", "OMNIGENT_RUNNER_PRIMARY_SESSION_ID")
@@ -45,7 +50,7 @@ def _make_reporter(server: str | None, session_id: str) -> SessionReporter | Non
     client = httpx.Client(
         base_url=resolved.url,
         headers=_remote_headers(server_url=resolved.url, host_id=None),
-        timeout=10.0,
+        timeout=REQUEST_TIMEOUT,
         trust_env=_trust_env_for(resolved.url),
     )
     return SessionReporter(server=resolved, session_id=session_id, client=client)
@@ -54,8 +59,7 @@ def _make_reporter(server: str | None, session_id: str) -> SessionReporter | Non
 def _connect(server: str | None, session_id: str | None) -> SessionReporter | None:
     """Resolve and check the session's server, printing a loud warning on failure."""
     if session_id is None:
-        click.echo("omnigent ci run: not in a session (no session id); the run is not shown.")
-        return None
+        return None  # a plain terminal run: nothing to report to
     reporter = _make_reporter(server, session_id)
     if reporter is None:
         click.echo(
@@ -156,7 +160,7 @@ def register_ci_commands(cli: click.Group) -> None:
             if reporter is not None and reporter.connected and notify is not False:
                 after = "You get a message with the result when it ends; no need to poll the log."
             else:
-                after = f"No message will arrive when it ends; check the log. {NOT_CONNECTED}."
+                after = f"A message may not arrive when it ends; check the log. {NOT_CONNECTED}."
             click.echo(
                 f"Started CI run {run_id} ({name}) in the background. Log: {log_path}. {after}"
             )
@@ -171,8 +175,5 @@ def register_ci_commands(cli: click.Group) -> None:
             notify_agent=bool(notify),
             echo=None if quiet else sys.stdout,
         )
-        suffix = "" if reporter is None else reporter.summary_suffix()
-        if reporter is None and session_id is not None:
-            suffix = f" · {NOT_CONNECTED} (no server found)"
-        click.echo(summary_line(final) + suffix)
+        click.echo(summary_line(final) + result_suffix(reporter, session_id))
         sys.exit(exit_code)

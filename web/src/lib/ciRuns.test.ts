@@ -67,6 +67,8 @@ describe("ciNotConnectedReason", () => {
     expect(ciRunFromSummary(result)?.status).toBe("passed");
     expect(ciNotConnectedReason("CI u: passed — 3 passed in 1s")).toBeNull();
     expect(ciNotConnectedReason(null)).toBeNull();
+    // A test that merely prints the phrase is not a connection report.
+    expect(ciNotConnectedReason("assert 'NOT CONNECTED — retry' in banner")).toBeNull();
   });
 });
 

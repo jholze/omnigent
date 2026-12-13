@@ -16,6 +16,9 @@ import httpx
 
 SESSION_SERVER_ENV = "RUNNER_SERVER_URL"
 NOT_CONNECTED = "NOT CONNECTED"
+# A server that keeps failing is given up on, so reports do not stall the run.
+MAX_CONSECUTIVE_FAILURES = 3
+REQUEST_TIMEOUT = httpx.Timeout(10.0, connect=2.0)
 ServerSource = Literal["--server", "session", "config", "local"]
 
 
@@ -71,6 +74,7 @@ class SessionReporter:
     client: httpx.Client
     error: str | None = None
     lost: int = field(default=0)
+    failures_in_a_row: int = field(default=0)
 
     def check(self) -> bool:
         """Read the session once, so a wrong server or missing login shows before the run."""
@@ -78,10 +82,16 @@ class SessionReporter:
             self.client.get(f"/v1/sessions/{self.session_id}").raise_for_status()
         except httpx.HTTPError as exc:
             self.error = _describe(exc)
+            # A wrong server or missing login will not fix itself; a timeout might.
+            unreachable = isinstance(exc, httpx.HTTPStatusError | httpx.ConnectError)
+            self.failures_in_a_row = MAX_CONSECUTIVE_FAILURES if unreachable else 1
             return False
         return True
 
     def __call__(self, event_type: str, data: dict[str, object]) -> bool:
+        if self.failures_in_a_row >= MAX_CONSECUTIVE_FAILURES:
+            self.lost += 1
+            return False
         try:
             self.client.post(
                 f"/v1/sessions/{self.session_id}/events",
@@ -89,8 +99,12 @@ class SessionReporter:
             ).raise_for_status()
         except httpx.HTTPError as exc:
             self.lost += 1
-            self.error = self.error or _describe(exc)
+            self.failures_in_a_row += 1
+            self.error = _describe(exc)
             return False
+        # A report that arrives proves the connection, whatever failed before.
+        self.failures_in_a_row = 0
+        self.error = None
         return True
 
     @property
@@ -112,3 +126,10 @@ class SessionReporter:
             return ""
         lost = f", {self.lost} reports lost" if self.lost else ""
         return f" · {NOT_CONNECTED} to {self.server.url} ({self.error}{lost})"
+
+
+def result_suffix(reporter: SessionReporter | None, session_id: str | None) -> str:
+    """What the result line adds about the session connection, if anything."""
+    if reporter is not None:
+        return reporter.summary_suffix()
+    return f" · {NOT_CONNECTED} (no server found)" if session_id is not None else ""

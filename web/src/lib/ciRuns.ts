@@ -116,7 +116,7 @@ export function isDetachedCiCommand(command: string): boolean {
 
 // `omnigent ci run: NOT CONNECTED — session s on http://x (session): HTTP 401 …`, or the
 // result line's `· NOT CONNECTED to http://x (HTTP 401, 3 reports lost)`.
-const NOT_CONNECTED_RE = /NOT CONNECTED(?: — | to )([^\n]+)/;
+const NOT_CONNECTED_RE = /(?:omnigent ci run: NOT CONNECTED — | · NOT CONNECTED to )([^\n]+)/;
 
 /** Why `omnigent ci run` could not report to its session, from its output; else `null`. */
 export function ciNotConnectedReason(output: string | null): string | null {
