@@ -90,7 +90,7 @@ images. For non-visual changes, put reproducible evidence here or in Test Plan.
 - [ ] E2E tests added / updated
 - [ ] Manual verification completed
 - [ ] Existing tests cover this change
-- [ ] MCP tool/API change: live test against real connector/endpoint on target instance (tools/list + one real call), or N/A
+- [ ] MCP tool/API change: live test (tools/list + one real call on target instance after deploy) recorded as PR comment, or N/A
 - [ ] Not applicable
 
 ## UX review

@@ -1999,7 +1999,7 @@ async def test_dry_run_includes_model_override(mcp_client: httpx.AsyncClient) ->
                 "name": "create_session",
                 "arguments": {
                     "agent_id": agent["id"],
-                    "model_override": "claude-opus-5-5",
+                    "model_override": "claude-sonnet-4-6",
                     # no confirm → dry-run
                 },
             },
@@ -2007,7 +2007,7 @@ async def test_dry_run_includes_model_override(mcp_client: httpx.AsyncClient) ->
     )
     body = _tool_text(response)
     assert body["dry_run"] is True
-    assert body["body"]["model_override"] == "claude-opus-5-5"
+    assert body["body"]["model_override"] == "claude-sonnet-4-6"
 
 
 async def test_dry_run_includes_git_and_model_override_together(
@@ -2029,7 +2029,7 @@ async def test_dry_run_includes_git_and_model_override_together(
                     "host_id": "host_fake123",
                     "workspace": "/repo",
                     "git": {"branch_name": "feat/my-task", "base_branch": "main"},
-                    "model_override": "claude-haiku-5-5",
+                    "model_override": "claude-sonnet-4-6",
                     # no confirm → dry-run
                 },
             },
@@ -2038,11 +2038,16 @@ async def test_dry_run_includes_git_and_model_override_together(
     body = _tool_text(response)
     assert body["dry_run"] is True
     assert body["body"]["git"] == {"branch_name": "feat/my-task", "base_branch": "main"}
-    assert body["body"]["model_override"] == "claude-haiku-5-5"
+    assert body["body"]["model_override"] == "claude-sonnet-4-6"
 
 
 async def test_confirmed_create_forwards_model_override(mcp_client: httpx.AsyncClient) -> None:
-    """A confirmed create with model_override creates the session (body is forwarded)."""
+    """A confirmed create with model_override stores the value in the session.
+
+    Verifies that model_override actually reached POST /v1/sessions — not just
+    that a session was created — by checking the field in the create response and
+    then in a follow-up get_session call.
+    """
     agent = await create_test_agent(mcp_client, name="model-override-confirm-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -2052,16 +2057,32 @@ async def test_confirmed_create_forwards_model_override(mcp_client: httpx.AsyncC
                 "name": "create_session",
                 "arguments": {
                     "agent_id": agent["id"],
-                    "model_override": "claude-haiku-5-5",
+                    "model_override": "claude-sonnet-4-6",
                     "confirm": True,
                 },
             },
         ),
     )
     result = _tool_text(response)
-    # The session is created; model_override was forwarded to POST /v1/sessions.
     assert "session" in result
-    assert result["session"]["id"]  # non-empty session id
+    session = result["session"]
+    session_id = session["id"]
+    # The create response already carries the stored value from the DB row.
+    assert session.get("model_override") == "claude-sonnet-4-6", (
+        f"model_override not in create response or wrong value: {session}"
+    )
+    # Verify persistence: get_session echoes the same value from the DB.
+    fetched = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {"name": "get_session", "arguments": {"session_id": session_id}},
+        ),
+    )
+    fetched_session = _tool_text(fetched)
+    assert fetched_session.get("model_override") == "claude-sonnet-4-6", (
+        f"model_override not persisted: {fetched_session}"
+    )
 
 
 async def test_model_override_non_string_rejected(mcp_client: httpx.AsyncClient) -> None:

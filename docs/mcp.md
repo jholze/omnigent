@@ -269,7 +269,7 @@ Example dry-run call with `model_override`:
   "name": "create_session",
   "arguments": {
     "agent_name": "claude",
-    "model_override": "claude-opus-5-5"
+    "model_override": "claude-sonnet-4-6"
   }
 }
 ```
@@ -283,7 +283,7 @@ Dry-run response (body includes `model_override` exactly as it would be sent):
   "path": "/v1/sessions",
   "body": {
     "agent_id": "ag_abc123",
-    "model_override": "claude-opus-5-5"
+    "model_override": "claude-sonnet-4-6"
   }
 }
 ```
@@ -296,22 +296,36 @@ server default.
 
 ### Schema refresh after deploy
 
-MCP clients (connectors, IDE extensions, CLI integrations) cache the
-`tools/list` response locally. After a server deploy that changes tool
-schemas — for example, adding a new field to `create_session` — the
-client or connector must reconnect or refresh its session to fetch the new
-schema. Until it does, the old field list is shown and new fields such as
-`model_override` or `git` may not appear in the UI.
+MCP clients and connectors fetch `tools/list` at connect time and may
+cache the result for the lifetime of the connection. After a server deploy
+that changes tool schemas, reconnect or refresh the client so it fetches
+the updated list.
 
-**To verify that a client sees the current schema:** issue a live
-`tools/list` call against the target instance and check the
-`create_session` `inputSchema.properties`. If a field that is in the
-server code is absent from the response, the client is using a stale cache
-and needs to reconnect.
+To verify the server is serving the current schema directly (bypassing any
+client cache), send a `tools/list` call straight to the server. The `/mcp`
+endpoint is stateless — no `initialize` call is required first. On a
+single-user local server:
 
-A connector that shows the old schema after a deploy is a cache issue on
-the connector side, not a server bug. The deployed server always serves
-the current schema.
+```bash
+curl -s http://127.0.0.1:6767/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | python3 -c "
+import json, sys
+tools = {t['name']: t for t in json.load(sys.stdin)['result']['tools']}
+props = tools['create_session']['inputSchema']['properties']
+print(sorted(props.keys()))
+"
+```
+
+If your server requires authentication (a session cookie or
+`Authorization: Bearer <token>`), add the appropriate header. A field
+present in the server code but absent from the curl response indicates an
+endpoint issue, not a client-side cache.
+
+If the same `tools/list` via curl shows the new field but the connector
+UI does not, the connector is showing a cached schema and needs a
+reconnect.
 
 ### Stall detection
 
