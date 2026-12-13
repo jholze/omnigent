@@ -13,6 +13,7 @@ from omnigent.server import mcp_feedback_digest as digest_module
 from omnigent.server.mcp_feedback import (
     DryRunTracker,
     SignalCaller,
+    WriteThrottle,
     argument_names,
     observe_call,
     scrub_text,
@@ -98,7 +99,7 @@ def test_dry_run_tracker_expires_unconfirmed_and_clears_confirmed() -> None:
     pending = replace(_SIGNAL, kind=KIND_DRY_RUN_ONLY, tool="create_session")
     tracker.note(_CALLER, "create_session", pending)
     tracker.note(_CALLER, "send_message", replace(pending, tool="send_message"))
-    tracker.confirm(_CALLER, "send_message")
+    tracker.confirm(_CALLER, "send_message", 1_000 + 10)
 
     assert tracker.expired(1_000 + 599) == []
     assert [signal.tool for signal in tracker.expired(1_000 + 600)] == ["create_session"]
@@ -477,3 +478,92 @@ def test_bots_without_an_owner_get_no_delivery(db_uri: str) -> None:
 
     assert deliver_due_digests(store, _FakeConversations(), targets, now=2_000) == []
     assert inbox.items == []
+
+
+def test_a_confirm_after_the_window_does_not_cancel_the_signal() -> None:
+    tracker = DryRunTracker(window_s=600)
+    tracker.note(_CALLER, "stop_session", replace(_SIGNAL, kind=KIND_DRY_RUN_ONLY))
+    tracker.confirm(_CALLER, "stop_session", _SIGNAL.created_at + 700)
+    assert len(tracker.expired(_SIGNAL.created_at + 700)) == 1
+
+
+def test_write_throttle_allows_one_row_per_group_per_minute() -> None:
+    throttle = WriteThrottle(interval_s=60)
+    key = (_OWNER, "acct-1", "fp")
+    assert [throttle.allow(key, t) for t in (0, 30, 59, 60)] == [True, False, False, True]
+    assert throttle.allow((_OWNER, "acct-2", "fp"), 30) is True
+
+
+@pytest.mark.asyncio
+async def test_a_flood_of_identical_failures_writes_one_row_a_minute(db_uri: str) -> None:
+    """Flag rule: a rate-limited or retrying loop must not insert a row per request."""
+    state = SimpleNamespace(mcp_signal_store=McpSignalStore(db_uri))
+    for second in range(0, 120, 2):
+        await observe_call(
+            state,
+            _CALLER,
+            tool="list_hosts",
+            args={},
+            intent=None,
+            outcome="error",
+            error_code="rate_limited",
+            error_message="rate limit exceeded",
+            confirm=False,
+            declared_args=frozenset(),
+            now=1_000 + second,
+        )
+    assert len(state.mcp_signal_store.list_since(_OWNER, 0)) == 2
+
+
+def test_mined_errors_cannot_echo_the_call_arguments() -> None:
+    """AC-5, AC-7: quoted and relative-path fragments of a sys_* error are replaced."""
+    store = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=5_000, agent_id="a-1")],
+        items={
+            ("s-1", "function_call"): [
+                _item(
+                    4_000,
+                    call_id="c1",
+                    name="sys_os_read",
+                    arguments=json.dumps({"path": "Acme Payroll Q3"}),
+                )
+            ],
+            ("s-1", "function_call_output"): [
+                _item(
+                    4_001,
+                    call_id="c1",
+                    output=json.dumps(
+                        {"error": "Acme Payroll Q3 missing; tried 'drafts' and notes/secret.txt"}
+                    ),
+                )
+            ],
+        },
+    )
+    (mined,) = mine_sys_tool_errors(store, _OWNER, since=1_000)
+    assert mined.error_template == "<value> missing; tried <value> and <path>"
+
+
+def test_a_failed_space_is_retried_even_when_the_inbox_worked(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-8: delivery counts only when every available target succeeded."""
+    store = McpSignalStore(db_uri)
+    store.record(replace(_SIGNAL, created_at=1_000))
+    conversations = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=1_000, agent_id="a-1")]
+    )
+    inbox = _FakeInbox()
+    attempts: list[int] = []
+
+    def flaky_space(targets: Any, owner_key: str, digest: dict) -> bool:
+        attempts.append(digest["generated_at"])
+        if len(attempts) == 1:
+            raise RuntimeError("space store down")
+        return True
+
+    monkeypatch.setattr(digest_module, "_deliver_space", flaky_space)
+    targets = DeliveryTargets(inbox_item_store=inbox, inbox_available=lambda: True)
+
+    assert deliver_due_digests(store, conversations, targets, now=2_000) == []
+    assert deliver_due_digests(store, conversations, targets, now=5_600) == [_OWNER]
+    assert attempts == [2_000, 5_600]

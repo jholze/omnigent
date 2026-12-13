@@ -44,6 +44,7 @@ from omnigent.server.mcp_feedback import (
     FEEDBACK_DIGEST,
     FEEDBACK_TOOL_NAMES,
     INTENT_ARG,
+    INTENT_MAX_CHARS,
     SignalCaller,
     digest_days,
     feedback_enabled,
@@ -1014,6 +1015,13 @@ def validate_tool_arguments(
             f"invalid arguments for {name}: unknown argument {', '.join(unknown)}",
             code="invalid_arguments",
         )
+    intent = args.get(INTENT_ARG) if feedback else None
+    if intent is not None and (not isinstance(intent, str) or len(intent) > INTENT_MAX_CHARS):
+        raise ToolFailure(
+            f"invalid arguments for {name}: intent must be a string of at most "
+            f"{INTENT_MAX_CHARS} characters",
+            code="invalid_arguments",
+        )
     for field in ("confirm", "wait"):
         if field in args and not isinstance(args[field], bool):
             raise ToolFailure(
@@ -1757,7 +1765,13 @@ async def _call_feedback_tool(
             readable = True
         except ToolFailure:
             readable = False
-    return await send_feedback(state, caller, args, session_readable=readable)
+    return await send_feedback(
+        state,
+        caller,
+        args,
+        session_readable=readable,
+        known_tools=frozenset(_declared_tool_properties(feedback=True)),
+    )
 
 
 def _require_present_str(value: Any, name: str) -> str:

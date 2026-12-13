@@ -271,7 +271,8 @@ async def test_ac6_digest_tool_and_route_show_the_owner_top_groups(
     assert via_route.status_code == 200, via_route.text
     assert via_route.json()["groups"] == digest["groups"]
     (group,) = digest["groups"]
-    assert (group["tool"], group["count"], len(group["agents"])) == ("get_session", 2, 1)
+    # Identical failures within a minute are stored once.
+    assert (group["tool"], group["count"], len(group["agents"])) == ("get_session", 1, 1)
     assert group["fix_hint"]
     other = await feedback_client.get(
         "/v1/mcp-feedback/digest", headers=headers_for("other@example.com")
@@ -366,3 +367,36 @@ async def test_ac6_a_bot_digest_shows_only_that_bot(
     assert [group["tool"] for group in await groups(token=first["token"])] == ["get_session"]
     assert [group["tool"] for group in await groups(token=second["token"])] == ["list_hosts"]
     assert {group["tool"] for group in await groups(user=JENS)} == {"get_session", "list_hosts"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "stored"),
+    [
+        ("ogc_abcdefABCDEF0123456789", "general"),
+        ("made_up_tool", "general"),
+        ("create_session", "create_session"),
+        ("sys_session_send", "sys_session_send"),
+    ],
+)
+async def test_ac7_send_feedback_stores_only_known_tool_names(
+    feedback_client: httpx.AsyncClient, db_uri: str, tool: str, stored: str
+) -> None:
+    ensure_live_user(db_uri, JENS)
+    await tools_call(
+        feedback_client,
+        "send_feedback",
+        {"tool": tool, "tried": "x", "happened": "y"},
+        user=JENS,
+    )
+    assert [row.tool for row in _rows(db_uri)] == [stored]
+
+
+@pytest.mark.parametrize("intent", [7, "x" * 201])
+async def test_ac2_intent_must_be_a_short_string(
+    feedback_client: httpx.AsyncClient, db_uri: str, intent: object
+) -> None:
+    ensure_live_user(db_uri, JENS)
+    called = await tools_call(feedback_client, "health", {"intent": intent}, user=JENS)
+    result = tool_result(called)
+    assert result.get("isError") is True
+    assert "intent must be a string" in json.dumps(result)

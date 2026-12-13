@@ -232,6 +232,15 @@ def build_digest(
     }
 
 
+def _call_arguments(data: Any) -> list[Any]:
+    """The call's argument values, so the error text cannot echo them; ``[]`` if unparsable."""
+    try:
+        parsed = json.loads(getattr(data, "arguments", "") or "{}")
+    except (TypeError, ValueError):
+        return []
+    return list(parsed.values()) if isinstance(parsed, dict) else []
+
+
 def _error_text(output: str) -> str | None:
     try:
         payload = json.loads(output)
@@ -258,7 +267,7 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
             conversation.id, limit=ITEMS_PER_SESSION, order="desc", type="function_call"
         )
         names = {
-            item.data.call_id: item.data.name
+            item.data.call_id: (item.data.name, _call_arguments(item.data))
             for item in calls.data
             if str(getattr(item.data, "name", "")).startswith("sys_")
         }
@@ -268,11 +277,12 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
             conversation.id, limit=ITEMS_PER_SESSION, order="desc", type="function_call_output"
         )
         for item in outputs.data:
-            tool = names.get(getattr(item.data, "call_id", None))
-            error = _error_text(getattr(item.data, "output", "")) if tool else None
-            if tool is None or error is None or item.created_at < since:
+            call = names.get(getattr(item.data, "call_id", None))
+            error = _error_text(getattr(item.data, "output", "")) if call else None
+            if call is None or error is None or item.created_at < since:
                 continue
-            template = scrub_text(error, TEMPLATE_MAX_CHARS)
+            tool, arguments = call
+            template = scrub_text(error, TEMPLATE_MAX_CHARS, argument_values=arguments)
             signals.append(
                 McpSignal(
                     kind=KIND_CALL_ERROR,
@@ -398,16 +408,19 @@ def _any_target(targets: DeliveryTargets) -> bool:
     return False
 
 
-def _deliver_space(targets: DeliveryTargets, owner_key: str, digest: dict[str, Any]) -> bool:
+def _deliver_space(
+    targets: DeliveryTargets, owner_key: str, digest: dict[str, Any]
+) -> bool | None:
+    """Publish the digest to the owner's Space; ``None`` when Spaces are unavailable."""
     from omnigent.spaces.access import workspace_registrations
     from omnigent.spaces.service import SpaceService, SpaceViewer
 
     if targets.space_store is None or targets.space_access is None:
-        return False
+        return None
     if targets.spaces_available is None or not deployment_gate_enabled(
         targets.spaces_available, "spaces"
     ):
-        return False
+        return None
     registration = workspace_registrations(targets.permission_store, [owner_key])[owner_key]
     service = SpaceService(
         targets.space_store, targets.space_access, SpaceViewer(owner_key, registration)
@@ -438,7 +451,8 @@ def _deliver_inbox(
     owner_key: str,
     digest: dict[str, Any],
     credit: tuple[str, str] | None,
-) -> bool:
+) -> bool | None:
+    """Post the week's Inbox card; ``None`` when Inbox or a session to credit is missing."""
     from omnigent.stores.inbox_item_store import (
         SERVER_CARD_KEY_PREFIX,
         DuplicateInboxItemError,
@@ -446,11 +460,11 @@ def _deliver_inbox(
     )
 
     if targets.inbox_item_store is None or credit is None:
-        return False
+        return None
     if targets.inbox_available is None or not deployment_gate_enabled(
         targets.inbox_available, "user_inbox"
     ):
-        return False
+        return None
     session_id, agent_id = credit
     week = time.strftime("%G-W%V", time.gmtime(digest["generated_at"]))
     item = NewInboxItem(
@@ -532,7 +546,8 @@ def deliver_due_digests(
         except Exception:
             _logger.warning("mcp feedback: Inbox delivery failed", exc_info=True)
             inbox = False
-        if not (space or inbox):
+        if space is False or inbox is False or not (space or inbox):
+            # Retry next pass; a repeated Inbox card for the week is deduplicated.
             store.release_delivery(marker_id)
             continue
         delivered.append(owner_key)

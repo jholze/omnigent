@@ -43,6 +43,8 @@ FEEDBACK_TEXT_MAX_CHARS = 2000
 FEEDBACK_PER_DAY = 20
 DRY_RUN_CONFIRM_WINDOW_S = 600
 MAX_PENDING_DRY_RUNS = 1000
+ERROR_ROW_INTERVAL_S = 60
+MAX_THROTTLE_KEYS = 5000
 SEVERITIES = ("low", "medium", "high", "blocker")
 SEND_FEEDBACK = "send_feedback"
 FEEDBACK_DIGEST = "feedback_digest"
@@ -70,7 +72,7 @@ _WHITESPACE = re.compile(r"\s+")
 _QUOTED = re.compile(r"'[^'\n]{1,200}'|\"[^\"\n]{1,200}\"|`[^`\n]{1,200}`")
 _WINDOWS_PATH = re.compile(r"\b[A-Za-z]:\\[^\s\"']+")
 _RELATIVE_PATH = re.compile(r"(?<![\w<])(?:\.{1,2}/|[\w.-]+/)[\w./-]*[\w-]")
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_SYS_TOOL = re.compile(r"^sys_[a-z][a-z_]{1,59}$")
 _SESSION_ID = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$")
 UNKNOWN_TOOL = "<unknown_tool>"
 UNKNOWN_ARG = "<unknown>"
@@ -267,8 +269,9 @@ class _PendingDryRun:
 class DryRunTracker:
     """Write-tool dry runs waiting for a ``confirm:true`` call to the same tool.
 
-    In memory per process: a restart drops pending entries, which only loses
-    a signal, never a tool result.
+    Best effort, in memory per process: a restart drops pending entries, and with
+    several server processes a dry run and its confirm on different processes still
+    yield a signal. Past :data:`MAX_PENDING_DRY_RUNS` the oldest is written early.
     """
 
     def __init__(self, window_s: int = DRY_RUN_CONFIRM_WINDOW_S) -> None:
@@ -283,10 +286,13 @@ class DryRunTracker:
             self._pending.pop(key, None)
             self._pending[key] = _PendingDryRun(signal.created_at, signal)
 
-    def confirm(self, caller: SignalCaller, tool: str) -> None:
-        """A confirmed call clears that caller's pending dry run of *tool*."""
+    def confirm(self, caller: SignalCaller, tool: str, now: int) -> None:
+        """A confirmed call within the window clears that caller's pending dry run."""
+        key = _dry_run_key(caller, tool)
         with self._lock:
-            self._pending.pop(_dry_run_key(caller, tool), None)
+            pending = self._pending.get(key)
+            if pending is not None and now - pending.at < self._window_s:
+                self._pending.pop(key)
 
     def expired(self, now: int) -> list[McpSignal]:
         """Pop dry runs older than the window, plus the oldest beyond the size cap."""
@@ -300,6 +306,40 @@ class DryRunTracker:
                 self._pending.pop(key)
                 out.append(pending.signal)
         return out
+
+
+class WriteThrottle:
+    """At most one stored error row per caller and error group per interval.
+
+    A flood of identical failures (a rate-limited loop, a bot retrying bad
+    arguments) then costs one insert a minute, not one per request.
+    """
+
+    def __init__(self, interval_s: int = ERROR_ROW_INTERVAL_S) -> None:
+        self._interval_s = interval_s
+        self._last: OrderedDict[tuple[str, str | None, str], int] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def allow(self, key: tuple[str, str | None, str], now: int) -> bool:
+        """Whether a row for *key* may be written at *now*; records the write if so."""
+        with self._lock:
+            last = self._last.get(key)
+            if last is not None and now - last < self._interval_s:
+                return False
+            self._last.pop(key, None)
+            self._last[key] = now
+            while len(self._last) > MAX_THROTTLE_KEYS:
+                self._last.popitem(last=False)
+            return True
+
+
+def write_throttle(app_state: Any) -> WriteThrottle:
+    """The app's error-row throttle, created on first use."""
+    throttle = getattr(app_state, "mcp_feedback_throttle", None)
+    if throttle is None:
+        throttle = WriteThrottle()
+        app_state.mcp_feedback_throttle = throttle
+    return throttle
 
 
 def _dry_run_key(caller: SignalCaller, tool: str) -> tuple[str, str, str]:
@@ -345,7 +385,7 @@ async def observe_call(
         tracker = dry_run_tracker(app_state)
         write_tool = declared_args is not None and "confirm" in declared_args
         if write_tool and confirm:
-            tracker.confirm(caller, tool)
+            tracker.confirm(caller, tool, stamp)
         rows: list[McpSignal] = []
         if tool in FEEDBACK_TOOL_NAMES:
             rows.extend(tracker.expired(stamp))
@@ -367,15 +407,20 @@ async def observe_call(
             session_id=_session_arg(args),
         )
         if outcome == "error":
-            template = scrub_text(error_message, TEMPLATE_MAX_CHARS, argument_values=args.values())
-            rows.append(
-                replace(
-                    base,
-                    error_code=(error_code or "error")[:64],
-                    error_template=template,
-                    fingerprint=fingerprint(tool, error_code, template),
+            values = list(args.values())
+            template = scrub_text(error_message, TEMPLATE_MAX_CHARS, argument_values=values)
+            group = fingerprint(tool, error_code, template)
+            if write_throttle(app_state).allow(
+                (caller.owner_key, caller.account_id, group), stamp
+            ):
+                rows.append(
+                    replace(
+                        base,
+                        error_code=(error_code or "error")[:64],
+                        error_template=template,
+                        fingerprint=group,
+                    )
                 )
-            )
         elif write_tool and not confirm:
             tracker.note(
                 caller,
@@ -422,19 +467,23 @@ async def send_feedback(
     args: Mapping[str, Any],
     *,
     session_readable: bool,
+    known_tools: frozenset[str],
     now: int | None = None,
 ) -> dict[str, Any]:
     """Store one ``feedback`` row and return ``{id, recorded}``.
 
     :param session_readable: Whether the caller may read ``args["session_id"]``;
         an unreadable session id is dropped, not refused.
+    :param known_tools: ``/mcp`` tool names; ``tool`` is stored only if it is one of
+        them or an in-session ``sys_*`` name, else as ``general``.
     :raises ToolFailure: ``invalid_arguments`` on missing or oversized fields,
         ``rate_limited`` past :data:`FEEDBACK_PER_DAY`.
     """
     from omnigent.server.mcp_endpoint import ToolFailure
 
     raw_tool = _required_text(args, "tool").strip()
-    tool = raw_tool if _SAFE_NAME.match(raw_tool) else "general"
+    known = raw_tool in known_tools or bool(_SYS_TOOL.match(raw_tool))
+    tool = raw_tool if known else "general"
     tried = _required_text(args, "tried")
     happened = _required_text(args, "happened")
     suggestion = args.get("suggestion")
