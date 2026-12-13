@@ -28,6 +28,6 @@ def test_runner_with_inherited_zygote_fd_comes_online(tmp_path: Path) -> None:
 
     :param tmp_path: Root for the isolated server/runner stack.
     """
-    with server_runner(tmp_path, health_timeout=45.0) as stack:
+    with server_runner(tmp_path) as stack:
         # start_runner waits until the server reports the runner online.
         stack.start_runner(env={ZYGOTE_HARNESS_FD_ENV_VAR: _SELF_PIPE_FD})
