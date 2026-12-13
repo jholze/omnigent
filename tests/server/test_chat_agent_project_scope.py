@@ -523,7 +523,7 @@ def _forbidden_calls(world: _World) -> list[tuple[str, dict]]:
                 **confirm,
             },
         ),
-        ("list_hosts", confirm),
+        ("list_hosts", {}),
         ("host_fs", {"action": "mkdir", "host_id": MAC_HOST, "path": "bot-dir", **confirm}),
     ]
 
@@ -666,7 +666,7 @@ async def test_ac_033a_denials_audit_account_route_and_reason_without_secrets(
     await tools_call(
         world.client, "get_session", {"session_id": world.pos_session}, token=world.token
     )
-    await tools_call(world.client, "list_hosts", {"confirm": True}, token=world.token)
+    await tools_call(world.client, "list_hosts", {}, token=world.token)
 
     denials = [row for row in seen if "scope_denied" in row]
     assert {row["scope_denied"] for row in denials} >= {"session_out_of_scope", "host_management"}

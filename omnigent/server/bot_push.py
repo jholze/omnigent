@@ -854,8 +854,9 @@ async def run_dispatcher(store: BotPushStore) -> None:
     """Deliver until cancelled. Pending rows from before a restart go out first."""
     global _wake_event, _wake_loop
     loop = asyncio.get_running_loop()
+    wake = asyncio.Event()
     _wake_loop = loop
-    _wake_event = asyncio.Event()
+    _wake_event = wake
     try:
         async with _client() as client:
             while True:
@@ -867,13 +868,13 @@ async def run_dispatcher(store: BotPushStore) -> None:
                 if claimed > 0:
                     continue
                 try:
-                    await asyncio.wait_for(_wake_event.wait(), timeout=_IDLE_POLL_SECONDS)
+                    await asyncio.wait_for(wake.wait(), timeout=_IDLE_POLL_SECONDS)
                 except TimeoutError:
                     pass
                 else:
-                    _wake_event.clear()
+                    wake.clear()
     finally:
-        if _wake_loop is loop:
+        if _wake_event is wake:
             _wake_event = None
             _wake_loop = None
 
