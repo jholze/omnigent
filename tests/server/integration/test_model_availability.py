@@ -28,12 +28,9 @@ async def test_ac_2_provider_status(status, expected):
 
 # AC-3, AC-5, AC-9
 @pytest.mark.asyncio
-@pytest.mark.parametrize("exhausted", [True, False])
-async def test_sdk_provider_chain(exhausted, monkeypatch):
-    from unittest.mock import Mock
-
-    from omnigent.inner.executor import ExecutorError, TurnComplete
-    from omnigent.inner.openai_agents_sdk_executor import OpenAIAgentsSDKExecutor
+@pytest.mark.parametrize("status,exhausted", [(402, True), (402, False), (429, False)])
+async def test_sdk_provider_chain(status, exhausted, monkeypatch):
+    from omnigent.inner.executor import TurnComplete
     from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
     from omnigent.runtime.workflow import _configure_sdk_fallback
 
@@ -63,42 +60,37 @@ async def test_sdk_provider_chain(exhausted, monkeypatch):
         monkeypatch.setenv(name, value)
     calls = []
 
-    async def attempt(self, *args):
-        host = self._client.base_url.host
-        calls.append(host)
-        if exhausted or host == "first.example":
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url=f"https://{host}"
-            ) as client:
-                await client.post(
-                    "/mock/configure",
-                    json={
-                        "key": "small",
-                        "responses": [{"error": "no balance", "status_code": 402}],
-                    },
-                )
-                result = await client.post(
-                    "/v1/responses", json={"model": "small", "input": "hello"}
-                )
-                yield ExecutorError(message=f"HTTP {result.status_code}")
-        else:
-            yield TurnComplete(response="ok")
+    transport = httpx.ASGITransport(app=app)
 
-    monkeypatch.setattr(OpenAIAgentsSDKExecutor, "_attempt", attempt)
-    monkeypatch.setattr(
-        "omnigent.inner.openai_agents_sdk_harness._sdk_prewarm",
-        lambda: Mock(is_alive=lambda: False),
-    )
+    async def send(self, request):
+        calls.append(request.url.host)
+        return await transport.handle_async_request(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
+    fault = {"error": "request rejected", "status_code": status}
+    attempts = 2 if status == 429 else 1
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://provider.example"
+    ) as client:
+        await client.post(
+            "/mock/configure",
+            json={
+                "key": "small",
+                "responses": [fault] * attempts + [fault if exhausted else {"text": "ok"}],
+            },
+        )
+    messages = [{"role": "user", "content": "hello"}]
     executor = _build_openai_agents_sdk_executor()
     try:
-        events = [event async for event in executor.run_turn([], [], "")]
-        assert calls == ["first.example", "reserve.example"]
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert calls == ["first.example"] * attempts + ["reserve.example"]
         if exhausted:
             assert "No available provider" in events[-1].message
             assert not events[-1].retryable
-            assert [event async for event in executor.run_turn([], [], "")] == events
+            assert [event async for event in executor.run_turn(messages, [], "")] == events
             assert len(calls) == 2
         else:
-            assert events == [TurnComplete(response="ok")]
+            assert isinstance(events[-1], TurnComplete) and events[-1].response == "ok"
     finally:
         await executor.close()

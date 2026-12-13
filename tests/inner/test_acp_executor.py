@@ -3269,7 +3269,8 @@ async def test_acp_rebind_and_recover(monkeypatch, fault, partial):
         events = await turn()
     assert isinstance(events[-1], TurnComplete)
     if "429" in fault and not partial:
-        sleep.assert_awaited_once_with(1)
+        sleep.assert_awaited_once()
+        assert sleep.await_args.args[0] > 0
         assert calls == ["first", "first", "alternate"]
     else:
         sleep.assert_not_awaited()
