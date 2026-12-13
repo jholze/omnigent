@@ -1713,7 +1713,7 @@ async def test_wait_stops_when_the_client_disconnects() -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# AC-11 / AC-12 / AC-17 — create_session git passthrough
+# create_session git passthrough
 # ══════════════════════════════════════════════════════════════════════════════
 
 
@@ -1722,7 +1722,7 @@ async def test_ac17_create_session_git_schema_exposed(mcp_client: httpx.AsyncCli
 
     A missing git property means the MCP schema is stale and clients cannot
     discover the worktree option.
-    """  # AC-11, AC-17
+    """
     catalog = await mcp_client.post("/mcp", json=_rpc_body("tools/list"))
     tools = {tool["name"]: tool for tool in catalog.json()["result"]["tools"]}
     git_schema = tools["create_session"]["inputSchema"]["properties"].get("git")
@@ -1742,7 +1742,7 @@ async def test_ac12_dry_run_includes_git_create_mode(mcp_client: httpx.AsyncClie
 
     AC-12: the preview body must include git so callers can inspect what will be
     POSTed before confirming.
-    """  # AC-12, AC-17
+    """
     agent = await create_test_agent(mcp_client, name="git-preview-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -1768,7 +1768,7 @@ async def test_ac12_dry_run_includes_git_create_mode(mcp_client: httpx.AsyncClie
 
 
 async def test_ac17_dry_run_git_bind_mode(mcp_client: httpx.AsyncClient) -> None:
-    """Dry-run shows the git object in bind mode (existing_worktree: true)."""  # AC-17
+    """Dry-run shows the git object in bind mode (existing_worktree: true)."""
     agent = await create_test_agent(mcp_client, name="git-bind-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -1791,7 +1791,7 @@ async def test_ac17_dry_run_git_bind_mode(mcp_client: httpx.AsyncClient) -> None
 
 
 async def test_ac17_dry_run_git_existing_branch(mcp_client: httpx.AsyncClient) -> None:
-    """Dry-run shows the git object when existing_branch is set."""  # AC-17
+    """Dry-run shows the git object when existing_branch is set."""
     agent = await create_test_agent(mcp_client, name="git-existing-branch-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -1814,7 +1814,7 @@ async def test_ac17_dry_run_git_existing_branch(mcp_client: httpx.AsyncClient) -
 
 
 async def test_ac17_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None:
-    """Without git, the body is identical to today — no git key added."""  # AC-17
+    """Without git, the body is identical to today — no git key added."""
     agent = await create_test_agent(mcp_client, name="no-git-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -1835,7 +1835,7 @@ async def test_ac17_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None
 
 
 async def test_ac17_git_without_host_id_is_error(mcp_client: httpx.AsyncClient) -> None:
-    """git without host_id is refused as a tool failure before the preview."""  # AC-11, AC-17
+    """git without host_id is refused as a tool failure before the preview."""
     agent = await create_test_agent(mcp_client, name="git-no-host-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -1863,7 +1863,7 @@ async def test_ac17_git_existing_worktree_with_base_branch_rejected(
 
     The server validates SessionGitOptions and returns 422 for invalid combinations.
     The MCP layer surfaces this as a tool failure so the caller can fix the call.
-    """  # AC-11, AC-17
+    """
     agent = await create_test_agent(mcp_client, name="git-invalid-combo-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -1894,7 +1894,7 @@ async def test_ac17_git_existing_worktree_with_base_branch_rejected(
 async def test_ac17_git_existing_branch_with_existing_worktree_rejected(
     mcp_client: httpx.AsyncClient,
 ) -> None:
-    """existing_branch + existing_worktree is rejected by the server (422)."""  # AC-11, AC-17
+    """existing_branch + existing_worktree is rejected by the server (422)."""
     agent = await create_test_agent(mcp_client, name="git-both-existing-agent")
     response = await mcp_client.post(
         "/mcp",
@@ -1920,3 +1920,38 @@ async def test_ac17_git_existing_branch_with_existing_worktree_rejected(
     assert result.get("isError") is True
     err = result["content"][0]["text"]
     assert "existing_branch" in err or "existing_worktree" in err
+
+
+async def test_git_existing_branch_with_base_branch_rejected(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """existing_branch + base_branch is rejected by the server (422).
+
+    The SessionGitOptions validator on the server forbids base_branch when
+    existing_branch is set, because there is nothing to branch from.
+    """
+    agent = await create_test_agent(mcp_client, name="git-existing-branch-base-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        "existing_branch": True,
+                        "base_branch": "main",
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert "base_branch" in err or "existing_branch" in err

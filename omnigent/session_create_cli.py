@@ -65,7 +65,7 @@ class ScriptedSession:
     model: str | None = None
     reasoning_effort: str | None = None
     permission_mode: str | None = None
-    # AC-11: git worktree options
+    # git worktree options (forwarded to SessionGitOptions on the server)
     git_branch: str | None = None
     git_base_branch: str | None = None
     git_existing_branch: bool = False
@@ -125,8 +125,9 @@ def create_body(spec: ScriptedSession) -> JsonObject:
         "permission_mode": spec.permission_mode,
     }
     body.update({key: value for key, value in optional_fields.items() if value is not None})
-    # AC-11: include git block when branch_name is set
     if spec.git_branch is not None:
+        if not spec.host_id:
+            raise click.UsageError("--git-branch requires --host-id")
         git: dict[str, object] = {"branch_name": spec.git_branch}
         if spec.git_base_branch is not None:
             git["base_branch"] = spec.git_base_branch

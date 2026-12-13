@@ -630,7 +630,7 @@ def test_registry_validates_factory_params() -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# AC-15 / AC-16 — worktree block with block_cd: false
+# worktree block with block_cd: false
 #
 # The recommended isolation config: block_worktree: true, block_cd: false,
 # action: deny. Git worktree add/move/remove are denied via sys_os_shell and
@@ -639,7 +639,7 @@ def test_registry_validates_factory_params() -> None:
 
 
 def _ac15_policy() -> object:
-    """Build the AC-15 isolation config: block_worktree only, deny."""  # AC-15
+    """Build the isolation config: block_worktree only, deny."""
     return block_working_dir_changes(
         block_cd=False,
         block_worktree=True,
@@ -663,7 +663,7 @@ def test_ac16_worktree_commands_denied_via_sys_os_shell(command: str) -> None:
     Each command creates, relocates, or removes a linked worktree behind Omnigent's
     back — exactly what the guard forbids. A non-DENY here means agents bypass the
     isolation policy via the OS shell.
-    """  # AC-16
+    """
     policy = _ac15_policy()
     result = policy(_sh(command))
     assert result is not None and result["result"] == "DENY", (
@@ -685,7 +685,7 @@ def test_ac16_worktree_commands_denied_via_native_bash(command: str) -> None:
     Claude Code uses 'Bash' (capital B) as its native shell tool. The AC-15 policy
     must cover it so agents on a native harness cannot bypass the guard by using
     their own tool instead of sys_os_shell.
-    """  # AC-16
+    """
     policy = _ac15_policy()
     result = policy(tc("Bash", {"command": command}))
     assert result is not None and result["result"] == "DENY", (
@@ -707,7 +707,7 @@ def test_ac16_cd_commands_allowed(command: str) -> None:
 
     The isolation policy blocks worktrees but lets the agent change directory
     freely — cd is a normal part of coding workflows and should not be gated.
-    """  # AC-16
+    """
     policy = _ac15_policy()
     assert policy(_sh(command)) is None, f"Expected ALLOW for {command!r}"
 
@@ -730,6 +730,6 @@ def test_ac16_ordinary_git_commands_allowed(command: str) -> None:
 
     list and prune are maintenance-only and must not be gated — an agent that
     cannot inspect or clean stale worktrees is unnecessarily restricted.
-    """  # AC-16
+    """
     policy = _ac15_policy()
     assert policy(_sh(command)) is None, f"Expected ALLOW for {command!r}"

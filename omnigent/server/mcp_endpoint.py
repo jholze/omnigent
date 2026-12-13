@@ -412,7 +412,6 @@ def tool_definitions() -> list[dict[str, Any]]:
                         ),
                     },
                     "message": {"type": "string", "description": "Optional first user message."},
-                    # AC-11: git worktree options, mirroring SessionGitOptions
                     "git": {
                         "type": "object",
                         "description": (
@@ -1830,7 +1829,6 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         raise ToolFailure("host_id must be omitted when host_type is managed")
     if host_id and not workspace:
         raise ToolFailure("workspace is required when host_id is set")
-    # AC-11: validate and extract git worktree options
     git_raw = args.get("git")
     git_body: dict[str, Any] | None = None
     if git_raw is not None:
@@ -1869,7 +1867,6 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         body["sub_agent_name"] = sub_agent_name
     if message:
         body["initial_items"] = [_user_message_event(message)]
-    # AC-11: include git block; server validates mode combinations and branch name
     if git_body is not None:
         body["git"] = git_body
     return body

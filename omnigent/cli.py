@@ -8359,7 +8359,6 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
     help="Omnigent server URL. Defaults to the configured server, or a local one.",
 )
 @click.option("--json", "json_output", is_flag=True, help="Print the result as JSON.")
-# AC-11: git worktree options
 @click.option(
     "--git-branch",
     default=None,
@@ -8486,10 +8485,10 @@ def session_create(
             model=model,
             reasoning_effort=reasoning_effort,
             permission_mode=permission_mode,
-            git_branch=git_branch,  # AC-11
-            git_base_branch=git_base_branch,  # AC-11
-            git_existing_branch=git_existing_branch,  # AC-11
-            git_existing_worktree=git_existing_worktree,  # AC-11
+            git_branch=git_branch,
+            git_base_branch=git_base_branch,
+            git_existing_branch=git_existing_branch,
+            git_existing_worktree=git_existing_worktree,
         )
         session_id = create_session(client, spec)
 
