@@ -30,6 +30,8 @@ The flag is read at startup; a restart is needed to toggle it.
 | `blocked` | Third consecutive `rework`; agent cannot retry |
 | `active` | Owner approved; write tools enabled for this project |
 | `refresh_required` | Guide changed; agent must re-answer delta questions |
+| `suspended` | Orchestrator called `onboarding_suspend`; write tools blocked, owner notice recorded |
+| `access_failed` | Orchestrator verdict `ACCESS_FAILED` (`onboarding_review`) |
 
 After 3 consecutive `rework` decisions (`MAX_REWORK = 3`) the row is set to
 `blocked`.

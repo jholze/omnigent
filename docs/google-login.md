@@ -40,16 +40,25 @@ If any variable is missing or blank the button is hidden
 
 ## Desktop native sign-in
 
-The desktop app routes the OAuth callback through a local native URL handler
-(`native_signin.py`, `routes/accounts_auth.py`). The browser completes the
-Google flow and the redirect URI sends an authorization code to the native
-handler, which exchanges it for an accounts session JWT and stores it in the
-app.
+Accounts mode supports the RFC 8252 native sign-in handoff
+(`omnigent/server/native_signin.py`), so the desktop app can sign in with the
+password form or with Continue with Google:
+
+1. The app opens the system browser at `/auth/login` with a loopback (or
+   allowlisted) redirect and a PKCE S256 challenge.
+2. Accounts mode keeps these parameters in a short-lived `ap_native` cookie
+   so either sign-in method can finish the handoff.
+3. After sign-in the browser is redirected back with a one-time code.
+4. The app exchanges the code and its PKCE verifier at
+   `POST /auth/native-token`.
+
+The code store, redirect checks and exchange rules are shared with the OIDC
+mode.
 
 ## Implementation
 
 | Path | Role |
 |---|---|
 | `omnigent/server/google_accounts.py` | Config, routes, JWT minting |
-| `omnigent/server/native_signin.py` | Native sign-in code parsing and exchange |
-| `omnigent/server/routes/accounts_auth.py` | Native handler route registration |
+| `omnigent/server/native_signin.py` | Native sign-in: redirect checks, one-time code store, PKCE exchange |
+| `omnigent/server/routes/accounts_auth.py` | `/auth/native-token` and the accounts-mode native handoff |
