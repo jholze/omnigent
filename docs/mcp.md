@@ -220,8 +220,9 @@ has its own branch from the start, and add `block_working_dir_changes` with
 `block_worktree: true` so the agent cannot create additional worktrees behind
 Omnigent's back (see the [policy docs](POLICIES.md#block_working_dir_changes)):
 
+Example dry-run call (create mode):
+
 ```json
-// AC-11: example create_session dry-run with git
 {
   "name": "create_session",
   "arguments": {

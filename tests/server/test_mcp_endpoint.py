@@ -1717,7 +1717,7 @@ async def test_wait_stops_when_the_client_disconnects() -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-async def test_ac17_create_session_git_schema_exposed(mcp_client: httpx.AsyncClient) -> None:
+async def test_create_session_git_schema_exposed(mcp_client: httpx.AsyncClient) -> None:
     """The create_session tool catalog includes the git object with branch_name required.
 
     A missing git property means the MCP schema is stale and clients cannot
@@ -1737,7 +1737,7 @@ async def test_ac17_create_session_git_schema_exposed(mcp_client: httpx.AsyncCli
     assert git_schema.get("additionalProperties") is False
 
 
-async def test_ac12_dry_run_includes_git_create_mode(mcp_client: httpx.AsyncClient) -> None:
+async def test_dry_run_includes_git_create_mode(mcp_client: httpx.AsyncClient) -> None:
     """Dry-run preview includes the git object exactly as it would be sent (create mode).
 
     AC-12: the preview body must include git so callers can inspect what will be
@@ -1767,7 +1767,7 @@ async def test_ac12_dry_run_includes_git_create_mode(mcp_client: httpx.AsyncClie
     assert body["body"]["git"] == {"branch_name": "feat/my-task", "base_branch": "main"}
 
 
-async def test_ac17_dry_run_git_bind_mode(mcp_client: httpx.AsyncClient) -> None:
+async def test_dry_run_git_bind_mode(mcp_client: httpx.AsyncClient) -> None:
     """Dry-run shows the git object in bind mode (existing_worktree: true)."""
     agent = await create_test_agent(mcp_client, name="git-bind-agent")
     response = await mcp_client.post(
@@ -1790,7 +1790,7 @@ async def test_ac17_dry_run_git_bind_mode(mcp_client: httpx.AsyncClient) -> None
     assert body["body"]["git"] == {"branch_name": "feat/x", "existing_worktree": True}
 
 
-async def test_ac17_dry_run_git_existing_branch(mcp_client: httpx.AsyncClient) -> None:
+async def test_dry_run_git_existing_branch(mcp_client: httpx.AsyncClient) -> None:
     """Dry-run shows the git object when existing_branch is set."""
     agent = await create_test_agent(mcp_client, name="git-existing-branch-agent")
     response = await mcp_client.post(
@@ -1813,7 +1813,7 @@ async def test_ac17_dry_run_git_existing_branch(mcp_client: httpx.AsyncClient) -
     assert body["body"]["git"] == {"branch_name": "feat/x", "existing_branch": True}
 
 
-async def test_ac17_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None:
+async def test_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None:
     """Without git, the body is identical to today — no git key added."""
     agent = await create_test_agent(mcp_client, name="no-git-agent")
     response = await mcp_client.post(
@@ -1834,7 +1834,7 @@ async def test_ac17_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None
     assert "git" not in body["body"]
 
 
-async def test_ac17_git_without_host_id_is_error(mcp_client: httpx.AsyncClient) -> None:
+async def test_git_without_host_id_is_error(mcp_client: httpx.AsyncClient) -> None:
     """git without host_id is refused as a tool failure before the preview."""
     agent = await create_test_agent(mcp_client, name="git-no-host-agent")
     response = await mcp_client.post(
@@ -1856,7 +1856,7 @@ async def test_ac17_git_without_host_id_is_error(mcp_client: httpx.AsyncClient) 
     assert "host_id" in result["content"][0]["text"]
 
 
-async def test_ac17_git_existing_worktree_with_base_branch_rejected(
+async def test_git_existing_worktree_with_base_branch_rejected(
     mcp_client: httpx.AsyncClient,
 ) -> None:
     """existing_worktree + base_branch is rejected by the server (422).
@@ -1891,7 +1891,7 @@ async def test_ac17_git_existing_worktree_with_base_branch_rejected(
     assert "base_branch" in err or "existing_worktree" in err
 
 
-async def test_ac17_git_existing_branch_with_existing_worktree_rejected(
+async def test_git_existing_branch_with_existing_worktree_rejected(
     mcp_client: httpx.AsyncClient,
 ) -> None:
     """existing_branch + existing_worktree is rejected by the server (422)."""

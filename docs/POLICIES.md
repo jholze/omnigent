@@ -579,7 +579,7 @@ arguments.
 | `action` | string | `"deny"` | Verdict for gated commands (`deny` or `ask`) |
 | `shell_tools` | string[] | `["sys_os_shell"]` | Shell tools to parse |
 
-#### Isolating a session to its worktree (AC-15)
+#### Isolating a session to its worktree
 
 Use `block_working_dir_changes` with `block_worktree: true` and `block_cd: false` to let
 the agent run any git command and `cd` freely inside the workspace, while blocking

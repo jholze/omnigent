@@ -125,6 +125,13 @@ def create_body(spec: ScriptedSession) -> JsonObject:
         "permission_mode": spec.permission_mode,
     }
     body.update({key: value for key, value in optional_fields.items() if value is not None})
+    if spec.git_branch is None and (
+        spec.git_base_branch is not None or spec.git_existing_branch or spec.git_existing_worktree
+    ):
+        raise click.UsageError(
+            "--git-base-branch, --git-existing-branch, and --git-existing-worktree"
+            " require --git-branch"
+        )
     if spec.git_branch is not None:
         if not spec.host_id:
             raise click.UsageError("--git-branch requires --host-id")
