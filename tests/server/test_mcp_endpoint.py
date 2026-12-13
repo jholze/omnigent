@@ -1955,3 +1955,48 @@ async def test_git_existing_branch_with_base_branch_rejected(
     assert result.get("isError") is True
     err = result["content"][0]["text"]
     assert "base_branch" in err or "existing_branch" in err
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("existing_branch", "false"),
+        ("existing_branch", 1),
+        ("existing_worktree", "false"),
+        ("existing_worktree", 0),
+    ],
+)
+async def test_git_non_boolean_flag_rejected(
+    mcp_client: httpx.AsyncClient,
+    flag: str,
+    value: object,
+) -> None:
+    """Non-boolean values for existing_branch / existing_worktree are rejected.
+
+    Python truthiness would otherwise coerce a string "false" to True and
+    silently select the wrong worktree mode.
+    """
+    agent = await create_test_agent(mcp_client, name=f"git-nonbool-{flag}-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        flag: value,
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert flag in err or "boolean" in err

@@ -208,9 +208,9 @@ identical to today and no worktree is touched. Requires `host_id`.
 | `existing_branch` | boolean | no | `branch_name` already exists; check it out into a fresh worktree. Invalid with `existing_worktree` |
 | `existing_worktree` | boolean | no | Bind mode: bind to workspace as a pre-existing worktree |
 
-**Server validation:** an invalid branch name, `existing_worktree: true` with `base_branch`, or
-`existing_branch: true` with `existing_worktree: true` are rejected with a tool failure that
-surfaces the route's validation error verbatim.
+**Server validation:** an invalid branch name, `existing_worktree: true` with `base_branch`,
+`existing_branch: true` with `base_branch`, or `existing_branch: true` with `existing_worktree: true`
+are rejected with a tool failure that surfaces the route's validation error verbatim.
 
 After a successful create, `get_session` returns `git_branch` = the branch name and
 `workspace` = the worktree directory. The composer chip shows worktree + branch.
@@ -246,7 +246,6 @@ Dry-run response (body includes `git` exactly as it would be sent):
   "path": "/v1/sessions",
   "body": {
     "agent_id": "ag_abc123",
-    "host_type": "external",
     "host_id": "host_abc123",
     "workspace": "/Users/alice/myrepo",
     "git": {

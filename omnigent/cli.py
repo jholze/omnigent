@@ -8443,6 +8443,15 @@ def session_create(
         raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
     if host_id is None and workspace is not None:
         workspace = str(Path(workspace).expanduser().resolve())
+    if git_branch is not None and host_id is None:
+        raise click.UsageError("--git-branch requires --host-id")
+    if host_id is None and (
+        git_base_branch is not None or git_existing_branch or git_existing_worktree
+    ):
+        raise click.UsageError(
+            "--git-base-branch, --git-existing-branch, and --git-existing-worktree"
+            " require --git-branch and --host-id"
+        )
 
     cfg = _load_effective_config()
     if host_id is None:

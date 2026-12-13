@@ -593,12 +593,11 @@ each session runs on its own branch from the start.
 policies:
   block_worktree_switches:
     type: function
-    function:
-      path: omnigent.policies.builtins.working_dir.block_working_dir_changes
-      arguments:
-        block_cd: false
-        block_worktree: true
-        action: deny
+    handler: omnigent.policies.builtins.working_dir.block_working_dir_changes
+    factory_params:
+      block_cd: false
+      block_worktree: true
+      action: deny
 ```
 
 You can also apply it at the session level via the `policy` MCP tool or `POST /v1/sessions/{id}/policies`.

@@ -1844,9 +1844,15 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
                 if not isinstance(base_branch, str) or not base_branch:
                     raise ToolFailure("git.base_branch must be a non-empty string when set")
                 git_body["base_branch"] = base_branch
-        if git_raw.get("existing_branch"):
+        existing_branch = git_raw.get("existing_branch")
+        if existing_branch is not None:
+            if existing_branch is not True:
+                raise ToolFailure("git.existing_branch must be a boolean true when set")
             git_body["existing_branch"] = True
-        if git_raw.get("existing_worktree"):
+        existing_worktree = git_raw.get("existing_worktree")
+        if existing_worktree is not None:
+            if existing_worktree is not True:
+                raise ToolFailure("git.existing_worktree must be a boolean true when set")
             git_body["existing_worktree"] = True
         if not host_id:
             raise ToolFailure("git requires host_id")
