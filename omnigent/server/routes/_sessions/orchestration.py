@@ -3927,13 +3927,13 @@ async def _persist_external_conversation_item_unlocked(
         )
     if drained is not None:
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
-    # The echo of a seed stored before it was typed in lands on that item.
-    echoes_saved_item = False
-    if drained is not None and drained.stable_id is not None:
-        saved = await asyncio.to_thread(conversation_store.get_item, session_id, drained.stable_id)
-        echoes_saved_item = saved is not None and saved.response_id == SEED_RESPONSE_ID
-        if echoes_saved_item:
-            item = item.model_copy(update={"stable_id": drained.stable_id})
+    # The echo of a dispatched seed lands on the stored seed item.
+    seed_echo_id = drained.stable_id if drained is not None else None
+    echoes_saved_item = (
+        seed_echo_id is not None and (session_id, seed_echo_id) in _dispatched_seed_ids
+    )
+    if echoes_saved_item:
+        item = item.model_copy(update={"stable_id": seed_echo_id})
     # Build the batch: skipped entries first (their positions must precede
     # the matched item to match broadcast order), then the anchor. Each
     # skipped entry gets a pair of items (user message + error) with stable
@@ -3962,6 +3962,8 @@ async def _persist_external_conversation_item_unlocked(
         )
         raise
     persisted = persisted_items[len(skipped_new_items)]
+    if echoes_saved_item:
+        _dispatched_seed_ids.discard((session_id, persisted.id))
     if persisted.deduplicated and not echoes_saved_item:
         # A re-post of an already-committed item: nothing new to render or
         # title. Every pending entry consumed above belongs to a LATER user
@@ -9602,9 +9604,21 @@ async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
         return await _facade._dispatch_session_event_to_runner(*args, **kwargs)
 
 
-# Held while a seed is claimed and dispatched, so a racing message waits behind it.
+# Per session: the lock held while its seed is claimed and dispatched, so a racing
+# message waits behind it, and how many callers use that lock.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session ids
-_seed_delivery_locks: dict[str, asyncio.Lock] = {}
+_seed_delivery_locks: dict[str, tuple[asyncio.Lock, int]] = {}
+# (session id, seed item id) of dispatched seeds whose transcript echo is still due.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique item ids
+_dispatched_seed_ids: set[tuple[str, str]] = set()
+# Failures after which the runner may already hold the seed: sending it again
+# could run it twice, so these leave the seed claimed.
+_SEED_MAYBE_DELIVERED_ERRORS = (
+    httpx.ReadTimeout,
+    httpx.WriteTimeout,
+    httpx.ReadError,
+    httpx.RemoteProtocolError,
+)
 
 
 async def deliver_unsent_seed(
@@ -9622,8 +9636,9 @@ async def deliver_unsent_seed(
 
     A seed stored before the session had a runner is only history, and a
     native runner replays no history. The label naming it is the claim: the
-    caller that removes it dispatches, and a failed dispatch puts it back.
-    The transcript echo of the seed is folded into the stored item by its id.
+    caller that removes it dispatches. When the terminal is not ready or the
+    runner was not reached, the label is put back for the next attempt.
+    The transcript echo of the seed is folded into the stored item.
 
     :param conv: The session, with its labels, bound to *runner_client*'s runner.
     :param runner_client: Client for the session's connected runner.
@@ -9631,11 +9646,15 @@ async def deliver_unsent_seed(
     :returns: Whether this call dispatched the seed.
     """
     seed_id = conv.labels.get(UNSENT_SEED_LABEL_KEY)
-    if seed_id is None:
+    if seed_id is None and conv.id not in _seed_delivery_locks:
         return False
-    lock = _seed_delivery_locks.setdefault(conv.id, asyncio.Lock())
+    lock, users = _seed_delivery_locks.get(conv.id, (asyncio.Lock(), 0))
+    _seed_delivery_locks[conv.id] = (lock, users + 1)
     try:
         async with lock:
+            if seed_id is None:
+                # Another caller claimed the seed first; it has now been dispatched.
+                return False
             return await _claim_and_dispatch_seed(
                 conv,
                 seed_id,
@@ -9647,8 +9666,11 @@ async def deliver_unsent_seed(
                 host_store=host_store,
             )
     finally:
-        if not lock.locked():
-            _seed_delivery_locks.pop(conv.id, None)
+        _, users = _seed_delivery_locks[conv.id]
+        if users == 1:
+            del _seed_delivery_locks[conv.id]
+        else:
+            _seed_delivery_locks[conv.id] = (lock, users - 1)
 
 
 async def _claim_and_dispatch_seed(
@@ -9663,6 +9685,16 @@ async def _claim_and_dispatch_seed(
     host_store: HostStore | None,
 ) -> bool:
     """Claim the seed *seed_id* by its label and dispatch it; see :func:`deliver_unsent_seed`."""
+
+    async def unclaim() -> None:
+        await asyncio.to_thread(
+            conversation_store.replace_label_if,
+            conv.id,
+            UNSENT_SEED_LABEL_KEY,
+            expected=None,
+            value=seed_id,
+        )
+
     claimed = await asyncio.to_thread(
         conversation_store.replace_label_if,
         conv.id,
@@ -9680,6 +9712,22 @@ async def _claim_and_dispatch_seed(
         data={"role": "user", "content": seed.data.content, "stable_id": seed_id},
     )
     try:
+        # Checked here, not in the dispatch, which would save a failed copy of the seed.
+        ready = await _ensure_native_terminal_ready(
+            runner_client, conv.id, conv, runner_router=runner_router
+        )
+        if ready.error is not None:
+            _logger.warning(
+                "Seed of session %s waits for its terminal: %s",
+                conv.id,
+                ready.error.message,
+                extra={"session_id": conv.id},
+            )
+            await unclaim()
+            return False
+        if ready.policy_notice is not None:
+            await _persist_native_policy_notice(conv.id, conversation_store, ready.policy_notice)
+        _dispatched_seed_ids.add((conv.id, seed_id))
         await _dispatch_session_event_to_runner(
             conv.id,
             conv,
@@ -9691,17 +9739,14 @@ async def _claim_and_dispatch_seed(
             artifact_store=artifact_store,
             created_by=seed.created_by,
             runner_router=runner_router,
+            native_terminal_ready=True,
             host_store=host_store,
         )
+    except _SEED_MAYBE_DELIVERED_ERRORS:
+        raise
     except BaseException:
-        # Not delivered: the next runner connect tries again.
-        await asyncio.to_thread(
-            conversation_store.replace_label_if,
-            conv.id,
-            UNSENT_SEED_LABEL_KEY,
-            expected=None,
-            value=seed_id,
-        )
+        _dispatched_seed_ids.discard((conv.id, seed_id))
+        await unclaim()
         raise
     return True
 

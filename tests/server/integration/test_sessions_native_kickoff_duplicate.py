@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -9,16 +10,19 @@ import httpx
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent.entities.conversation import ErrorData
 from omnigent.harness_plugins import (
     CLAUDE_NATIVE_CODING_AGENT,
     CODEX_NATIVE_CODING_AGENT,
 )
 from omnigent.server.routes import sessions as sessions_routes
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
-from omnigent.server.routes._sessions.helpers import _build_new_item
+from omnigent.server.routes._sessions.helpers import _build_new_item, _NativeTerminalEnsureOutcome
 from omnigent.server.routes._sessions.orchestration import deliver_unsent_seed
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -223,3 +227,106 @@ async def test_failed_seed_dispatch_keeps_the_seed_unsent(
     refreshed = store.get_conversation(session_id)
     assert refreshed is not None
     assert refreshed.labels.get(UNSENT_SEED_LABEL_KEY) == seed_id
+
+
+async def test_seed_waits_for_a_terminal_that_is_not_ready(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, seed_id = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+
+    async def _not_ready(*args: Any, **kwargs: Any) -> _NativeTerminalEnsureOutcome:
+        return _NativeTerminalEnsureOutcome(
+            error=ErrorData(
+                source="execution", code="terminal_unavailable", message="terminal is starting"
+            )
+        )
+
+    monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", _not_ready)
+
+    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+
+    # Nothing was sent or saved; the seed stays unsent for the next attempt.
+    assert not any(KICKOFF_MARKER in json.dumps(post) for post in bound_runner.posts)
+    assert await _kickoff_message_count(client, session_id, KICKOFF_MARKER) == 1
+    refreshed = store.get_conversation(session_id)
+    assert refreshed is not None
+    assert refreshed.labels.get(UNSENT_SEED_LABEL_KEY) == seed_id
+
+
+async def test_seed_maybe_delivered_is_not_sent_again(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+
+    async def _ready(*args: Any, **kwargs: Any) -> _NativeTerminalEnsureOutcome:
+        return _NativeTerminalEnsureOutcome(error=None)
+
+    async def _response_lost(*args: Any, **kwargs: Any) -> None:
+        raise httpx.ReadTimeout("runner took the message but never answered")
+
+    monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", _ready)
+    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", _response_lost)
+    with pytest.raises(httpx.ReadTimeout):
+        await deliver_unsent_seed(conv, _StubRunner(), store)  # type: ignore[arg-type]
+
+    refreshed = store.get_conversation(session_id)
+    assert refreshed is not None and UNSENT_SEED_LABEL_KEY not in refreshed.labels
+
+
+def _delivery_lock_users(session_id: str) -> int:
+    return orchestration._seed_delivery_locks.get(session_id, (None, 0))[1]
+
+
+async def test_racing_message_waits_for_the_seed_and_is_sent_after_it(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    real_dispatch = sessions_routes._dispatch_session_event_to_runner
+    release_seed = asyncio.Event()
+    sent: list[str] = []
+
+    async def _slow_seed_dispatch(*args: Any, **kwargs: Any) -> Any:
+        text = json.dumps(args[2].data)
+        if KICKOFF_MARKER in text:
+            await release_seed.wait()
+        sent.append("seed" if KICKOFF_MARKER in text else "follow-up")
+        return await real_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", _slow_seed_dispatch)
+    connect_delivery = asyncio.create_task(
+        deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    )
+    await poll_until_async(lambda: _delivery_lock_users(session_id) == 1)
+    follow_up = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=_kickoff_item("And then the follow-up"),
+        )
+    )
+    # The follow-up queues on the lock of the seed dispatch still in flight.
+    await poll_until_async(lambda: _delivery_lock_users(session_id) == 2)
+    assert sent == []
+    release_seed.set()
+
+    assert await connect_delivery
+    response = await follow_up
+    assert response.status_code in (200, 201, 202), response.text
+    assert sent == ["seed", "follow-up"]
+    assert session_id not in orchestration._seed_delivery_locks

@@ -197,7 +197,6 @@ from omnigent.server.routes._sessions.common import (
     _SNAPSHOT_RUNNER_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
-    UNSENT_SEED_LABEL_KEY,
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
@@ -4493,7 +4492,7 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
-        if body.type == "message" and UNSENT_SEED_LABEL_KEY in conv.labels:
+        if body.type == "message":
             # A message racing the runner's first connect goes after the seed it follows.
             await deliver_unsent_seed(
                 conv,
