@@ -84,3 +84,90 @@ def parse_fallback(raw: object, catalog: dict[str, set[str]]) -> Fallback:
             valid.append(entry)
         entries[:] = valid
     return settings
+
+
+class AcpBinding(Entry):
+    command: str
+    session_id_mode: str
+    send_model: bool
+    env_passthrough: list[str]
+
+
+class TurnPlan(Settings):
+    primary: str
+    model: str
+    retry_only: bool = False
+    cooldown: Cooldown
+    switches: NonNegativeInt
+    alternatives: list[Entry]
+
+
+class AcpPlan(TurnPlan):
+    bindings: list[AcpBinding]
+
+
+# AC-5, AC-9
+def configure_acp_fallback(
+    config: dict[str, object], env: dict[str, str], provider: str, model: str | None
+) -> None:
+    raw = config.get("fallback")
+    if not isinstance(raw, dict) or raw.get("enabled") is not True:
+        return
+    settings = Fallback.model_validate(raw)
+    if provider in settings.deny_providers:
+        raise ValueError("ACP provider denied by fallback configuration")
+    if settings.mode != "enforce":
+        return
+    from omnigent.onboarding.acp_auth import resolve_acp_agent
+
+    env["HARNESS_ACP_FALLBACK_ENABLED"] = "1"
+    alternatives = []
+    for entry in candidates(settings, provider, model):
+        agent = resolve_acp_agent(entry.provider, config)
+        if not agent or (not agent.send_model and agent.model != entry.model):
+            continue
+        if (
+            agent.omnigent_mcp != (env.get("HARNESS_ACP_OMNIGENT_MCP") == "1")
+            or not agent.inject_system_prompt
+        ):
+            continue
+        alternatives.append(
+            AcpBinding(
+                provider=entry.provider,
+                model=entry.model,
+                command=agent.command,
+                session_id_mode=agent.session_id_mode,
+                send_model=agent.send_model,
+                env_passthrough=list(agent.env_passthrough),
+            )
+        )
+    env["HARNESS_ACP_FALLBACK_PLAN"] = AcpPlan(
+        primary=provider,
+        cooldown=settings.cooldown,
+        switches=settings.max_switches_per_turn,
+        model=model or provider,
+        bindings=alternatives,
+        alternatives=[Entry(provider=item.provider, model=item.model) for item in alternatives],
+    ).model_dump_json()
+
+
+def candidates(settings: Fallback, provider: str, model: str | None) -> list[Entry]:
+    chains = [
+        chain if isinstance(chain, list) else chain.entries for chain in settings.chains.values()
+    ]
+    matches = [
+        chain[index + 1 :]
+        for chain in chains
+        for index, entry in enumerate(chain)
+        if entry.provider == provider and (not model or entry.model == model)
+    ]
+    if len(matches) != 1 or settings.provider_allowlist:
+        return []
+    alternatives: list[Entry] = []
+    seen = {provider}
+    for entry in matches[0]:
+        if entry.provider in seen or entry.provider in settings.deny_providers:
+            continue
+        seen.add(entry.provider)
+        alternatives.append(entry)
+    return alternatives
