@@ -107,7 +107,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `list_sessions` | Compact rows: `id`, `title`, `status`, `agent_name`, `project_id`, `working_directory`, `updated_at`, `stalled`. `project` / `project_id` filters to one project (an id from `list_projects`, or the project name). `working_directory` is parsed from the `omnigent.composer_context.v1.0` label |
 | `get_session` | One session, without the embedded transcript |
 | `get_session_items` | Newest 30 items by default, text truncated |
-| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, and `message`. Dry-run unless `confirm` is true |
+| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), and `message`. Dry-run unless `confirm` is true |
 | `send_message` | `POST /v1/sessions/{id}/events` with `type: "message"` and an `input_text` block. `wait: true` reads the live stream until `session.status` is `idle` or `failed`, an elicitation arrives (`needs_input`), or `timeout_seconds` (default 120) |
 | `interrupt_turn`, `stop_session` | `{type: "interrupt"}` / `{type: "stop_session"}` on the events route. Dry-run unless `confirm` is true |
 | `get_elicitation` | `GET .../elicitations/{elicitation_id}` |
@@ -185,6 +185,76 @@ write would be: `automation_create` reads `GET /v1/scheduled-tasks`, and
 `GET /v1/scheduled-tasks/{id}`. A task you only view (`viewer_role` `viewer`)
 answers 404 `not_found` on these previews, as the owner-only write routes do.
 The preview read changes no task.
+
+### Git worktrees and `create_session`
+
+The `create_session` tool accepts an optional `git` object that tells the server
+to create or bind a git worktree for the session. Without `git` the body is
+identical to today and no worktree is touched. Requires `host_id`.
+
+**Two modes, selected by `existing_worktree`:**
+
+| Mode | When to use | What the server does |
+|------|-------------|----------------------|
+| **create** (default) | Start a session on a fresh branch | Creates `<repo>-worktrees/<branch>` from `base_branch` (or `HEAD`) and runs the session there. `workspace` is the source repo directory |
+| **bind** (`existing_worktree: true`) | Session starts in a worktree you already created | Records `branch_name` as `git_branch` and stores `workspace` as-is; no worktree is created |
+
+**Fields inside `git`:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `branch_name` | string | yes | New branch (create mode) or branch already checked out (bind mode) |
+| `base_branch` | string | no | Base ref to branch from, e.g. `"main"`. Create mode only |
+| `existing_branch` | boolean | no | `branch_name` already exists; check it out into a fresh worktree. Invalid with `existing_worktree` |
+| `existing_worktree` | boolean | no | Bind mode: bind to workspace as a pre-existing worktree |
+
+**Server validation:** an invalid branch name, `existing_worktree: true` with `base_branch`, or
+`existing_branch: true` with `existing_worktree: true` are rejected with a tool failure that
+surfaces the route's validation error verbatim.
+
+After a successful create, `get_session` returns `git_branch` = the branch name and
+`workspace` = the worktree directory. The composer chip shows worktree + branch.
+
+**Recommended pattern for coding sessions** — use `git` in create mode so each session
+has its own branch from the start, and add `block_working_dir_changes` with
+`block_worktree: true` so the agent cannot create additional worktrees behind
+Omnigent's back (see the [policy docs](POLICIES.md#block_working_dir_changes)):
+
+```json
+// AC-11: example create_session dry-run with git
+{
+  "name": "create_session",
+  "arguments": {
+    "agent_name": "claude",
+    "host_id": "host_abc123",
+    "workspace": "/Users/alice/myrepo",
+    "git": {
+      "branch_name": "feat/my-task",
+      "base_branch": "main"
+    }
+  }
+}
+```
+
+Dry-run response (body includes `git` exactly as it would be sent):
+
+```json
+{
+  "dry_run": true,
+  "method": "POST",
+  "path": "/v1/sessions",
+  "body": {
+    "agent_id": "ag_abc123",
+    "host_type": "external",
+    "host_id": "host_abc123",
+    "workspace": "/Users/alice/myrepo",
+    "git": {
+      "branch_name": "feat/my-task",
+      "base_branch": "main"
+    }
+  }
+}
+```
 
 ### Stall detection
 

@@ -51,6 +51,10 @@ class ScriptedSession:
     :param reasoning_effort: Reasoning effort, e.g. ``"high"``.
     :param permission_mode: Permission mode in the harness's vocabulary, e.g.
         ``"auto"`` for Claude.
+    :param git_branch: Branch name for a git worktree (create or bind mode).
+    :param git_base_branch: Base ref to branch from, e.g. ``"main"`` (create mode only).
+    :param git_existing_branch: When ``True``, ``git_branch`` already exists.
+    :param git_existing_worktree: When ``True``, bind to workspace as a pre-existing worktree.
     """
 
     agent_id: str | None
@@ -61,6 +65,11 @@ class ScriptedSession:
     model: str | None = None
     reasoning_effort: str | None = None
     permission_mode: str | None = None
+    # AC-11: git worktree options
+    git_branch: str | None = None
+    git_base_branch: str | None = None
+    git_existing_branch: bool = False
+    git_existing_worktree: bool = False
 
 
 def resolve_agent_id(
@@ -116,6 +125,16 @@ def create_body(spec: ScriptedSession) -> JsonObject:
         "permission_mode": spec.permission_mode,
     }
     body.update({key: value for key, value in optional_fields.items() if value is not None})
+    # AC-11: include git block when branch_name is set
+    if spec.git_branch is not None:
+        git: dict[str, object] = {"branch_name": spec.git_branch}
+        if spec.git_base_branch is not None:
+            git["base_branch"] = spec.git_base_branch
+        if spec.git_existing_branch:
+            git["existing_branch"] = True
+        if spec.git_existing_worktree:
+            git["existing_worktree"] = True
+        body["git"] = git
     return body
 
 

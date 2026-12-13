@@ -8359,6 +8359,33 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
     help="Omnigent server URL. Defaults to the configured server, or a local one.",
 )
 @click.option("--json", "json_output", is_flag=True, help="Print the result as JSON.")
+# AC-11: git worktree options
+@click.option(
+    "--git-branch",
+    default=None,
+    metavar="BRANCH",
+    help="Create a worktree on BRANCH (or bind to it with --git-existing-worktree). "
+    "Requires --host-id. workspace is the source repo in create mode and the "
+    "worktree itself in bind mode.",
+)
+@click.option(
+    "--git-base-branch",
+    default=None,
+    metavar="BASE",
+    help="Base ref to branch from, e.g. main. Create mode only.",
+)
+@click.option(
+    "--git-existing-branch",
+    is_flag=True,
+    default=False,
+    help="git-branch already exists; check it out into a fresh worktree.",
+)
+@click.option(
+    "--git-existing-worktree",
+    is_flag=True,
+    default=False,
+    help="Bind to workspace as a pre-existing worktree; no worktree is created.",
+)
 def session_create(
     agent: str | None,
     agent_id: str | None,
@@ -8373,6 +8400,10 @@ def session_create(
     message_file: TextIO | None,
     server: str | None,
     json_output: bool,
+    git_branch: str | None,
+    git_base_branch: str | None,
+    git_existing_branch: bool,
+    git_existing_worktree: bool,
 ) -> None:
     """Create a session without a terminal, queue its first message, and print its id.
 
@@ -8455,6 +8486,10 @@ def session_create(
             model=model,
             reasoning_effort=reasoning_effort,
             permission_mode=permission_mode,
+            git_branch=git_branch,  # AC-11
+            git_base_branch=git_base_branch,  # AC-11
+            git_existing_branch=git_existing_branch,  # AC-11
+            git_existing_worktree=git_existing_worktree,  # AC-11
         )
         session_id = create_session(client, spec)
 
