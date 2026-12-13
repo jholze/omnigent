@@ -38,3 +38,37 @@ Replay only with positive evidence that no tool or side effect ran. Otherwise AS
 2. Durable state and strict proactive routing (AC-6 through AC-8, AC-18). Separate schema review before activation.
 3. Same-family rebinding, replay, policy and override enforcement (AC-9 through AC-14, AC-16, AC-17). Depends on durable attempt evidence.
 4. Creation-time family changes, provider budgets, balance probes and explicit handoff as separate follow-ups.
+
+## Trying observation (AC-20)
+
+Start the server with `-c` pointing at a configuration that already declares the providers below. Replace the example names and model IDs with catalog entries. Keep the cheap pool separate from the review pool.
+
+```yaml
+fallback:
+  enabled: true
+  mode: observe
+  max_switches_per_turn: 2
+  cross_harness: subagents
+  deny_providers: [excluded]
+  cooldown:
+    rate_limit: {base_s: 60, max_s: 900, honor_retry_after: true}
+    usage_limit: {s: 18000}
+    credit: {s: 86400, probe_every_s: 900}
+    budget: {until: period_end}
+  chains:
+    simple:
+      - {provider: primary, model: small}
+      - {provider: secondary, model: small}
+    review:
+      strict: true
+      entries: [{provider: reviewer, model: large}]
+  purposes: {review: review}
+  provider_allowlist: {}
+  budgets: {}
+```
+
+For a named `primary` session using `small`, an HTTP 402 opens the credit breaker. The transcript previews `primary/small → secondary/small` if the secondary breaker is closed. A closed breaker means no known outage. It does not verify a positive balance. With multiple matching chains or a configured privacy allowlist, the preview is suppressed until selection has the required context. A budget denial produces no preview.
+
+Inspect `omnigent usage --json` or `GET /v1/usage` for `provider_health`. Use **Usage → Provider health → Reset breaker** or `POST /v1/model-availability/reset?provider=primary&model=small` after correcting a credential. Health is held in the server process. An observed success after the cooldown clears a timed breaker. Reset clears it immediately.
+
+The current observation phase does not redirect turns, issue background balance requests or enforce purpose routing. The switch limit, family policy and provider budgets are reserved for the selection and replay phases. Provider exclusion applies even during observation. Keep fallback disabled to preserve existing resolution.

@@ -520,6 +520,7 @@ from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.model_availability import SwitchPreview
 
 
 def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
@@ -10955,34 +10956,43 @@ async def _relay_runner_stream(
 # AC-13
 def _observe_provider_result(
     store: ConversationStore, session_id: str, attempt: str, event: dict[str, object]
-) -> None:
+) -> SwitchPreview | None:
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.model_availability import Target, classify_failure
 
     monitor = get_caps().provider_monitor
     if monitor is None:
-        return
+        return None
     response = event.get("response")
     if not isinstance(response, dict):
-        return
+        return None
     reason = None
+    retry_after = 0.0
     if event.get("type") == "response.failed":
         error = response.get("error") or event.get("error")
         if not isinstance(error, dict):
-            return
+            return None
+        detail = error.get("detail")
+        fields = detail if isinstance(detail, dict) else error
+        status = fields.get("status_code")
+        delay = fields.get("retry_after")
+        if isinstance(delay, (float, int)) and math.isfinite(delay) and delay > 0:
+            retry_after = delay
         reason = classify_failure(
-            str(error.get("message", "")), code=str(error.get("code") or "native_turn_error")
+            str(error.get("message", "")),
+            status=status if isinstance(status, int) else None,
+            code=str(error.get("code") or "native_turn_error"),
         )
         if reason is None or reason == "budget":
-            return
+            return None
     elif event.get("type") != "response.completed":
-        return
+        return None
     conv = store.get_conversation(session_id)
     if not conv:
-        return
+        return None
     provider = _resolve_session_provider_entry(conv)
     if not provider:
-        return
+        return None
     usage = response.get("usage")
     model = (
         (usage.get("model") if isinstance(usage, dict) else None)
@@ -10991,12 +11001,16 @@ def _observe_provider_result(
         or _resolve_llm_model(conv)
     )
     if not isinstance(model, str) or not model:
-        return
+        return None
     owner = (
         store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
     )
-    monitor.observe(
-        Target(owner, provider.name, provider.name, model), attempt, reason, time.time()
+    return monitor.observe(
+        Target(owner, provider.name, provider.name, model),
+        attempt,
+        reason,
+        time.time(),
+        retry_after,
     )
 
 
@@ -11532,13 +11546,20 @@ async def _relay_runner_stream_once(
                             and not event.get("input_only")
                         ):
                             try:
-                                await asyncio.to_thread(
+                                preview = await asyncio.to_thread(
                                     _observe_provider_result,
                                     conversation_store,
                                     session_id,
                                     current_response_id,
                                     event,
                                 )
+                                if preview is not None:
+                                    await _emit_server_routing_decision(
+                                        session_id,
+                                        conversation_store,
+                                        preview.candidate.model,
+                                        preview.verdict(),
+                                    )
                             except (LookupError, ValueError, RuntimeError, OSError):
                                 _logger.warning("Provider health observation unavailable")
                         _resp_obj = event.get("response")
