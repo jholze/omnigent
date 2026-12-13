@@ -69,10 +69,13 @@ not set, so it is safe if loaded outside `omnigent ci run`.
 
 ## What is shown
 
-A `CiStatusChip` in the composer shows the run name and status. A popover
-(`CiRunCard`) appears on click. When the run ends, a hidden wake message is
-posted to the session so the idle agent sees the result. The session UI also
-shows `CiMotion` and `CiToolRun` components.
+A `CiStatusChip` in the composer shows the run name and status. Clicking it
+opens a popover listing every run of the session, each as a `CiRunCard`
+(status tag, counts, progress bar, failures). The same card is rendered inline
+for an `omnigent ci run` tool call in the transcript (`CiToolRun`); `CiMotion`
+holds the shared status, counter and progress-bar components. With `--notify`
+(the default for `--detach`) a wake message with the result is posted to the
+session when the run ends, so an idle agent sees it.
 
 ## Server-side components
 
