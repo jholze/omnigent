@@ -356,7 +356,9 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "Optional message is stored as initial_items. To wait for the reply, "
                 "create without a message, then call send_message with wait. "
                 "Optional git creates or binds a git worktree so the session runs on its "
-                "own branch. Requires host_id. See docs/mcp.md for the full git workflow."
+                "own branch. Requires host_id. See docs/mcp.md for the full git workflow. "
+                "Optional model_override selects the LLM for the session. "
+                "Blank or omitted uses the server default."
             ),
             "inputSchema": {
                 "type": "object",
@@ -455,6 +457,13 @@ def tool_definitions() -> list[dict[str, Any]]:
                         },
                         "required": ["branch_name"],
                         "additionalProperties": False,
+                    },
+                    "model_override": {
+                        "type": "string",
+                        "description": (
+                            "LLM model for the session. Blank or omitted uses the server "
+                            "default. Sent as model_override in POST /v1/sessions body."
+                        ),
                     },
                     "confirm": {"type": "boolean", "description": _CONFIRM_HELP},
                 },
@@ -1875,6 +1884,9 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         body["initial_items"] = [_user_message_event(message)]
     if git_body is not None:
         body["git"] = git_body
+    model_override = _blank_to_none(_optional_str(args.get("model_override"), "model_override"))
+    if model_override:
+        body["model_override"] = model_override
     return body
 
 
