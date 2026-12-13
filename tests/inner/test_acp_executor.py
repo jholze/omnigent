@@ -3230,3 +3230,102 @@ async def test_acp_rebind_and_recover(monkeypatch, fault, partial):
     await turn()
     await turn()
     assert calls[-2:] == ["first", "first"]
+
+
+# AC-1, AC-11
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "tool_call",
+        "tool_call_update",
+        "permission",
+        "mcp",
+        "HTTP 429",
+        "HTTP 402",
+        "usage limit reached",
+    ],
+)
+async def test_acp_effect_boundary(signal):
+    from unittest.mock import AsyncMock
+
+    from omnigent.fallback import configure_acp_fallback
+    from omnigent.inner.executor import FallbackDecision
+
+    unbound = signal.startswith(("HTTP", "usage"))
+    config = {
+        "fallback": {
+            "enabled": True,
+            "chains": {
+                "pool": [
+                    {"provider": "first", "model": "small"},
+                    {"provider": "reserve", "model": "other"},
+                ]
+            },
+        },
+        "acp": {"agents": [{"name": "reserve", "command": "unused", "send_model": True}]},
+    }
+    env = {"HARNESS_ACP_OMNIGENT_MCP": "1"}
+    configure_acp_fallback(config, env, "outside" if unbound else "first", "small")
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="unused",
+            omnigent_mcp=False,
+            fallback_enabled="HARNESS_ACP_FALLBACK_ENABLED" in env,
+            fallback_plan=env.get("HARNESS_ACP_FALLBACK_PLAN"),
+        )
+    )
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "session"
+    prompts = []
+
+    async def send(message):
+        if message.get("method") != "session/prompt":
+            return
+        prompts.append(message)
+        if signal == "permission":
+            executor._queue.put_nowait(
+                {"id": 99, "method": "session/request_permission", "params": {}}
+            )
+        elif signal == "mcp":
+            executor._tool_executor = AsyncMock(return_value={})
+            await executor._tracked_tool()("example", {})
+        elif not unbound:
+            executor._queue.put_nowait(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": signal,
+                            "toolCallId": "one",
+                            "title": "example",
+                            "status": "in_progress",
+                        }
+                    },
+                }
+            )
+        response = (
+            {"error": {"message": signal if unbound else "HTTP 402"}}
+            if len(prompts) == 1
+            else {"result": {"stopReason": "end_turn"}}
+        )
+        executor._pending[message["id"]].set_result(response)
+
+    executor._send = send
+
+    async def turn():
+        return [
+            event
+            async for event in executor.run_turn([{"role": "user", "content": "hello"}], [], "")
+        ]
+
+    events = await turn()
+    assert len(prompts) == 1
+    if unbound:
+        assert executor._fallback is None
+        assert events == [ExecutorError(message=signal, retryable=True)]
+        assert isinstance((await turn())[-1], TurnComplete)
+    else:
+        assert isinstance(events[-1], ExecutorError) and not events[-1].retryable
+        assert isinstance(events[-2], FallbackDecision) and not events[-2].item["applied"]

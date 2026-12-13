@@ -1894,30 +1894,18 @@ class AcpExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
-        if not self._config.fallback_enabled:
+        # AC-1, AC-9
+        if not self._config.fallback_enabled or not self._config.fallback_plan:
             async for event in self._attempt(messages, tools, system_prompt, config):
                 yield event
             return
-        from omnigent.fallback import AcpPlan, Cooldown, TurnPlan
+        from omnigent.fallback import AcpPlan
         from omnigent.inner.provider_fallback import TurnFallback
 
-        plan = (
-            AcpPlan.model_validate_json(self._config.fallback_plan)
-            if self._config.fallback_plan
-            else None
-        )
+        plan = AcpPlan.model_validate_json(self._config.fallback_plan)
         if self._fallback is None:
-            self._fallback = TurnFallback(
-                plan
-                or TurnPlan(
-                    primary="primary",
-                    model=self._config.model or "default",
-                    cooldown=Cooldown(),
-                    switches=0,
-                    alternatives=[],
-                    retry_only=True,
-                )
-            )
+            self._fallback = TurnFallback(plan)
+        previous_index = None
 
         async def attempt(index: int) -> AsyncGenerator[ExecutorEvent]:
             binding = plan.bindings[index - 1] if plan and index else None
@@ -1956,6 +1944,11 @@ class AcpExecutor(Executor):
                     self._reset_session_state()
                 worker = self
                 turn_config = config
+            # AC-11 Replay the transcript once in a fresh ACP session on retry.
+            nonlocal previous_index
+            if index == previous_index:
+                worker._reset_session_state()
+            previous_index = index
             self._active_worker = worker
             async for event in worker._attempt(messages, tools, system_prompt, turn_config):
                 yield event
@@ -2124,15 +2117,23 @@ class AcpExecutor(Executor):
                     error_msg = response["error"].get("message", "Unknown ACP error")
                     if "Session not found" in error_msg:
                         self._reset_session_state()
+                    # AC-2
+                    failure = ExecutorError(message=error_msg, retryable=True)
                     if self._config.fallback_enabled:
                         from omnigent.llms.errors import is_capacity_rejection
+                        from omnigent.util.http_retry import parse_retry_after
 
                         if is_capacity_rejection(error_msg):
-                            yield ExecutorError(
-                                message=error_msg, code="transient_upstream_error", retryable=True
+                            failure.code = "transient_upstream_error"
+                        data = response["error"].get("data")
+                        if isinstance(data, dict):
+                            failure.retry_after = parse_retry_after(
+                                str(data.get("retry_after") or data.get("Retry-After") or "")
                             )
-                            return
-                    yield ExecutorError(message=error_msg, retryable=True)
+                            status = data.get("status_code")
+                            if isinstance(status, int):
+                                failure.status_code = status
+                    yield failure
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None

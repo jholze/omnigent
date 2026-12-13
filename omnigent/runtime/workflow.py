@@ -2366,13 +2366,20 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     if settings.mode != "enforce":
         return
     model = env["HARNESS_OPENAI_AGENTS_MODEL"]
+    # AC-1, AC-9
+    chain_id, entries = candidates(settings, primary, model)
+    if not entries:
+        return
     catalog = load_providers(config)
     alternatives = []
-    for entry in candidates(settings, primary, model):
+    for entry in entries:
         provider = catalog.get(entry.provider)
         if not provider or provider.kind not in ("key", "gateway", "local"):
             continue
-        family = provider.family(OPENAI_FAMILY)
+        family, error = _optional_provider_family(provider, OPENAI_FAMILY)
+        if error:
+            _logger.warning("Skipping unresolved fallback provider %s", entry.provider)
+            continue
         if not family or (family.models and entry.model not in family.models.values()):
             continue
         binding = {"HARNESS_OPENAI_AGENTS_MODEL": entry.model}
@@ -2380,7 +2387,10 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
         alternatives.append(entry)
         for name, value in binding.items():
             env[f"FALLBACK_{len(alternatives)}_{name}"] = value
+    if not alternatives:
+        return
     env["HARNESS_OPENAI_AGENTS_FALLBACK"] = TurnPlan(
+        chain_id=chain_id,
         primary=primary,
         model=model,
         cooldown=settings.cooldown,

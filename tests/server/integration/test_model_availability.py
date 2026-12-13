@@ -28,9 +28,12 @@ async def test_ac_2_provider_status(status, expected):
 
 # AC-3, AC-5, AC-9
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,exhausted", [(402, True), (402, False), (429, False)])
+@pytest.mark.parametrize(
+    "status,exhausted",
+    [(402, True), (402, False), (429, False), (503, False), ("tool", False), ("broken", False)],
+)
 async def test_sdk_provider_chain(status, exhausted, monkeypatch):
-    from omnigent.inner.executor import TurnComplete
+    from omnigent.inner.executor import ExecutorError, FallbackDecision, TurnComplete
     from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
     from omnigent.runtime.workflow import _configure_sdk_fallback
 
@@ -58,6 +61,8 @@ async def test_sdk_provider_chain(status, exhausted, monkeypatch):
     _configure_sdk_fallback(env, "first")
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+    if status == "broken":
+        monkeypatch.delenv("FALLBACK_1_HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL")
     calls = []
 
     transport = httpx.ASGITransport(app=app)
@@ -68,7 +73,10 @@ async def test_sdk_provider_chain(status, exhausted, monkeypatch):
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
-    fault = {"error": "request rejected", "status_code": status}
+    fault = {
+        "error": "request rejected",
+        "status_code": status if isinstance(status, int) else 402,
+    }
     attempts = 2 if status == 429 else 1
     async with httpx.AsyncClient(
         transport=transport, base_url="https://provider.example"
@@ -80,17 +88,114 @@ async def test_sdk_provider_chain(status, exhausted, monkeypatch):
                 "responses": [fault] * attempts + [fault if exhausted else {"text": "ok"}],
             },
         )
+    if status == "tool":
+        async with httpx.AsyncClient(
+            transport=transport, base_url="https://provider.example"
+        ) as client:
+            await client.post(
+                "/mock/configure",
+                json={
+                    "key": "small",
+                    "responses": [
+                        {
+                            "tool_calls": [
+                                {"call_id": "call_1", "name": "example", "arguments": "{}"}
+                            ]
+                        },
+                        fault,
+                    ],
+                },
+            )
     messages = [{"role": "user", "content": "hello"}]
     executor = _build_openai_agents_sdk_executor()
     try:
-        events = [event async for event in executor.run_turn(messages, [], "")]
+        # AC-11 Exercise the real SDK tool callback before the second HTTP request.
+        invoked = []
+
+        async def tool(name, args):
+            invoked.append(name)
+            assert executor.fallback.effect_seen
+            return {"output": "done"}
+
+        executor._tool_executor = tool
+        tools = [{"name": "example", "description": "Example"}] if status == "tool" else []
+        events = [event async for event in executor.run_turn(messages, tools, "")]
+        if status == "tool":
+            assert invoked == ["example"]
+            assert calls == ["first.example"] * 2
+            assert isinstance(events[-1], ExecutorError) and not events[-1].retryable
+            return
+        if status == "broken":
+            assert calls == ["first.example"] and "402" in events[-1].message
+            recovered = [event async for event in executor.run_turn(messages, [], "")]
+            assert calls == ["first.example"] * 2 and isinstance(recovered[-1], TurnComplete)
+            return
+        if status == 503:
+            assert calls == ["first.example"] * 2 and isinstance(events[-1], TurnComplete)
+            return
+        # AC-13
+        decision = next(event for event in events if isinstance(event, FallbackDecision))
+        from unittest.mock import Mock
+
+        from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+        from omnigent.server.routes._sessions.helpers import _routing_decision_item_from_sse
+
+        ctx = Mock()
+        ExecutorAdapter(lambda: executor)._translate_event(decision, ctx)
+        stored = _routing_decision_item_from_sse(ctx.emit.call_args.args[0].model_dump())
+        assert stored.data.source == "fallback" and stored.data.applied
+        assert decision.item["applied"] and decision.item["chain_id"] == "pool"
+        assert (
+            decision.item["source"] == "fallback"
+            and decision.item["would_switch_to"] == "reserve/small"
+        )
         assert calls == ["first.example"] * attempts + ["reserve.example"]
         if exhausted:
             assert "No available provider" in events[-1].message
             assert not events[-1].retryable
-            assert [event async for event in executor.run_turn(messages, [], "")] == events
-            assert len(calls) == 2
+            assert "402" in events[-1].message
+            async for _event in executor.run_turn(messages, [], ""):
+                pass
+            assert calls == ["first.example", "reserve.example", "reserve.example"]
         else:
             assert isinstance(events[-1], TurnComplete) and events[-1].response == "ok"
+    finally:
+        await executor.close()
+
+
+# AC-1, AC-12
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block",
+    [
+        None,
+        {"enabled": False, "unknown": True},
+        {"enabled": True, "mode": "observe"},
+        {"enabled": True},
+        {"enabled": True, "max_switches_per_turn": 0},
+    ],
+)
+async def test_inactive_plan_is_identical(monkeypatch, block):
+    from omnigent.fallback import configure_acp_fallback
+    from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
+    from omnigent.runtime.workflow import _configure_sdk_fallback
+    from omnigent.spec.types import RetryPolicy
+
+    config = {} if block is None else {"fallback": block}
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", lambda: config)
+    base = {
+        "HARNESS_OPENAI_AGENTS_MODEL": "small",
+        "HARNESS_OPENAI_AGENTS_API_KEY": "unused",
+        "HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL": "https://first.example/v1",
+    }
+    env = base.copy()
+    configure_acp_fallback(config, env, "first", "small")
+    _configure_sdk_fallback(env, "first")
+    assert list(env.items()) == list(base.items())
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    executor = _build_openai_agents_sdk_executor()
+    try:
+        assert executor.fallback is None and executor._retry_policy == RetryPolicy()
     finally:
         await executor.close()

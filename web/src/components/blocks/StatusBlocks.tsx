@@ -1073,7 +1073,12 @@ export function RoutingDecisionCard({
       <div className="flex items-center gap-1.5 text-sm">
         <BrainCircuitIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">
-          {routerSource === "fallback" ? "Fallback preview" : "Smart routing"}
+          {/* AC-13 */}
+          {routerSource === "fallback"
+            ? applied
+              ? "Provider switched"
+              : "Fallback preview"
+            : "Smart routing"}
         </span>
         {routerSource === "databricks-aigw" ? (
           <span

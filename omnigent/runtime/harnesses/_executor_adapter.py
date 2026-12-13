@@ -36,6 +36,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     ExecutorWait,
+    FallbackDecision,
     InjectionDeliveryAmbiguous,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
@@ -1436,6 +1437,9 @@ class ExecutorAdapter(HarnessApp):
                     compacted_messages=event.compacted_messages,
                 )
             )
+        # AC-13
+        elif isinstance(event, FallbackDecision):
+            ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=dict(event.item)))
         elif isinstance(event, SubAgentStarted):
             from omnigent.server.schemas import SubagentStartedEvent
 
