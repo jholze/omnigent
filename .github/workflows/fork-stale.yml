@@ -1,0 +1,43 @@
+name: Fork stale
+
+# Marks inactive issues and pull requests with the stale label and removes it
+# on activity. Never closes anything (days-before-close: -1), unlike upstream's
+# stale.yml, which stays disabled on the fork.
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  stale:
+    if: github.repository == 'jholze/omnigent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          operations-per-run: 200
+          sort-by: updated
+          ascending: true
+          days-before-issue-stale: 90
+          days-before-pr-stale: 30
+          days-before-close: -1
+          stale-issue-label: stale
+          stale-pr-label: stale
+          stale-issue-message: >
+            No activity for 90 days; labelled stale. Nothing is closed
+            automatically. Comment or update to clear the label.
+          stale-pr-message: >
+            No activity for 30 days; labelled stale. Nothing is closed
+            automatically. Push or comment to clear the label.
+          remove-stale-when-updated: true
+          exempt-issue-labels: P0-critical,P1-high,fork:deploy
+          exempt-pr-labels: fork:upstream-sync
+          exempt-draft-pr: true

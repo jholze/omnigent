@@ -1,0 +1,48 @@
+name: Fork labels
+
+# Applies .github/fork/labels.json to the fork's labels when the file changes
+# (create/update/rename only; unmanaged labels are reported, never deleted).
+# The weekly run only compares the file with upstream's live labels and writes
+# the difference to the job summary, so new upstream labels get noticed.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/fork/labels.json
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.repository == 'jholze/omnigent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Sync labels
+        if: github.event_name != 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/fork/scripts/sync_labels.py --repo "${GITHUB_REPOSITORY}" --apply
+      - name: Compare with upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo '### labels.json vs upstream'
+            echo '```json'
+            python3 .github/fork/scripts/sync_labels.py --repo "${GITHUB_REPOSITORY}" --upstream-diff
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
