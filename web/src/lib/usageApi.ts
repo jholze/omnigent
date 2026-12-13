@@ -99,3 +99,11 @@ export async function fetchUsageReport(): Promise<UsageReport> {
     })),
   };
 }
+
+export async function resetProviderHealth({ provider, model }: ProviderHealth): Promise<void> {
+  const params = new URLSearchParams({ provider, model });
+  const response = await authenticatedFetch(`/v1/model-availability/reset?${params}`, {
+    method: "POST",
+  });
+  if (!response.ok || (await response.json()) !== true) throw new Error("Reset failed");
+}

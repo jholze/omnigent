@@ -324,3 +324,18 @@ class ContextWindowExceededError(PermanentLLMError):
         turn's terminal outcome still records blocking if the workflow does not
         catch it and the turn fails."""
         return ErrorImpact.TRANSIENT
+
+
+# AC-2
+def is_capacity_rejection(message: str) -> bool:
+    """Recognize transient capacity pressure without retrying exhausted quotas."""
+    text = message.lower().replace("_", " ")
+    if any(
+        word in text
+        for word in ("quota", "credit", "balance", "budget", "usage limit", "window exhausted")
+    ):
+        return False
+    return bool(
+        re.search(r"\bmodel (?:is )?at capacity\b", text)
+        or (re.search(r"\b429\b", text) and re.search(r"\bresource[- ]exhausted\b", text))
+    )

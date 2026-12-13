@@ -3163,10 +3163,13 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
 
 # AC-2
 @pytest.mark.asyncio
-async def test_acp_capacity_error_is_transient():
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_acp_capacity_error_is_transient(enabled):
     from omnigent.server.model_availability import classify_failure
 
-    executor = AcpExecutor(AcpAgentConfig(command="unused", name="grok", omnigent_mcp=False))
+    executor = AcpExecutor(
+        AcpAgentConfig(command="unused", name="grok", omnigent_mcp=False, fallback_enabled=enabled)
+    )
     executor._proc = Mock(returncode=None)
     executor._initialized = True
     executor._session_id = "acp-session"
@@ -3183,4 +3186,5 @@ async def test_acp_capacity_error_is_transient():
     ]
     error = events[-1]
     assert isinstance(error, ExecutorError) and error.retryable
+    assert error.code == ("transient_upstream_error" if enabled else None)
     assert classify_failure(error.message) == "rate_limit"
