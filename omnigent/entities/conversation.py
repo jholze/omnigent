@@ -868,6 +868,12 @@ class RoutingDecisionData(BaseModel):
     raw_model: str | None = None
     attempted_override: str | None = None
     router_source: str | None = None
+    source: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    chain_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    from_target: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    would_switch_to: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
     task_description: str | None = None
 
     @field_validator("model")

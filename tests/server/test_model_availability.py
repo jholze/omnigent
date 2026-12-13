@@ -110,7 +110,9 @@ def test_observe_only_previews_within_chain(caplog):
     monitor = ProviderMonitor(settings)
     first, second = monitor.targets("owner")
     with caplog.at_level("INFO"):
-        assert monitor.observe(first, "attempt", "credit", 1).provider == "secondary"
+        preview = monitor.observe(first, "attempt", "credit", 1)
+        assert preview.verdict()["would_switch_to"] == "secondary/small"
+        assert preview.verdict()["chain_id"] == "simple"
     assert "would_switch_to=secondary/small" in caplog.text
     assert monitor.observe(first, "attempt", "credit", 2) is None
     assert monitor.observe(second, "next", "credit", 3) is None
