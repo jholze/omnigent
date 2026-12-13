@@ -265,7 +265,8 @@ instructions:
 ## Issues, labels and releases (jholze fork)
 
 Fork-only section; keep it when syncing from upstream. Full rules live in
-`.github/fork/README.md`.
+`.github/fork/README.md`. For the full list of features the fork adds on top
+of upstream, see [docs/fork-features.md](docs/fork-features.md).
 
 - **Issues:** use the templates in `.github/ISSUE_TEMPLATE/`; with `gh issue create`,
   copy their sections into the body. Write in English. Give every acceptance

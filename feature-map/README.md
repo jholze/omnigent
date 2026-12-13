@@ -5,6 +5,9 @@ behavior. Read this index before driving the app, then use the matching feature
 file as the recipe. Humans, reproduction and resolution agents, and triage all
 read the same files.
 
+This is the `jholze/omnigent` fork. Features this fork adds on top of upstream
+are listed in [docs/fork-features.md](../docs/fork-features.md).
+
 The map describes features from the user's point of view: what the feature is,
 every way a user reaches it, how to drive it, and the traps that invalidate a
 run. It deliberately omits implementation details such as selectors, test IDs,

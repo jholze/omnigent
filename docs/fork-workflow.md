@@ -1,5 +1,8 @@
 # Fork workflow (jholze/omnigent)
 
+For the full index of features this fork adds on top of upstream, see
+[docs/fork-features.md](fork-features.md).
+
 How changes reach the fork's `main` and the local server on Jens's Mac.
 `origin` is the fork. `upstream` (omnigent-ai/omnigent) is fetch-only:
 its push URL is set to `DISABLED_no_push_to_upstream`. Nothing is ever pushed
@@ -90,10 +93,19 @@ with `launchctl kickstart -k` while interrupting live sessions.
    pinned to a commit SHA. A `BLOCK` stops the merge; nits do not. Commits that
    only merge `main` into the branch (plus regenerated `openapi.json`) do not
    need a new review.
-3. Fork CI (`.github/workflows/fork-ci.yml`, the only enabled workflow) runs on
-   the two self-hosted Mac runners. Required: `Python lint (ruff, pyrefly)`,
-   `Web (lint, typecheck, vitest, build)`, `Pytest (SQLite)`. `E2E UI` is
-   non-blocking. Drafts do not run CI.
+3. Fork CI runs on pull requests and pushes. Drafts do not run CI.
+
+   **`fork-ci.yml`** — runs on two self-hosted Apple Silicon Mac runners
+   (label `omnigent-ci`). Jobs run concurrently across the two runners.
+   Required checks: `Python lint (ruff, pyrefly)`, `Pytest (SQLite)`,
+   `Web (lint, typecheck, vitest, build)`. The `E2E UI` Playwright job is
+   non-blocking. `uv` and `pnpm` caches live in the runner user's home;
+   Playwright browsers are in each runner's tool cache.
+
+   **`fork-ci-linux.yml`** — runs Linux-only pytest groups on GitHub-hosted
+   `ubuntu-24.04` for pull requests to `main` and pushes to `main`. Groups
+   are read from `.github/scripts/ci/python-matrix.json`; groups requiring
+   extras or `markexpr` are excluded. Not required for merge.
 4. Merge with a merge commit (`gh pr merge N --merge --match-head-commit SHA`),
    then delete the merged branch.
 

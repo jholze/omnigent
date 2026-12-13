@@ -295,6 +295,26 @@ not retried.
 `HARNESS_TURN_TIMEOUT_S` is the harness idle watchdog. The default is 1200
 seconds. A value of `0` or less disables it.
 
+### Sub-agent additions (fork)
+
+`create_session` accepts an optional `parent_session_id`. The new session is
+created as a `sub_agent` child of that parent (the same nesting as an
+in-session `sys_session_create` spawn): the child keeps the parent's root and
+is omitted from the default session list. The caller must have edit access on
+the parent. The dry-run body includes `parent_session_id` when set.
+
+The result is queued in the parent session's inbox so the parent can read it
+after it resumes from idle.
+
+Two runtime tools added in the fork (available inside a session, not MCP):
+
+- **`sys_session_archive`** — a session can archive its own direct children
+  that have ended. Only the caller's own children may be archived; other
+  sessions are refused with an audit record.
+- **`sys_session_answer_child`** — a lead session answers a pending approval
+  or elicitation on one of its direct children, without the child waiting for
+  a human.
+
 ### What the API does not do
 
 These were dropped or renamed after checking the routes and `openapi.json`:

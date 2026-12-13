@@ -842,6 +842,16 @@ the service. To opt out, follow our instructions in
 
 ---
 
+## Fork features (jholze/omnigent)
+
+This repository is a personal fork of omnigent-ai/omnigent. It adds features
+not yet in upstream. See [docs/fork-features.md](docs/fork-features.md) for
+the full index: CI runs in sessions, agent accounts and an admin CLI, team
+chat, a manager webhook, automatic approval policy, session worktree guard,
+stall watchdog, and more.
+
+---
+
 ## Contributing
 
 Contributions are welcome. See [CONTRIBUTING.md](https://github.com/omnigent-ai/omnigent/blob/main/CONTRIBUTING.md) for how to set up your environment, run the checks, and open a pull request.
