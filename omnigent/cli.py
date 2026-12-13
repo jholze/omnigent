@@ -5297,10 +5297,32 @@ def server(
 
     server_llm = parse_server_llm(cfg.get("llm"))
 
+    provider_monitor = None
+    if "fallback" in cfg:
+        from omnigent.fallback import parse_fallback
+        from omnigent.onboarding.provider_config import load_providers
+
+        providers = load_providers({"providers": cfg.get("providers")})
+        fallback_settings = parse_fallback(
+            cfg["fallback"],
+            {
+                name: {
+                    model
+                    for family in provider.families.values()
+                    for model in family.models.values()
+                }
+                for name, provider in providers.items()
+            },
+        )
+        if fallback_settings.enabled:
+            from omnigent.server.model_availability import ProviderMonitor
+
+            provider_monitor = ProviderMonitor(fallback_settings)
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
 
     caps = RuntimeCaps(
+        provider_monitor=provider_monitor,
         execution_timeout=int(effective_timeout),
         default_policies=parse_default_policies(cfg.get("policies")),
         llm=server_llm,
@@ -7925,6 +7947,8 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
         return
 
     _render_usage(report, limit)
+    for row in report.get("provider_health", []):
+        click.echo(json.dumps(row))
 
 
 @cli.group("session", invoke_without_command=True)

@@ -191,6 +191,36 @@ export function UsagePage() {
               </p>
             </div>
 
+            {!!data.providerHealth?.length && (
+              <section className="min-w-0">
+                <h2 className="mb-3 text-sm font-medium">Provider health</h2>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {data.providerHealth.map((row) => (
+                    <article
+                      key={JSON.stringify([row.provider, row.connection, row.model])}
+                      className="min-w-0 rounded-lg border p-4 text-sm [overflow-wrap:anywhere]"
+                    >
+                      <strong>
+                        {row.provider} / {row.model}
+                      </strong>
+                      <p>
+                        {row.connection} · {row.state} {row.reason}
+                      </p>
+                      {(["open_until", "last_success", "last_failure", "last_probe"] as const).map(
+                        (field) => (
+                          <p key={field} className="text-xs text-muted-foreground">
+                            {field.replaceAll("_", " ")} ·{" "}
+                            {row[field] == null
+                              ? "—"
+                              : new Date(row[field] * 1000).toLocaleString()}
+                          </p>
+                        ),
+                      )}
+                    </article>
+                  ))}
+                </div>
+              </section>
+            )}
             <section>
               <h2 className="mb-3 text-sm font-medium text-muted-foreground">Daily cost</h2>
               <CostTimelineChart dailyCosts={filteredCosts} />

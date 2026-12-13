@@ -10952,6 +10952,54 @@ async def _relay_runner_stream(
             return
 
 
+# AC-13
+def _observe_provider_result(
+    store: ConversationStore, session_id: str, attempt: str, event: dict[str, object]
+) -> None:
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.model_availability import Target, classify_failure
+
+    monitor = get_caps().provider_monitor
+    if monitor is None:
+        return
+    response = event.get("response")
+    if not isinstance(response, dict):
+        return
+    reason = None
+    if event.get("type") == "response.failed":
+        error = response.get("error") or event.get("error")
+        if not isinstance(error, dict):
+            return
+        reason = classify_failure(
+            str(error.get("message", "")), code=str(error.get("code") or "native_turn_error")
+        )
+        if reason is None or reason == "budget":
+            return
+    elif event.get("type") != "response.completed":
+        return
+    conv = store.get_conversation(session_id)
+    if not conv:
+        return
+    provider = _resolve_session_provider_entry(conv)
+    if not provider:
+        return
+    usage = response.get("usage")
+    model = (
+        (usage.get("model") if isinstance(usage, dict) else None)
+        or conv.reported_model
+        or conv.model_override
+        or _resolve_llm_model(conv)
+    )
+    if not isinstance(model, str) or not model:
+        return
+    owner = (
+        store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
+    )
+    monitor.observe(
+        Target(owner, provider.name, provider.name, model), attempt, reason, time.time()
+    )
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -11478,6 +11526,21 @@ async def _relay_runner_stream_once(
                     # continue precedes accumulation), so a post-Stop flush
                     # carries pre-stop narration only.
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
+                        if (
+                            get_caps().provider_monitor is not None
+                            and current_response_id
+                            and not event.get("input_only")
+                        ):
+                            try:
+                                await asyncio.to_thread(
+                                    _observe_provider_result,
+                                    conversation_store,
+                                    session_id,
+                                    current_response_id,
+                                    event,
+                                )
+                            except (LookupError, ValueError, RuntimeError, OSError):
+                                _logger.warning("Provider health observation unavailable")
                         _resp_obj = event.get("response")
                         _resp_model = (
                             _resp_obj.get("model") if isinstance(_resp_obj, dict) else None

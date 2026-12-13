@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Literal
 
+from omnigent.fallback import Cooldown, Entry, Fallback
 from omnigent.runner.launch_failure import classify_native_turn_error
 
 Reason = Literal["rate_limit", "usage_limit", "credit", "auth", "endpoint_disabled", "budget"]
@@ -48,6 +50,9 @@ def classify_failure(
         )
     ):
         return "usage_limit"
+    # AC-2 ACP capacity errors can carry a bare status or a symbolic code.
+    if re.search(r"\b(?:resource[- ]exhausted|model (?:is )?at capacity)\b", text):
+        return "rate_limit"
     native = classify_native_turn_error(code, message)
     if native == "model_endpoint_disabled":
         return "endpoint_disabled"
@@ -80,7 +85,8 @@ class Health:
 
 # AC-3
 class AvailabilityRegistry:
-    def __init__(self) -> None:
+    def __init__(self, cooldown: Cooldown | None = None) -> None:
+        self.cooldown = cooldown or Cooldown()
         self._lock = Lock()
         self._rows: dict[Target, Health] = {}
         self._seen: OrderedDict[tuple[Target, str], None] = OrderedDict()
@@ -109,10 +115,15 @@ class AvailabilityRegistry:
             row.reason = reason
             row.last_failure = now
             row.state = "open"
+            pressure = self.cooldown.rate_limit
+            if not pressure.honor_retry_after:
+                retry_after = 0
             delay = {
-                "usage_limit": 18000,
-                "credit": 900,
-                "rate_limit": min(900, 60 * 2 ** min(4, row.failures - 1)),
+                "usage_limit": self.cooldown.usage_limit.s,
+                "credit": min(self.cooldown.credit.s, self.cooldown.credit.probe_every_s),
+                "rate_limit": min(
+                    pressure.max_s, pressure.base_s * 2 ** min(63, row.failures - 1)
+                ),
             }.get(reason)
             row.open_until = (
                 max(row.open_until or now, now + max(delay, retry_after)) if delay else None
@@ -150,3 +161,57 @@ class AvailabilityRegistry:
         with self._lock:
             self._rows.pop(target, None)
             self._rows.pop(self._pool(target), None)
+
+
+# AC-13, AC-15
+class ProviderMonitor:
+    def __init__(self, settings: Fallback) -> None:
+        self.settings = settings
+        self.registry = AvailabilityRegistry(settings.cooldown)
+        self.chains = [
+            chain if isinstance(chain, list) else chain.entries
+            for chain in settings.chains.values()
+        ]
+
+    def targets(self, tenant: str) -> list[Target]:
+        return list(
+            dict.fromkeys(
+                Target(tenant, entry.provider, entry.provider, entry.model)
+                for chain in self.chains
+                for entry in chain
+            )
+        )
+
+    def observe(
+        self, target: Target, attempt: str, reason: Reason | None, now: float
+    ) -> Entry | None:
+        if target not in self.targets(target.tenant):
+            return None
+        if reason is None:
+            self.registry.success(target, now)
+            return None
+        if (
+            not self.registry.failure(target, attempt, reason, now)
+            or not self.settings.max_switches_per_turn
+        ):
+            return None
+        current = Entry(provider=target.provider, model=target.model)
+        matches = [chain for chain in self.chains if current in chain]
+        if len(matches) != 1 or self.settings.provider_allowlist:
+            return None
+        chain = matches[0]
+        for entry in chain[chain.index(current) + 1 :]:
+            if entry.provider in self.settings.deny_providers or (
+                reason == "credit" and entry.provider == target.provider
+            ):
+                continue
+            candidate = Target(target.tenant, entry.provider, entry.provider, entry.model)
+            if self.registry.health(candidate).state == "closed":
+                logging.getLogger(__name__).info(
+                    "provider failure reason=%s would_switch_to=%s/%s",
+                    reason,
+                    entry.provider,
+                    entry.model,
+                )
+                return entry
+        return None
