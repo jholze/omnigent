@@ -461,3 +461,50 @@ async def test_managed_host_bundle_token_is_bound_to_session_host(
         assert response.headers["X-Agent-Id"] == agent.id
         assert response.headers["X-Agent-Version"] == str(agent.version)
         assert response.headers["Cache-Control"] == "no-store"
+
+
+_ECC_SKILLS = {"santa-method", "loop-design-check", "canary-watch"}
+
+
+async def test_ecc_skills_returned_for_claude_native_harness(
+    presession_app,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /skills for a claude-native harness includes the three ECC advisory skills."""
+    app, _, conn, _, agent, _ = presession_app
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        task = asyncio.create_task(
+            client.get(
+                "/v1/skills",
+                params={
+                    "host_id": conn.host_id,
+                    "path": str(tmp_path),
+                    "harness": "claude-native",
+                    "agent_id": agent.id,
+                },
+                headers={"x-test-user": "owner"},
+            )
+        )
+        frame = decode_host_frame(
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+        )
+        assert isinstance(frame, HostSkillsFrame)
+        # Host returns no extra skills; server should still add ECC framework skills.
+        conn.pending_skills[frame.request_id].set_result(
+            HostSkillsResultFrame(
+                frame.request_id,
+                "ok",
+                skills=[],
+                agent_id=frame.agent_id,
+            )
+        )
+        response = await task
+    assert response.status_code == 200
+    returned_names = {s["name"] for s in response.json()["skills"]}
+    assert returned_names >= _ECC_SKILLS, (
+        f"ECC skills missing from /skills response; got: {returned_names}"
+    )
