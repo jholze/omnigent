@@ -9,6 +9,7 @@ import pytest
 from omnigent.spec.skill_sources import (
     SkillSourceContext,
     _harness_family,
+    framework_skill_names,
     framework_skills,
     resolve_harness_skills,
 )
@@ -1975,6 +1976,9 @@ def test_claude_personal_commands_follow_config_dir_and_skip_home(
     assert names(_ctx(workspace, home, claude_config_dir=config)) == {"config-cmd", "scratch-cmd"}
 
 
+_ECC_ALWAYS_ON = {"santa-method", "loop-design-check", "canary-watch"}
+
+
 @pytest.mark.parametrize("memory_on", [False, True])
 @pytest.mark.parametrize("workflows_enabled", [False, True])
 def test_framework_skills_gate_each_on_its_own_tool_group(
@@ -1985,10 +1989,35 @@ def test_framework_skills_gate_each_on_its_own_tool_group(
 
     names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
 
-    expected = ({"workflow", "save-workflow"} if workflows_enabled else set()) | (
-        {"import-memory"} if memory_on else set()
+    expected = (
+        ({"workflow", "save-workflow"} if workflows_enabled else set())
+        | ({"import-memory"} if memory_on else set())
+        | _ECC_ALWAYS_ON
     )
     assert names == expected
+
+
+def test_ecc_skills_always_in_framework_skill_names() -> None:
+    """ECC advisory skills appear in framework_skill_names regardless of tool groups or spec."""
+    spec_all_off = AgentSpec(
+        spec_version=1, tool_groups=ToolGroupsConfig(memory=False, journal=False, spaces=False)
+    )
+    names_with_spec = set(framework_skill_names(spec_all_off))
+    names_no_spec = set(framework_skill_names(None))
+    assert names_with_spec >= _ECC_ALWAYS_ON, "ECC skills missing from framework_skill_names(spec)"
+    assert names_no_spec >= _ECC_ALWAYS_ON, "ECC skills missing from framework_skill_names(None)"
+
+
+@pytest.mark.parametrize("memory_on", [False, True])
+@pytest.mark.parametrize("workflows_enabled", [False, True])
+def test_ecc_skills_always_in_framework_skills(memory_on: bool, workflows_enabled: bool) -> None:
+    """ECC advisory skills are returned by framework_skills even with all tool groups off."""
+    spec_all_off = AgentSpec(
+        spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, journal=False, spaces=False)
+    )
+    names = {s.name for s in framework_skills(spec_all_off, workflows_enabled=workflows_enabled)}
+    missing = _ECC_ALWAYS_ON - names
+    assert not missing, f"ECC skills missing from framework_skills: {missing}"
 
 
 def test_claude_commands_follow_symlinks_and_load_each_file_once(

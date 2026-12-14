@@ -165,6 +165,37 @@ writes to `pyproject.toml` (redirects, `sed -i`, etc.) are also not inspected.
 
 ---
 
+## Approval gate scope
+
+The Omnigent approval gate (`omnigent/server/approval_gate.py`, function
+`is_permission_card`) only acts on tool calls that arrive as a **harness
+permission card**: an elicitation with `phase: pre_tool_use` and a
+`policy_name` ending in `_native_permission`. The gate calls `decide()` on
+those cards before they are shown to the user.
+
+**What this means for the ECC guard policies:**
+
+- `r3.git_hook_bypass` and `r2.lint_config_write` only take effect for
+  **claude-native sessions running in default or acceptEdits permission mode**,
+  where Claude Code raises a permission card for every file/shell tool call and
+  the gate intercepts it.
+- In **Claude Code auto mode**, Claude's own built-in classifier decides each
+  call directly. No harness permission card is raised, so `is_permission_card`
+  returns `False` and the gate is never entered. No `approval_audit` row is
+  written.
+
+This was confirmed by live testing on 2026-12-14:
+
+| Mode | `git commit --no-verify` | Edit `.pre-commit-config.yaml` |
+|---|---|---|
+| auto | Denied by Claude's classifier; no `approval_audit` row | Allowed; no `approval_audit` row |
+| default | `r3.git_hook_bypass` deny; `approval_audit` row written | `r2.lint_config_write` escalated\_owner; row written |
+
+**APPROVAL_POLICY.md** already documents this constraint: "It decides only cards
+with `phase: pre_tool_use` and a `*_native_permission` policy name."
+
+---
+
 ## Merge effects / server restart
 
 Both policies are part of the built-in classifier that runs server-side.
@@ -172,8 +203,11 @@ They take effect when the updated server code is deployed — no restart-only
 configuration change is needed beyond updating the binary.
 
 No new feature flag is introduced; the classification rules are always
-evaluated. Existing sessions will begin to see R3 decisions for `--no-verify`
-commands and R2 decisions for lint config writes after the deploy.
+evaluated. **Existing claude-native sessions in default or acceptEdits
+permission mode** will begin to see R3 decisions for `--no-verify` commands
+and R2 decisions for lint config writes after the deploy. Sessions running in
+auto mode are not affected — Claude's own classifier continues to decide those
+calls without involving the gate (see [Approval gate scope](#approval-gate-scope)).
 
 The former rule ID `r2.git_skip_hooks` no longer fires; it is fully superseded
 by `r3.git_hook_bypass`. Any project-policy rule or log query that referenced

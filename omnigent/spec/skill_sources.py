@@ -289,6 +289,8 @@ _FRAMEWORK_SKILL_GROUPS = {
 # These also need the server's workflows feature; the others follow their tool group alone
 # (the runner turns ``spaces`` off for a server without spaces).
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
+# ECC-adapted advisory skills always offered to agents, regardless of tool-group configuration.
+_ALWAYS_ON_FRAMEWORK_SKILLS = frozenset({"santa-method", "loop-design-check", "canary-watch"})
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
@@ -296,12 +298,14 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
 
     Each lives in ``FRAMEWORK_SKILLS_DIR / name``. Without a spec, return every
     framework name so reused bundles can remove disabled framework-owned links.
+    Always-on skills (``_ALWAYS_ON_FRAMEWORK_SKILLS``) are included for every agent.
     """
-    return [
+    group_gated = [
         name
         for name, group in _FRAMEWORK_SKILL_GROUPS.items()
         if spec is None or getattr(spec.tool_groups, group)
     ]
+    return group_gated + sorted(_ALWAYS_ON_FRAMEWORK_SKILLS)
 
 
 def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> list[SkillSpec]:
