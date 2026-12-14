@@ -28,6 +28,10 @@ from typing import Any
 
 import yaml
 
+from omnigent.policies.builtins._lint_config import (
+    is_lint_config_path,
+    pyproject_edit_touches_lint_section,
+)
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
     UnsupportedShellSyntax,
@@ -683,6 +687,15 @@ def classify(
         )
         for path in paths:
             result = riskier(result, _classify_path(policy, path, roots, write=write))
+        # Lint/formatter config protection: flag writes to protected config files.
+        if write:
+            for path in paths:
+                basename = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                if is_lint_config_path(path) or (
+                    basename.lower() == "pyproject.toml"
+                    and pyproject_edit_touches_lint_section(args)
+                ):
+                    result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
         return result
     return Classification(RiskClass.R2, "r2.unknown_tool")
 
@@ -1077,6 +1090,8 @@ def _classify_segment(
             result = riskier(result, Classification(RiskClass.R2, "r2.shell_unparseable"))
             continue
         result = riskier(result, _classify_path(policy, target, roots, write=kind == "write"))
+        if kind == "write" and is_lint_config_path(target):
+            result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
     privileged = any(
         token.rsplit("/", 1)[-1] in policy.privileged_commands for token in tokens[:3]
     )
@@ -1094,6 +1109,9 @@ def _classify_segment(
         return riskier(result, classify_command(policy, inner, roots, depth=depth + 1))
     if is_shell_interpreter(real):
         return riskier(result, Classification(RiskClass.R2, "r2.shell_interpreter"))
+    # GIT_CONFIG_KEY_N=core.hooksPath env override in the segment tokens.
+    if real[0].rsplit("/", 1)[-1] == "git" and _git_env_has_hookspath_override(tokens):
+        return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
     return riskier(result, _classify_argv(policy, real, roots))
 
 
@@ -1119,15 +1137,35 @@ def _classify_argv(
     if head == "rm":
         return _classify_rm(policy, argv[1:], roots)
     if head in policy.workspace_write_commands:
-        return _paths_class(
+        result = _paths_class(
             policy,
             argv[1:],
             roots,
             write=True,
             base=Classification(RiskClass.R1, "r1.workspace_write"),
         )
+        # cp / mv to a lint config file: flag for review.
+        if head in ("cp", "mv"):
+            operands = [arg for arg in argv[1:] if not arg.startswith("-")]
+            # For cp/mv the destination is the last operand.
+            if operands and is_lint_config_path(operands[-1]):
+                result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
+        return result
     if head in policy.read_commands:
         return _classify_read_command(policy, head, argv[1:], roots)
+    # ``tee`` writes its argv to files; flag lint config targets.
+    if head == "tee":
+        file_args = [arg for arg in argv[1:] if not arg.startswith("-")]
+        base = _paths_class(
+            policy,
+            file_args,
+            roots,
+            write=True,
+            base=Classification(RiskClass.R1, "r1.workspace_write"),
+        )
+        if any(is_lint_config_path(f) for f in file_args):
+            return riskier(base, Classification(RiskClass.R2, "r2.lint_config_write"))
+        return base
     return Classification(RiskClass.R2, "r2.unknown_command")
 
 
@@ -1148,13 +1186,16 @@ def _classify_read_command(
         return Classification(RiskClass.R2, "r2.find_action")
     if head == "sed" and any(arg == "-i" or arg.startswith(("-i", "--in-place")) for arg in args):
         operands = [arg for arg in args if not arg.startswith("-")][1:]
-        return _paths_class(
+        result = _paths_class(
             policy,
             operands,
             roots,
             write=True,
             base=Classification(RiskClass.R1, "r1.workspace_write"),
         )
+        if any(is_lint_config_path(op) for op in operands):
+            result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
+        return result
     if head == "sort" and any(arg == "-o" or arg.startswith(("-o", "--output")) for arg in args):
         return Classification(RiskClass.R2, "r2.unknown_command")
     return _paths_class(policy, args, roots, write=False, base=base)
@@ -1200,6 +1241,109 @@ def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) 
 
 _GIT_GLOBAL_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
 
+# ---------------------------------------------------------------------------
+# Git hook-bypass guard helpers (ECC-inspired)
+#
+# Design inspired by ECC block-no-verify.js
+# (https://github.com/affaan-m/ECC, MIT licence,
+# Copyright (c) 2026 Affaan Mustafa).
+# Re-implemented from scratch in Python for Omnigent's server-side classifier.
+# ---------------------------------------------------------------------------
+
+# Subcommands that accept --no-verify but where -n does NOT mean --no-verify.
+# (git push -n is --dry-run; git commit -n is --no-verify.)
+_GIT_NO_VERIFY_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"commit", "push", "merge", "rebase", "cherry-pick", "am"}
+)
+
+# git config flags that scope the operation (take no extra value here).
+_GIT_CONFIG_SCOPE_FLAGS: frozenset[str] = frozenset(
+    {"--global", "--local", "--system", "--worktree"}
+)
+# git config flags that consume the NEXT token as a value.
+_GIT_CONFIG_FILE_FLAGS: frozenset[str] = frozenset({"--file", "-f", "--blob"})
+# git config flags that mark a read-only operation.
+_GIT_CONFIG_READ_FLAGS: frozenset[str] = frozenset(
+    {
+        "--get",
+        "--get-all",
+        "--get-regexp",
+        "--get-urlmatch",
+        "--list",
+        "-l",
+        "--get-color",
+        "--get-colorbool",
+        "--includes",
+        "--no-includes",
+        "--show-origin",
+        "--show-scope",
+        "--type",
+        "--bool",
+        "--int",
+        "--bool-or-int",
+        "--path",
+        "--expiry-date",
+        "--null",
+        "-z",
+    }
+)
+
+# Pattern to find GIT_CONFIG_KEY_N=<key> env assignments in shell segments.
+_GIT_CONFIG_KEY_ENV_RE = re.compile(r"^GIT_CONFIG_KEY_\d+=(.+)$", re.IGNORECASE)
+
+
+def _is_hookspath_config_key(config_pair: str) -> bool:
+    """Return True when a git -c KEY[=VALUE] pair targets core.hooksPath."""
+    key, _, _ = config_pair.partition("=")
+    return key.lower() == "core.hookspath"
+
+
+def _git_config_has_hookspath_write(rest: list[str]) -> bool:
+    """Return True when ``git config`` args write or remove ``core.hooksPath``.
+
+    Read-only operations (``--get``, ``--list``, ``--get-regexp``, ...) are
+    not flagged so an agent can still inspect the current hook path.
+    """
+    operands: list[str] = []
+    is_read = False
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg in _GIT_CONFIG_READ_FLAGS:
+            is_read = True
+        elif arg in ("--unset", "--unset-all"):
+            pass  # write op; fall through to operand-based detection
+        elif arg in _GIT_CONFIG_SCOPE_FLAGS:
+            pass  # scope flag, no value consumed
+        elif arg in _GIT_CONFIG_FILE_FLAGS:
+            i += 1  # consume the following value token
+        elif arg.startswith("-"):
+            pass  # unknown flag — ignore
+        else:
+            operands.append(arg)
+        i += 1
+
+    if is_read:
+        return False
+    # For --unset or a plain set, the first operand is the key name.
+    # Allow --remove-section: it removes a whole section which is too coarse
+    # to reliably attribute to hook-bypass intent.
+    return bool(operands) and operands[0].lower() == "core.hookspath"
+
+
+def _git_env_has_hookspath_override(tokens: list[str]) -> bool:
+    """Return True when any shell token is a GIT_CONFIG_KEY_N=core.hooksPath assignment.
+
+    Covers both leading shell-level env assignments and ``env`` arguments:
+    ``GIT_CONFIG_KEY_0=core.hooksPath git commit`` and
+    ``env GIT_CONFIG_KEY_0=core.hooksPath git commit`` are both flagged.
+    """
+    for token in tokens:
+        m = _GIT_CONFIG_KEY_ENV_RE.match(token)
+        if m and m.group(1).lower() == "core.hookspath":
+            return True
+    return False
+
 
 def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) -> Classification:
     result = Classification(RiskClass.R0, "r0.git_read")
@@ -1212,7 +1356,14 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
                 index += 1
                 value = args[index] if index < len(args) else ""
             if name == "-c":
-                result = riskier(result, Classification(RiskClass.R2, "r2.git_config_override"))
+                # Specifically flag core.hooksPath overrides as hook bypass (R3);
+                # other -c overrides remain R2.
+                if _is_hookspath_config_key(value):
+                    result = riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
+                else:
+                    result = riskier(
+                        result, Classification(RiskClass.R2, "r2.git_config_override")
+                    )
             elif value:
                 result = riskier(result, _classify_path(policy, value, roots, write=False))
         index += 1
@@ -1224,6 +1375,8 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
     result = riskier(result, _git_path_operands(policy, sub, rest, roots))
     if result.risk_class is RiskClass.R3:
         return result
+    if sub == "config" and _git_config_has_hookspath_write(rest):
+        return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
     if sub == "push":
         return riskier(result, _classify_git_push(policy, rest))
     if sub == "merge" and any(arg in policy.protected_branches for arg in rest):
@@ -1236,8 +1389,9 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
     if sub in policy.git_read_subcommands:
         return riskier(result, _paths_class(policy, rest, roots, write=False, base=result))
     if sub in policy.git_local_write_subcommands:
+        # -n is --no-verify only for commit; for push -n is --dry-run.
         if "--no-verify" in rest or ("-n" in rest and sub == "commit"):
-            return riskier(result, Classification(RiskClass.R2, "r2.git_skip_hooks"))
+            return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
         local = Classification(RiskClass.R1, "r1.git_local_write")
         if sub == "worktree":
             if rest[:1] == ["add"]:
@@ -1247,6 +1401,10 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
             elif rest[:1] not in (["list"], ["prune"]):
                 local = Classification(RiskClass.R2, "r2.git_worktree")
         return riskier(result, local)
+    # Check --no-verify on subcommands not in git_local_write_subcommands
+    # (merge, rebase, cherry-pick, am) before the r2.git_other fallback.
+    if sub in _GIT_NO_VERIFY_SUBCOMMANDS and "--no-verify" in rest:
+        return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
     return riskier(result, Classification(RiskClass.R2, "r2.git_other"))
 
 
@@ -1310,6 +1468,9 @@ def _classify_git_push(policy: ApprovalPolicy, args: list[str]) -> Classificatio
             return Classification(RiskClass.R3, "r3.force_push")
         if arg in ("--delete", "-d", "--all", "--prune"):
             return Classification(RiskClass.R3, "r3.push_delete")
+        # git push -n is --dry-run (safe); --no-verify bypasses pre-push hook.
+        if arg == "--no-verify":
+            return Classification(RiskClass.R3, "r3.git_hook_bypass")
     operands = [arg for arg in args if not arg.startswith("-")]
     refspecs = operands[1:]
     for refspec in refspecs:
