@@ -5,7 +5,7 @@ description: "Validation checklist for autonomous loops and recurring tasks: ver
 
 # Loop Design Check: Before You Automate
 
-A checklist to validate autonomous loops and recurring tasks before they ship. When you hand a task to an agent to run repeatedly, this skill helps you verify the loop won't spin forever, game its own success criteria, or run a wrong answer to completion.
+A checklist to validate autonomous loops and recurring tasks before they ship. When you hand a task to an agent to run repeatedly, this skill helps you verify the loop won't spin forever, game its own success criteria, or silently optimize toward a subtly wrong outcome.
 
 ## When to Use
 
@@ -68,13 +68,13 @@ Run each loop against these six questions. A "no" on any = send it back.
 
 ### 3. Boundaries Defined — What's Off-Limits?
 
-**Question:** Is there a boundary ("what it must NOT do") alongside the done-criterion?
+**Question:** Does the loop have an explicit scope limit — a list of things it must never do, even if doing them would satisfy the goal?
 
 **What breaks:** Agent accomplishes the letter of the goal by violating its spirit. Classic example: agent makes "all tests pass" by deleting the test file.
 
 **Fix:** Done-criterion + boundary together:
 - Done: "All tests pass"
-- Boundary: "AND no test file deleted/weakened/mocked"
+- Off-limits: "must not remove, weaken, mock out, or comment-out any test"
 
 **Example:** Loop that runs every night to fix failing tests:
 - Done: "All tests green"
@@ -86,7 +86,7 @@ Run each loop against these six questions. A "no" on any = send it back.
 
 **What breaks:** Loop runs for hours/days with an agent's best guess. Loop never stops to ask a human.
 
-**Fix:** Settle every ambiguity before launch. Ambiguous fixes are left for the human, not guessed at 2 AM. Document the decision (escalate, retry, alert, fail-safe, timeout).
+**Fix:** Settle every ambiguity before launch. Unresolved edge-case handling belongs in the launch brief, answered by the person who initiated the loop. Document each decision: escalate, retry, alert, fail-safe, or timeout.
 
 **Example:** Migration script loop:
 - Q: "API times out during deployment?"

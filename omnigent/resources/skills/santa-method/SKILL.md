@@ -1,202 +1,197 @@
 ---
 name: santa-method
-description: "Dual-reviewer verification before shipping: spawn two independent reviewers with the same rubric, merge their findings, fix issues in a convergence loop, and escalate if unresolved. Use when gating production deploys, compliance checkpoints, or high-stakes output."
+description: "Quality gate using paired, isolated reviewers before high-stakes output ships: both reviewers must approve against the same checklist, issues are pooled and fixed, and the cycle repeats at most N rounds before escalating to a human. Use before production deploys, compliance submissions, or any output where a single review carries unacceptable bias risk."
 ---
 
-# Santa Method: Dual-Reviewer Adversarial Verification
+# Santa Method: Paired-Reviewer Gate
 
-A two-pass quality gate where independent reviewers verify output against explicit criteria before it ships. The core insight: a single reviewer shares biases with the original author. Two independent, isolated reviewers with the same rubric break this failure mode.
+A pre-ship quality gate that pairs two completely isolated reviewers against the same checklist. Because each reviewer starts fresh with no knowledge of the other's findings, one reviewer's blind spot gets caught by the other — and both must agree before the output advances.
 
-## When to Use
+## When to Apply
 
-Activate Santa Method when:
-- Output ships to production without human spot-check
-- Compliance, regulatory, or brand standards must hold
-- High-stakes technical decisions (architecture, security, data)
-- Risk of hallucination or systematic bias (APIs, claims, generated code)
-- Batch operations where spot-checking misses patterns
-- Policy changes or decision reversals could cause harm
+Apply this gate when the cost of a defect escaping review exceeds the cost of running it:
 
-**Skip if:** task is exploratory, deterministic (covered by tests/lint/CI), or human review is already built in.
+- Deploying to production without a human in the loop
+- Submitting to a compliance or regulatory checkpoint
+- Publishing content where accuracy or brand tone matters
+- Generating code that will run without further human inspection
+- Any pipeline stage where a single-reviewer bias could propagate downstream
 
-## The Process
+Skip it for internal drafts, exploratory spikes, or anything already verified deterministically (CI, type checks, linters cover those).
 
-### Phase 1: Set Up Reviewers
+## Overview
 
-Define your **rubric** — explicit, objective pass/fail criteria. The rubric is everything. Vague rubrics produce vague reviews.
+1. **Produce** — the generator creates the deliverable as normal
+2. **Gate** — two isolated reviewers each assess it independently against the same checklist
+3. **Decide** — if both approve, advance; otherwise collect all objections and repair
+4. **Repair loop** — apply fixes, restart with fresh reviewers; repeat up to the configured round cap
+5. **Escalate** — if the cap is reached without approval, hand off to a human with a full audit trail
 
-Example rubric for a deployment decision:
-- ✓ All acceptance criteria met and verified
-- ✓ No security vulnerabilities (checked against OWASP top 10)
-- ✓ No rollback blockers introduced
-- ✓ Change-log entry present and accurate
-- ✗ No untested code paths in hot loops
-- ✗ No hardcoded secrets or credentials
+## The Checkpoint List
 
-### Phase 2: Spawn Two Independent Reviewers
+The gate lives or dies on how well the checkpoint list is written. Each item must be verifiable: either the output satisfies it or it doesn't, with no room for "it depends".
 
-Use `sys_session_create` to launch two review agents in parallel, each with:
-- **Same rubric** — both use identical evaluation criteria
-- **Full context** — both see the original spec AND the output
-- **No shared state** — reviewers don't see each other's assessments
-- **Fresh agent instances** — new sessions, not continuations
+**Template:**
+```
+Checkpoint: <what property must hold>
+Pass if: <concrete, testable condition>
+Fail if: <concrete, testable counter-condition>
+```
 
-Each reviewer returns a structured verdict:
+**Example for a migration script checkpoint list:**
+```
+Checkpoint: SQL syntax is valid for the target database
+Pass if: dry-run parser exits 0 with no errors
+Fail if: parser reports any syntax error or unsupported feature
 
+Checkpoint: No irreversible column deletion without documented backup
+Pass if: DROP COLUMN only appears after a confirmed pg_dump step
+Fail if: DROP COLUMN present and no backup step precedes it in the script
+
+Checkpoint: Rollback procedure covers every forward change
+Pass if: each ALTER TABLE has a matching REVERT block
+Fail if: any ALTER TABLE lacks a corresponding REVERT
+```
+
+Vague checkpoints ("looks clean", "seems reasonable") produce useless reviews. Write each one so a reviewer with no context can answer yes or no.
+
+## Reviewer Setup
+
+Each reviewer session receives:
+
+1. **The original task description** — what the work was supposed to accomplish
+2. **The output under assessment** — the deliverable as-is
+3. **The checkpoint list** — same list for both, verbatim
+4. **A notice of isolation** — each reviewer is told they are assessing alone
+
+Reviewers must not see each other's output before submitting their own. Use separate `sys_session_create` calls, not follow-up messages in the same session.
+
+**Assessment schema each reviewer returns:**
 ```json
 {
-  "verdict": "PASS" | "FAIL",
-  "checks": [
-    {"criterion": "...", "result": "PASS|FAIL", "detail": "..."}
+  "outcome": "approved" | "rejected",
+  "checkpoint_results": [
+    {
+      "item": "exact checkpoint text",
+      "result": "pass" | "fail",
+      "evidence": "what I observed that led to this result"
+    }
   ],
-  "critical_issues": ["specific issue 1", "specific issue 2"],
-  "suggestions": ["optional improvement"]
+  "blocking_items": ["item text", "..."],
+  "advisory_items": ["item text", "..."]
 }
 ```
 
-### Phase 3: Merge and Gate
+**Model selection:** prefer Sonnet or Haiku reviewers for cost efficiency. Reserve Opus for the highest-stakes gates (legal, compliance). Never use the same model session that generated the output — it will carry the same systematic tendencies.
 
-Both reviewers must return `"PASS"`. If either flags issues:
-- Collect all critical issues from both reviews
-- Deduplicate by root cause
-- If there's disagreement, the issue goes to the fixer (better to over-fix)
+## Decision Logic
 
-**Gate rule:** no exceptions. Only "both pass" ships.
-
-### Phase 4: Fix and Re-Review Loop
-
-Repeat up to 3 rounds (configurable):
-
-1. Collect all flagged issues
-2. Fix only the flagged problems — no refactoring, scope creep, or rewrites
-3. Push / commit the changes
-4. Spawn fresh reviewers on the new version
-5. Gate again
-
-**After round 3 without consensus:** escalate to a human. Report:
-- Output version and head SHA
-- All findings and dispositions across rounds
-- Which issues remain unresolved
-- Fixer's attempt history
-
-**Key invariant:** each review round uses fresh agents. Reviewers must not carry memory from previous iterations.
-
-## Example: Reviewing a Production Deployment Script
-
-**Task:** review a database migration script before it runs in production.
-
-**Rubric:**
-- SQL syntax is correct and postgres-compatible
-- No data-destructive operations on live tables without backups
-- Rollback procedure documented and tested
-- Change window estimated and within SLA
-- Monitoring and rollback triggers in place
-
-**Step 1:** prepare the rubric, migration script, and rollback plan.
-
-**Step 2:** spawn Reviewer A and Reviewer B via `sys_session_create` with identical instructions:
+After both reviewers return:
 
 ```
-You are an independent production safety reviewer. 
-You have NOT seen any other review of this migration.
+if reviewer_1.outcome == "approved" AND reviewer_2.outcome == "approved":
+    → advance the output
 
-## Migration to Review
-[full script]
-
-## Rollback Plan
-[plan]
-
-## Evaluation Rubric
-1. SQL syntax and postgres compatibility
-2. No unprotected destructive operations
-3. Documented rollback procedure
-4. SLA-compliant change window
-5. Monitoring and triggers in place
-
-For each criterion, assess PASS or FAIL with details. 
-Return your verdict as JSON.
+else:
+    blocking = deduplicate(reviewer_1.blocking_items + reviewer_2.blocking_items)
+    advisory = deduplicate(reviewer_1.advisory_items + reviewer_2.advisory_items)
+    → enter repair loop
 ```
 
-**Step 3:** merge results.
-- Reviewer A: PASS on all criteria
-- Reviewer B: FAIL on "No unprotected destructive operations" — script drops a column without a backup
+Blocking items from either reviewer — even if only one of the two flagged it — go into the repair set. A single reviewer catching a defect is enough; we do not require both to agree on every issue.
 
-**Gate:** FAIL (Reviewer B flagged an issue)
+## Repair Loop
 
-**Step 4:** fix
-- Add pre-migration backup step
-- Add conditional drop (column already exists check)
-- Update rollback to restore from backup
+```
+round = 0
+max_rounds = 3  # configure per use case
 
-**Step 5:** re-review with fresh agents
+while round < max_rounds:
+    apply repairs to blocking_items only
+    start new reviewer sessions (not continuations of previous ones)
+    collect verdicts
+    
+    if both approved:
+        record: outcome=passed, rounds=round+1
+        advance output
+        break
+    
+    round += 1
 
-**Result:** both pass → ship the migration.
+if round == max_rounds:
+    record: outcome=escalated, rounds=round
+    hand off to human with:
+      - final output version
+      - all repair attempts so far
+      - remaining blocking_items
+      - full checkpoint results from each round
+```
 
-## Implementation in Omnigent
+Each repair cycle must start with fresh reviewer sessions. Prior-round context creates anchoring — reviewers who saw the first attempt will unconsciously give the second more benefit of the doubt.
 
-**Model policy:** use Sonnet or Haiku reviewers (avoid Opus in automated gates). Reviewers must assess rigorously, not rubber-stamp.
+## Working Example in Omnigent
 
-**Session spawning:**
+**Scenario:** An agent is about to merge a PR that changes database session handling.
+
+**Checkpoint list:**
+```
+Checkpoint: No raw SQL outside designated query modules
+Checkpoint: Session objects not held across await points
+Checkpoint: All new DB-touching functions have a matching test
+Checkpoint: Alembic migration paired with schema change
+```
+
+**Step 1:** Agent produces the PR diff as a deliverable.
+
+**Step 2:** Spawn two review sessions via `sys_session_create`:
 ```python
-# Pseudocode for Omnigent agents
-reviewer_a = sys_session_create(
-    agent_id=REVIEW_AGENT,
+review_a = sys_session_create(
+    agent_id=LIGHTWEIGHT_REVIEWER,
     messages=[{
         "role": "user",
-        "content": f"Review this output against the rubric...\n\nRUBRIC:\n{rubric}\n\nOUTPUT:\n{output}"
+        "content": (
+            "Assess this PR diff against the following checkpoints. "
+            "Return your assessment as JSON.\n\n"
+            f"CHECKPOINTS:\n{checkpoint_list}\n\n"
+            f"DIFF:\n{pr_diff}"
+        )
     }],
-    model_override="claude-sonnet-5-5"  # or Haiku for cost
+    model_override="claude-haiku-5-5"
 )
-
-reviewer_b = sys_session_create(
-    agent_id=REVIEW_AGENT,
-    messages=[{...same content...}],
-    model_override="claude-sonnet-5-5"
-)
-
-# Wait for both to complete
-# Merge results
+review_b = sys_session_create(...)  # identical prompt, separate session
 ```
 
-**Result handling:**
-- Store both verdicts with timestamps
-- Log all findings to a checkpoint file
-- If PASS: proceed to next phase
-- If FAIL: collect issues, dispatch to fixer, return with round count
+**Step 3:** Wait for both. Merge results.
 
-**Escalation:**
-If 3 rounds completed without consensus, write a final handoff:
+**Step 4:** If any checkpoints fail → collect blocking items → open a repair session → push fixes → start a new review cycle.
 
+**Step 5:** After passing or exhausting rounds, write the audit record:
 ```json
 {
-  "status": "escalated",
-  "iteration": 3,
-  "last_findings": [...],
-  "unresolved": [...],
-  "recommendation": "human review required",
-  "head_sha": "abc123..."
+  "pr": "omnigent#237",
+  "outcome": "passed",
+  "rounds_used": 2,
+  "checkpoint_list": "...",
+  "final_verdict": "both reviewers approved on round 2"
 }
 ```
 
-## Failure Modes and Protections
+## Pitfalls
 
-| Failure | Symptom | Protection |
-|---------|---------|-----------|
-| Rubric too vague | Reviewers disagree on obvious passes/fails | Rewrite rubric with objective criteria only |
-| Reviewer rubber-stamps | Both pass obviously bad output | Adversarial phrasing: "Find problems, don't approve" |
-| Shared context bias | Both reviewers miss the same issue | Mitigated by independence; for critical work, add a third reviewer or human spot-check |
-| Fix regression | Fixing issue A introduces issue B | Fresh reviewers each round catch new issues |
-| Infinite loop | Reviewers keep finding new problems | Hard cap at 3 rounds → escalate |
-| Cost explosion | Too many tokens per verification | Use Haiku reviewers, batch sampling (verify 10% of a batch, fix patterns) |
+| Problem | Sign | Countermeasure |
+|---------|------|----------------|
+| Vague checkpoints | Both reviewers approve obviously flawed output | Rewrite each checkpoint to have an objective pass/fail test |
+| Approval pressure | Reviewers approve after minimal inspection | Add "Your task is to find defects" to the reviewer prompt |
+| Repair drift | Fixing one item introduces another | Fresh reviewer sessions for each cycle; they re-examine everything |
+| Budget overrun | Many rounds on large outputs | Lower `max_rounds`; use batch sampling (verify 10–15% of items) |
+| Shared blind spot | Both reviewers miss the same class of defect | Add a domain-specific third pass, or route to a human spot-check |
 
-## Integration with Omnigent Workflows
+## Integration Notes
 
-Pair Santa Method with:
-- **Review loops** (otto-pr-review-loop): gate the review gate itself
-- **Deployment workflows**: run Santa before `--force` deploy steps
-- **Policy approval**: use as the "both reviewers pass" before legal/compliance publish
-- **Batch operations**: sample 10–15% with Santa, classify failures, fix systematically, re-sample
+- **Before CI gates:** run the santa gate on semantic quality; run CI on correctness
+- **After CI gates:** if CI passed but output still has semantic risk, the santa gate adds the layer CI cannot provide
+- **Record keeping:** store the full audit JSON from each gate run so defect patterns can be tracked over time
 
 ---
 
-**Adapted from ECC (https://github.com/affaan-m/ECC, MIT License, Copyright per its LICENSE), skill santa-method, v2.2.3; rewritten for Omnigent's agent and session capabilities.**
+Adapted from ECC (https://github.com/affaan-m/ECC, MIT License, Copyright per its LICENSE), skill santa-method, v2.2.3; rewritten for Omnigent's session model and checkpoint-based approach.

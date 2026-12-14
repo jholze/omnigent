@@ -23,24 +23,30 @@ Canary Watch monitors signals you care about. Configure thresholds based on your
 
 **Example checks (customize for your service):**
 
-- **HTTP Availability** — endpoint returns 2xx status (not 4xx/5xx)
-- **API Endpoints** — critical endpoints respond within [SLA threshold: 500ms, 1s, 2s?]
-- **Error Rate** — runner logs contain <[threshold: 1%, 5%, 10%?]> error entries
+- **HTTP Availability** — `GET /health` returns 2xx within [SLA threshold: 500ms, 1s, 2s?]
+- **API Endpoints** — critical routes answer within [SLA threshold: 500ms, 1s, 2s?]
+- **Error Rate** — runner logs contain <[threshold: 1%, 5%, 10%?]> error entries per minute
 - **Static Assets** — JS, CSS, images return 2xx/3xx with correct content types
-- **SSE Streams** — event-stream endpoints connect and receive initial message
-- **Session Health** — Omnigent session creation + sanity check round-trip completes in [threshold: 2s, 5s?]
+- **SSE Streams** — `GET /api/stream` opens cleanly and delivers an initial keepalive frame
+- **Session Health** — Omnigent session-create + sanity round-trip finishes in [threshold: 2s, 5s?]
 - **Custom Metric** — your application's key performance indicator stays within bounds
 
 ## Baseline: Reference Point for Regression Detection
 
-Capture a baseline before each deployment:
+Capture a baseline before each deployment. For a local Omnigent server:
 
 ```bash
-/canary-watch https://myapp.com --capture-baseline
+/canary-watch http://localhost:6767 --capture-baseline
+```
+
+For a staging environment:
+
+```bash
+/canary-watch http://staging.internal:8080 --capture-baseline
 ```
 
 Baseline stores:
-- HTTP status code
+- HTTP status code at `/health`
 - Response time (median, p95)
 - Error counts from application logs
 - Asset inventory and content types
@@ -51,128 +57,127 @@ Baseline stores:
 
 ### Quick Check (single pass)
 ```
-/canary-watch https://myapp.com
+/canary-watch http://localhost:6767
 ```
 Runs all checks once, compares against latest baseline, reports results.
 
 ### Sustained Watch (continuous monitoring)
 ```
-/canary-watch https://myapp.com --interval [5m|10m|30m] --duration [1h|2h|4h]
+/canary-watch http://localhost:6767 --interval 5m --duration 1h
 ```
-Checks every N minutes for M hours. Escalates on first critical failure.
+Repeats checks on a configured schedule. Escalates on first critical failure.
 
-### Pre-Deploy Validation (staging vs prod)
+### Side-by-Side Diff (two environments)
 ```
-/canary-watch --compare https://staging.myapp.com https://myapp.com
+/canary-watch --diff http://staging.internal:8080 http://prod.internal:8080
 ```
-Runs the same checks on both URLs, compares results side-by-side.
+Runs identical checks on both endpoints, shows them side-by-side.
 
 ## Critical vs Warning Thresholds
 
 Configure severity based on your deployment risk:
 
 **CRITICAL (immediate escalation):**
-- HTTP status != 2xx
-- API endpoint latency > [2x baseline threshold]
-- Error rate spike > [2x baseline or threshold]
-- Asset 4xx/5xx response
-- SSE cannot connect or timeout
+- HTTP status at `/health` is not 2xx
+- API endpoint latency exceeds [2× baseline]
+- Error rate spikes above [configured ceiling]
+- Any static asset returns 4xx or 5xx
+- SSE handshake fails or times out
 - Session creation fails
 
 **WARNING (flag for review; escalate if pattern repeats):**
-- Latency increased [1.5x baseline]
-- Error rate > [1.5x baseline]
-- New error messages in logs
-- Asset content type changed unexpectedly
-- Session latency trend upward
+- Latency increased by [1.5× baseline]
+- Error rate is higher than [1.5× baseline]
+- New error messages appear in logs not seen before the deploy
+- Asset content-type header changed
+- Session latency trending upward over multiple checks
 
 **INFO (log only):**
 - Minor variance within baseline bounds
 - New network requests detected
 
-## Example: Verifying a UI Deployment
+## Example: Verifying an Omnigent Server Deployment
 
 **Step 1: Pre-deploy baseline**
 ```bash
-/canary-watch https://staging.myapp.com --capture-baseline
+/canary-watch http://localhost:6767 --capture-baseline
 # Records:
-# - HTTP 200
-# - Homepage load: 1200ms
+# - GET /health → HTTP 200, 180ms
+# - GET /api/sessions → HTTP 200, 240ms
 # - Zero errors in logs for 5 minutes
-# - 42 static assets all 200/304
-# - Session create + test: 1500ms
+# - 38 static assets, all 200/304
+# - sys_session_create + sys_session_message round-trip: 1200ms
 ```
 
-**Step 2: Deploy to staging, run watch**
+**Step 2: Deploy, then run a sustained watch**
 ```bash
-/canary-watch https://staging.myapp.com --interval 2m --duration 15m
+/canary-watch http://localhost:6767 --interval 2m --duration 15m
 ```
 
-**Result:**
+**Healthy result:**
 ```
-## Canary Report — staging.myapp.com
+## Canary Report — localhost:6767
 
 Status: HEALTHY ✓
 
-| Check | Baseline | Current | Status |
-|-------|----------|---------|--------|
-| HTTP | 200 | 200 | ✓ |
-| Homepage load | 1200ms | 1250ms | ✓ (within bounds) |
-| Error count (5m) | 0 | 0 | ✓ |
-| Static assets | 42/42 ✓ | 42/42 ✓ | ✓ |
-| Session create | 1500ms | 1800ms | ⚠ (+300ms) |
+| Check                     | Baseline | Current  | Status         |
+|---------------------------|----------|----------|----------------|
+| GET /health               | 200      | 200      | ✓              |
+| Health response time      | 180ms    | 195ms    | ✓ (within bounds) |
+| Error count (5m)          | 0        | 0        | ✓              |
+| Static assets             | 38/38    | 38/38    | ✓              |
+| Session round-trip        | 1200ms   | 1350ms   | ✓              |
 
-No critical breaches. Ready to promote to production.
+No critical threshold breached. Safe to promote.
 ```
 
-**Step 3: If there's a problem:**
+**Problem result:**
 ```
 Status: CRITICAL ⚠
 
-| Check | Issue |
-|-------|-------|
-| Homepage load | 4500ms (3.75x baseline) |
-| Error count | 42 errors in 2 min (new threshold breach) |
-| Static assets | 1/42 CSS failed (500 error) |
+| Check              | Issue                                         |
+|--------------------|-----------------------------------------------|
+| Health response    | 4800ms (26× baseline)                         |
+| Error count (2m)   | 37 errors (threshold breach)                  |
+| Static asset       | 1 CSS file → 500 (asset likely missing)       |
 
 Findings:
-- CSS asset returns 500: missing build step or deployment issue
-- Homepage slowdown correlates with CSS failure
-- Error logs: "Cannot load stylesheet"
+- CSS asset returns 500: possible build step omitted
+- Health slowdown correlates with CSS error
+- Logs: "Cannot read stylesheet module"
 
-Recommendation: Rollback and investigate build/deployment process.
+Recommendation: Roll back and inspect the build pipeline.
 ```
 
 ## Integration with Omnigent
 
-**Using Omnigent's timer system for sustained watch:**
+**Using Omnigent's timer system for a sustained watch:**
 
 ```python
-# Start a 2-hour watch with 5-minute intervals
+# 2-hour watch with checks every 5 minutes = 24 iterations
 timer_id = sys_timer_set(
-    delay_seconds=300,  # 5 minutes
-    max_repetitions=24,  # 24 × 5 min = 2 hours
+    delay_seconds=300,
+    max_repetitions=24,
     callback="run_canary_check",
-    context={"url": "https://myapp.com", "baseline": baseline_data}
+    context={"base_url": "http://localhost:6767", "baseline": baseline_snapshot}
 )
 
-# Each timer tick runs: check service, compare to baseline, log findings
-# On critical breach: escalate with checkpoint
+# Each tick: probe service, diff against baseline, log. On breach: escalate.
 ```
 
-**Store baselines durably for reuse:**
+**Persist a baseline for reuse across sessions:**
 
 ```python
 baseline = {
-    "timestamp": now(),
-    "url": "https://myapp.com",
-    "http_status": 200,
-    "response_time_ms": 1200,
+    "timestamp": now_iso(),
+    "base_url": "http://localhost:6767",
+    "health_status": 200,
+    "health_ms": 180,
     "error_count_5m": 0,
-    "assets_200_304": 42,
-    "session_create_ms": 1500
+    "assets_ok": 38,
+    "session_roundtrip_ms": 1200,
 }
-save_baseline("myapp-prod-" + date.today(), baseline)
+sys_space_revision_create("baselines", f"deploy-{date.today()}", baseline)
 ```
 
 ## Escalation and Rollback Decisions
@@ -181,29 +186,29 @@ save_baseline("myapp-prod-" + date.today(), baseline)
 
 | Signal | Action |
 |--------|--------|
-| HTTP != 2xx | Immediate critical alert; consider rollback |
-| New errors in logs | Critical alert; check error messages for root cause |
-| Response time 2x+ baseline | Critical alert; possible regression or resource exhaustion |
+| `/health` not 2xx | Immediate critical alert; consider rollback |
+| New error class in logs | Critical alert; inspect error message for root cause |
+| Response time 2× baseline | Critical alert; possible regression or resource exhaustion |
 | API endpoint fails | Critical alert; service degradation |
-| Static asset 4xx | Critical alert; asset missing or moved |
-| Session health fails | Critical alert; Omnigent infrastructure issue |
+| Asset 4xx | Critical alert; asset missing or path changed |
+| Session health fails | Critical alert; Omnigent backend issue |
 
 **Decision framework for rollback:**
 
 - **Any critical threshold breached** → escalate immediately
-- **Multiple warnings in one check cycle** → investigate before next cycle
-- **Trends:** if warning threshold crossed in 2+ consecutive checks → escalate
-- **Data integrity:** if error signature suggests data corruption → rollback immediately
+- **Multiple warnings in one check cycle** → investigate before the next cycle
+- **Trends:** warning threshold crossed in 2 or more consecutive checks → escalate
+- **Data integrity:** if error pattern points to data corruption → rollback immediately
 
 ## Limitations
 
-- Canary Watch detects regressions from deployment; it doesn't prevent bad code from deploying
+- Canary Watch detects regressions caused by the deployment; it doesn't prevent bad code from deploying
 - It's a smoke test, not comprehensive QA
-- Baselines can drift; refresh quarterly or after known changes
+- Baselines drift over time; refresh after major changes or at least quarterly
 - Cannot detect business-logic bugs (wrong calculations, data corruption)
 
 Pair with code review, automated testing, and feature flags for a complete deployment strategy.
 
 ---
 
-**Adapted from ECC (https://github.com/affaan-m/ECC, MIT License, Copyright per its LICENSE), skill canary-watch, v2.2.3; rewritten with Omnigent-specific monitoring patterns and configurable thresholds.**
+Adapted from ECC (https://github.com/affaan-m/ECC, MIT License, Copyright per its LICENSE), skill canary-watch, v2.2.3; rewritten with Omnigent-specific monitoring patterns and configurable thresholds.
