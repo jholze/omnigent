@@ -174,3 +174,7 @@ configuration change is needed beyond updating the binary.
 No new feature flag is introduced; the classification rules are always
 evaluated. Existing sessions will begin to see R3 decisions for `--no-verify`
 commands and R2 decisions for lint config writes after the deploy.
+
+The former rule ID `r2.git_skip_hooks` no longer fires; it is fully superseded
+by `r3.git_hook_bypass`. Any project-policy rule or log query that referenced
+`r2.git_skip_hooks` should be updated to `r3.git_hook_bypass`.
