@@ -143,6 +143,49 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  mcp-pin-check:
+    # Non-blocking: warn-only until all shipped example configs are pinned.
+    # The repo's own examples/aws_analyst/config.yaml uses @latest; this job
+    # surfaces the finding without failing the lane.
+    name: MCP pin check (warn-only)
+    if: ${{ (github.event_name == 'push' && github.repository == 'jholze/omnigent') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+
+      - name: Install package
+        run: uv sync -q
+
+      - name: Run MCP pin check (warn-only)
+        run: |
+          uv run omnigent mcp-check . --warn-only --json | tee mcp-check-results.json || true
+          [ -f mcp-check-results.json ] && echo "::notice::MCP pin check: $(jq -r .total mcp-check-results.json) finding(s)" || true
+
+      - name: Upload MCP pin check results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: mcp-pin-check-${{ github.run_id }}
+          path: mcp-check-results.json
+          retention-days: 7
+          if-no-files-found: ignore
+
   pytest-linux:
     # Stable check name for the whole Linux lane: green only when every group passed.
     name: Pytest (SQLite, Linux)
