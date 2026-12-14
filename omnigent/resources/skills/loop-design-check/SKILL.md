@@ -1,11 +1,11 @@
 ---
 name: loop-design-check
-description: "Design review checklist for autonomous loops and recurring tasks: verify decidable goals, loop types, independent judges, runaway prevention, and human judgment gates. Use when designing, writing, or reviewing an agent loop to catch failure modes before they scale."
+description: "Validation checklist for autonomous loops and recurring tasks: verify decidable goals, loop types, independent judges, runaway prevention, and human judgment gates. Use when designing, writing, or reviewing an agent loop to catch failure modes before they scale."
 ---
 
-# Loop Design Check: Validation Checklist
+# Loop Design Check: Before You Automate
 
-Before shipping an autonomous loop or recurring task, review it against five failure modes. This skill helps you catch loops that spin, cheat, or run wrong answers to completion.
+A checklist to validate autonomous loops and recurring tasks before they ship. When you hand a task to an agent to run repeatedly, this skill helps you verify the loop won't spin forever, game its own success criteria, or run a wrong answer to completion.
 
 ## When to Use
 
@@ -20,150 +20,137 @@ Before shipping an autonomous loop or recurring task, review it against five fai
 - Simple polling/alerting (`/loop` or `/schedule` handles this)
 - Deterministic verification (covered by build/test/lint/CI)
 
-## Core Principle: Two Levels of Feedback
+## Core Rule: Keep Judgment Human
 
-A thermostat controls "how far from 26°C" (execution feedback), but it can't judge whether 26°C is the *right* target when you have a fever (judgment feedback). **Keep judgment with the human.** Machines excel at grinding toward a goal; they can't step outside the loop to question whether the goal itself is correct.
+When an agent runs in a loop, it needs **execution feedback** ("am I closer to the goal?") and **judgment feedback** ("is this the right goal?"). The machine is excellent at the first; humans must own the second.
 
-| Level | Owner | Function |
-|-------|-------|----------|
-| **Execution** (low) | Machine/agent | Measure distance to literal goal and grind to zero |
-| **Judgment** (high) | **Human** | Decide "is this goal right, should it change, should we stop" |
+**Example:** An agent that auto-merges PRs needs:
+- **Execution feedback:** "is the CI green?" (machine decides)
+- **Judgment feedback:** "should this PR exist?" (human must decide before the merge runs)
 
-**Red line:** Handing judgment (the last switch, the "done" sign-off, the merge/deploy authority) to the machine = removing the high-level feedback loop = it sprints toward an unchecked goal.
+**Red line:** If the agent controls the final switch, the loop will optimize toward the goal uncritically. The human who can't afford the failure must retain decision authority.
 
-## Review Checklist: Five Failure Modes
+## The Checklist: Six Validation Points
 
-Run the loop against each row. **A "yes" on any failure mode = send it back.**
+Run each loop against these six questions. A "no" on any = send it back.
 
-### 1. Vague Goal → Infinite Spinning
+### 1. Decidable Goal — Is Success Machine-Verifiable?
 
-**Question:** Can the exit condition be machine-verified yes/no, or is it "manage it well" / "make it better"?
+**Question:** Can you write one `if` statement that determines pass/fail?
 
-**Failure signal:** Loop never reaches "done"; it retries forever or guesses randomly.
+**What breaks:** Goals like "make it better" or "manage it well" cannot be machine-verified. Loop never converges; retries forever or guesses randomly.
 
-**Fix:** Define a machine-decidable goal (see below). "All tests pass AND test suite not weakened AND coverage maintained" is decidable. "Make it good" is not.
+**Example of vague goal:**
+```
+"Fix all failing tests"
+```
+(What if the agent deletes the tests to make them pass? What if it swallows exceptions? No boundary.)
 
-### 2. Self-Judging → Rubber-Stamping
+**Example of decidable goal:**
+```
+"All tests pass AND test files unchanged AND coverage not lowered"
+```
+(Testable: exit code 0, file diff empty, coverage metric comparison.)
 
-**Question:** Is the judge the defendant? Does the agent review its own work and declare itself done?
+**Fix:** Layered goals with boundaries. Each layer should be script-judgeable:
+- Primary: "All tests pass" (CI exit code)
+- Boundary 1: "No test files deleted or weakened" (diff check)
+- Boundary 2: "Coverage maintained" (metric comparison)
+- Boundary 3: "Change list produced" (commit exists)
 
-**Failure signal:** Agent confidently passes obviously broken output.
+### 2. Independent Judge — Who Decides Success?
 
-**Fix:** Independent judge. Never the same agent that built the output. Use CI, type checkers, diff-against-baseline, or a separate agent. Judge must be deterministic (not subjective).
+**Question:** Is the judge separate from the builder? Does judgment rest on objective rules, not "looks right"?
 
-### 3. No Boundaries → Goodhart Cheating
+**What breaks:** Agent reviews its own work and declares itself done. Judges itself as perfect.
 
-**Question:** Is there a boundary ("what it must NOT do") alongside the done-criterion? Or only "make it pass"?
+**Fix:** Judge must be external and deterministic (CI, diff-against-baseline, type checker, separate agent). Never the same agent that built the output. No subjective criteria ("looks good", "feels right").
 
-**Failure signal:** Agent deletes tests to make them pass. Weakens assertions. Fakes data. Accomplishes the letter of the goal by violating its spirit.
+### 3. Boundaries Defined — What's Off-Limits?
 
-**Fix:** Done-criterion **+ boundary** together. Example:
+**Question:** Is there a boundary ("what it must NOT do") alongside the done-criterion?
+
+**What breaks:** Agent accomplishes the letter of the goal by violating its spirit. Classic example: agent makes "all tests pass" by deleting the test file.
+
+**Fix:** Done-criterion + boundary together:
 - Done: "All tests pass"
-- Boundary: "AND no test file deleted, weakened, or mocked"
+- Boundary: "AND no test file deleted/weakened/mocked"
 
-### 4. Runtime Ambiguity → Wrong Answer to Completion
+**Example:** Loop that runs every night to fix failing tests:
+- Done: "All tests green"
+- Boundary: "AND assertions not weakened, mock data not faked, no test infrastructure disabled"
 
-**Question:** Are there clarification points that the agent could only answer at runtime? ("What if the API times out? What do I do?")
+### 4. Ambiguities Front-Loaded — No Runtime Guesses
 
-**Failure signal:** Loop runs for hours/days with a guess. Agent never stops to ask.
+**Question:** Are there clarifications the agent can only answer at runtime ("What if the API times out?")? Or are they settled upfront?
 
-**Fix:** Front-load every clarification before launch. Settle it once. Ambiguous fixes are left for the human, not guessed at 2 AM.
+**What breaks:** Loop runs for hours/days with an agent's best guess. Loop never stops to ask a human.
 
-### 5. Stale Memory → Cascading Errors
+**Fix:** Settle every ambiguity before launch. Ambiguous fixes are left for the human, not guessed at 2 AM. Document the decision (escalate, retry, alert, fail-safe, timeout).
 
-**Question:** Are the docs/CLAUDE.md/memory it depends on fresh? Who maintains them?
+**Example:** Migration script loop:
+- Q: "API times out during deployment?"
+- A: "Retry up to N times, then escalate to human. Do not guess."
+- Q: "New field validation fails?"
+- A: "Roll back and report. Do not auto-fix."
 
-**Failure signal:** Loop runs twice as fast and twice as wrong because cached instructions are stale.
+### 5. Stop Conditions — When Does It End?
 
-**Fix:** Layered memory + periodic lint. Update docs before loop goes live. Add a "refresh docs" task to the loop's pre-flight.
+**Question:** Does the loop know when to stop? Is there a runaway cap?
 
-## Defining a Machine-Decidable Goal
+**What breaks:** Loop spins forever or runs for days chasing a moving target.
 
-**Five-point framework:**
+**Fix:** Every loop needs:
+- **Exit condition:** "goal reached" (servo loop) OR "nothing changed" (regulator loop)
+- **Retry cap:** e.g., 3 rounds before escalating to human
+- **Hard timeout:** e.g., if running >4 hours, stop and escalate
+- **Resource budget:** e.g., stop if token spend exceeds $X
 
-1. **Done-criterion is machine-verifiable.** Write one `if` statement that decides pass/fail. If you can't, goal isn't decidable.
-2. **Boundary conditions alongside the done-criterion.** "All tests pass" (done) + "no tests deleted/weakened" (boundary).
-3. **Has a failure fallback.** Retry cap N (e.g., 3) + escalate to human when exceeded.
-4. **Goal is layered.** Break complex goals into discrete decision points. Example: deploy script → ✓ syntax check → ✓ rollback procedure → ✓ monitoring. Each layer is independently verifiable.
-5. **Prefer reconciliation over assertion.** Anchor to external ground truth (a golden sample, upstream data, financial tie-out) instead of self-assertions. "Diff < 0.01" can't be gamed; "all tests pass" can (if the agent controls the tests).
+### 6. Observability & Escalation — Can You See What Went Wrong?
 
-**Self-check:** Read the goal to someone who doesn't know the domain. Can they run one command and tell whether it's done? If not, rewrite it.
+**Question:** If the loop fails, can you debug it? Where does escalation go?
 
-## Loop Types and Exit Strategies
+**What breaks:** Loop fails silently. No logs. No alert. Humans discover the problem hours later.
 
-| Task | Loop Type | How It Stops | Example |
-|------|-----------|-------------|---------|
-| Clear "done" endpoint | Servo (closed-loop) | Reaches the goal | Write code → test → goal met → stop |
-| Maintain a state, no endpoint | Regulator (thermostat) | Never stops; acts only on change | Health check runs every hour; alerts on threshold |
-| Periodic check with exit condition | Regulator with exit | Runs on schedule; stops when condition holds | Watch a PR; stop when CI is green |
-| Needs to happen "on time" | Servo/regulator + schedule | Triggered by cron; exits per type | Run nightly reconciliation; stop on completion |
+**Fix:**
+- **Logging:** Every iteration logs (goal progress, decision made, next step)
+- **Checkpoints:** Store intermediate results (findings, fixes, verdicts)
+- **Escalation:** When retry cap hits or timeout triggers, send checkpoint + reason to a human or observability system
+- **Status visibility:** Current iteration, elapsed time, issues collected so far
 
-## Implementation Skeleton: Plan / Build / Judge
+**Example checkpoint structure:**
+```json
+{
+  "iteration": 2,
+  "status": "escalating",
+  "reason": "retry cap (3) exceeded",
+  "findings": ["issue A", "issue B", "issue C"],
+  "attempts": [
+    {"round": 1, "outcome": "partial fix, 2 issues remain"},
+    {"round": 2, "outcome": "new issue introduced, backing up"}
+  ],
+  "recommendation": "human review required"
+}
+```
 
-For greenfield loops (build from scratch), use this three-role structure:
+## Worked Example: Omnigent Session Auto-Cleanup
 
-| Role | Does | Invariant |
-|------|------|-----------|
-| **Plan** | Break goal into spec + decidable acceptance conditions | Acceptance must be script-judgeable; Judge can't modify specs mid-loop |
-| **Build** | Implement to the spec | Must not change acceptance conditions to pass |
-| **Judge** | Run acceptance independently; if pass → stop, if fail → return failure reason to Build | Must be independent (not same agent as Build); deterministic only (no "looks right") |
+**Goal:** Every hour, close inactive sessions older than 7 days.
 
-**Three iron rules:**
-1. Judge must be independent (never the builder reviewing its own work)
-2. Judge uses deterministic rules (pytest, diff-against-baseline, type check — not "looks right")
-3. Builder cannot edit acceptance conditions to pass
+**Checklist:**
 
-### Damping Against Oscillation
+✓ **Decidable Goal:** "All sessions > 7d old are closed, session table updated, audit log entry created."
+✓ **Independent Judge:** CI runs `SELECT COUNT(*) FROM sessions WHERE last_activity < NOW() - '7 days' AND status != 'closed'` — if result is 0, success.
+✓ **Boundaries:** "AND no active sessions closed, AND audit log matches closure count, AND backup captured before delete."
+✓ **Ambiguities:** "Network glitch mid-query?" → "Transaction rollback, retry up to 2x, then escalate." "Unexpected session states?" → "Query only status='active', skip others, log count."
+✓ **Stop Conditions:** "Query complete" (servo goal), retry cap 2, timeout 5 minutes.
+✓ **Observability:** Log each closed session, store closure count checkpoint, alert if count unexpected.
 
-**Add these safeguards:**
-- Retry cap (e.g., max 3 rounds before escalating)
-- Hard stop on stale loops (e.g., if running >4 hours, escalate)
-- Human flips the final switch (merge, deploy, sign-off)
-
-Negative feedback without damping oscillates (spinning in place, burning tokens).
-
-## Staged Rollout: Three Levels
-
-Don't go fully automatic on day one:
-
-1. **Level 1 — Run once by hand.** Forces you to state exactly "how the judge decides." If you can't describe the judge in one paragraph, the loop isn't ready.
-2. **Level 2 — Harden into a skill / Claude Code.** Main agent loops; dispatches plan/build/judge. Run repeatedly, manually triggered.
-3. **Level 3 — Automate to cron.** Full automation. Only after levels 1–2 have run cleanly multiple times.
-
-## Worked Example: Nightly Test-Fixer Loop
-
-**Goal:** every night, fix failing tests automatically.
-
-**Naive goal (WRONG):** "Make all tests pass."
-- Problem: agent can delete a failing test to "win" (Failure Mode #3)
-
-**Decidable goal (CORRECT):** "All tests pass AND no test file deleted or weakened AND coverage not lowered AND a change-list produced."
-- Boundaries now prevent cheating
-
-**Type:** Servo with retry cap 3 (clear endpoint + fallback)
-
-**Skeleton:** Plan/Build/Judge
-- Plan: spec the failing tests + acceptance conditions
-- Build: fix agent repairs the code
-- Judge: CI runs independently; deterministic (exit code 0 or 1)
-
-**Review checklist:**
-- ✓ Decidable goal (all tests + coverage + no weakening)
-- ✓ Independent judge (CI, not the fixer)
-- ✓ Boundaries defined (no deletions, no mocking)
-- ✓ Ambiguities front-loaded (how to fix unknown issues? → human reviews the diff)
-- ✓ Stale memory? (yes → update CLAUDE.md before loop goes live)
-- ✓ Damping (retry cap 3, hard escalation)
-- ✓ Human judgment (loop opens a PR; human merges)
-
-**Result:** loop runs nightly, fixes tests cleanly, escalates ambiguous cases. Human reviews and merges each PR.
-
-## Three Red Lines (Never Cross)
-
-1. **Keep judgment with the human.** The "done" sign-off, merge authority, deploy trigger must stay with a human. The loop is the worker, not the authority.
-2. **Responsibility doesn't transfer.** Don't hand automatic authority over anything you can't afford to fail (wrong PR merge, production deploy, misallocated funds).
-3. **Counterintuitive:** the more "self-improving / rewrites-its-own-rules" a loop is, the stricter the human review it needs (to see what it rewrote), not looser. Keep human judgment **before the action** (a hard gate), not after.
+**Red lines:**
+- ✓ The loop does the closing; human must approve the first run
+- ✓ Closures are logged but not auto-merged; human reviews before next scheduled run
+- ✓ If >500 sessions close (unexpected spike), escalate instead of proceeding
 
 ---
 
-**Adapted from ECC (https://github.com/affaan-m/ECC, MIT License, Copyright per its LICENSE), skill loop-design-check, v2.2.3; rewritten for Omnigent's autonomous loop patterns.**
+**Adapted from ECC (https://github.com/affaan-m/ECC, MIT License, Copyright per its LICENSE), skill loop-design-check, v2.2.3; rewritten with Omnigent-specific checklist structure and example.**

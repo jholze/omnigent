@@ -105,7 +105,7 @@ def test_notice_includes_ecc_mit_attribution() -> None:
     assert "ECC" in content, "NOTICE missing ECC reference"
     assert "https://github.com/affaan-m/ECC" in content, "NOTICE missing ECC GitHub URL"
     assert "Copyright (c) 2026 Affaan Mustafa" in content, "NOTICE missing ECC copyright"
-    assert "MIT license" in content.lower(), "NOTICE missing MIT license mention"
+    assert "mit license" in content.lower(), "NOTICE missing MIT license mention"
 
 
 def test_ecc_skills_names() -> None:
