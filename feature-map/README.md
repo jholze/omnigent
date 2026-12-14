@@ -280,6 +280,7 @@ map an area, remove it here in the same change.
 - Integrations, extensions, and remote sandboxes: `omnigent integration`,
   `omnigent extensions`, `omnigent sandbox`
 - Manager webhook: `omnigent manager-webhook`
+- MCP pin checker: `omnigent mcp-check`
 - Server-local operator commands: `omnigent admin` (agent-account create, list,
   revoke)
 

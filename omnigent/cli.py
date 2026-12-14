@@ -2319,6 +2319,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "lakebox",
         "login",
         "manager-webhook",
+        "mcp-check",
         "opencode",
         "pane-picker",
         "pane-split",
@@ -15943,6 +15944,12 @@ _register_admin_commands(cli)
 from omnigent.cli_ci import register_ci_commands as _register_ci_commands  # noqa: E402
 
 _register_ci_commands(cli)
+
+from omnigent.cli_mcp_pin_check import (  # noqa: E402
+    register_mcp_pin_check_commands as _register_mcp_pin_check_commands,
+)
+
+_register_mcp_pin_check_commands(cli)
 
 
 if __name__ == "__main__":
