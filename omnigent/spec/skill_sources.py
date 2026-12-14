@@ -298,14 +298,17 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
 
     Each lives in ``FRAMEWORK_SKILLS_DIR / name``. Without a spec, return every
     framework name so reused bundles can remove disabled framework-owned links.
-    Always-on skills (``_ALWAYS_ON_FRAMEWORK_SKILLS``) are included for every agent.
+    Always-on advisory skills (``_ALWAYS_ON_FRAMEWORK_SKILLS``) are included only
+    for ``spec=None`` (cleanup) and for claude-native agents.
     """
     group_gated = [
         name
         for name, group in _FRAMEWORK_SKILL_GROUPS.items()
         if spec is None or getattr(spec.tool_groups, group)
     ]
-    return group_gated + sorted(_ALWAYS_ON_FRAMEWORK_SKILLS)
+    if spec is None or spec.executor.harness_kind == "claude-native":
+        return group_gated + sorted(_ALWAYS_ON_FRAMEWORK_SKILLS)
+    return group_gated
 
 
 def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> list[SkillSpec]:

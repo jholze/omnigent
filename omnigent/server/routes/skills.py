@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+from dataclasses import replace
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -196,6 +197,18 @@ def create_skills_router(
                 and CAP_MEMORY_IMPORT_SKILL in conn.hello.capabilities
                 else without_memory_tools(spec)
             )
+            # For pre-session discovery the query param's harness is authoritative for
+            # framework skill gating; the bundle's configured harness may differ (e.g. a
+            # bundle created before the harness field was set). Session-based discovery
+            # already has the right harness from the stored spec.
+            if session_id is None and harness is not None:
+                framework_spec = replace(
+                    framework_spec,
+                    executor=replace(
+                        framework_spec.executor,
+                        config={**framework_spec.executor.config, "harness": harness},
+                    ),
+                )
             # Framework skills come last, as in resolve_session_skills; the menu lists
             # only those people invoke.
             listed = reserved | {skill.name for skill in skills}

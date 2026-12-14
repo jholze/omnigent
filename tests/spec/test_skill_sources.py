@@ -13,7 +13,7 @@ from omnigent.spec.skill_sources import (
     framework_skills,
     resolve_harness_skills,
 )
-from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
 
 
 def _write_skill(skills_dir: Path, name: str, *, user_invocable: bool | None = None) -> None:
@@ -1984,40 +1984,61 @@ _ECC_ALWAYS_ON = {"santa-method", "loop-design-check", "canary-watch"}
 def test_framework_skills_gate_each_on_its_own_tool_group(
     memory_on: bool, workflows_enabled: bool
 ) -> None:
-    """Workflow skills need the workflows flag; the memory skill needs only its tool group."""
+    """Workflow skills need the workflows flag; the memory skill needs only its tool group.
+
+    Non-claude-native specs do not get ECC advisory skills; those are gated on harness.
+    """
     spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False))
 
     names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
 
-    expected = (
-        ({"workflow", "save-workflow"} if workflows_enabled else set())
-        | ({"import-memory"} if memory_on else set())
-        | _ECC_ALWAYS_ON
+    expected = ({"workflow", "save-workflow"} if workflows_enabled else set()) | (
+        {"import-memory"} if memory_on else set()
     )
     assert names == expected
 
 
-def test_ecc_skills_always_in_framework_skill_names() -> None:
-    """ECC advisory skills appear in framework_skill_names regardless of tool groups or spec."""
-    spec_all_off = AgentSpec(
+def _claude_native_spec(**tool_groups: bool) -> AgentSpec:
+    """AgentSpec with harness=claude-native and given tool_groups overrides."""
+    return AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(config={"harness": "claude-native"}),
+        tool_groups=ToolGroupsConfig(**tool_groups),
+    )
+
+
+def test_ecc_skills_in_framework_skill_names_for_claude_native() -> None:
+    """ECC advisory skills appear in framework_skill_names for claude-native agents."""
+    spec_cn = _claude_native_spec(memory=False, journal=False, spaces=False)
+    names_cn = set(framework_skill_names(spec_cn))
+    names_no_spec = set(framework_skill_names(None))
+    assert names_cn >= _ECC_ALWAYS_ON, (
+        "ECC skills missing from framework_skill_names(claude-native)"
+    )
+    assert names_no_spec >= _ECC_ALWAYS_ON, "ECC skills missing from framework_skill_names(None)"
+
+
+def test_ecc_skills_absent_from_non_claude_native_framework_skill_names() -> None:
+    """ECC advisory skills are NOT in framework_skill_names for non-claude-native agents."""
+    spec_sdk = AgentSpec(
         spec_version=1, tool_groups=ToolGroupsConfig(memory=False, journal=False, spaces=False)
     )
-    names_with_spec = set(framework_skill_names(spec_all_off))
-    names_no_spec = set(framework_skill_names(None))
-    assert names_with_spec >= _ECC_ALWAYS_ON, "ECC skills missing from framework_skill_names(spec)"
-    assert names_no_spec >= _ECC_ALWAYS_ON, "ECC skills missing from framework_skill_names(None)"
+    names = set(framework_skill_names(spec_sdk))
+    assert names.isdisjoint(_ECC_ALWAYS_ON), (
+        f"ECC skills leaked into non-claude-native: {names & _ECC_ALWAYS_ON}"
+    )
 
 
 @pytest.mark.parametrize("memory_on", [False, True])
 @pytest.mark.parametrize("workflows_enabled", [False, True])
-def test_ecc_skills_always_in_framework_skills(memory_on: bool, workflows_enabled: bool) -> None:
-    """ECC advisory skills are returned by framework_skills even with all tool groups off."""
-    spec_all_off = AgentSpec(
-        spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, journal=False, spaces=False)
-    )
-    names = {s.name for s in framework_skills(spec_all_off, workflows_enabled=workflows_enabled)}
+def test_ecc_skills_in_framework_skills_for_claude_native(
+    memory_on: bool, workflows_enabled: bool
+) -> None:
+    """ECC advisory skills appear in framework_skills for claude-native agents."""
+    spec_cn = _claude_native_spec(memory=memory_on, journal=False, spaces=False)
+    names = {s.name for s in framework_skills(spec_cn, workflows_enabled=workflows_enabled)}
     missing = _ECC_ALWAYS_ON - names
-    assert not missing, f"ECC skills missing from framework_skills: {missing}"
+    assert not missing, f"ECC skills missing from framework_skills(claude-native): {missing}"
 
 
 def test_claude_commands_follow_symlinks_and_load_each_file_once(

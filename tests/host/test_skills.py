@@ -24,7 +24,7 @@ from omnigent.host.skills import (
 )
 from omnigent.memory_availability import MEMORY_HEADER, without_memory_tools
 from omnigent.spec import load
-from omnigent.spec.skill_sources import resolve_session_skills
+from omnigent.spec.skill_sources import _ALWAYS_ON_FRAMEWORK_SKILLS, resolve_session_skills
 
 
 def _skill(name: str, *, hidden: bool = False) -> str:
@@ -278,7 +278,11 @@ def test_host_and_runner_discover_the_same_custom_config_directory(
     bundle = _bundle({}, executor={"config": {"harness": harness}})
     spec = load(bundle, dest=tmp_path / "runner-bundle", expand_env=False)
     resolved = resolve_session_skills(without_memory_tools(spec), (tmp_path,), None)
-    assert host_catalog == [{"name": s.name, "description": s.description} for s in resolved]
+    # ECC advisory skills only appear in the bundle-based path (resolve_session_skills) for
+    # claude-native agents; the session-less host path (resolve_harness_skills) has no spec
+    # and cannot apply harness-specific framework skill injection. Strip them before comparing.
+    resolved_user = [s for s in resolved if s.name not in _ALWAYS_ON_FRAMEWORK_SKILLS]
+    assert host_catalog == [{"name": s.name, "description": s.description} for s in resolved_user]
     assert {s["name"] for s in host_catalog} == expected_names
 
 
