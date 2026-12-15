@@ -44,6 +44,7 @@ from omnigent.db.db_models import (
     SqlConversationMetadata,
     SqlPolicy,
     SqlProject,
+    SqlRoutingOutcome,
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
@@ -5532,3 +5533,103 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         return True
+
+    # ── Learned-router outcome recording ─────────────────────────────────
+
+    def record_routing_ci_outcome(
+        self,
+        session_id: str,
+        ci_result: str,
+        *,
+        current_cost_usd: float | None = None,
+    ) -> bool:
+        from omnigent.routing.outcome import record_ci_result_v2
+
+        def _write(session: Any) -> bool:
+            return record_ci_result_v2(
+                session_id,
+                ci_result,
+                conversation_store=self,
+                db_session=session,
+                current_cost_usd=current_cost_usd,
+            )
+
+        return run_write_transaction(self._session, "record_routing_ci_outcome", _write)
+
+    def record_routing_review_outcome(
+        self,
+        session_id: str,
+        review_result: str,
+        *,
+        current_cost_usd: float | None = None,
+    ) -> bool:
+        from omnigent.routing.outcome import record_review_result
+
+        def _write(session: Any) -> bool:
+            return record_review_result(
+                session_id,
+                review_result,
+                conversation_store=self,
+                db_session=session,
+                current_cost_usd=current_cost_usd,
+            )
+
+        return run_write_transaction(self._session, "record_routing_review_outcome", _write)
+
+    def finalize_routing_outcome(
+        self,
+        session_id: str,
+        *,
+        current_cost_usd: float | None = None,
+    ) -> bool:
+        from omnigent.routing.outcome import finalize_session_outcome
+
+        def _write(session: Any) -> bool:
+            return finalize_session_outcome(
+                session_id,
+                conversation_store=self,
+                db_session=session,
+                current_cost_usd=current_cost_usd,
+            )
+
+        return run_write_transaction(self._session, "finalize_routing_outcome", _write)
+
+    def get_labelled_routing_outcomes(
+        self,
+        harness: str,
+    ) -> list[dict[str, Any]]:
+        from omnigent.routing.outcome import labelled_outcomes_for_harness
+
+        with self._session("get_labelled_routing_outcomes") as session:
+            return labelled_outcomes_for_harness(harness, session)
+
+    def get_routing_outcome_for_session(
+        self,
+        session_id: str,
+    ) -> dict[str, Any] | None:
+        with self._session("get_routing_outcome_for_session") as session:
+            row = (
+                session.query(SqlRoutingOutcome)
+                .filter(
+                    SqlRoutingOutcome.workspace_id == current_workspace_id(),
+                    SqlRoutingOutcome.session_id == session_id,
+                )
+                .order_by(SqlRoutingOutcome.recorded_at.desc())
+                .first()
+            )
+            if row is None:
+                return None
+            return {
+                "id": row.id,
+                "decision_id": row.decision_id,
+                "session_id": row.session_id,
+                "harness": row.harness,
+                "model": row.model,
+                "ci_result": row.ci_result,
+                "review_result": row.review_result,
+                "quality": row.quality,
+                "rework_count": row.rework_count,
+                "cost_usd": row.cost_usd,
+                "cost_at_decision_usd": row.cost_at_decision_usd,
+                "recorded_at": row.recorded_at,
+            }

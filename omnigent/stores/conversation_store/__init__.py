@@ -2157,3 +2157,87 @@ class ConversationStore(ABC):
             ``False`` otherwise.
         """
         ...
+
+    # ── Learned-router outcome recording (default no-op) ─────────────────
+
+    def record_routing_ci_outcome(
+        self,
+        session_id: str,  # noqa: ARG002
+        ci_result: str,  # noqa: ARG002
+        *,
+        current_cost_usd: float | None = None,  # noqa: ARG002
+    ) -> bool:
+        """Record a final CI result on the session's routing outcome record.
+
+        Default implementation is a no-op; ``SqlAlchemyConversationStore``
+        overrides to persist the outcome row.
+
+        :param session_id: Session/conversation identifier.
+        :param ci_result: Final CI status (passed/failed/error/cancelled).
+        :param current_cost_usd: Current total cost for delta computation.
+        :returns: True when the record was created or updated.
+        """
+        return False
+
+    def record_routing_review_outcome(
+        self,
+        session_id: str,  # noqa: ARG002
+        review_result: str,  # noqa: ARG002
+        *,
+        current_cost_usd: float | None = None,  # noqa: ARG002
+    ) -> bool:
+        """Record a PR review verdict on the session's routing outcome record.
+
+        Default implementation is a no-op; ``SqlAlchemyConversationStore``
+        overrides.
+
+        :param session_id: Session/conversation identifier.
+        :param review_result: ``passed`` (APPROVE) or ``failed`` (REQUEST_CHANGES).
+        :param current_cost_usd: Current total cost for delta computation.
+        :returns: True when the record was created or updated.
+        """
+        return False
+
+    def finalize_routing_outcome(
+        self,
+        session_id: str,  # noqa: ARG002
+        *,
+        current_cost_usd: float | None = None,  # noqa: ARG002
+    ) -> bool:
+        """Ensure a routing outcome record exists when the session ends.
+
+        Default implementation is a no-op; ``SqlAlchemyConversationStore``
+        overrides.
+
+        :param session_id: Session/conversation identifier.
+        :param current_cost_usd: Current total cost for delta computation.
+        :returns: True when the record was created or updated.
+        """
+        return False
+
+    def get_labelled_routing_outcomes(
+        self,
+        harness: str,  # noqa: ARG002
+    ) -> list[dict[str, Any]]:
+        """Return labelled (pass/fail) outcome records for *harness*.
+
+        Used by the learned router to build per-model statistics.
+        Default implementation returns empty list.
+
+        :param harness: Harness id, e.g. ``"claude-native"``.
+        :returns: List of dicts with ``model`` and ``quality`` fields.
+        """
+        return []
+
+    def get_routing_outcome_for_session(
+        self,
+        session_id: str,  # noqa: ARG002
+    ) -> dict[str, Any] | None:
+        """Return the routing outcome record for *session_id*, or None.
+
+        Used for testing.  Default implementation returns None.
+
+        :param session_id: Session/conversation identifier.
+        :returns: Dict with outcome fields, or None.
+        """
+        return None

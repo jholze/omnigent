@@ -4485,6 +4485,18 @@ def server(
 
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
+    # Wrap the local (judge) backend with the learned router when routing is on.
+    if routing_backends.local is not None:
+        from omnigent.routing.learned import LearnedRoutingClient
+        from omnigent.server.routing_backend import RoutingBackends
+
+        routing_backends = RoutingBackends(
+            external=routing_backends.external,
+            local=LearnedRoutingClient(
+                judge=routing_backends.local,
+                conversation_store=conversation_store,
+            ),
+        )
 
     caps = RuntimeCaps(
         execution_timeout=int(effective_timeout),

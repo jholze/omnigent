@@ -2226,3 +2226,65 @@ class SqlChatUserPref(OmnigentBase):
     principal_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     default_project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlRoutingOutcome(OmnigentBase):
+    """Durable outcome record for one routing decision.
+
+    Linked to a :class:`SqlConversationItem` of type ``routing_decision``
+    via ``decision_id``.  Created on the first outcome event (CI run reaching
+    a final status, a successful review verdict, or session end) and updated
+    as later events arrive.
+
+    ``quality`` is derived from ``ci_result`` and ``review_result`` and stored
+    so the learned router can query labelled examples without joining items:
+    ``pass`` = at least one known result, none failed, ci not cancelled;
+    ``fail`` = ci failed/error or review failed; ``unknown`` = not enough info.
+    """
+
+    __tablename__ = "routing_outcomes"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    #: Correlates to the routing_decision conversation item.
+    decision_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    harness: Mapped[str] = mapped_column(String(128), nullable=False, default="unknown")
+    model: Mapped[str] = mapped_column(String(256), nullable=False, default="unknown")
+    ci_result: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown")
+    review_result: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown")
+    rework_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cost_at_decision_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    quality: Mapped[str] = mapped_column(String(16), nullable=False, default="unknown")
+    recorded_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "ci_result IN ('passed','failed','error','cancelled','unknown')",
+            name="ck_routing_outcomes_ci_result",
+        ),
+        CheckConstraint(
+            "review_result IN ('passed','failed','unknown')",
+            name="ck_routing_outcomes_review_result",
+        ),
+        CheckConstraint(
+            "quality IN ('pass','fail','unknown')",
+            name="ck_routing_outcomes_quality",
+        ),
+        Index("ix_routing_outcomes_decision_id", "workspace_id", "decision_id"),
+        Index("ix_routing_outcomes_session_id", "workspace_id", "session_id"),
+        Index(
+            "ix_routing_outcomes_harness_model_quality",
+            "workspace_id",
+            "harness",
+            "model",
+            "quality",
+        ),
+    )

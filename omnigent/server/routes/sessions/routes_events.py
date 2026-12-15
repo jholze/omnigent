@@ -1118,6 +1118,8 @@ def register_events_routes(
             _EXTERNAL_DEVIN_SUBAGENT_START_TYPE,
             _EXTERNAL_CODEX_COLLABORATION_MODE_CHANGE_TYPE,
             _EXTERNAL_CODEX_APPROVAL_MODE_CHANGE_TYPE,
+            # Learned-router events handled inline below.
+            "ci_run",
         ):
             try:
                 parse_item_data(body.type, {"type": body.type, **body.data})
@@ -1126,6 +1128,21 @@ def register_events_routes(
                     f"Invalid data payload for event type {body.type!r}: {exc}",
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
+        # ── Learned-router: ci_run outcome recording ──────────────────────
+        if body.type == "ci_run":
+            from omnigent.server.ci_runs import record_ci_run_event
+
+            current_cost = (
+                getattr(conv.session_usage, "total_cost_usd", None) if conv.session_usage else None
+            )
+            await asyncio.to_thread(
+                record_ci_run_event,
+                session_id,
+                body.data,
+                conversation_store=conversation_store,
+                current_cost_usd=current_cost,
+            )
+            return {"queued": False}
         if body.type in ("message", _SLASH_COMMAND_TYPE):
             from omnigent.inner.native_attachments import (
                 inline_filesystem_attachment_name,
@@ -3464,6 +3481,15 @@ def register_events_routes(
                 )
         _interrupt_fenced_sessions.discard(session_id)
         _intentional_stop_sessions.pop(session_id, None)
+        # Persist routing outcome before the conversation row is gone.
+        _current_cost = (
+            getattr(conv.session_usage, "total_cost_usd", None) if conv.session_usage else None
+        )
+        await asyncio.to_thread(
+            conversation_store.finalize_routing_outcome,
+            session_id,
+            current_cost_usd=_current_cost,
+        )
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()
