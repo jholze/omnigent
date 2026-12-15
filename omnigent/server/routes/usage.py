@@ -272,14 +272,26 @@ def create_usage_router(
 
         monitor = get_caps().provider_monitor
         if monitor is not None:
+            tenant = user_id or RESERVED_USER_LOCAL
+            targets = monitor.targets(tenant)
+            # FR-017 A quota pool reported low by its harness is listed even outside a chain.
+            targets += [
+                target
+                for target, health in monitor.registry.rows()
+                if target.tenant == tenant
+                and not target.model
+                and health.low_until is not None
+                and target not in targets
+            ]
             report.provider_health = [
                 dict(
                     provider=target.provider,
                     connection=target.connection,
                     model=target.model,
+                    quota_pool=target.quota_pool,
                     **asdict(monitor.registry.health(target)),
                 )
-                for target in monitor.targets(user_id or RESERVED_USER_LOCAL)
+                for target in targets
             ]
         return report
 
@@ -289,8 +301,14 @@ def create_usage_router(
         tenant = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         monitor = get_caps().provider_monitor
         if monitor is not None:
-            for target in monitor.targets(tenant):
-                if target.provider == provider and target.model == model:
+            # FR-017 Executors pick the reset up at their next turn via the health snapshot.
+            rows = [target for target, _health in monitor.registry.rows()]
+            for target in [*monitor.targets(tenant), *rows]:
+                if (
+                    target.tenant == tenant
+                    and target.provider == provider
+                    and target.model == model
+                ):
                     monitor.registry.reset(target)
                     return True
         return False

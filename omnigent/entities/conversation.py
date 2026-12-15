@@ -873,6 +873,10 @@ class RoutingDecisionData(BaseModel):
     chain_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     from_target: str | None = Field(default=None, exclude_if=lambda value: value is None)
     would_switch_to: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # FR-006 The switch skipped a target known to be out of quota; it sent it no request.
+    skipped_before_request: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     task_description: str | None = None
 

@@ -3232,6 +3232,59 @@ async def test_acp_rebind_and_recover(monkeypatch, fault, partial):
     assert calls[-2:] == ["first", "first"]
 
 
+# FR-005 (quota pre-check) A primary the server knows is exhausted gets no request.
+@pytest.mark.asyncio
+async def test_acp_precheck_starts_on_the_next_chain_entry(monkeypatch):
+    from omnigent.fallback import configure_acp_fallback
+    from omnigent.inner.executor import ExecutorConfig, FallbackDecision
+
+    env = {"HARNESS_ACP_OMNIGENT_MCP": "0"}
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "other"}]
+    configure_acp_fallback(
+        {
+            "fallback": {"enabled": True, "chains": {"pool": chain}},
+            "acp": {
+                "agents": [
+                    {"name": "reserve", "command": "alternate", "model": "other"}
+                    | {"omnigent_mcp": False}
+                ]
+            },
+        },
+        env,
+        "primary",
+        "small",
+    )
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="first",
+            name="primary",
+            omnigent_mcp=False,
+            fallback_enabled=True,
+            fallback_plan=env["HARNESS_ACP_FALLBACK_PLAN"],
+        )
+    )
+    calls = []
+
+    async def attempt(self, *args):
+        calls.append(self._config.command)
+        yield TurnComplete(response="ok")
+
+    monkeypatch.setattr(AcpExecutor, "_attempt", attempt)
+    health = [{"provider": "primary", "model": "small", "reason": "credit", "open_for_s": 900}]
+    events = [
+        event
+        async for event in executor.run_turn(
+            [], [], "", ExecutorConfig(extra={"provider_health": health})
+        )
+    ]
+    assert calls == ["alternate"]
+    (decision,) = [event.item for event in events if isinstance(event, FallbackDecision)]
+    assert decision["skipped_before_request"] and decision["reason"] == "credit"
+    # The server reset the row: the next turn starts on the primary again.
+    [_ async for _ in executor.run_turn([], [], "", ExecutorConfig(extra={"provider_health": []}))]
+    assert calls == ["alternate", "first"]
+
+
 # AC-1, AC-11
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

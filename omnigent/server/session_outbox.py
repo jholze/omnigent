@@ -402,6 +402,7 @@ def build_failed_data(
     error_code: str,
     error_message: str,
     summary_max_chars: int,
+    quota: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``session.failed`` data.
 
@@ -416,6 +417,8 @@ def build_failed_data(
         payload["response_id"] = response_id
     if error_message:
         payload["summary"] = redact_summary(error_message, max_chars=summary_max_chars)
+    if quota is not None:
+        payload["quota"] = quota
     return payload
 
 
@@ -542,8 +545,12 @@ def record_session_failed(
     response_id: str | None,
     error_code: str,
     error_message: str,
+    quota: dict[str, Any] | None = None,
 ) -> None:
     """Record ``session.failed``. The raw error is redacted before it is stored.
+
+    ``quota`` (FR-011) is ``{reason, target, retry_after_at}`` when the failure
+    was a credit, usage or rate limit; ``reason.code`` is unchanged.
 
     A turn id keeps the idempotent key ``turn:{response_id}:failed``. With
     no turn id, each failure gets its own key. A shared ``turn:none:failed``
@@ -557,6 +564,7 @@ def record_session_failed(
             "session_id": session_id,
             "response_id": response_id,
             "reason": {"code": str(error_code)[:64]},
+            **({"quota": quota} if quota is not None else {}),
         },
         dedupe_key=push_key,
         message="failed",
@@ -584,6 +592,7 @@ def record_session_failed(
             error_code=error_code,
             error_message=error_message,
             summary_max_chars=config.summary_max_chars,
+            quota=quota,
         ),
         now=now_epoch(),
     )

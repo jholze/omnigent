@@ -199,3 +199,71 @@ async def test_inactive_plan_is_identical(monkeypatch, block):
         assert executor.fallback is None and executor._retry_policy == RetryPolicy()
     finally:
         await executor.close()
+
+
+# AC-001, AC-005 A primary the server knows is exhausted gets no request at all.
+@pytest.mark.asyncio
+async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch):
+    from omnigent.inner.executor import ExecutorConfig, FallbackDecision, TurnComplete
+    from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
+    from omnigent.runtime.workflow import _configure_sdk_fallback
+
+    chain = [{"provider": name, "model": "small"} for name in ["first", "reserve"]]
+    config = {
+        "fallback": {"enabled": True, "chains": {"economy": chain}},
+        "providers": {
+            name: {
+                "kind": "key",
+                "openai": {
+                    "base_url": f"https://{name}.example/v1",
+                    "api_key": "unused",
+                    "models": {"default": "small"},
+                },
+            }
+            for name in ["first", "reserve"]
+        },
+    }
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", lambda: config)
+    env = {
+        "HARNESS_OPENAI_AGENTS_MODEL": "small",
+        "HARNESS_OPENAI_AGENTS_API_KEY": "unused",
+        "HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL": "https://first.example/v1",
+    }
+    _configure_sdk_fallback(env, "first")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
+    calls = []
+    transport = httpx.ASGITransport(app=app)
+
+    async def send(self, request):
+        calls.append(request.url.host)
+        return await transport.handle_async_request(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    async with httpx.AsyncClient(transport=transport, base_url="https://x.example") as client:
+        await client.post(
+            "/mock/configure", json={"key": "small", "responses": [{"text": "ok"}] * 2}
+        )
+    health = [
+        {"provider": "first", "model": "small", "quota_pool": None}
+        | {"reason": "credit", "open_for_s": 840}
+    ]
+    executor = _build_openai_agents_sdk_executor()
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hello"}],
+                [],
+                "",
+                ExecutorConfig(extra={"provider_health": health}),
+            )
+        ]
+        assert calls == ["reserve.example"]
+        assert isinstance(events[-1], TurnComplete) and events[-1].response == "ok"
+        (decision,) = [event.item for event in events if isinstance(event, FallbackDecision)]
+        assert decision["reason"] == "credit" and decision["skipped_before_request"]
+        assert decision["would_switch_to"] == "reserve/small"
+    finally:
+        await executor.close()

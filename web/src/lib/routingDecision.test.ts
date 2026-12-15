@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  fallbackDecisionTitle,
   harnessDisplayLabel,
   isSessionScopedDecision,
   routingExtras,
@@ -183,5 +184,29 @@ describe("harnessDisplayLabel", () => {
     expect(harnessDisplayLabel(null)).toBeNull();
     expect(harnessDisplayLabel(undefined)).toBeNull();
     expect(harnessDisplayLabel("  ")).toBeNull();
+  });
+});
+
+// FR-018
+describe("provider fallback decisions", () => {
+  it("reads the skip flag and names the exhausted chain", () => {
+    const skipped = routingExtrasFromWire({
+      router_source: "fallback",
+      reason: "credit",
+      from_target: "primary/small",
+      would_switch_to: "reserve/small",
+      skipped_before_request: true,
+    });
+    expect(skipped).toMatchObject({
+      reason: "credit",
+      fromTarget: "primary/small",
+      wouldSwitchTo: "reserve/small",
+      skippedBeforeRequest: true,
+    });
+    expect(routingExtras(skipped)).toEqual(skipped);
+    expect(fallbackDecisionTitle(true, skipped)).toBe("Provider switched");
+    const exhausted = routingExtrasFromWire({ reason: "credit", from_target: "reserve/small" });
+    expect(fallbackDecisionTitle(false, exhausted)).toBe("No provider left · credit");
+    expect(fallbackDecisionTitle(false, skipped)).toBe("Fallback preview");
   });
 });

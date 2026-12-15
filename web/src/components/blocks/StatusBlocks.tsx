@@ -43,6 +43,7 @@ import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
 import {
   type RoutingDecisionExtras,
+  fallbackDecisionTitle,
   harnessDisplayLabel,
   subagentScopeLabel,
 } from "@/lib/routingDecision";
@@ -1074,12 +1075,13 @@ export function RoutingDecisionCard({
         <BrainCircuitIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">
           {/* AC-13 */}
-          {routerSource === "fallback"
-            ? applied
-              ? "Provider switched"
-              : "Fallback preview"
-            : "Smart routing"}
+          {routerSource === "fallback" ? fallbackDecisionTitle(applied, routing) : "Smart routing"}
         </span>
+        {routerSource === "fallback" && routing?.skippedBeforeRequest && routing.reason ? (
+          <span className="text-muted-foreground" data-testid="routing-decision-skipped">
+            · skipped before request · {routing.reason}
+          </span>
+        ) : null}
         {routerSource === "databricks-aigw" ? (
           <span
             className="text-muted-foreground"

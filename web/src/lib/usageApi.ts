@@ -24,9 +24,13 @@ export interface ProviderHealth {
   provider: string;
   connection: string;
   model: string;
+  /** Models of one provider/connection that share credit and usage limits. */
+  quota_pool?: string | null;
   state: string;
   reason: string | null;
   open_until: number | null;
+  /** Epoch seconds until which the quota is nearly used up; not a breaker state. */
+  low_until?: number | null;
   last_success: number | null;
   last_failure: number | null;
   last_probe: number | null;
