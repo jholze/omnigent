@@ -1,0 +1,416 @@
+{
+  "_readme": [
+    "Labels as code for this fork. .github/fork/scripts/sync_labels.py applies it;",
+    "see .github/fork/README.md. Upstream labels keep upstream's name and color.",
+    "renames: a GitHub default label is renamed in place (attached issues keep it).",
+    "skipped_upstream: upstream labels left out on purpose, with the reason; the",
+    "upstream diff reports any upstream label that is in neither list."
+  ],
+  "upstream": "omnigent-ai/omnigent",
+  "labels": [
+    {
+      "name": "Bug",
+      "color": "EB5757",
+      "description": "Something isn't working",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:android",
+      "color": "3ddc84",
+      "description": "Android app shell",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:auth",
+      "color": "0052cc",
+      "description": "Authentication and credentials",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:db",
+      "color": "0e8a16",
+      "description": "Database, persistence, and migrations",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:harness-t1",
+      "color": "5319e7",
+      "description": "Highest-usage harnesses",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:harness-t2",
+      "color": "7057ff",
+      "description": "Mainline harnesses",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:harness-t3",
+      "color": "bfd4f2",
+      "description": "Lower-usage harnesses",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:harnesses",
+      "color": "c5def5",
+      "description": "Component: SDK harnesses (Claude, Cursor, etc.)",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:infra",
+      "color": "c5def5",
+      "description": "Component: CI/CD, Docker, deployment, packaging",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:ios",
+      "color": "1d76db",
+      "description": "iOS app shell",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:policies",
+      "color": "c5def5",
+      "description": "Component: safety policies, guardrails",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:repr",
+      "color": "c5def5",
+      "description": "Component: serialization, representation layer",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:runner",
+      "color": "c5def5",
+      "description": "Component: agent runner, execution engine",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:sandbox",
+      "color": "b60205",
+      "description": "Sandbox isolation and egress",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:server",
+      "color": "c5def5",
+      "description": "Component: server, API, session management",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:tui",
+      "color": "c5def5",
+      "description": "Component: terminal UI, REPL, CLI",
+      "source": "upstream"
+    },
+    {
+      "name": "comp:web-ui",
+      "color": "c5def5",
+      "description": "Component: web frontend (ap-web)",
+      "source": "upstream"
+    },
+    {
+      "name": "dependencies",
+      "color": "0366d6",
+      "description": "Pull requests that update a dependency file",
+      "source": "upstream"
+    },
+    {
+      "name": "Docs",
+      "color": "0075ca",
+      "description": "Improvements or additions to documentation",
+      "source": "upstream"
+    },
+    {
+      "name": "duplicate",
+      "color": "cfd3d7",
+      "description": "This issue or pull request already exists",
+      "source": "upstream"
+    },
+    {
+      "name": "Feature",
+      "color": "BB87FC",
+      "description": "New feature or request",
+      "source": "upstream"
+    },
+    {
+      "name": "focus: ux",
+      "color": "4EA7FC",
+      "description": "",
+      "source": "upstream"
+    },
+    {
+      "name": "github_actions",
+      "color": "000000",
+      "description": "Pull requests that update GitHub Actions code",
+      "source": "upstream"
+    },
+    {
+      "name": "good first issue",
+      "color": "7057ff",
+      "description": "Good for newcomers",
+      "source": "upstream"
+    },
+    {
+      "name": "help wanted",
+      "color": "008672",
+      "description": "Extra attention is needed",
+      "source": "upstream"
+    },
+    {
+      "name": "intentional-api-break",
+      "color": "b60205",
+      "description": "Intentional client/server compatibility change with a documented migration.",
+      "source": "upstream"
+    },
+    {
+      "name": "invalid",
+      "color": "e4e669",
+      "description": "This doesn't seem right",
+      "source": "upstream"
+    },
+    {
+      "name": "javascript",
+      "color": "168700",
+      "description": "Pull requests that update javascript code",
+      "source": "upstream"
+    },
+    {
+      "name": "needs-demo",
+      "color": "e4e669",
+      "description": "PR needs a demo screenshot or recording",
+      "source": "upstream"
+    },
+    {
+      "name": "needs-info",
+      "color": "d876e3",
+      "description": "Issue needs more information from the reporter",
+      "source": "upstream"
+    },
+    {
+      "name": "needs-issue",
+      "color": "d93f0b",
+      "description": "PR references no issue; closed after 7 days",
+      "source": "upstream"
+    },
+    {
+      "name": "needs-triage",
+      "color": "ededed",
+      "description": "",
+      "source": "upstream"
+    },
+    {
+      "name": "nightly-failure",
+      "color": "b60205",
+      "description": "A scheduled/nightly test suite failed on consecutive runs",
+      "source": "upstream"
+    },
+    {
+      "name": "P0-critical",
+      "color": "d73a4a",
+      "description": "Priority: service down, data loss, security vulnerability",
+      "source": "upstream"
+    },
+    {
+      "name": "P1-high",
+      "color": "e99695",
+      "description": "Priority: major feature broken, no workaround",
+      "source": "upstream"
+    },
+    {
+      "name": "P2-medium",
+      "color": "fbca04",
+      "description": "Priority: bug with workaround, important feature request",
+      "source": "upstream"
+    },
+    {
+      "name": "P3-low",
+      "color": "0e8a16",
+      "description": "Priority: minor issue, cosmetic, nice-to-have",
+      "source": "upstream"
+    },
+    {
+      "name": "python",
+      "color": "2b67c6",
+      "description": "Pull requests that update python code",
+      "source": "upstream"
+    },
+    {
+      "name": "python:uv",
+      "color": "2b67c6",
+      "description": "Pull requests that update python:uv code",
+      "source": "upstream"
+    },
+    {
+      "name": "question",
+      "color": "d876e3",
+      "description": "Further information is requested",
+      "source": "upstream"
+    },
+    {
+      "name": "rust",
+      "color": "000000",
+      "description": "Pull requests that update rust code",
+      "source": "upstream"
+    },
+    {
+      "name": "severity:S0",
+      "color": "8b0000",
+      "description": "Critical severity",
+      "source": "upstream"
+    },
+    {
+      "name": "severity:S1",
+      "color": "d93f0b",
+      "description": "High severity",
+      "source": "upstream"
+    },
+    {
+      "name": "severity:S2",
+      "color": "fbca04",
+      "description": "Medium severity",
+      "source": "upstream"
+    },
+    {
+      "name": "severity:S3",
+      "color": "c5def5",
+      "description": "Low or uncertain severity",
+      "source": "upstream"
+    },
+    {
+      "name": "size/L",
+      "color": "ededed",
+      "description": "Pull request size: L",
+      "source": "upstream"
+    },
+    {
+      "name": "size/M",
+      "color": "ededed",
+      "description": "Pull request size: M",
+      "source": "upstream"
+    },
+    {
+      "name": "size/S",
+      "color": "ededed",
+      "description": "Pull request size: S",
+      "source": "upstream"
+    },
+    {
+      "name": "size/XL",
+      "color": "ededed",
+      "description": "Pull request size: XL",
+      "source": "upstream"
+    },
+    {
+      "name": "size/XS",
+      "color": "ededed",
+      "description": "Pull request size: XS",
+      "source": "upstream"
+    },
+    {
+      "name": "stale",
+      "color": "ededed",
+      "description": "",
+      "source": "upstream"
+    },
+    {
+      "name": "triaged",
+      "color": "0075ca",
+      "description": "Issue has been triaged by the bot",
+      "source": "upstream"
+    },
+    {
+      "name": "waiting-for-review",
+      "color": "ededed",
+      "description": "",
+      "source": "upstream"
+    },
+    {
+      "name": "waiting-on-author",
+      "color": "65d9a6",
+      "description": "",
+      "source": "upstream"
+    },
+    {
+      "name": "wontfix",
+      "color": "ffffff",
+      "description": "This will not be worked on",
+      "source": "upstream"
+    },
+    {
+      "name": "fork:own-feature",
+      "color": "6f42c1",
+      "description": "Fork-only capability, not in upstream",
+      "source": "fork"
+    },
+    {
+      "name": "fork:upstream-sync",
+      "color": "0e8a16",
+      "description": "Merges upstream omnigent-ai/omnigent into the fork",
+      "source": "fork"
+    },
+    {
+      "name": "fork:upstream-candidate",
+      "color": "a2eeef",
+      "description": "Fork change worth proposing upstream",
+      "source": "fork"
+    },
+    {
+      "name": "fork:deploy",
+      "color": "f9d0c4",
+      "description": "Local deployment, release, or operations of the fork",
+      "source": "fork"
+    },
+    {
+      "name": "fork:chore",
+      "color": "d4c5f9",
+      "description": "Refactor, test, CI, or build change with no user impact",
+      "source": "fork"
+    }
+  ],
+  "renames": {
+    "bug": "Bug",
+    "documentation": "Docs",
+    "enhancement": "Feature",
+    "accessibility": "focus: ux"
+  },
+  "skipped_upstream": {
+    "0.3.0": "Version label; the fork versions releases, not issues.",
+    "0.5.0": "Version label; the fork versions releases, not issues.",
+    "approved": "Upstream maintainer-approval workflow; not run on the fork.",
+    "area: oss": "Upstream product area; the fork has one product.",
+    "automerge": "Upstream merge-queue CI; the fork merges by hand.",
+    "databricks-contributor": "Upstream contributor affiliation.",
+    "dependency-floor-approved": "Upstream internal package-mirror approval.",
+    "devin": "Upstream bot-authored PR marker.",
+    "DNB": "Upstream-internal marker without a description.",
+    "e2e-approved": "Gates secret-bearing E2E on upstream fork PRs; fork CI has no such gate.",
+    "error-analysis-agent-created": "Upstream error-analysis agent marker.",
+    "feature:ready": "Upstream-internal marker without a description.",
+    "focus: community": "Upstream roadmap focus.",
+    "focus: managed": "Upstream roadmap focus.",
+    "focus: oss": "Upstream roadmap focus.",
+    "git-credential": "Upstream-internal marker without a description.",
+    "needs-doc-update": "Upstream doc-sync workflow; disabled on the fork.",
+    "no-doc-update": "Upstream doc-sync workflow; disabled on the fork.",
+    "openui-trial": "Upstream trial marker.",
+    "review-sla-escalated": "Upstream reviewer-SLA workflow; one maintainer on the fork.",
+    "ruby": "Dependabot ecosystem the fork does not use.",
+    "Sandbox": "Legacy duplicate of comp:sandbox.",
+    "skip-e2e-ui-test": "Upstream CI switch; fork CI does not read it.",
+    "skip-security-scan": "Upstream security gate; not run on the fork.",
+    "source:brickroad": "Upstream intake source.",
+    "spam-check": "Upstream abuse triage; the fork accepts no outside issues.",
+    "Stack B (post-MVP)": "Upstream roadmap stack.",
+    "ui-preview": "Upstream preview deployments; not available on the fork.",
+    "update-ui-snapshot": "Upstream UI-snapshot workflow; disabled on the fork.",
+    "validated:already_fixed": "Upstream repro-agent state.",
+    "validated:likely_repro": "Upstream repro-agent state.",
+    "validated:needs_manual_review": "Upstream repro-agent state.",
+    "validated:needs_more_info": "Upstream repro-agent state.",
+    "validated:not_reproduced": "Upstream repro-agent state.",
+    "validated:reproduced": "Upstream repro-agent state.",
+    "validating": "Upstream repro-agent state."
+  }
+}

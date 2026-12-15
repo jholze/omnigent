@@ -74,6 +74,9 @@ ZYGOTE_ENABLED_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE"
 # zygote to fork its harness children (which then share the harness import
 # graph copy-on-write), instead of exec'ing a fresh interpreter per harness.
 ZYGOTE_HARNESS_FD_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_HARNESS_FD"
+# Pid of the forked runner that owns that fd. A process exec'd from the runner
+# inherits the env but not the socket, so it must not trust the fd number.
+ZYGOTE_HARNESS_PID_ENV_VAR = "OMNIGENT_RUNNER_ZYGOTE_HARNESS_PID"
 # Env var the zygote sets on each forked HARNESS child so its parent-death
 # watchdog probes the runner pid explicitly rather than trusting os.getppid()
 # (which is the zygote, not the runner, for a zygote-forked harness).
@@ -292,6 +295,7 @@ def _apply_child_env(request: dict[str, Any]) -> None:
     # zygote or reuses a now-closed fd.
     os.environ.pop(ZYGOTE_CONTROL_FD_ENV_VAR, None)
     os.environ.pop(ZYGOTE_HARNESS_FD_ENV_VAR, None)
+    os.environ.pop(ZYGOTE_HARNESS_PID_ENV_VAR, None)
     if inherited_tty_fd is not None:
         os.environ[LOG_TTY_FD_ENV_VAR] = inherited_tty_fd
     else:
@@ -310,6 +314,9 @@ def _run_child(request: dict[str, Any], harness_fd: int) -> None:
     :param harness_fd: fd of this runner's own control socket back to the
         zygote, exported so the runner can request harness forks.
     """
+    # Wire stdio first so a failure in the setup below lands in the runner's
+    # own log, which the host's exit report reads, not in the zygote's.
+    _wire_child_stdio(request.get("log_path"))
     _apply_child_env(request)
     workspace = request.get("cwd")
     if not isinstance(workspace, str):
@@ -318,8 +325,7 @@ def _run_child(request: dict[str, Any], harness_fd: int) -> None:
     # Tell the runner its harness-fork channel fd (set after the env replace so
     # it survives the clear).
     os.environ[ZYGOTE_HARNESS_FD_ENV_VAR] = str(harness_fd)
-
-    _wire_child_stdio(request.get("log_path"))
+    os.environ[ZYGOTE_HARNESS_PID_ENV_VAR] = str(os.getpid())
 
     # Test seam: exercise fork/reap/poll without booting a real runner. Honored
     # only when set in the fork payload's env (never in production launches).
@@ -814,7 +820,7 @@ class _ZygoteServer:
             if harness_pid in self._live:
                 self._orphaned.add(harness_pid)
                 # Signal the pid, never the group: everything the zygote forks
-                # shares the daemon's group, so a killpg would take it down too.
+                # shares the zygote's group, so a killpg would take it down too.
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.kill(harness_pid, signal.SIGTERM)
         with contextlib.suppress(OSError):

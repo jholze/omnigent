@@ -16,7 +16,9 @@ import functools
 import inspect
 from collections.abc import Callable
 from enum import Enum
-from typing import Any, ParamSpec, TypeVar, cast
+from typing import Any, Literal, LiteralString, ParamSpec, TypeVar, cast
+
+from omnigent.util.uuid import normalize_uuid
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
@@ -179,15 +181,21 @@ class ErrorCode:
         §Elicitation completion invariant.
     :cvar RUNNER_UNAVAILABLE: No online runner can serve the
         requested dispatch (HTTP 503).
+    :cvar HOST_OFFLINE: A native message found its session's user-run
+        host offline, and the client said it keeps the message and sends it
+        once the host reconnects (HTTP 503). Nothing was recorded.
     :cvar WRONG_REPLICA: The session's bound runner exists but its
         tunnel is not registered on the replica that served this request
         (HTTP 400). When replicas are sharded by host, a request keyed for
         one host can reach a replica that doesn't hold its tunnel — the key
         doesn't match where the tunnel lives. The request itself is valid
         (the same bytes succeed on the right replica), so the fix is to
-        re-address it: reissue WITHOUT the key and reach the host via the
-        default route. Distinct from ``RUNNER_UNAVAILABLE`` (no runner
-        bound anywhere), which no re-addressing can fix.
+        re-address it: a request not keyed to the host resends keyed to it,
+        and one already keyed to it resends WITHOUT the key to reach a tunnel
+        on the default route. :class:`WrongReplicaError` names that key; an
+        error without one (a binding that changed mid-request) retries
+        unchanged. Distinct from ``RUNNER_UNAVAILABLE`` (no runner bound
+        anywhere), which no re-addressing can fix.
     :cvar UNAUTHORIZED: No valid authentication credentials (HTTP 401).
     :cvar FORBIDDEN: Authenticated but insufficient permissions (HTTP 403).
     :cvar RUNNER_CAPABILITY_MISMATCH: The selected runner cannot
@@ -241,14 +249,21 @@ class ErrorCode:
     INVALID_INPUT = "invalid_input"
     ALREADY_EXISTS = "already_exists"
     CONFLICT = "conflict"
+    FACTORY_ROLE_AGENT_REQUIRED = "factory_role_agent_required"
+    FACTORY_ROUTER_UNAVAILABLE = "factory_router_unavailable"
     INTERNAL_ERROR = "internal_error"
+    STORAGE_UNAVAILABLE = "storage_unavailable"
+    STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
+    HOST_OFFLINE = "host_offline"
     WRONG_REPLICA = "wrong_replica"
     RUNNER_CAPABILITY_MISMATCH = "runner_capability_mismatch"
     # Keep the string equal to frames.HARNESS_NOT_CONFIGURED_ERROR_CODE —
     # the host's wire error code passes through as the API error code.
     HARNESS_NOT_CONFIGURED = "harness_not_configured"
+    REFRESH_UNSUPPORTED = "refresh_unsupported"
+    LOGIN_UNSUPPORTED = "login_unsupported"
     WORKSPACE_MISSING = "workspace_missing"
     SESSION_AGENT_MISSING = "session_agent_missing"
     UPSTREAM_CANCELLED = "upstream_cancelled"
@@ -267,6 +282,8 @@ class ErrorCode:
     TOO_MANY_DM_PRINCIPALS = "too_many_dm_principals"
     NOT_A_MEMBER = "not_a_member"
     AGENT_OWNER_REQUIRED = "agent_owner_required"
+    # A project-scoped agent account reached an endpoint class outside its scope.
+    OUT_OF_SCOPE = "out_of_scope"
     CLIENT_ID_CONFLICT = "client_id_conflict"
     # Agent-account bot path. ``rate_limited`` is the stable code for both the
     # MCP request cap and the chat-post cap. ``bot_streak_limit`` stops a run
@@ -277,6 +294,10 @@ class ErrorCode:
     AGENT_ACCOUNTS_UNCONFIGURED = "agent_accounts_unconfigured"
     INVALID_WEBHOOK = "invalid_webhook"
     BOT_SESSION_QUOTA = "bot_session_quota"
+    # Automatic approvals (ADR-0012): a second answer to an escalation, or an
+    # attempt to approve a call the approval policy always denies.
+    ALREADY_RESOLVED = "already_resolved"
+    POLICY_DENIED = "policy_denied"
 
 
 # Client-facing text for ``SESSION_AGENT_MISSING``: the session's agent was
@@ -299,12 +320,18 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.INVALID_INPUT: 400,
     ErrorCode.ALREADY_EXISTS: 409,
     ErrorCode.CONFLICT: 409,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: 400,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: 409,
     ErrorCode.INTERNAL_ERROR: 500,
+    ErrorCode.STORAGE_UNAVAILABLE: 503,
+    ErrorCode.STORED_CONTENT_UNREADABLE: 500,
     # Harness protocol violations are server-side bugs in the
     # harness implementation — surface as 500 (no client action
     # can fix them; investigation needed in the harness wrap).
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: 500,
     ErrorCode.RUNNER_UNAVAILABLE: 503,
+    # 503 like RUNNER_UNAVAILABLE: the send succeeds once the host is back.
+    ErrorCode.HOST_OFFLINE: 503,
     # 400, not 503: the request reached a replica that can't serve it, but the
     # request is valid — the fix is to re-address it (reissue without the key),
     # not to wait and retry. A 4xx also keeps this expected routing event out of
@@ -318,6 +345,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     # can't satisfy it until the user runs `omnigent setup` there —
     # neither a 400 (input is fine) nor a 503 (a retry won't help).
     ErrorCode.HARNESS_NOT_CONFIGURED: 412,
+    ErrorCode.REFRESH_UNSUPPORTED: 409,
+    ErrorCode.LOGIN_UNSUPPORTED: 409,
     ErrorCode.WORKSPACE_MISSING: 410,
     # 410 Gone, like WORKSPACE_MISSING: a valid request whose bound agent was
     # deleted; a retry cannot recreate it.
@@ -346,6 +375,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.TOO_MANY_DM_PRINCIPALS: 422,
     ErrorCode.NOT_A_MEMBER: 403,
     ErrorCode.AGENT_OWNER_REQUIRED: 403,
+    ErrorCode.OUT_OF_SCOPE: 403,
     ErrorCode.CLIENT_ID_CONFLICT: 409,
     ErrorCode.RATE_LIMITED: 429,
     ErrorCode.BOT_STREAK_LIMIT: 409,
@@ -353,6 +383,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: 503,
     ErrorCode.INVALID_WEBHOOK: 422,
     ErrorCode.BOT_SESSION_QUOTA: 409,
+    ErrorCode.ALREADY_RESOLVED: 409,
+    ErrorCode.POLICY_DENIED: 409,
 }
 
 
@@ -369,8 +401,12 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.INVALID_INPUT: ErrorCategory.USER,
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
     ErrorCode.CONFLICT: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorCategory.SERVER,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorCategory.SERVER,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorCategory.SERVER,
     # WRONG_REPLICA is a routing/sharding artifact we own. It is expected and
     # self-healing, so it must not page: keep alert severity a separate axis.
@@ -378,8 +414,12 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # A valid request the caller cannot fix by retry or re-input; the
     # deployment/host must change.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorCategory.CONFIG,
+    # The human's own machine is asleep or disconnected.
+    ErrorCode.HOST_OFFLINE: ErrorCategory.USER,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorCategory.CONFIG,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorCategory.CONFIG,
+    ErrorCode.REFRESH_UNSUPPORTED: ErrorCategory.CONFIG,
+    ErrorCode.LOGIN_UNSUPPORTED: ErrorCategory.CONFIG,
     # The human deleted their own workspace on the host.
     ErrorCode.WORKSPACE_MISSING: ErrorCategory.USER,
     # The session's agent was deleted or rebound; the caller must recreate the
@@ -406,6 +446,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.TOO_MANY_DM_PRINCIPALS: ErrorCategory.USER,
     ErrorCode.NOT_A_MEMBER: ErrorCategory.USER,
     ErrorCode.AGENT_OWNER_REQUIRED: ErrorCategory.USER,
+    ErrorCode.OUT_OF_SCOPE: ErrorCategory.USER,
     ErrorCode.CLIENT_ID_CONFLICT: ErrorCategory.USER,
     ErrorCode.RATE_LIMITED: ErrorCategory.USER,
     ErrorCode.BOT_STREAK_LIMIT: ErrorCategory.USER,
@@ -413,6 +454,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorCategory.CONFIG,
     ErrorCode.INVALID_WEBHOOK: ErrorCategory.USER,
     ErrorCode.BOT_SESSION_QUOTA: ErrorCategory.USER,
+    ErrorCode.ALREADY_RESOLVED: ErrorCategory.USER,
+    ErrorCode.POLICY_DENIED: ErrorCategory.USER,
 }
 
 
@@ -436,6 +479,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     # Nothing proceeds until the caller authenticates.
     ErrorCode.UNAUTHORIZED: ErrorImpact.BLOCKING,
     ErrorCode.INTERNAL_ERROR: ErrorImpact.BLOCKING,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorImpact.TRANSIENT,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorImpact.BLOCKING,
@@ -446,6 +491,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     # artifact the client re-addresses, and an upstream cancellation a retry
     # outlives. No progress is lost.
     ErrorCode.RUNNER_UNAVAILABLE: ErrorImpact.TRANSIENT,
+    ErrorCode.HOST_OFFLINE: ErrorImpact.TRANSIENT,
     ErrorCode.WRONG_REPLICA: ErrorImpact.TRANSIENT,
     ErrorCode.UPSTREAM_CANCELLED: ErrorImpact.TRANSIENT,
     # A single rejected request; the session stays healthy and usable.
@@ -455,6 +501,10 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorImpact.BENIGN,
+    ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
+    ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
     # Team-chat validation/access rejections leave the workspace healthy.
     ErrorCode.EMPTY_BODY: ErrorImpact.BENIGN,
@@ -469,6 +519,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.TOO_MANY_DM_PRINCIPALS: ErrorImpact.BENIGN,
     ErrorCode.NOT_A_MEMBER: ErrorImpact.BENIGN,
     ErrorCode.AGENT_OWNER_REQUIRED: ErrorImpact.BENIGN,
+    ErrorCode.OUT_OF_SCOPE: ErrorImpact.BENIGN,
     ErrorCode.CLIENT_ID_CONFLICT: ErrorImpact.BENIGN,
     # The caller waits and retries; nothing in the conversation is lost.
     ErrorCode.RATE_LIMITED: ErrorImpact.TRANSIENT,
@@ -477,6 +528,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorImpact.BLOCKING,
     ErrorCode.INVALID_WEBHOOK: ErrorImpact.BENIGN,
     ErrorCode.BOT_SESSION_QUOTA: ErrorImpact.BENIGN,
+    ErrorCode.ALREADY_RESOLVED: ErrorImpact.BENIGN,
+    ErrorCode.POLICY_DENIED: ErrorImpact.BENIGN,
 }
 
 
@@ -503,14 +556,21 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
+    ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.RUNNER_CAPABILITY_MISMATCH: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HARNESS_NOT_CONFIGURED: ErrorPhase.HARNESS_SETUP,
+    ErrorCode.REFRESH_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
+    ErrorCode.LOGIN_UNSUPPORTED: ErrorPhase.HARNESS_SETUP,
     ErrorCode.WORKSPACE_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.SESSION_AGENT_MISSING: ErrorPhase.HARNESS_SETUP,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
+    ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,
+    ErrorCode.STORED_CONTENT_UNREADABLE: ErrorPhase.REQUEST,
     # Context-driven: a backing call can be cancelled or denied while serving
     # any stage.
     ErrorCode.UPSTREAM_CANCELLED: ErrorPhase.UNKNOWN,
@@ -529,6 +589,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.TOO_MANY_DM_PRINCIPALS: ErrorPhase.REQUEST,
     ErrorCode.NOT_A_MEMBER: ErrorPhase.REQUEST,
     ErrorCode.AGENT_OWNER_REQUIRED: ErrorPhase.REQUEST,
+    ErrorCode.OUT_OF_SCOPE: ErrorPhase.REQUEST,
     ErrorCode.CLIENT_ID_CONFLICT: ErrorPhase.REQUEST,
     ErrorCode.RATE_LIMITED: ErrorPhase.REQUEST,
     ErrorCode.BOT_STREAK_LIMIT: ErrorPhase.REQUEST,
@@ -536,6 +597,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED: ErrorPhase.REQUEST,
     ErrorCode.INVALID_WEBHOOK: ErrorPhase.REQUEST,
     ErrorCode.BOT_SESSION_QUOTA: ErrorPhase.REQUEST,
+    ErrorCode.ALREADY_RESOLVED: ErrorPhase.REQUEST,
+    ErrorCode.POLICY_DENIED: ErrorPhase.REQUEST,
 }
 
 
@@ -629,6 +692,69 @@ class OmnigentError(Exception):
         return self._phase_override or phase_for_code(self.code)
 
 
+class HarnessConfigurationError(OmnigentError):
+    """Keep a framework-authored repair separate from private configuration details."""
+
+    def __init__(
+        self,
+        client_message: LiteralString,
+        *,
+        diagnostic: str | None = None,
+    ) -> None:
+        self.client_message = client_message
+        super().__init__(diagnostic or self.client_message, code=ErrorCode.INVALID_INPUT)
+
+
+class CodexSignerConfigurationError(OmnigentError):
+    """Fixed public guidance for recognized signer-backed Codex setup failures."""
+
+    def __init__(
+        self, reason: Literal["auth_command", "worker_egress", "profile", "state", "binding"]
+    ) -> None:
+        self.client_message = {
+            "auth_command": (
+                "signer-backed Codex conflicts with HARNESS_CODEX_GATEWAY_AUTH_COMMAND; "
+                "remove that environment override and retry."
+            ),
+            "worker_egress": (
+                "signer-backed Codex does not support os_env.sandbox.egress_rules or tcp_egress; "
+                "brokered sessions are model-only. Remove those worker egress declarations "
+                "and use model_egress for model routes."
+            ),
+            "profile": (
+                "signer-backed Codex requires an explicit Databricks profile. "
+                "Set the Databricks provider's 'profile' and retry."
+            ),
+            "state": (
+                "signer-backed Codex requires configured provider state. "
+                "Run the provider's Codex setup and retry."
+            ),
+            "binding": (
+                "signer-backed Codex requires a supported trusted model endpoint; "
+                "run the provider's Codex setup and retry."
+            ),
+        }[reason]
+        super().__init__(self.client_message, code=ErrorCode.INVALID_INPUT)
+
+
+class KimiAuthConfigurationError(OmnigentError):
+    """Fixed public guidance for Kimi's unsupported per-invocation auth."""
+
+    client_message = (
+        "The 'kimi' harness does not support per-invocation provider / "
+        "auth injection: upstream kimi has no per-spawn config override "
+        "(no ``--config-file`` / ``--mcp-config-file``). Remove "
+        "``executor.auth`` from the spec and configure the provider once "
+        "via `kimi provider add` in $KIMI_CODE_HOME/config.toml (default "
+        "~/.kimi-code/config.toml), then pin the "
+        "resulting model id in the agent spec. Omnigent-side provider "
+        "injection is a deferred follow-up."
+    )
+
+    def __init__(self) -> None:
+        super().__init__(self.client_message, code=ErrorCode.INVALID_INPUT)
+
+
 class StaleCursorError(OmnigentError):
     """A pagination cursor row no longer exists.
 
@@ -650,6 +776,26 @@ class StaleCursorError(OmnigentError):
             code=ErrorCode.STALE_CURSOR,
         )
         self.cursor_id = cursor_id
+
+
+class WrongReplicaError(OmnigentError):
+    """A request reached a replica that does not hold its host's tunnel.
+
+    The HTTP error handler compares ``host_id`` with the request's slice key to
+    tell the client whether to resend keyed to the host or without the key.
+
+    :param message: What is not on this replica, e.g.
+        ``"host 'laptop' is on another replica"``.
+    :param host_id: The host whose tunnel serves the request, e.g.
+        ``"a1b2c3d4..."``. Stored in the bare-hex form the host dials with,
+        since ingress routes on the literal key.
+    :param replay_safe: Whether this refusal is certified to precede every write.
+    """
+
+    def __init__(self, message: str, *, host_id: str, replay_safe: bool = False) -> None:
+        super().__init__(message, code=ErrorCode.WRONG_REPLICA)
+        self.host_id = normalize_uuid(host_id)
+        self.replay_safe = replay_safe
 
 
 # Full-enumeration attempts before a persistently stale cursor propagates.

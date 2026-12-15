@@ -36,7 +36,7 @@ from omnigent.routing.outcome import (
     record_review_result,
 )
 from omnigent.routing.replay import replay_decisions
-from omnigent.runner.pr_actions import submit_review_verdict
+from omnigent.runner.pr_actions import record_verdict_routing_outcome
 from omnigent.server.ci_runs import record_ci_run_event
 
 # ── DB / store helpers ────────────────────────────────────────────────────────
@@ -239,12 +239,17 @@ class TestAC1_DurableOutcomeRecord:
                     model="claude-haiku",
                 )
 
-            updated = record_ci_run_event(
-                conv_id,
-                {"status": "passed"},
-                conversation_store=store,
+            _ci_payload = {
+                "run_id": "ci_test_1",
+                "name": "Tests",
+                "status": "passed",
+                "started_at": 0.0,
+                "updated_at": 1.0,
+                "finished_at": 1.0,
+            }
+            asyncio.get_event_loop().run_until_complete(
+                record_ci_run_event(conv_id, _ci_payload, conversation_store=store)
             )
-            assert updated is True
 
             outcome = store.get_routing_outcome_for_session(conv_id)
             assert outcome is not None
@@ -262,12 +267,20 @@ class TestAC1_DurableOutcomeRecord:
             with session_maker("seed") as sess:
                 _seed_routing_decision(sess, conv_id=conv_id, decision_id=decision_id)
 
-            updated = record_ci_run_event(conv_id, {"status": "running"}, conversation_store=store)
-            assert updated is False
+            _ci_payload = {
+                "run_id": "ci_test_1",
+                "name": "Tests",
+                "status": "running",
+                "started_at": 0.0,
+                "updated_at": 0.5,
+            }
+            asyncio.get_event_loop().run_until_complete(
+                record_ci_run_event(conv_id, _ci_payload, conversation_store=store)
+            )
             assert store.get_routing_outcome_for_session(conv_id) is None
 
     def test_outcome_created_on_review_verdict(self, session_maker) -> None:
-        """submit_review_verdict creates a routing_outcome row on APPROVE."""
+        """record_verdict_routing_outcome creates a routing_outcome row on APPROVE."""
         store = _StubConversationStore(session_maker)
         conv_id = _make_conv_id()
         decision_id = _make_decision_id()
@@ -276,7 +289,7 @@ class TestAC1_DurableOutcomeRecord:
             with session_maker("seed") as sess:
                 _seed_routing_decision(sess, conv_id=conv_id, decision_id=decision_id)
 
-            updated = submit_review_verdict(conv_id, "APPROVE", conversation_store=store)
+            updated = record_verdict_routing_outcome(conv_id, "APPROVE", conversation_store=store)
             assert updated is True
 
             outcome = store.get_routing_outcome_for_session(conv_id)
@@ -293,16 +306,16 @@ class TestAC1_DurableOutcomeRecord:
             with session_maker("seed") as sess:
                 _seed_routing_decision(sess, conv_id=conv_id, decision_id=_make_decision_id())
 
-            submit_review_verdict(conv_id, "REQUEST_CHANGES", conversation_store=store)
+            record_verdict_routing_outcome(conv_id, "REQUEST_CHANGES", conversation_store=store)
             outcome = store.get_routing_outcome_for_session(conv_id)
             assert outcome is not None
             assert outcome["review_result"] == "failed"
             assert outcome["quality"] == "fail"
 
     def test_no_session_id_logs_miss(self) -> None:
-        """submit_review_verdict with session_id=None returns False (miss logged)."""
+        """record_verdict_routing_outcome with session_id=None returns False (miss logged)."""
         store = MagicMock()
-        result = submit_review_verdict(None, "APPROVE", conversation_store=store)
+        result = record_verdict_routing_outcome(None, "APPROVE", conversation_store=store)
         assert result is False
         store.record_routing_review_outcome.assert_not_called()
 
@@ -315,7 +328,17 @@ class TestAC1_DurableOutcomeRecord:
             with session_maker("seed") as sess:
                 _seed_routing_decision(sess, conv_id=conv_id, decision_id=_make_decision_id())
 
-            record_ci_run_event(conv_id, {"status": "failed"}, conversation_store=store)
+            _ci_payload = {
+                "run_id": "ci_test_1",
+                "name": "Tests",
+                "status": "failed",
+                "started_at": 0.0,
+                "updated_at": 1.0,
+                "finished_at": 1.0,
+            }
+            asyncio.get_event_loop().run_until_complete(
+                record_ci_run_event(conv_id, _ci_payload, conversation_store=store)
+            )
 
         # Reopen a fresh session maker from the same engine — simulates restart.
         new_session_maker = make_named_managed_session_maker(
@@ -809,12 +832,25 @@ class TestReworkCount:
             with session_maker("seed") as sess:
                 _seed_routing_decision(sess, conv_id=conv_id, decision_id=_make_decision_id())
 
+            _fail_payload = {
+                "run_id": "ci_test_1",
+                "name": "Tests",
+                "status": "failed",
+                "started_at": 0.0,
+                "updated_at": 1.0,
+                "finished_at": 1.0,
+            }
             # First failure.
-            record_ci_run_event(conv_id, {"status": "failed"}, conversation_store=store)
+            asyncio.get_event_loop().run_until_complete(
+                record_ci_run_event(conv_id, _fail_payload, conversation_store=store)
+            )
             outcome1 = store.get_routing_outcome_for_session(conv_id)
             assert outcome1["rework_count"] == 0
 
-            # Second failure.
-            record_ci_run_event(conv_id, {"status": "failed"}, conversation_store=store)
+            # Second failure — same run_id arrives again after a fix attempt.
+            _fail2 = {**_fail_payload, "run_id": "ci_test_2"}
+            asyncio.get_event_loop().run_until_complete(
+                record_ci_run_event(conv_id, _fail2, conversation_store=store)
+            )
             outcome2 = store.get_routing_outcome_for_session(conv_id)
             assert outcome2["rework_count"] == 1

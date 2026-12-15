@@ -54,13 +54,14 @@ import os
 import secrets
 import shlex
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
+from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
@@ -87,7 +88,21 @@ from omnigent.inner.executor import (
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.process_logging import current_process_log_path, display_log_path
 
+from .sandbox import (
+    HarnessSandboxPreparationError,
+    HarnessSandboxValidationError,
+    harness_sandbox_preparation,
+    validate_harness_sandbox,
+)
+
 logger = logging.getLogger(__name__)
+
+ACP_CANCEL_GRACE_SECONDS = 1.0
+_ACP_TERMINATION_TIMEOUT_SECONDS = 5.0
+_ACP_CLEANUP_HEADROOM_SECONDS = 1.0
+ACP_REAP_TIMEOUT_SECONDS = (
+    ACP_CANCEL_GRACE_SECONDS + _ACP_TERMINATION_TIMEOUT_SECONDS + _ACP_CLEANUP_HEADROOM_SECONDS
+)
 
 # ACP's JSON-RPC schema is agent-owned and extensible; consumers narrow fields
 # before use.
@@ -211,8 +226,9 @@ class AcpAgentConfig:
         spawn, e.g. ``("XAI_API_KEY",)``. The spawn env is deny-by-default and
         this executor drives an arbitrary agent, so it cannot infer the family
         the agent authenticates with — an agent that reads a variable must name
-        it here (or in ``os_env.sandbox.env_passthrough``) or it starts
-        unauthenticated. Names only; values come from the host environment.
+        it here, in ``os_env.sandbox.env_passthrough``, or in the host owner's
+        ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``. Names only; values come from the
+        host environment.
     :param permission_mode: Omnigent permission stance, e.g. ``"auto"``
         (default) or ``"bypassPermissions"``. Only the latter changes anything:
         it skips the human approval card for a request no policy had an opinion
@@ -259,6 +275,8 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    fallback_enabled: bool = False
+    fallback_plan: str | None = None
 
 
 class _AcpModelSwitchError(RuntimeError):
@@ -436,6 +454,26 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
         ) from None
 
 
+def _resolve_policy_cwd(
+    cwd: str | None, os_env: OSEnvSpec | None, *, session_id: str | None = None
+) -> str:
+    """Give confined sessions fixed guidance when their working directory is unavailable."""
+    sandbox_requested = os_env is not None and (
+        os_env.sandbox is None or os_env.sandbox.type != "none"
+    )
+    with harness_sandbox_preparation() if sandbox_requested else contextlib.nullcontext():
+        try:
+            return _resolve_cwd(cwd, session_id=session_id)
+        except RuntimeError as exc:
+            if not sandbox_requested:
+                raise
+            raise HarnessSandboxValidationError(str(exc), reason="cwd_unavailable") from exc
+
+
+if TYPE_CHECKING:
+    from omnigent.inner.provider_fallback import TurnFallback
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
@@ -460,9 +498,12 @@ class AcpExecutor(Executor):
             a vendor wrap). The default is protocol-only,
             so the generic ``acp`` harness reads no vendor field.
         """
+        self._fallback: TurnFallback | None = None
+        self._alternate: AcpExecutor | None = None
+        self._active_worker: AcpExecutor = self
         self._config = config
         self._extension = extension
-        self._cwd = _resolve_cwd(cwd)
+        self._cwd = _resolve_policy_cwd(cwd, os_env)
         self._os_env = os_env
         # Advertise ``clientCapabilities.fs`` so the agent delegates file
         # reads/writes back to us (executed through the Omnigent OSEnvironment,
@@ -476,6 +517,7 @@ class AcpExecutor(Executor):
         # and the live model value, both learned from ``config_option_update``.
         self._config_option_ids: set[str] = set()
         self._active_model: str | None = None
+        self._model_config_option_id: str | None = None
         self._initial_model: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
@@ -501,6 +543,8 @@ class AcpExecutor(Executor):
 
         self._rpc_id: int = 0
         self._pending: dict[int, asyncio.Future[_AcpJsonObject]] = {}
+        self._active_prompt_request_id: int | None = None
+        self._cancel_grace_deadline: float | None = None
 
         self._session_id: str | None = None
         self._initialized: bool = False
@@ -561,11 +605,10 @@ class AcpExecutor(Executor):
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
         # _startup_error_message so the UI also shows the harness-log path.
-        _resolve_cwd(self._cwd, session_id=self._session_id)
-        # If the cwd is relative the spawn resolves it against the process cwd;
-        # fail early with a clear message if that directory was also deleted.
+        _resolve_policy_cwd(self._cwd, self._os_env, session_id=self._session_id)
+        # Relative paths also require an available inherited process directory.
         if not os.path.isabs(self._cwd):
-            _resolve_cwd(None, session_id=self._session_id)
+            _resolve_policy_cwd(None, self._os_env, session_id=self._session_id)
         # Reset handshake state: this may be a restart after the previous
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
@@ -596,8 +639,7 @@ class AcpExecutor(Executor):
 
         When ``os_env.sandbox`` requests confinement, wraps the agent binary in
         the platform sandbox so its whole process tree runs confined to the
-        spec's read/write roots. Falls back to the bare binary (never blocks
-        startup) when no sandbox is requested or the backend is unavailable.
+        spec's read/write roots. Requested sandbox failures prevent startup.
 
         ponytail: a sandboxed *generic* agent gets only its binary dir (read),
         the cwd, and private scratch space (write) — we can't know an arbitrary agent's config
@@ -610,10 +652,12 @@ class AcpExecutor(Executor):
         os_env = self._os_env
         if os_env is None:
             return binary, rest
-        sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
-        if sandbox_spec.type == "none":
-            return binary, rest
-        try:
+        with harness_sandbox_preparation():
+            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            validate_harness_sandbox(os_env, "ACP", cwd=cwd)
+            sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
+            if sandbox_spec.type == "none":
+                return binary, rest
             from .sandbox import (
                 create_exec_launcher,
                 resolve_sandbox,
@@ -621,22 +665,14 @@ class AcpExecutor(Executor):
                 with_spawn_env_allowlist,
             )
 
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
             sandbox = resolve_sandbox(os_env, cwd)
             if not sandbox.active:
-                return binary, rest
+                raise OSError("ACP requires an active sandbox for the requested policy")
             resolved_bin = Path(binary)
             if resolved_bin.parent != Path(".") and resolved_bin.exists():
                 sandbox = with_additional_read_roots(sandbox, [resolved_bin.resolve().parent])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
-            return create_exec_launcher(binary, sandbox), rest
-        except (OSError, ImportError, NotImplementedError) as exc:
-            logger.warning(
-                "Could not apply sandbox for ACP agent %s; running unsandboxed: %s",
-                self._config.name,
-                exc,
-            )
-            return binary, rest
+            return create_exec_launcher(binary, sandbox, cwd=str(cwd)), rest
 
     def _startup_error_message(self, exc: BaseException) -> str:
         """Describe a handshake failure, quoting the agent's own stderr.
@@ -719,6 +755,26 @@ class AcpExecutor(Executor):
                 # check prevents a colliding request from mis-resolving our future.
                 if msg_id is not None and "method" not in msg and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
+                    if msg_id == self._active_prompt_request_id:
+                        # run_turn may already be cancelled when the response arrives.
+                        error = msg.get("error")
+                        if isinstance(error, dict):
+                            logger.debug(
+                                "acp[%s] session/prompt %s error code=%s message=%s",
+                                self._config.name,
+                                msg_id,
+                                error.get("code"),
+                                error.get("message"),
+                            )
+                        else:
+                            result = msg.get("result", {})
+                            reason = result.get("stopReason") if isinstance(result, dict) else None
+                            logger.debug(
+                                "acp[%s] session/prompt %s stopReason=%s",
+                                self._config.name,
+                                msg_id,
+                                reason,
+                            )
                     if not fut.done():
                         fut.set_result(msg)
                 else:
@@ -757,7 +813,7 @@ class AcpExecutor(Executor):
         await self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             self._pending.pop(req_id, None)
             # asyncio.TimeoutError carries no message, so a caller reporting it
             # by str() would surface a blank failure. Name the stalled call.
@@ -773,8 +829,9 @@ class AcpExecutor(Executor):
     def _build_spawn_env(self) -> dict[str, str]:
         """The env handed to the generic ACP subprocess.
 
-        Deny-by-default: base + the names declared by the agent's own config and
-        by the spec's ``os_env.sandbox.env_passthrough``. No prefix family is
+        Deny-by-default: base + names declared by the agent's own config, the
+        spec's ``os_env.sandbox.env_passthrough``, and the host owner's
+        ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``. No prefix family is
         added because the executor cannot know which vendor an arbitrary ACP
         agent belongs to; an agent that authenticates from a variable names it
         instead, which keeps every *other* provider's secret out.
@@ -797,18 +854,14 @@ class AcpExecutor(Executor):
     def _warn_initialize_failed(self, reason: str) -> None:
         """Point a failed handshake at the env allowlist.
 
-        A generic ACP agent gets the base environment plus whatever
-        ``os_env.sandbox.env_passthrough`` declares — nothing else, since the
-        executor cannot know which variable an arbitrary agent authenticates
-        with. An agent that reads e.g. ``GEMINI_API_KEY`` therefore starts
-        unauthenticated and usually dies during ``initialize``. That looks like
-        a protocol fault, so name the likely cause once here rather than let
-        every operator rediscover it.
+        A missing credential can look like a protocol fault when the agent
+        dies during ``initialize``. Point to the explicit forwarding routes.
         """
         logger.warning(
             "acp initialize failed for %r: %s. If this agent authenticates from an "
-            "environment variable, declare it in os_env.sandbox.env_passthrough — "
-            "the spawn environment is filtered to the base set plus that list.",
+            "environment variable, declare it in the agent's env_passthrough, "
+            "os_env.sandbox.env_passthrough, "
+            "or the host owner's OMNIGENT_RUNNER_ENV_PASSTHROUGH.",
             self._config.command,
             reason,
         )
@@ -987,7 +1040,7 @@ class AcpExecutor(Executor):
         if self._config.omnigent_mcp:
             mcp_servers = self._mcp.session_new_servers(
                 tools=self._omnigent_tools,
-                tool_executor=getattr(self, "_tool_executor", None),
+                tool_executor=self._tracked_tool() if self._fallback else self._tool_executor,
                 loop=asyncio.get_event_loop(),
                 enabled=True,
             )
@@ -1425,6 +1478,10 @@ class AcpExecutor(Executor):
     def supports_streaming(self) -> bool:
         return True
 
+    def preserves_empty_initiating_message(self) -> bool:
+        """Keep the initiating item identity even when its ACP prompt is empty."""
+        return True
+
     def max_context_tokens(self) -> int | None:
         """Return the agent's reported context-window size, if observed yet."""
         return self._context_window
@@ -1506,6 +1563,18 @@ class AcpExecutor(Executor):
             )
         candidates = {c for c in (name, raw_tool, meta_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
+
+    def _tracked_tool(self) -> _ToolExecutor | None:
+        tool = self._tool_executor
+        if tool is None:
+            return None
+
+        async def invoke(name: str, arguments: _AcpJsonObject) -> _AcpJsonObject:
+            if self._fallback:
+                self._fallback.effect_seen = True
+            return await tool(name, arguments)
+
+        return invoke
 
     def _reset_session_state(self) -> None:
         """Forget state that is only valid for the current ACP session."""
@@ -1627,7 +1696,7 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
-        model_value: str | None = None
+        model_option: _AcpJsonObject | None = None
         for opt in options:
             if not isinstance(opt, dict):
                 continue
@@ -1635,12 +1704,20 @@ class AcpExecutor(Executor):
             if not isinstance(opt_id, str):
                 continue
             self._config_option_ids.add(opt_id)
-            if opt_id == _CONFIG_OPTION_MODEL:
-                current = opt.get("currentValue")
-                if isinstance(current, str) and current:
-                    self._active_model = current
-                    model_value = current
-        return model_value
+            # An option literally named ``model`` wins; otherwise the first one
+            # in the model category, so several matches resolve deterministically.
+            if opt_id == _CONFIG_OPTION_MODEL or (
+                model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
+            ):
+                model_option = opt
+        if model_option is None:
+            return None
+        self._model_config_option_id = model_option["id"]
+        current = model_option.get("currentValue")
+        if not isinstance(current, str) or not current:
+            return None
+        self._active_model = current
+        return current
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
@@ -1685,7 +1762,7 @@ class AcpExecutor(Executor):
             await self._set_model_via_catalog(session_id, model)
             return
         # Before the first config update, the RPC response determines support.
-        if self._config_option_ids and _CONFIG_OPTION_MODEL not in self._config_option_ids:
+        if self._config_option_ids and self._model_config_option_id is None:
             if available:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
@@ -1700,7 +1777,11 @@ class AcpExecutor(Executor):
 
         response = await self._rpc(
             _AGENT_METHOD_SET_CONFIG_OPTION,
-            {"sessionId": session_id, "configId": _CONFIG_OPTION_MODEL, "value": model},
+            {
+                "sessionId": session_id,
+                "configId": self._model_config_option_id or _CONFIG_OPTION_MODEL,
+                "value": model,
+            },
         )
         if "error" in response:
             if available:
@@ -1781,7 +1862,101 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SET_MODEL,
         )
 
+    async def _drain_stale_queue(self) -> None:
+        """Drain items queued before the next prompt without losing what they carry.
+
+        Leftover agent requests are answered; a queued ``config_option_update``
+        (agents often report their model right after ``session/new``) is noted
+        rather than lost, so the model it names and its option id are current.
+        """
+        while not self._queue.empty():
+            try:
+                stale = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not isinstance(stale, dict):
+                continue
+            if stale.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                params = stale.get("params")
+                update = params.get("update") if isinstance(params, dict) else None
+                if (
+                    isinstance(update, dict)
+                    and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                ):
+                    self._note_config_options(update.get("configOptions"))
+            elif stale.get("id") is not None and stale.get("method"):
+                await self._respond_to_agent_request(stale)
+
     async def run_turn(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> AsyncIterator[ExecutorEvent]:
+        # AC-1, AC-9
+        if not self._config.fallback_enabled or not self._config.fallback_plan:
+            async for event in self._attempt(messages, tools, system_prompt, config):
+                yield event
+            return
+        from omnigent.fallback import AcpPlan
+        from omnigent.inner.provider_fallback import TurnFallback
+
+        plan = AcpPlan.model_validate_json(self._config.fallback_plan)
+        if self._fallback is None:
+            self._fallback = TurnFallback(plan)
+        previous_index = None
+
+        async def attempt(index: int) -> AsyncGenerator[ExecutorEvent]:
+            binding = plan.bindings[index - 1] if plan and index else None
+            if binding:
+                provider = binding.provider
+                if self._alternate is None or self._alternate._config.name != provider:
+                    if self._alternate:
+                        await self._alternate.close()
+                    alternate_config = replace(
+                        self._config,
+                        command=binding.command,
+                        name=provider,
+                        model=binding.model,
+                        default_model=binding.model,
+                        session_id_mode=binding.session_id_mode,
+                        send_model_in_session_new=binding.send_model,
+                        env_passthrough=tuple(binding.env_passthrough),
+                        available_models=(binding.model,),
+                        fallback_enabled=False,
+                        fallback_plan=None,
+                    )
+                    self._alternate = AcpExecutor(
+                        alternate_config, cwd=self._cwd, os_env=self._os_env
+                    )
+                worker = self._alternate
+                worker._policy_evaluator = self._policy_evaluator
+                worker._tool_executor = self._tool_executor
+                worker._elicitation_handler = self._elicitation_handler
+                worker._elicitation_choice_handler = self._elicitation_choice_handler
+                worker._fallback = self._fallback
+                turn_config = replace(config, model=binding.model) if config else None
+            else:
+                if self._alternate:
+                    await self._alternate.close()
+                    self._alternate = None
+                    self._reset_session_state()
+                worker = self
+                turn_config = config
+            # AC-11 Replay the transcript once in a fresh ACP session on retry.
+            nonlocal previous_index
+            if index == previous_index:
+                worker._reset_session_state()
+            previous_index = index
+            self._active_worker = worker
+            async for event in worker._attempt(messages, tools, system_prompt, turn_config):
+                yield event
+
+        async for event in self._fallback.run(attempt):
+            yield event
+
+    async def _attempt(
         self,
         messages: list[Message],
         tools: list[ToolSpec],
@@ -1794,6 +1969,9 @@ class AcpExecutor(Executor):
         tool-call cards) as the agent works, answering any
         ``session/request_permission`` mid-turn, until the final response
         (``stopReason``) arrives — then yields ``TurnComplete`` with usage.
+
+        Every prompt carries ``_meta["ai.omnigent/inputItemId"]``: the persisted
+        user item delivered by this turn, or null for synthetic/tool recovery.
 
         ``tools`` (Omnigent's builtin tool schemas) are captured for the Omnigent
         MCP relay set up at ``session/new`` — the agent still runs its OWN tools.
@@ -1809,13 +1987,17 @@ class AcpExecutor(Executor):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
+        except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
+            raise
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
 
         # Apply a ``/model`` pick to the live session before prompting, so the
-        # switch takes effect on this turn with the transcript intact.
+        # switch takes effect on this turn with the transcript intact. Drain first:
+        # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
+        await self._drain_stale_queue()
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -1846,6 +2028,8 @@ class AcpExecutor(Executor):
         user_text = ""
         image_blocks: list[_AcpJsonObject] = []
         latest_user_idx: int | None = None
+        candidate_id = messages[-1].get("input_item_id") if messages else None
+        input_item_id = candidate_id if isinstance(candidate_id, str) else None
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
             role = msg.get("role", "") if isinstance(msg, dict) else ""
@@ -1886,27 +2070,27 @@ class AcpExecutor(Executor):
             prompt_blocks.append({"type": "text", "text": user_text})
         prompt_blocks.extend(image_blocks)
 
-        # Drain stale items from a prior turn; answer any leftover server request.
-        while not self._queue.empty():
-            try:
-                stale = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if isinstance(stale, dict) and stale.get("id") is not None and stale.get("method"):
-                await self._respond_to_agent_request(stale)
+        # Drain stale items from a prior turn, plus anything the switch above queued.
+        await self._drain_stale_queue()
 
         self._rpc_id += 1
         req_id = self._rpc_id
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
         self._pending[req_id] = fut
+        self._active_prompt_request_id = req_id
+        self._cancel_grace_deadline = None
 
         await self._send(
             {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "method": _AGENT_METHOD_SESSION_PROMPT,
-                "params": {"sessionId": session_id, "prompt": prompt_blocks},
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": prompt_blocks,
+                    "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                },
             }
         )
 
@@ -1933,7 +2117,23 @@ class AcpExecutor(Executor):
                     error_msg = response["error"].get("message", "Unknown ACP error")
                     if "Session not found" in error_msg:
                         self._reset_session_state()
-                    yield ExecutorError(message=error_msg, retryable=True)
+                    # AC-2
+                    failure = ExecutorError(message=error_msg, retryable=True)
+                    if self._config.fallback_enabled:
+                        from omnigent.llms.errors import is_capacity_rejection
+                        from omnigent.util.http_retry import parse_retry_after
+
+                        if is_capacity_rejection(error_msg):
+                            failure.code = "transient_upstream_error"
+                        data = response["error"].get("data")
+                        if isinstance(data, dict):
+                            failure.retry_after = parse_retry_after(
+                                str(data.get("retry_after") or data.get("Retry-After") or "")
+                            )
+                            status = data.get("status_code")
+                            if isinstance(status, int):
+                                failure.status_code = status
+                    yield failure
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
@@ -1944,7 +2144,7 @@ class AcpExecutor(Executor):
                 notification = await asyncio.wait_for(
                     self._queue.get(), timeout=min(remaining, 2.0)
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
             method = notification.get("method", "")
@@ -1952,6 +2152,11 @@ class AcpExecutor(Executor):
 
             if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
                 update = params.get("update", {})
+                if self._fallback and update.get("sessionUpdate") in (
+                    _UPDATE_TOOL_CALL,
+                    _UPDATE_TOOL_CALL_UPDATE,
+                ):
+                    self._fallback.effect_seen = True
                 for event in self._handle_session_update(update):
                     if isinstance(event, TextChunk):
                         accumulated_text.append(event.text)
@@ -1959,18 +2164,24 @@ class AcpExecutor(Executor):
             elif notification.get("id") is not None and notification.get("method"):
                 # Server-initiated request (session/request_permission / fs/*):
                 # routes through policy + elicitation. Blocks while the human decides.
+                if self._fallback:
+                    self._fallback.effect_seen = True
                 await self._respond_to_agent_request(notification)
 
             # Inbound message = progress; reset the idle deadline.
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
 
-    async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
+    async def interrupt_session(self, session_key: str) -> bool:
         """Abort the running turn via the ACP ``session/cancel`` notification.
 
         The agent responds by ending the in-flight ``session/prompt`` with a
         ``cancelled`` stop reason, which the ``run_turn`` loop then surfaces.
         Best-effort: a no-op (returns ``False``) if there's no live session.
         """
+        if self._fallback:
+            self._fallback.cancelled = True
+        if self._active_worker is not self:
+            return await self._active_worker.interrupt_session(session_key)
         if self._proc is None or self._proc.returncode is not None or self._session_id is None:
             return False
         try:
@@ -1981,6 +2192,11 @@ class AcpExecutor(Executor):
                     "params": {"sessionId": self._session_id},
                 }
             )
+            # Duplicate interrupts share the original deadline, even during reap.
+            if self._cancel_grace_deadline is None:
+                self._cancel_grace_deadline = (
+                    asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
+                )
             return True
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
@@ -1989,8 +2205,29 @@ class AcpExecutor(Executor):
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; the ACP session is per-process)."""
 
+    def close_timeout(self) -> float:
+        return ACP_REAP_TIMEOUT_SECONDS
+
     async def close(self) -> None:
-        """Terminate the agent subprocess and clean up."""
+        """Allow a cancelled prompt to answer, then terminate the agent subprocess."""
+        if self._alternate:
+            await self._alternate.close()
+            self._alternate = None
+        if self._cancel_grace_deadline is not None and self._active_prompt_request_id is not None:
+            response = self._pending.get(self._active_prompt_request_id)
+            remaining = self._cancel_grace_deadline - asyncio.get_running_loop().time()
+            if response is not None and not response.done():
+                # Keep the reader and stdin alive while the cancelled prompt answers.
+                if remaining > 0:
+                    await asyncio.wait({response}, timeout=remaining)
+                if not response.done():
+                    logger.debug(
+                        "acp[%s] session/prompt %s cancel grace expired without a response",
+                        self._config.name,
+                        self._active_prompt_request_id,
+                    )
+        self._cancel_grace_deadline = None
+        self._active_prompt_request_id = None
         self._reset_session_state()
         # Tear down the Omnigent MCP relay HTTP server + its bridge dir first.
         with contextlib.suppress(Exception):
@@ -2016,7 +2253,7 @@ class AcpExecutor(Executor):
                 # Tree-aware: the handle is the sandbox launcher, not the
                 # agent it forked. A bare terminate() orphans the agent.
                 _proc.terminate_tree(self._proc)
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
+                await asyncio.wait_for(self._proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
             except Exception:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     _proc.kill_tree(self._proc)

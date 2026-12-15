@@ -1,7 +1,7 @@
 """Add routing_outcomes table for learned model router.
 
 Revision ID: zb1c2d3e4f5a
-Revises: dx1a2b3c4d5e
+Revises: us4d5e6f7a8b
 Create Date: 2026-12-15 00:00:00.000000
 
 Adds ``routing_outcomes`` to store task outcome records linked to
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "zb1c2d3e4f5a"
-down_revision: str | None = "dx1a2b3c4d5e"
+down_revision: str | None = "us4d5e6f7a8b"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -214,7 +214,7 @@ def split_command_segments(command: str) -> list[str]:
 
 
 _SEGMENT_OPERATOR_CHARS: frozenset[str] = frozenset(";|&\n()")
-_HEREDOC_DELIMITER = re.compile(
+HEREDOC_DELIMITER = re.compile(
     r"<<(?P<tabs>-?)[ \t]*(?P<delimiter>'[^'\n]*'|\"[^\"\n$`\\]*\"|[A-Za-z_][A-Za-z0-9_]*)"
     r"(?=$|[\s;|&()<>])"
 )
@@ -233,7 +233,7 @@ def _skip_escaped_delimiter(command: str, start: int, delimiter: str) -> int | N
     return None
 
 
-def _skip_command_substitution(command: str, start: int, depth: int = 0) -> int | None:
+def skip_command_substitution(command: str, start: int, depth: int = 0) -> int | None:
     """Bound a substitution; return None when its grammar is ambiguous."""
     if depth > MAX_SHELL_NESTING:
         return None
@@ -253,7 +253,7 @@ def _skip_command_substitution(command: str, start: int, depth: int = 0) -> int 
             i += 2
             continue
         elif ch == "`" or command[i : i + 2] == "$(":
-            end = _skip_command_substitution(command, i, depth + 1)
+            end = skip_command_substitution(command, i, depth + 1)
             if end is None:
                 return None
             i = end
@@ -303,6 +303,18 @@ def _skip_heredoc_bodies(
     return i
 
 
+def _ends_with_unescaped(buf: list[str], chars: str) -> bool:
+    """Whether *buf* ends in one of *chars* not escaped by an odd run of backslashes."""
+    if not buf or buf[-1] not in chars:
+        return False
+    backslashes = 0
+    for char in reversed(buf[:-1]):
+        if char != "\\":
+            break
+        backslashes += 1
+    return backslashes % 2 == 0
+
+
 def _split_unquoted_operators(command: str) -> list[str]:
     """Keep quoted arguments intact when splitting shell operators."""
     segments: list[str] = []
@@ -335,7 +347,7 @@ def _split_unquoted_operators(command: str) -> list[str]:
             unsupported_reason = (
                 unsupported_reason or "Shell command substitutions require approval"
             )
-            end = _skip_command_substitution(command, i)
+            end = skip_command_substitution(command, i)
             if end is None:
                 raise UnsupportedShellSyntax(unsupported_reason, segments)
             unsupported_segment = True
@@ -378,7 +390,7 @@ def _split_unquoted_operators(command: str) -> list[str]:
             continue
         elif command[i : i + 2] == "<<":
             unsupported_reason = unsupported_reason or "Shell here-documents require approval"
-            match = _HEREDOC_DELIMITER.match(command, i)
+            match = HEREDOC_DELIMITER.match(command, i)
             if match is None:
                 raise UnsupportedShellSyntax(unsupported_reason, segments)
             delimiter = match.group("delimiter")
@@ -389,6 +401,11 @@ def _split_unquoted_operators(command: str) -> list[str]:
             at_word_start = False
             i = match.end()
             continue
+        elif (ch == "&" and command[i : i + 2] != "&&" and _ends_with_unescaped(buf, "<>")) or (
+            ch == "|" and command[i : i + 2] != "||" and _ends_with_unescaped(buf, ">")
+        ):
+            # ``2>&1``, ``>&file``, ``<&3`` and ``>|file`` are redirects, not separators.
+            buf.append(ch)
         elif command[i : i + 2] in ("&&", "||"):
             if not unsupported_segment:
                 segments.append("".join(buf))

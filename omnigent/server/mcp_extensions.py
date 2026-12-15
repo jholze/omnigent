@@ -27,14 +27,17 @@ from omnigent.server.mcp_endpoint import (
     _CONFIRM_HELP,
     ToolFailure,
     _Api,
+    _optional_int,
     _optional_str,
     _preview,
     _require_id,
     _require_present_str,
+    _resolve_agent_id,
     _session_path,
     _timeout_seconds,
     _watch_posted,
     _with_query,
+    validate_tool_arguments,
 )
 
 NOT_AN_EXTENSION = object()
@@ -82,6 +85,47 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "confirm": _CONFIRM,
             },
             ["session_id", "elicitation_id", "action"],
+        ),
+        _tool(
+            "approvals_pending",
+            "List tool approvals escalated to the project bots you are a member of "
+            "(state pending_bot). Answer one with answer_elicitation; the first answer wins. "
+            "GET /v1/approvals/pending.",
+            {"project_id": {"type": "string", "description": "Only this project."}},
+            [],
+        ),
+        _tool(
+            "bot_push_deliveries",
+            "Bot-push delivery log: event, status, attempts, last HTTP code, next attempt. "
+            "A bot sees its own account; an owner its accounts; an admin all. No payloads.",
+            {
+                "account_id": {
+                    "type": "string",
+                    "description": "Account id, or self. Omit for every visible account.",
+                },
+                "limit": {"type": "integer"},
+            },
+            [],
+        ),
+        _tool(
+            "bot_push_retry",
+            "Move a dead-lettered bot-push delivery back to pending. Needs confirm.",
+            {
+                "event_id": {"type": "string"},
+                "account_id": {"type": "string", "description": "Account id; default self."},
+                "confirm": _CONFIRM,
+            },
+            ["event_id"],
+        ),
+        _tool(
+            "bot_push_rotate_secret",
+            "Rotate the bot-push signing secret. The new value is shown once; the old one "
+            "still signs during a short overlap. Needs confirm.",
+            {
+                "account_id": {"type": "string", "description": "Account id; default self."},
+                "confirm": _CONFIRM,
+            },
+            [],
         ),
         _tool(
             "session_files",
@@ -149,7 +193,10 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "path": {"type": "string", "description": "File path for a per-file diff."},
                 "pr_url": {"type": "string"},
                 "url": {"type": "string", "description": "Pull request URL for attach_pr."},
-                "pr_action": {"type": "string", "description": "Defaults to attach."},
+                "pr_action": _enum(
+                    ("attach", "remove"),
+                    "attach links the PR (default); remove unlinks it.",
+                ),
                 "account": {"type": "string"},
                 "remote": {"type": "string"},
                 "confirm": _CONFIRM,
@@ -360,6 +407,147 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
+_AUTOMATION_SCOPE = (
+    "Owner-scoped: only the caller's automations, or ones shared with them for reads. "
+    "Schedules are RFC 5545 RRULEs, not cron, with a 10 minute minimum interval. "
+    "Each run starts a new top-level session."
+)
+_AUTOMATION_ID = {"type": "string", "description": "Automation id from automation_list."}
+_AUTOMATION_DRY_RUN = "Dry-run unless confirm is true."
+
+
+def _nullable(json_type: str, description: str) -> dict[str, Any]:
+    return {"type": [json_type, "null"], "description": description}
+
+
+def _automation_fields(*, update: bool) -> dict[str, Any]:
+    """Task fields shared by create and update. REST validates every value."""
+    clears = " null clears it." if update else ""
+    return {
+        "name": {"type": "string", "description": "Automation name."},
+        "prompt": {"type": "string", "description": "Message each run sends to the agent."},
+        "rrule": {
+            "type": "string",
+            "description": (
+                "RFC 5545 RRULE, not cron, e.g. FREQ=WEEKLY;BYDAY=SU;BYHOUR=20;BYMINUTE=0. "
+                "Minimum interval 10 minutes."
+            ),
+        },
+        "agent_id": {"type": "string", "description": "data[].id from list_agents."},
+        "agent_name": {
+            "type": "string",
+            "description": "data[].name from list_agents. Resolved to agent_id.",
+        },
+        "timezone": _nullable(
+            "string",
+            "IANA timezone for the RRULE. Omitted means UTC; null means the owner's default.",
+        ),
+        "model": _nullable("string", "Model override for runs (model_override)." + clears),
+        "reasoning_effort": _nullable("string", "Reasoning effort for runs." + clears),
+        "permission_mode": _nullable("string", "Permission mode for runs." + clears),
+        "mcp_services": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "MCP services from the owner's connections. [] clears them.",
+        },
+        "max_cost_usd": _nullable("number", "Cost cap per run, above 0." + clears),
+        "workspace": _nullable("string", "Working directory for runs."),
+        "host_id": _nullable("string", "Host id from list_hosts."),
+        "execution_target": {
+            "type": "string",
+            "description": "connected_host (default) or managed_sandbox.",
+        },
+        "overlap_mode": {
+            "type": "string",
+            "description": "What happens when a run is due while one is still running.",
+        },
+        "max_retries": _nullable("integer", "Retries after a failed run."),
+        "notifications": {"type": "boolean", "description": "Inbox notifications per run."},
+        "project_id": _nullable(
+            "string", "Project id for run sessions." + (" null unfiles them." if update else "")
+        ),
+    }
+
+
+def automation_tool_definitions() -> list[dict[str, Any]]:
+    """``automation_*`` tools over ``/v1/scheduled-tasks``, listed only when automations are on."""
+    return [
+        _tool(
+            "automation_create",
+            "Create an automation. POST /v1/scheduled-tasks. "
+            f"{_AUTOMATION_SCOPE} timezone defaults to UTC. Pass agent_id or agent_name. "
+            f"{_AUTOMATION_DRY_RUN}",
+            {**_automation_fields(update=False), "confirm": _CONFIRM},
+            ["name", "prompt", "rrule"],
+        ),
+        _tool(
+            "automation_list",
+            "List the caller's automations as compact rows. GET /v1/scheduled-tasks. "
+            f"{_AUTOMATION_SCOPE} kind all also lists reminders and timers.",
+            {
+                "kind": _enum(("automation", "all"), "Defaults to automation."),
+                "project_id": {
+                    "type": "string",
+                    "description": "Keep rows with this project id. Empty string keeps unfiled.",
+                },
+                "name_contains": {
+                    "type": "string",
+                    "description": "Keep rows whose name contains this, ignoring case.",
+                },
+            },
+            [],
+        ),
+        _tool(
+            "automation_get",
+            "Read one automation unchanged. GET /v1/scheduled-tasks/{id}. "
+            f"{_AUTOMATION_SCOPE} Others' automations answer 404.",
+            {"automation_id": _AUTOMATION_ID},
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_update",
+            "Change an automation. PATCH /v1/scheduled-tasks/{id}. Sends only the fields "
+            "passed. pause:true and resume:true set state paused or active. "
+            f"{_AUTOMATION_SCOPE} timezone defaults to UTC on create. {_AUTOMATION_DRY_RUN}",
+            {
+                "automation_id": _AUTOMATION_ID,
+                **_automation_fields(update=True),
+                "state": _enum(("active", "paused"), "Delete with automation_delete."),
+                "pause": {"type": "boolean", "description": "true sets state paused."},
+                "resume": {"type": "boolean", "description": "true sets state active."},
+                "confirm": _CONFIRM,
+            },
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_delete",
+            "Delete an automation and its run history. DELETE /v1/scheduled-tasks/{id}. "
+            "Sessions its runs created stay. The preview names the task in will_lose. "
+            f"{_AUTOMATION_SCOPE} {_AUTOMATION_DRY_RUN}",
+            {"automation_id": _AUTOMATION_ID, "confirm": _CONFIRM},
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_run_now",
+            "Start a run now, also for a paused automation. POST /v1/scheduled-tasks/{id}/run. "
+            f"Returns the 202 payload. {_AUTOMATION_SCOPE} {_AUTOMATION_DRY_RUN}",
+            {"automation_id": _AUTOMATION_ID, "confirm": _CONFIRM},
+            ["automation_id"],
+        ),
+        _tool(
+            "automation_runs_list",
+            "List an automation's runs, newest first. GET /v1/scheduled-tasks/{id}/runs. "
+            f"Pass next_cursor as after for the next page. {_AUTOMATION_SCOPE}",
+            {
+                "automation_id": _AUTOMATION_ID,
+                "limit": {"type": "integer", "description": "1 to 100. Defaults to 20."},
+                "after": {"type": "string", "description": "next_cursor of the previous page."},
+            },
+            ["automation_id"],
+        ),
+    ]
+
+
 async def call_extension(api: _Api, name: str, args: dict[str, Any]) -> Any:
     """Run one extension tool, or :data:`NOT_AN_EXTENSION` when ``name`` is not one."""
     handler = _HANDLERS.get(name)
@@ -534,6 +722,48 @@ def _joined(base: str, relative: str | None) -> str:
 async def _get_elicitation(api: _Api, args: dict[str, Any]) -> Any:
     return await _read(
         api, "GET", _session(_sid(args), "elicitations", _part(args, "elicitation_id"))
+    )
+
+
+async def _approvals_pending(api: _Api, args: dict[str, Any]) -> Any:
+    project_id = _optional_str(args.get("project_id"), "project_id")
+    path = "/v1/approvals/pending"
+    if project_id:
+        path = _with_query(path, {"project_id": _require_id(project_id, "project_id")})
+    return await _read(api, "GET", path)
+
+
+def _push_account(args: Mapping[str, Any]) -> str:
+    account_id = _optional_str(args.get("account_id"), "account_id") or "self"
+    return _require_id(account_id, "account_id")
+
+
+async def _bot_push_deliveries(api: _Api, args: dict[str, Any]) -> Any:
+    account_id = _optional_str(args.get("account_id"), "account_id")
+    path = "/v1/agent-accounts/deliveries"
+    if account_id:
+        path = f"/v1/agent-accounts/{_require_id(account_id, 'account_id')}/deliveries"
+    limit = _optional_int(args.get("limit"), "limit", 1, 500)
+    if limit is not None:
+        path = _with_query(path, {"limit": limit})
+    return await _read(api, "GET", path)
+
+
+async def _bot_push_retry(api: _Api, args: dict[str, Any]) -> Any:
+    event_id = _part(args, "event_id")
+    path = f"/v1/agent-accounts/{_push_account(args)}/deliveries/{event_id}/retry"
+    return await _write(api, args, "POST", path, {})
+
+
+async def _bot_push_rotate_secret(api: _Api, args: dict[str, Any]) -> Any:
+    path = f"/v1/agent-accounts/{_push_account(args)}/push-secret/rotate"
+    return await _write(
+        api,
+        args,
+        "POST",
+        path,
+        {},
+        extra={"effect": "Issues a new signing secret; the current one expires after overlap."},
     )
 
 
@@ -724,17 +954,29 @@ async def _session_github(api: _Api, args: dict[str, Any]) -> Any:
         relative = _optional_str(args.get("path"), "path")
         return await _read(api, "GET", _with_query(_joined(path, relative), {"pr_url": pr_url}))
     if action == "attach_pr":
-        body: dict[str, Any] = {"url": _nonempty(args, "url"), "action": "attach"}
-        pr_action = _optional_str(args.get("pr_action"), "pr_action")
-        if pr_action:
-            body["action"] = pr_action
+        # The REST route (and the runner behind it) accepts attach or remove
+        # only; refuse anything else before building the body or the preview.
+        pr_action = args.get("pr_action")
+        if pr_action is None:
+            pr_action = "attach"
+        if pr_action not in _PR_ACTIONS:
+            raise ToolFailure(
+                "invalid arguments for session_github: pr_action must be attach or remove",
+                code="invalid_arguments",
+            )
+        body: dict[str, Any] = {"url": _nonempty(args, "url"), "action": pr_action}
+        effect = (
+            "Attaches or updates the pull request recorded for this session."
+            if pr_action == "attach"
+            else "Removes the pull request recorded for this session."
+        )
         return await _write(
             api,
             args,
             "POST",
             _session(session_id, "resources", "github", "prs"),
             body,
-            extra={"effect": "Attaches or updates the pull request recorded for this session."},
+            extra={"effect": effect},
         )
     body = {}
     account = _optional_str(args.get("account"), "account")
@@ -1242,9 +1484,207 @@ async def _sharing(api: _Api, args: dict[str, Any]) -> Any:
     )
 
 
+AUTOMATION_TOOL_NAMES = frozenset(tool["name"] for tool in automation_tool_definitions())
+# Actions POST .../resources/github/prs accepts (routes_resources.py github prs
+# route; the runner answers "Expected attach or remove").
+_PR_ACTIONS = ("attach", "remove")
+# MCP argument name -> REST body field. The REST route validates every value.
+_AUTOMATION_BODY_FIELDS = {
+    "name": "name",
+    "prompt": "prompt",
+    "rrule": "rrule",
+    "timezone": "timezone",
+    "model": "model_override",
+    "reasoning_effort": "reasoning_effort",
+    "permission_mode": "permission_mode",
+    "mcp_services": "mcp_services",
+    "max_cost_usd": "max_cost_usd",
+    "workspace": "workspace",
+    "host_id": "host_id",
+    "execution_target": "execution_target",
+    "overlap_mode": "overlap_mode",
+    "max_retries": "max_retries",
+    "notifications": "notifications",
+    "project_id": "project_id",
+    "state": "state",
+}
+_AUTOMATION_COMPACT_FIELDS = (
+    "id",
+    "name",
+    "state",
+    "rrule",
+    "timezone",
+    "agent_id",
+    "project_id",
+    "next_run_at",
+    "last_run_at",
+    "last_run_status",
+    "viewer_role",
+)
+
+
+def _automation_args(name: str, args: Mapping[str, Any]) -> None:
+    """Refuse arguments outside the tool schema before any request is made.
+
+    Delegates to the central validator every tool now runs in ``_perform_call``;
+    kept so a direct handler call is checked the same way.
+    """
+    validate_tool_arguments(name, args)
+
+
+def _automation_path(args: Mapping[str, Any], *parts: str) -> str:
+    path = f"/v1/scheduled-tasks/{quote(_part(args, 'automation_id'), safe='')}"
+    return "/".join((path, *parts))
+
+
+def _automation_body(args: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy only the passed fields, null included, under their REST names."""
+    return {field: args[arg] for arg, field in _AUTOMATION_BODY_FIELDS.items() if arg in args}
+
+
+async def _automation_agent(api: _Api, args: Mapping[str, Any], tool: str) -> str | None:
+    if args.get("agent_id") is None and args.get("agent_name") is None:
+        return None
+    # Only the agent fields: the automation's own name must not select an agent.
+    picked = {key: args.get(key) for key in ("agent_id", "agent_name")}
+    if not _optional_str(picked["agent_id"], "agent_id") and not _optional_str(
+        picked["agent_name"], "agent_name"
+    ):
+        raise ToolFailure(f"{tool} needs agent_id or agent_name")
+    return await _resolve_agent_id(api, picked)
+
+
+async def _automation_probe(api: _Api, args: Mapping[str, Any], path: str | None) -> Any:
+    """Before a preview, read through REST so it meets the write's scope refusal and owner check.
+
+    ``path`` names the task to read; ``None`` reads the caller's list instead.
+    A task the caller only views answers like the owner-only write route: 404.
+    """
+    if args.get("confirm") is True:
+        return None
+    if path is None:
+        return await _read(api, "GET", "/v1/scheduled-tasks")
+    task = await _read(api, "GET", path)
+    if not isinstance(task, dict) or task.get("viewer_role") != "owner":
+        raise ToolFailure("Scheduled task not found", code="not_found", http_status=404)
+    return task
+
+
+async def _automation_create(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_create", args)
+    await _automation_probe(api, args, None)
+    agent_id = await _automation_agent(api, args, "automation_create")
+    if agent_id is None:
+        raise ToolFailure("automation_create needs agent_id or agent_name")
+    body = {**_automation_body(args), "agent_id": agent_id}
+    return await _write(
+        api,
+        args,
+        "POST",
+        "/v1/scheduled-tasks",
+        body,
+        extra={"effect": "Creates an active automation. Each run starts a new top-level session."},
+    )
+
+
+async def _automation_list(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_list", args)
+    kind = args.get("kind")
+    if kind not in {None, "automation", "all"}:
+        raise ToolFailure("kind must be automation or all")
+    project_id = _optional_str(args.get("project_id"), "project_id")
+    name_contains = _optional_str(args.get("name_contains"), "name_contains")
+    payload = await _read(api, "GET", _with_query("/v1/scheduled-tasks", {"kind": kind}))
+    tasks = payload.get("scheduled_tasks") if isinstance(payload, dict) else None
+    rows = [
+        {field: task.get(field) for field in _AUTOMATION_COMPACT_FIELDS}
+        for task in tasks or []
+        if isinstance(task, dict)
+    ]
+    if project_id is not None:
+        rows = [row for row in rows if (row["project_id"] or "") == project_id]
+    if name_contains:
+        wanted = name_contains.casefold()
+        rows = [row for row in rows if wanted in str(row["name"] or "").casefold()]
+    return {"automations": rows}
+
+
+async def _automation_get(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_get", args)
+    return await _read(api, "GET", _automation_path(args))
+
+
+async def _automation_update(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_update", args)
+    path = _automation_path(args)
+    body = _automation_body(args)
+    pause = _optional_flag(args, "pause")
+    resume = _optional_flag(args, "resume")
+    if pause and resume:
+        raise ToolFailure("pass pause or resume, not both")
+    toggled = "paused" if pause else "active" if resume else None
+    if toggled is not None:
+        if "state" in body and body["state"] != toggled:
+            raise ToolFailure(f"state {body['state']!r} disagrees with pause/resume")
+        body["state"] = toggled
+    await _automation_probe(api, args, path)
+    agent_id = await _automation_agent(api, args, "automation_update")
+    if agent_id is not None:
+        body["agent_id"] = agent_id
+    if not body:
+        raise ToolFailure("automation_update needs a field to change, pause, or resume")
+    return await _write(
+        api,
+        args,
+        "PATCH",
+        path,
+        body,
+        extra={"effect": "Patches this automation. Omitted fields stay as they are."},
+    )
+
+
+async def _automation_delete(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_delete", args)
+    path = _automation_path(args)
+    loss: str | None = None
+    task = await _automation_probe(api, args, path)
+    if task is not None:
+        loss = (
+            f"Deletes automation {task.get('name')!r} ({args['automation_id']}) and its run "
+            "history. Sessions created by its runs stay."
+        )
+    return await _write(api, args, "DELETE", path, {}, loss=loss)
+
+
+async def _automation_run_now(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_run_now", args)
+    await _automation_probe(api, args, _automation_path(args))
+    return await _write(
+        api,
+        args,
+        "POST",
+        _automation_path(args, "run"),
+        {},
+        extra={"effect": "Starts a run now in a new top-level session, even when paused."},
+    )
+
+
+async def _automation_runs_list(api: _Api, args: dict[str, Any]) -> Any:
+    _automation_args("automation_runs_list", args)
+    limit = _optional_int(args.get("limit"), "limit", 1, 100) or 20
+    after = _optional_str(args.get("after"), "after")
+    return await _read(
+        api, "GET", _with_query(_automation_path(args, "runs"), {"limit": limit, "after": after})
+    )
+
+
 _HANDLERS: dict[str, _Handler] = {
     "get_elicitation": _get_elicitation,
     "answer_elicitation": _answer_elicitation,
+    "approvals_pending": _approvals_pending,
+    "bot_push_deliveries": _bot_push_deliveries,
+    "bot_push_retry": _bot_push_retry,
+    "bot_push_rotate_secret": _bot_push_rotate_secret,
     "session_files": _session_files,
     "session_workspace": _session_workspace,
     "session_github": _session_github,
@@ -1259,4 +1699,11 @@ _HANDLERS: dict[str, _Handler] = {
     "get_extension": _get_extension,
     "session_access": _session_access,
     "sharing": _sharing,
+    "automation_create": _automation_create,
+    "automation_list": _automation_list,
+    "automation_get": _automation_get,
+    "automation_update": _automation_update,
+    "automation_delete": _automation_delete,
+    "automation_run_now": _automation_run_now,
+    "automation_runs_list": _automation_runs_list,
 }

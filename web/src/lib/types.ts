@@ -1,3 +1,4 @@
+import type { SandboxProfile } from "./sandboxProfilesApi";
 // Mirrors the response/error/usage types in
 // sdks/python-client/omnigent_client/_types.py.
 //
@@ -10,6 +11,7 @@
 // mirror `omnigent/server/schemas.py` (`SessionResponse`,
 // `SessionEventInput`, `SessionStatusEvent.status`).
 
+import type { CiRun } from "./ciRuns";
 import type { ConversationItem } from "./conversationItems";
 import type { McpServerStartup } from "./events";
 import type { MessageContentBlock } from "./blocks";
@@ -30,6 +32,12 @@ export interface ConversationRef {
 export interface RememberScope {
   tool: string;
   host?: string;
+}
+
+/** The untruncated file-edit tool call an approval gates, for rendering as a diff. */
+export interface FileEditRequest {
+  toolName: string;
+  toolInput: Record<string, unknown>;
 }
 
 /** Persistence scopes advertised by Codex for MCP tool approvals. */
@@ -65,6 +73,33 @@ export interface PendingInput {
   content: MessageContentBlock[];
   /** Authenticated identity of the posting actor, e.g. ``"alice@example.com"``. Absent when unknown. */
   createdBy?: string;
+  /** Ids of the transcript items saved just before an undelivered input, newest first. */
+  precedingItemIds?: string[];
+  /** Ids of the transcript items saved just after an undelivered input, oldest first. */
+  followingItemIds?: string[];
+  origin?: string;
+}
+
+/**
+ * One tool call the approval policy escalated to project member bots
+ * (`pending_bot`, ADR-0012). Parsed from the session snapshot's
+ * `pending_approvals` (see `approval_gate.escalation_payload` on the
+ * server). The owner never answers these — they render as a passive
+ * status strip, not an ApprovalCard.
+ */
+export interface PendingApproval {
+  /** Elicitation/approval id, e.g. ``"elicit_claude_a1b2"``; the item's key. */
+  elicitationId: string;
+  /** Gated tool name, e.g. ``"Bash"``. */
+  toolName: string;
+  /** Policy risk class, e.g. ``"R2"``. */
+  riskClass: string;
+  /** Id of the policy rule that escalated the call, e.g. ``"r2.network"``. */
+  ruleId: string;
+  /** Unix seconds when the escalation was created. */
+  createdAt: number;
+  /** Unix seconds when the escalation times out (server declines then). */
+  expiresAt: number;
 }
 
 /** Token usage statistics for a completed response. */
@@ -186,7 +221,7 @@ export type SessionStatus = "idle" | "launching" | "running" | "waiting" | "fail
  * Mirrors `omnigent.server.schemas.SessionEventInput`.
  */
 export type SessionEventInput =
-  | { type: "message"; data: { role: "user"; content: ContentBlock[] } }
+  | { type: "message"; data: { role: "user"; content: ContentBlock[] }; workflow_run_id?: string }
   | { type: "function_call_output"; data: Record<string, unknown> }
   | { type: "approval"; data: Record<string, unknown> }
   | { type: "interrupt"; data?: Record<string, unknown> }
@@ -273,8 +308,28 @@ export interface BackgroundTaskInfo {
   command?: string;
 }
 
+export interface SessionFamily {
+  id: string;
+  representative_id: string | null;
+  representative_title?: string | null;
+  pinned: boolean;
+  pinned_at?: string | null;
+}
+
 export interface Session {
+  family?: SessionFamily | null;
+  sandboxProfile?: SandboxProfile | null;
   projectId?: string | null;
+  /**
+   * The session whose Workspace rail lists this one as a side chat; `null` for
+   * anything else, including side chats from before the rail was server-listed.
+   */
+  sideChatParentId?: string | null;
+  /**
+   * Whether the viewer may start side chats here (only the owner of the
+   * session's root can); `null` when the server didn't say.
+   */
+  sideChatAllowed?: boolean | null;
   id: string;
   agentId: string;
   /**
@@ -301,10 +356,9 @@ export interface Session {
   /** Current host reachability; absent when the snapshot omits liveness. */
   hostOnline?: boolean;
   /**
-   * Whether this session's host is a dormant resumable managed host the
-   * server can wake on the next message. Carried on the snapshot so the open
-   * view shows a wakeable "asleep" state instead of the terminal host_offline
-   * dead-end. `false`/absent otherwise.
+   * Whether this session's host is a managed host the server can resume on
+   * the next message. Lets the open view show a resumable state instead of a
+   * terminal host_offline. `false`/absent otherwise.
    */
   hostResumable?: boolean;
   /**
@@ -326,7 +380,14 @@ export interface Session {
    * the count).
    */
   backgroundTasks?: BackgroundTaskInfo[];
+  /**
+   * Background agents a finished claude-native turn left running, while
+   * {@link status} is ``"waiting"``. Absent otherwise.
+   */
+  backgroundAgents?: BackgroundTaskInfo[];
   createdAt: number;
+  /** Unix seconds of the last persisted change (the sidebar's sort key); absent on older servers. */
+  updatedAt?: number | null;
   /**
    * Human-readable session title, e.g. ``"researcher:auth"`` for a
    * sub-agent (the spawn tool seeds this) or a user-supplied string
@@ -417,6 +478,8 @@ export interface Session {
    * unpriced, so unknown spend is never displayed as ``$0.00``.
    */
   totalCostUsd?: number | null;
+  /** True when the operator hides USD cost: clear a cached cost, keep tokens. */
+  costHidden?: boolean;
   /**
    * Per-model breakdown of the same subtree usage, keyed by the raw harness
    * model id (e.g. `"claude-sonnet-4-6"`). Each value is the model's token
@@ -451,12 +514,28 @@ export interface Session {
    */
   pendingElicitations?: Record<string, unknown>[];
   /**
+   * Tool calls the approval policy escalated to project member bots
+   * (`pending_bot`, ADR-0012). No owner card is shown for them — the
+   * owner does not answer these — so the chat renders a non-interactive
+   * "Waiting for project bots" status strip instead. `[]` when nothing
+   * is escalated and on servers that predate the field. Optional like the
+   * other snapshot-derived fields (older fixtures omit it); the parser
+   * always fills it, and readers treat absent as `[]`.
+   */
+  pendingApprovals?: PendingApproval[];
+  /**
    * Un-consumed web-composer user messages on native-terminal
    * sessions at snapshot time. Replayed so a client that posted then
    * navigated away / rebound re-hydrates the optimistic bubble. Empty
    * for non-native sessions (their message is already in `items`).
    */
   pendingInputs?: PendingInput[];
+  /**
+   * Saved startup messages that were never delivered, e.g. because the
+   * managed sandbox host didn't come online. Their file blocks still resolve
+   * under this session. Empty when nothing failed or on older servers.
+   */
+  failedInputs?: PendingInput[];
   /**
    * Requesting user's numeric permission level on this session
    * (1=read, 2=edit, 3=manage, 4=owner). ``null`` when permissions
@@ -504,6 +583,8 @@ export interface Session {
   }[];
   /** Runner-owned model picker rows for the active native session. */
   codexModelOptions?: NativeModelOption[];
+  /** Whether the connected runner supports settings on this native side chat. */
+  sideChatSettingsSupported?: boolean;
   /** A saved sandbox inference policy owns the model catalog. */
   inferenceConfigured?: boolean;
   inferenceError?: string | null;
@@ -519,8 +600,7 @@ export interface Session {
    * Managed-sandbox launch progress. Present while the session's
    * background sandbox launch is in flight or has failed; `null` for
    * sessions without a managed launch and once the launch succeeds.
-   * Sourced from the server's `_session_sandbox_status_cache` at
-   * snapshot build time so a client opening the session mid-launch
+   * Included in the snapshot so a client that opens the session mid-launch
    * sees the current stage.
    */
   sandboxStatus?: SandboxStatus | null;
@@ -532,6 +612,8 @@ export interface Session {
    * a client opening the session mid-startup sees the startup band.
    */
   mcpStartup?: Record<string, McpServerStartup> | null;
+  /** Test runs `omnigent ci run` reported for this session, oldest first. */
+  ciRuns?: CiRun[];
   /**
    * Response id of the turn currently in flight, or `null`/absent when
    * the session is idle. Sourced from the server's
@@ -547,11 +629,13 @@ export interface Session {
 /**
  * Stages of a managed-sandbox launch, in pipeline order. `cloning`
  * only occurs when the session requested a repository workspace;
- * `ready` and `failed` are terminal (`ready` is delivered via SSE
- * only — the snapshot field clears to null on success).
+ * `action_required` is a warning while provisioning: the user needs to
+ * do something, described by the status's `details`. `ready` and
+ * `failed` are terminal (`ready` is delivered via SSE only — the
+ * snapshot field clears to null on success).
  */
 export type SandboxLaunchStage =
-  "provisioning" | "cloning" | "starting" | "connecting" | "ready" | "failed";
+  "provisioning" | "action_required" | "cloning" | "starting" | "connecting" | "ready" | "failed";
 
 /**
  * Managed-sandbox launch progress — mirrors
@@ -566,6 +650,8 @@ export interface SandboxStatus {
   error?: string | null;
   /** Sandbox provider being launched, e.g. `"arclet"`; absent from older servers. */
   provider?: string | null;
+  /** What the user needs to do when `stage === "action_required"`; `null` otherwise. */
+  details?: string | null;
 }
 
 /** Host-discovered menu metadata. Invocation resolves the full skill on the runner. */
@@ -576,6 +662,13 @@ export interface SkillSummary {
   description: string;
   /** Frontmatter ``name`` label, e.g. ``"Triage Issues"``; absent from older servers. */
   display_name?: string | null;
+}
+
+/** A host's discovered catalog plus the sources it could not read. */
+export interface SkillsCatalog {
+  skills: SkillSummary[];
+  /** User-facing notes, e.g. a failed `codex plugin list`; empty when complete. */
+  warnings: string[];
 }
 
 export type SkillsStatus = "loading" | "ready" | "error" | "unavailable";

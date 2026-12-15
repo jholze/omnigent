@@ -104,10 +104,10 @@ includes `will_lose`, a sentence naming what that call removes.
 | `health`, `info` | `GET /health`, `GET /v1/info` |
 | `list_agents`, `list_hosts`, `list_harnesses` | The matching `GET /v1/...` lists |
 | `list_projects` | `GET /v1/projects`. Rows are `id`, `name`, `workspace`, `default_agent` (`config.workspace` and `config.agentId`) |
-| `list_sessions` | Compact rows: `id`, `title`, `status`, `agent_name`, `project_id`, `working_directory`, `updated_at`. `project` / `project_id` filters to one project (an id from `list_projects`, or the project name). `working_directory` is parsed from the `omnigent.composer_context.v1.0` label |
+| `list_sessions` | Compact rows: `id`, `title`, `status`, `agent_name`, `project_id`, `working_directory`, `updated_at`, `stalled`. `project` / `project_id` filters to one project (an id from `list_projects`, or the project name). `working_directory` is parsed from the `omnigent.composer_context.v1.0` label |
 | `get_session` | One session, without the embedded transcript |
 | `get_session_items` | Newest 30 items by default, text truncated |
-| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, and `message`. Dry-run unless `confirm` is true |
+| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), `model_override` (LLM model for the session), and `message`. Dry-run unless `confirm` is true |
 | `send_message` | `POST /v1/sessions/{id}/events` with `type: "message"` and an `input_text` block. `wait: true` reads the live stream until `session.status` is `idle` or `failed`, an elicitation arrives (`needs_input`), or `timeout_seconds` (default 120) |
 | `interrupt_turn`, `stop_session` | `{type: "interrupt"}` / `{type: "stop_session"}` on the events route. Dry-run unless `confirm` is true |
 | `get_elicitation` | `GET .../elicitations/{elicitation_id}` |
@@ -125,9 +125,268 @@ includes `will_lose`, a sentence naming what that call removes.
 | `list_extensions`, `get_extension` | `GET /v1/extensions` and `GET /v1/extensions/{id}` |
 | `session_access` | `list`, `owner`, `grant`, `revoke` on `.../permissions`. `grant` and `revoke` need confirm. Level is 1–3 |
 | `sharing` | `get` or `set` on `/v1/sharing`. `set` needs confirm. A deployment-managed setting is refused by the route |
+| `automation_create` | `POST /v1/scheduled-tasks`. `name`, `prompt`, `rrule`, `agent_id` or `agent_name`, plus optional `timezone`, `model` (sent as `model_override`), `reasoning_effort`, `permission_mode`, `mcp_services`, `max_cost_usd`, `workspace`, `host_id`, `execution_target`, `overlap_mode`, `max_retries`, `notifications`, `project_id`. Dry-run unless `confirm` is true |
+| `automation_list` | `GET /v1/scheduled-tasks`. Compact rows: `id`, `name`, `state`, `rrule`, `timezone`, `agent_id`, `project_id`, `next_run_at`, `last_run_at`, `last_run_status`, `viewer_role`. `kind` is `automation` (default) or `all`. `project_id` keeps one project (`""` keeps unfiled) and `name_contains` matches names ignoring case |
+| `automation_get` | `GET /v1/scheduled-tasks/{id}`, unchanged |
+| `automation_update` | `PATCH /v1/scheduled-tasks/{id}` with only the fields passed. `pause: true` / `resume: true` set `state` to `paused` / `active`. `null` keeps the REST meaning: `max_cost_usd: null` clears the cap, `project_id: null` unfiles; `mcp_services: []` clears services. Dry-run unless `confirm` is true |
+| `automation_delete` | `DELETE /v1/scheduled-tasks/{id}`. The preview's `will_lose` names the task and its run history; sessions its runs created stay. Dry-run unless `confirm` is true |
+| `automation_run_now` | `POST /v1/scheduled-tasks/{id}/run`, also for a paused task. Returns the 202 payload. Dry-run unless `confirm` is true |
+| `automation_runs_list` | `GET /v1/scheduled-tasks/{id}/runs`. `limit` 1–100 (default 20) and `after` (the previous page's `next_cursor`) |
 
-`confirm` must be the boolean `true`. Any other value, including the string
-`"true"` and the number `1`, is a dry-run.
+`confirm` must be the boolean `true`. Omitting it is a dry-run. A non-boolean
+value, including the string `"true"` and the number `1`, is refused with
+`invalid_arguments` (see below), not silently treated as a dry-run.
+
+### Argument validation and errors
+
+Every tool call is validated against the called tool's declared
+`inputSchema.properties` before anything runs: an argument the schema does
+not declare is refused with the tool error `invalid_arguments`
+(`invalid arguments for <tool>: unknown argument a, b`), before any REST
+call or write. This applies to every tool — core, grouped, chat,
+automation, and onboarding. `confirm` and `wait` must be JSON booleans
+when present; `wait: "true"` is refused, not treated as false. An unknown
+tool name keeps its `Unknown tool` error. A handler the server can dispatch
+but no catalog declares fails closed with `invalid_arguments` rather than
+skipping validation. The audit row records `error_code=invalid_arguments`.
+
+A watched turn (`send_message` / `answer_elicitation` with `wait: true`)
+that ends with `status: "failed"` returns `isError: true`, keeping the
+observed reply and structured fields — a client checking `isError` no
+longer reads a failed turn as delivered. A timed-out watch stays a normal
+result and adds `"next": "poll get_session_items"`.
+
+Inner REST errors pass their structured `error.message` (and the
+server-authored `detail` of a route's `HTTPException` / 422 validation
+body) through unchanged. Anything else — a raw non-JSON body such as proxy
+HTML, or an httpx transport exception — is replaced with a generic line
+(`Omnigent <METHOD> <path> failed with HTTP <status>; check the arguments
+and retry, or read the session state.`); the raw text is logged
+server-side only.
+
+`session_github` `attach_pr` accepts `pr_action` `attach` (default) or
+`remove` only — the actions the REST route accepts. Any other value is
+`invalid_arguments`, and the preview's `effect` describes the chosen
+action (attach vs remove).
+
+The `automation_*` tools are listed only when the server serves
+`/v1/scheduled-tasks` for the caller; otherwise a call answers
+`automations disabled`. They are owner-scoped like the REST routes: another
+user's unshared automation is 404. The REST route is the only validator, so a
+bad RRULE, timezone, MCP service, or cost cap comes back as the route's error,
+with its status in `structuredContent.http_status`. An argument outside the
+tool schema is refused with `invalid_arguments` before any request, as on
+every other tool. A project-scoped agent account is refused with 403
+`out_of_scope`.
+
+A write preview first reads through REST, so it is refused exactly where the
+write would be: `automation_create` reads `GET /v1/scheduled-tasks`, and
+`automation_update`, `automation_delete`, and `automation_run_now` read
+`GET /v1/scheduled-tasks/{id}`. A task you only view (`viewer_role` `viewer`)
+answers 404 `not_found` on these previews, as the owner-only write routes do.
+The preview read changes no task.
+
+### Git worktrees and `create_session`
+
+The `create_session` tool accepts an optional `git` object that tells the server
+to create or bind a git worktree for the session. Without `git` the body is
+identical to today and no worktree is touched. Requires `host_id`.
+
+**Two modes, selected by `existing_worktree`:**
+
+| Mode | When to use | What the server does |
+|------|-------------|----------------------|
+| **create** (default) | Start a session on a fresh branch | Creates `<repo>-worktrees/<branch>` from `base_branch` (or `HEAD`) and runs the session there. `workspace` is the source repo directory |
+| **bind** (`existing_worktree: true`) | Session starts in a worktree you already created | Records `branch_name` as `git_branch` and stores `workspace` as-is; no worktree is created |
+
+**Fields inside `git`:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `branch_name` | string | yes | New branch (create mode) or branch already checked out (bind mode) |
+| `base_branch` | string | no | Base ref to branch from, e.g. `"main"`. Create mode only |
+| `existing_branch` | boolean | no | `branch_name` already exists; check it out into a fresh worktree. Invalid with `existing_worktree` |
+| `existing_worktree` | boolean | no | Bind mode: bind to workspace as a pre-existing worktree |
+
+**Server validation:** an invalid branch name, `existing_worktree: true` with `base_branch`,
+`existing_branch: true` with `base_branch`, or `existing_branch: true` with `existing_worktree: true`
+are rejected with a tool failure that surfaces the route's validation error verbatim.
+
+After a successful create, `get_session` returns `git_branch` = the branch name and
+`workspace` = the worktree directory. The composer chip shows worktree + branch.
+
+**Recommended pattern for coding sessions** — use `git` in create mode so each session
+has its own branch from the start, and add `block_working_dir_changes` with
+`block_worktree: true` so the agent cannot create additional worktrees behind
+Omnigent's back (see the [policy docs](POLICIES.md#block_working_dir_changes)):
+
+Example dry-run call (create mode):
+
+```json
+{
+  "name": "create_session",
+  "arguments": {
+    "agent_name": "claude",
+    "host_id": "host_abc123",
+    "workspace": "/Users/alice/myrepo",
+    "git": {
+      "branch_name": "feat/my-task",
+      "base_branch": "main"
+    }
+  }
+}
+```
+
+Dry-run response (body includes `git` exactly as it would be sent):
+
+```json
+{
+  "dry_run": true,
+  "method": "POST",
+  "path": "/v1/sessions",
+  "body": {
+    "agent_id": "ag_abc123",
+    "host_id": "host_abc123",
+    "workspace": "/Users/alice/myrepo",
+    "git": {
+      "branch_name": "feat/my-task",
+      "base_branch": "main"
+    }
+  }
+}
+```
+
+### model_override on create_session
+
+`create_session` accepts an optional `model_override` string that tells the server
+which LLM to use for the session. It maps to the `model_override` field of
+`POST /v1/sessions`. Blank or omitted uses the server default.
+
+Example dry-run call with `model_override`:
+
+```json
+{
+  "name": "create_session",
+  "arguments": {
+    "agent_name": "claude",
+    "model_override": "claude-sonnet-4-6"
+  }
+}
+```
+
+Dry-run response (body includes `model_override` exactly as it would be sent):
+
+```json
+{
+  "dry_run": true,
+  "method": "POST",
+  "path": "/v1/sessions",
+  "body": {
+    "agent_id": "ag_abc123",
+    "model_override": "claude-sonnet-4-6"
+  }
+}
+```
+
+`model_override` and `git` can be combined freely in the same call.
+
+After the session is created, `manage_session` with action `update` and
+`model_override` changes the model. `reset_model` clears it back to the server
+default only when the session's current `model_override` still matches the
+`expected_model_override` you supply; see the `manage_session` reference below
+for the full conditional-update semantics.
+
+### Schema refresh after deploy
+
+MCP clients and connectors fetch `tools/list` at connect time and may
+cache the result for the lifetime of the connection. After a server deploy
+that changes tool schemas, reconnect or refresh the client so it fetches
+the updated list.
+
+To verify the server is serving the current schema directly (bypassing any
+client cache), send a `tools/list` call straight to the server. The `/mcp`
+endpoint is stateless — no `initialize` call is required first. On a
+single-user local server:
+
+```bash
+curl -s http://127.0.0.1:6767/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | python3 -c "
+import json, sys
+tools = {t['name']: t for t in json.load(sys.stdin)['result']['tools']}
+props = tools['create_session']['inputSchema']['properties']
+print(sorted(props.keys()))
+"
+```
+
+If your server requires authentication (a session cookie or
+`Authorization: Bearer <token>`), add the appropriate header. A field
+present in the server code but absent from the curl response indicates an
+endpoint issue, not a client-side cache.
+
+If the same `tools/list` via curl shows the new field but the connector
+UI does not, the connector is showing a cached schema and needs a
+reconnect.
+
+### Stall detection
+
+A running turn that emits no progress for `OMNIGENT_STALL_AFTER_S` seconds
+(default 300) is marked stalled. `get_session` and `list_sessions` then
+include `stalled: true`, the session label `omnigent.stall.state` is
+`stalled`, and the server emits `session.stalled` on the live stream, the
+session outbox, and the manager webhook.
+
+The next progress event emits `session.recovered` once and clears the label.
+Transport heartbeats (`session.heartbeat`, `response.heartbeat`) do not count
+as progress. A compaction progress event does.
+
+`send_message` and `POST /v1/sessions/{id}/events` acknowledgements add:
+
+- `delivery`: `turn_started` when the message starts a turn,
+  `buffered_behind_active_turn` when a turn is already running, or
+  `runner_restarted` when the send relaunched the runner.
+- `seconds_since_last_event`: seconds since the last progress event, or
+  null when this process has not seen one.
+- `active_turn_age_s`: present when a turn is already running. It is the
+  age of that turn in seconds.
+
+When input is buffered and the turn has been silent for
+`OMNIGENT_STALL_INTERRUPT_AFTER_S` seconds (default 600), the server
+interrupts that turn once through the existing interrupt path so the
+buffered message can start the next turn. It does not interrupt while an
+elicitation is pending, and it does this at most once per session every 30
+minutes. `OMNIGENT_STALL_AUTO_INTERRUPT` defaults on. Set it to `0` to keep
+the mark and the `session.stalled` event without interrupting. The behaviour
+is the same whether or not the `team_chat` flag is on.
+
+An event POST from MCP or the Python client makes up to 3 attempts with
+backoff. Every attempt sends the same `Idempotency-Key`. A retry after the
+server has stored the item does not create a second item. An HTTP 4xx is
+not retried.
+
+`HARNESS_TURN_TIMEOUT_S` is the harness idle watchdog. The default is 1200
+seconds. A value of `0` or less disables it.
+
+### Sub-agent additions (fork)
+
+`create_session` accepts an optional `parent_session_id`. The new session is
+created as a `sub_agent` child of that parent (the same nesting as an
+in-session `sys_session_create` spawn): the child keeps the parent's root and
+is omitted from the default session list. The caller must have edit access on
+the parent. The dry-run body includes `parent_session_id` when set.
+
+The result is queued in the parent session's inbox so the parent can read it
+after it resumes from idle.
+
+Two runtime tools added in the fork (available inside a session, not MCP):
+
+- **`sys_session_archive`** — a session can archive its own direct children
+  that have ended. Only the caller's own children may be archived; other
+  sessions are refused with an audit record.
+- **`sys_session_answer_child`** — a lead session answers a pending approval
+  or elicitation on one of its direct children, without the child waiting for
+  a human.
 
 ### What the API does not do
 

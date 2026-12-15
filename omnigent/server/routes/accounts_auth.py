@@ -26,6 +26,7 @@ password hash, not an IdP authorization code exchange.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import re
@@ -38,9 +39,15 @@ from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from omnigent.db.account_authority import bind_account_authority, target_account_scope
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.admin_list import AdminList, promote_if_listed
-from omnigent.server.auth import _RESERVED_USERS, RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.auth import (
+    _RESERVED_USERS,
+    RESERVED_USER_LOCAL,
+    UnifiedAuthProvider,
+    effective_admin,
+)
 from omnigent.server.google_accounts import google_accounts_config, mint_accounts_session_jwt
 from omnigent.server.login_lockout import record_failure
 from omnigent.server.native_signin import (
@@ -279,6 +286,14 @@ def create_accounts_auth_router(
     if config is None:
         raise RuntimeError("accounts auth provider has no accounts configuration")
     router = APIRouter()
+    # Keep first-admin claims and name checks/invite redemption single-flight.
+    registration_lock = asyncio.Lock()
+    # Password verification is deliberately expensive, so keep its admission
+    # single-flight: exactly one login worker runs at a time, the same
+    # concurrency the event loop itself ever gave it before the work moved
+    # off the loop. The lock is held until the worker settles, cancellation
+    # included.
+    login_lock = asyncio.Lock()
 
     _secure = config.secure_cookies
     _session_cookie = config.session_cookie_name
@@ -356,6 +371,10 @@ def create_accounts_auth_router(
         missing so timing comparison is constant). This matches
         OWASP authentication cheat-sheet guidance.
         """
+        async with login_lock:
+            return await to_thread_joined(_login, request, body)
+
+    def _login(request: Request, body: LoginRequest) -> Response:
         username = body.username.strip().lower()
         password_hash, generation = account_store.login_snapshot(username)
         if generation is not None:
@@ -547,7 +566,7 @@ def create_accounts_auth_router(
     async def invite(request: Request, body: InviteRequest) -> Response:
         """Mint a single-use invite URL (admin only)."""
         admin_id = auth_provider.get_user_id(request)
-        if admin_id is None or not account_store.is_admin(admin_id):
+        if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
         token_id = secrets.token_urlsafe(32)
@@ -598,6 +617,10 @@ def create_accounts_auth_router(
         is consumed in that case — the user was genuinely racing
         another registrant for the same token, which is fine.
         """
+        async with registration_lock:
+            return await to_thread_joined(_register, body)
+
+    def _register(body: RegisterRequest) -> Response:
         err = _validate_username(body.username)
         if err is not None:
             return JSONResponse(status_code=400, content={"error": err})
@@ -685,6 +708,10 @@ def create_accounts_auth_router(
         that pre-seeds ``OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD`` also
         won't (the admin exists at boot, so this 409s).
         """
+        async with registration_lock:
+            return await to_thread_joined(_setup, body)
+
+    def _setup(body: SetupRequest) -> Response:
         # Gate: only while no account has been claimed yet. Checked
         # against the same "any password-having user" predicate the
         # bootstrap uses, so the two agree on what "set up" means.
@@ -853,7 +880,7 @@ def create_accounts_auth_router(
     async def list_users(request: Request) -> Response:
         """List all users (admin only)."""
         admin_id = auth_provider.get_user_id(request)
-        if admin_id is None or not account_store.is_admin(admin_id):
+        if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
         users = account_store.list_users()
@@ -893,13 +920,15 @@ def create_accounts_auth_router(
           two different admins can't both slip past the check.
         """
         admin_id = auth_provider.get_user_id(request)
-        if admin_id is None or not account_store.is_admin(admin_id):
+        if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
         if user_id == admin_id:
             return JSONResponse(status_code=400, content={"error": "cannot delete self"})
 
+        scheduler = getattr(request.app.state, "scheduled_task_scheduler", None)
+        persistent = getattr(request.app.state, "scheduled_task_dispatch_enabled", False)
         owned_task_ids: list[str] = []
-        if scheduled_task_store is not None:
+        if scheduled_task_store is not None and scheduler is not None and not persistent:
             owned_task_ids = [t.id for t in scheduled_task_store.list(owner_user_id=user_id)]
 
         result = account_store.delete_user(user_id)
@@ -915,8 +944,7 @@ def create_accounts_auth_router(
             )
         # The store already disabled the rows; drop the in-memory timers so
         # the scheduler stops re-arming them.
-        scheduler = getattr(request.app.state, "scheduled_task_scheduler", None)
-        if scheduler is not None:
+        if scheduler is not None and not persistent:
             for task_id in owned_task_ids:
                 scheduler.remove(task_id)
         auth_provider.revoke_user_sessions(user_id)
@@ -932,7 +960,7 @@ def create_accounts_auth_router(
         Also revokes the user's existing sessions and CLI logins.
         """
         admin_id = auth_provider.get_user_id(request)
-        if admin_id is None or not account_store.is_admin(admin_id):
+        if admin_id is None or not effective_admin(account_store.is_admin(admin_id)):
             return JSONResponse(status_code=403, content={"error": "admin only"})
 
         user = account_store.get_user(user_id)

@@ -21,6 +21,7 @@ def test_isolates_inherited_native_state(tmp_path):
             "OMNIGENT_CONFIG_HOME": "/parent",
             "CLAUDE_CONFIG_DIR": "/parent-claude",
             "OPENAI_API_KEY": "parent-key",
+            "OMNIGENT_PROCESS_LOG_FILE": "/parent/logs/runner/runner.log",
             "NO_PROXY": "example.test",
         },
         tmp_path,
@@ -28,6 +29,7 @@ def test_isolates_inherited_native_state(tmp_path):
     assert "LLM_API_KEY" not in env
     assert "OMNIGENT_RUNNER_ZYGOTE_CONTROL_FD" not in env
     assert "OPENAI_API_KEY" not in env
+    assert "OMNIGENT_PROCESS_LOG_FILE" not in env
     assert env["OMNIGENT_CONFIG_HOME"] == str(tmp_path / "config")
     assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-config")
     assert "127.0.0.1" in env["NO_PROXY"]
@@ -146,14 +148,17 @@ def test_relay_preserves_half_closed_connection_during_collection():
                     request += data
                 received.append(request)
                 request_received.set()
-                if respond_now.wait(5):
-                    conn.sendall(payload)
+                # Released by the test after collection. A timed wait here races
+                # that collection and drops the response.
+                respond_now.wait()
+                conn.sendall(payload)
 
-        async def collect():
-            # Let the request-side copy and its completion callbacks finish.
+        async def settle_request_copy():
+            # Yield so the request copy finishes on the relay loop.
+            # gc.collect() of the pytest heap stays on this thread; on the
+            # loop it exceeds Future.result's wait and raises TimeoutError.
             await asyncio.sleep(0)
             await asyncio.sleep(0)
-            gc.collect()
 
         thread = threading.Thread(target=respond, daemon=True)
         thread.start()
@@ -163,7 +168,10 @@ def test_relay_preserves_half_closed_connection_during_collection():
                     client.sendall(b"request")
                     client.shutdown(socket.SHUT_WR)
                     assert request_received.wait(5)
-                    asyncio.run_coroutine_threadsafe(collect(), relay.loop).result(timeout=5)
+                    asyncio.run_coroutine_threadsafe(settle_request_copy(), relay.loop).result(
+                        timeout=5
+                    )
+                    gc.collect()
                     respond_now.set()
                     response = b""
                     while data := client.recv(65536):
@@ -373,3 +381,24 @@ def test_generated_config_keeps_idle_runner_alive(monkeypatch, tmp_path):
         shutdown.assert_not_called()
 
     asyncio.run(check())
+
+
+def test_command_environment_exports_prepared_claude_config_dir(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from dev.repro_env import __main__ as cli
+
+    (tmp_path / "environment.json").write_text(json.dumps({"status": "ready", "runner_id": "r1"}))
+    relay = MagicMock()
+    relay.port = 4321
+    relay.__enter__.return_value = relay
+    monkeypatch.setattr(cli, "Relay", MagicMock(return_value=relay))
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.get.return_value.json.return_value = {"online": True}
+    monkeypatch.setattr(cli.httpx, "Client", MagicMock(return_value=client))
+
+    with cli.command_environment(tmp_path) as env:
+        assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-config")
+        assert env["OMNIGENT_REPRO_RUNNER_ID"] == "r1"
+        assert env["OMNIGENT_REPRO_SERVER_URL"] == "http://127.0.0.1:4321"

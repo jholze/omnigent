@@ -1,74 +1,157 @@
-"""Server-side handler for ``ci_run`` session events.
+"""Session CI runs: the latest ``ci_run`` reports per session, live over SSE.
 
-When a CI run on the session's pull request reaches a final status, the runner
-posts a ``ci_run`` session event.  :func:`record_ci_run_event` processes that
-event and writes the CI result durably into the routing outcome record before
-the in-memory CI cache can drop it.
-
-The event payload is::
-
-    {
-        "type": "ci_run",
-        "data": {
-            "status": "passed" | "failed" | "error" | "cancelled",
-            "run_id": "<optional run identifier>",
-        }
-    }
-
-``status`` must be one of the final statuses defined in
-:data:`omnigent.routing.outcome.CI_FINAL_STATUSES`; non-final statuses are
-silently ignored.
+Runs live in memory only; a server restart drops them, and the next report
+from a still-running ``omnigent ci run`` brings the run back. Finished runs
+then leave the composer chip, but their transcript card keeps the printed result.
 """
 
 from __future__ import annotations
 
 import logging
+import threading
+from collections import OrderedDict
 from typing import Any
 
+from pydantic import ValidationError
+
+from omnigent.ci_runs.model import CiRun
+from omnigent.db.workspace_cache import WorkspaceScopedCache
+
 _logger = logging.getLogger(__name__)
+MAX_RUNS_PER_SESSION = 8
+_cache: WorkspaceScopedCache[str, OrderedDict[str, CiRun]] = WorkspaceScopedCache()
+_lock = threading.Lock()
 
-#: Session event type name consumed by this module.
-CI_RUN_EVENT_TYPE: str = "ci_run"
+
+class InvalidCiRun(ValueError):
+    """A ``ci_run`` payload that does not describe a run."""
 
 
-def record_ci_run_event(
-    session_id: str,
-    event_data: dict[str, Any],
-    *,
-    conversation_store: Any,
-    current_cost_usd: float | None = None,
-) -> bool:
-    """Process a ``ci_run`` session event and persist the CI result.
+def parse_ci_run(data: object) -> CiRun:
+    """Validate a ``ci_run`` event's data.
 
-    Copies the CI status from *event_data* into the durable routing outcome
-    record so the result survives a server restart even after the in-memory
-    CI cache drops the run.
-
-    :param session_id: Session/conversation identifier.
-    :param event_data: The ``data`` dict of the ``ci_run`` event.
-    :param conversation_store: Store to look up and update the routing outcome.
-    :param current_cost_usd: Current ``total_cost_usd`` for cost delta.
-    :returns: True when the outcome record was created or updated.
+    :raises InvalidCiRun: Naming the first invalid field.
     """
-    from omnigent.routing.outcome import CI_FINAL_STATUSES
+    if not isinstance(data, dict):
+        raise InvalidCiRun("ci_run requires data to be an object")
+    try:
+        return CiRun.model_validate(data)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        field = ".".join(str(part) for part in first["loc"]) or "data"
+        raise InvalidCiRun(f"ci_run data.{field}: {first['msg']}") from exc
 
-    status = event_data.get("status")
-    if not isinstance(status, str) or status not in CI_FINAL_STATUSES:
-        _logger.debug(
-            "ci_runs.record_ci_run_event: non-final or missing status %r for session=%s",
-            status,
-            session_id,
-        )
-        return False
+
+def store_ci_run(session_id: str, run: CiRun) -> tuple[CiRun, bool]:
+    """Keep *run* as the session's latest state for it.
+
+    A report that arrives after the run ended, or older than the stored one,
+    is ignored.
+
+    :returns: The stored run and whether this report ended it.
+    """
+    with _lock:
+        runs = _cache.get(session_id)
+        if runs is None:
+            runs = OrderedDict()
+            _cache[session_id] = runs
+        previous = runs.get(run.run_id)
+        if previous is not None and (previous.is_final or run.updated_at < previous.updated_at):
+            return previous, False
+        runs[run.run_id] = run
+        while len(runs) > MAX_RUNS_PER_SESSION:
+            runs.popitem(last=False)
+        return run, run.is_final
+
+
+def ci_runs_for(session_id: str) -> list[CiRun]:
+    """The session's runs, oldest first."""
+    with _lock:
+        runs = _cache.get(session_id)
+        return list(runs.values()) if runs else []
+
+
+def forget_session(session_id: str) -> None:
+    """Drop a deleted session's runs."""
+    with _lock:
+        _cache.pop(session_id, None)
+
+
+def bot_push_data(run: CiRun) -> dict[str, Any]:
+    """Structured fields for bots: ids and counts, never the agent's text."""
+    return {
+        "run_id": run.run_id,
+        "status": run.status,
+        "passed": run.passed,
+        "failed": run.failed,
+        "skipped": run.skipped,
+        "errors": run.errors,
+        "exit_code": run.exit_code,
+    }
+
+
+def push_finished_to_bots(session_id: str, run: CiRun) -> None:
+    """Tell the project's bots a run ended; never fails the report."""
+    from omnigent.server import bot_push
 
     try:
-        return conversation_store.record_routing_ci_outcome(
-            session_id,
-            status,
-            current_cost_usd=current_cost_usd,
+        bot_push.publish_session_event(
+            session_id=session_id,
+            event_type=bot_push.CI_RUN_FINISHED,
+            data=bot_push_data(run),
+            dedupe_key=f"ci:{run.run_id}",
+            message=f"CI {run.status}: {run.failed + run.errors} failed, {run.passed} passed",
         )
     except Exception:
-        _logger.exception(
-            "ci_runs.record_ci_run_event: unexpected error for session=%s", session_id
-        )
-        return False
+        _logger.exception("bot push for CI run %s failed", run.run_id)
+
+
+def publish_ci_run(session_id: str, run: CiRun) -> None:
+    """Send the run's state to the session's live stream."""
+    from omnigent.server.routes._sessions.common import session_stream
+    from omnigent.server.schemas import SessionCiRunEvent
+
+    event = SessionCiRunEvent(type="session.ci_run", conversation_id=session_id, run=run)
+    session_stream.publish(session_id, event.model_dump(mode="json"))
+
+
+async def record_ci_run_event(
+    session_id: str,
+    data: object,
+    *,
+    conversation_store: Any | None = None,
+    current_cost_usd: float | None = None,
+) -> CiRun:
+    """Handle one ``ci_run`` session event.
+
+    When *conversation_store* is provided and the run reaches a final state,
+    the learned router's routing outcome is recorded via
+    ``conversation_store.record_routing_ci_outcome``.
+
+    :raises OmnigentError: ``INVALID_INPUT`` when *data* is not a run.
+    """
+    import asyncio
+
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    try:
+        run = parse_ci_run(data)
+    except InvalidCiRun as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    stored, finished = store_ci_run(session_id, run)
+    if stored is run:
+        publish_ci_run(session_id, run)
+    if finished:
+        await asyncio.to_thread(push_finished_to_bots, session_id, run)
+        if conversation_store is not None:
+            try:
+                conversation_store.record_routing_ci_outcome(
+                    session_id,
+                    run.status,
+                    current_cost_usd=current_cost_usd,
+                )
+            except Exception:
+                _logger.exception(
+                    "routing outcome recording failed for ci_run session=%s", session_id
+                )
+    return stored

@@ -627,3 +627,109 @@ def test_registry_validates_factory_params() -> None:
     err_unknown = validate_factory_params(_HANDLER, {"bogus": 1})
     assert err_unknown is not None and "bogus" in err_unknown
     assert validate_factory_params(_HANDLER, {"block_cd": "yes"}) is not None
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# worktree block with block_cd: false
+#
+# The recommended isolation config: block_worktree: true, block_cd: false,
+# action: deny. Git worktree add/move/remove are denied via sys_os_shell and
+# native Bash; cd and regular git commands are allowed.
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def _worktree_isolation_policy() -> object:
+    """Build the isolation config: block_worktree only, deny."""
+    return block_working_dir_changes(
+        block_cd=False,
+        block_worktree=True,
+        action="deny",
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git worktree add ../other-wt",
+        "git worktree add -b feat ../wt main",
+        "git worktree move ../wt ../other",
+        "git worktree remove ../wt",
+        "git -C /repo worktree add ../wt",
+    ],
+)
+def test_worktree_commands_denied_via_sys_os_shell(command: str) -> None:
+    """git worktree add/move/remove is denied via sys_os_shell with the AC-15 config.
+
+    Each command creates, relocates, or removes a linked worktree behind Omnigent's
+    back — exactly what the guard forbids. A non-DENY here means agents bypass the
+    isolation policy via the OS shell.
+    """
+    policy = _worktree_isolation_policy()
+    result = policy(_sh(command))
+    assert result is not None and result["result"] == "DENY", (
+        f"Expected DENY for {command!r}, got {result}"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git worktree add ../other-wt",
+        "git worktree move ../wt ../other",
+        "git worktree remove ../wt",
+    ],
+)
+def test_worktree_commands_denied_via_native_bash(command: str) -> None:
+    """git worktree add/move/remove is denied via the native Bash tool (Claude/Codex).
+
+    Claude Code uses 'Bash' (capital B) as its native shell tool. The AC-15 policy
+    must cover it so agents on a native harness cannot bypass the guard by using
+    their own tool instead of sys_os_shell.
+    """
+    policy = _worktree_isolation_policy()
+    result = policy(tc("Bash", {"command": command}))
+    assert result is not None and result["result"] == "DENY", (
+        f"Expected DENY for Bash/{command!r}, got {result}"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cd /workspace",
+        "cd ..",
+        "cd /other/dir",
+        "pushd /tmp",
+    ],
+)
+def test_cd_commands_allowed_with_block_cd_false(command: str) -> None:
+    """cd / pushd is allowed with the AC-15 config (block_cd: false).
+
+    The isolation policy blocks worktrees but lets the agent change directory
+    freely — cd is a normal part of coding workflows and should not be gated.
+    """
+    policy = _worktree_isolation_policy()
+    assert policy(_sh(command)) is None, f"Expected ALLOW for {command!r}"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status",
+        "git commit -m 'fix'",
+        "git push origin main",
+        "git add -A",
+        "git diff HEAD",
+        "git log --oneline",
+        "git worktree list",
+        "git worktree prune",
+    ],
+)
+def test_ordinary_git_commands_allowed(command: str) -> None:
+    """Ordinary git commands and read-only worktree subcommands are allowed.
+
+    list and prune are maintenance-only and must not be gated — an agent that
+    cannot inspect or clean stale worktrees is unnecessarily restricted.
+    """
+    policy = _worktree_isolation_policy()
+    assert policy(_sh(command)) is None, f"Expected ALLOW for {command!r}"

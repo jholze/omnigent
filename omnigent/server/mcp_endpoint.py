@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import os
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -37,6 +38,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.agent_account_tokens import consume_mcp_request
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.chat_access import principal_kind
+from omnigent.server.event_retry import retry_same_key
 from omnigent.server.feature_flags import Feature
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
@@ -352,7 +354,11 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "Optional sub_agent_name is a sub-agent declared on the bound agent. "
                 "The dry-run body includes parent_session_id and sub_agent_name when set. "
                 "Optional message is stored as initial_items. To wait for the reply, "
-                "create without a message, then call send_message with wait."
+                "create without a message, then call send_message with wait. "
+                "Optional git creates or binds a git worktree so the session runs on its "
+                "own branch. Requires host_id. See docs/mcp.md for the full git workflow. "
+                "Optional model_override selects the LLM for the session. "
+                "Blank or omitted uses the server default."
             ),
             "inputSchema": {
                 "type": "object",
@@ -384,6 +390,13 @@ def tool_definitions() -> list[dict[str, Any]]:
                     },
                     "host_type": {"type": "string", "enum": ["external", "managed"]},
                     "title": {"type": "string"},
+                    "project_id": {
+                        "type": "string",
+                        "description": (
+                            "Project id from list_projects to file the session in. "
+                            "A project-scoped agent account must name an allowed project."
+                        ),
+                    },
                     "parent_session_id": {
                         "type": "string",
                         "description": (
@@ -401,6 +414,57 @@ def tool_definitions() -> list[dict[str, Any]]:
                         ),
                     },
                     "message": {"type": "string", "description": "Optional first user message."},
+                    "git": {
+                        "type": "object",
+                        "description": (
+                            "Git worktree options. Requires host_id. "
+                            "Two modes: create (default) and bind (existing_worktree: true). "
+                            "Create mode: the server creates a worktree on a new branch and "
+                            "runs the session there; workspace is the source repo directory. "
+                            "Bind mode: workspace is already a worktree; branch_name is "
+                            "recorded as git_branch with no worktree created."
+                        ),
+                        "properties": {
+                            "branch_name": {
+                                "type": "string",
+                                "description": (
+                                    "In create mode, the new branch to create. "
+                                    "In bind mode, the branch already checked out."
+                                ),
+                            },
+                            "base_branch": {
+                                "type": "string",
+                                "description": (
+                                    "Base ref to branch from, e.g. 'main'. "
+                                    "Create mode only; invalid with existing_worktree."
+                                ),
+                            },
+                            "existing_branch": {
+                                "type": "boolean",
+                                "description": (
+                                    "When true, branch_name already exists; the host "
+                                    "checks it out into a fresh worktree. "
+                                    "Invalid with existing_worktree or base_branch."
+                                ),
+                            },
+                            "existing_worktree": {
+                                "type": "boolean",
+                                "description": (
+                                    "When true, bind to the pre-existing worktree at "
+                                    "workspace; no worktree is created."
+                                ),
+                            },
+                        },
+                        "required": ["branch_name"],
+                        "additionalProperties": False,
+                    },
+                    "model_override": {
+                        "type": "string",
+                        "description": (
+                            "LLM model for the session. Blank or omitted uses the server "
+                            "default. Sent as model_override in POST /v1/sessions body."
+                        ),
+                    },
                     "confirm": {"type": "boolean", "description": _CONFIRM_HELP},
                 },
             },
@@ -470,6 +534,26 @@ def tool_definitions() -> list[dict[str, Any]]:
     for tool in core:
         tool["inputSchema"]["additionalProperties"] = False
     return core + extension_tool_definitions()
+
+
+# Names _call_tool dispatches before it reaches the extension registry.
+_CORE_TOOL_NAMES = frozenset(
+    {
+        "health",
+        "info",
+        "list_agents",
+        "list_hosts",
+        "list_harnesses",
+        "list_projects",
+        "list_sessions",
+        "get_session",
+        "get_session_items",
+        "create_session",
+        "send_message",
+        "interrupt_turn",
+        "stop_session",
+    }
+)
 
 
 def create_mcp_router(auth_provider: AuthProvider | None) -> APIRouter:
@@ -569,7 +653,10 @@ async def _dispatch(
     params: dict[str, Any],
 ) -> Any:
     if method == "initialize":
-        return _initialize_result(params)
+        result = _initialize_result(params)
+        if _onboarding_enabled(request):
+            result["capabilities"]["resources"] = {"listChanged": False}
+        return result
     if method == "ping":
         return {}
     if method.startswith("notifications/"):
@@ -577,7 +664,26 @@ async def _dispatch(
     if method == "tools/list":
         return {"tools": _visible_tools(request, auth_provider)}
     if method == "resources/list":
-        return {"resources": []}
+        if not _onboarding_enabled(request):
+            return {"resources": []}
+        from omnigent.server.agent_onboarding import list_onboarding_resources
+
+        return {"resources": list_onboarding_resources()}
+    if method == "resources/read":
+        if not _onboarding_enabled(request):
+            raise _RpcFailure(-32601, f"Method not found: {method}")
+        from omnigent.server.agent_onboarding import (
+            OnboardingError,
+            read_onboarding_resource,
+        )
+
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise _RpcFailure(-32602, "uri is required")
+        try:
+            return read_onboarding_resource(request, auth_provider, uri)
+        except OnboardingError as exc:
+            raise _RpcFailure(-32002, exc.code) from None
     if method == "prompts/list":
         return {"prompts": []}
     if method == "tools/call":
@@ -651,6 +757,15 @@ def _unsupported_protocol_header(request: Request) -> JSONResponse | None:
     )
 
 
+def _onboarding_enabled(request: Request) -> bool:
+    """Whether this process was started with the agent_onboarding flag."""
+    flags = getattr(request.app.state, "feature_flags", None)
+    enabled = getattr(flags, "enabled", None)
+    if enabled is None:
+        return False
+    return bool(enabled(Feature.AGENT_ONBOARDING))
+
+
 def _team_chat_enabled(request: Request) -> bool:
     """Whether this process was started with the team_chat flag."""
     flags = getattr(request.app.state, "feature_flags", None)
@@ -658,6 +773,12 @@ def _team_chat_enabled(request: Request) -> bool:
     if enabled is None:
         return False
     return bool(enabled(Feature.TEAM_CHAT))
+
+
+def _automations_enabled(request: Request) -> bool:
+    """Whether ``/v1/scheduled-tasks`` is mounted and enabled for this request."""
+    available = getattr(request.app.state, "automations_available", None)
+    return bool(available()) if callable(available) else False
 
 
 def _caller_id(request: Request, auth_provider: AuthProvider | None) -> str | None:
@@ -681,6 +802,14 @@ def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list
     from omnigent.server.mcp_chat import chat_tool_definitions
 
     tools = tool_definitions()
+    if _onboarding_enabled(request):
+        from omnigent.server.agent_onboarding import onboarding_tool_definitions
+
+        tools = [*tools, *onboarding_tool_definitions()]
+    if _automations_enabled(request):
+        from omnigent.server.mcp_extensions import automation_tool_definitions
+
+        tools = [*tools, *automation_tool_definitions()]
     if _team_chat_enabled(request):
         include_schema = _structured_output(request_protocol_version(request))
         tools = [
@@ -742,12 +871,15 @@ def _tool_error(
     message: str,
     *,
     code: str | None = None,
+    http_status: int | None = None,
     retry_after_seconds: int | None = None,
 ) -> dict[str, Any]:
-    """Tool error with optional structured ``code`` and retry hint."""
+    """Tool error with optional structured ``code``, REST status, and retry hint."""
     structured: dict[str, Any] | None = None
     if code is not None:
         structured = {"code": code, "message": message}
+        if http_status is not None:
+            structured["http_status"] = http_status
         if retry_after_seconds is not None:
             structured["retry_after_seconds"] = retry_after_seconds
     return _tool_result(message, is_error=True, structured=structured)
@@ -774,6 +906,22 @@ def _error_details(
             hint = error.get("retry_after_seconds")
             if isinstance(hint, int) and not isinstance(hint, bool):
                 retry_after = hint
+        if message is None:
+            # Structured route errors that are not the error envelope:
+            # HTTPException's {"detail": "..."} and FastAPI's 422
+            # {"detail": [{"msg": ...}]}. These are server-authored
+            # messages, safe to pass through; raw non-JSON bodies are not.
+            detail = payload.get("detail")
+            if isinstance(detail, str) and detail:
+                message = detail
+            elif isinstance(detail, list) and detail:
+                messages = [
+                    item["msg"].removeprefix("Value error, ")
+                    for item in detail
+                    if isinstance(item, dict) and isinstance(item.get("msg"), str)
+                ]
+                if messages:
+                    message = "; ".join(messages)
     if retry_after is None and retry_header and retry_header.isdigit():
         retry_after = int(retry_header)
     return code, retry_after, message
@@ -825,12 +973,90 @@ def _tool_result(
     return result
 
 
+def _declared_tool_properties() -> dict[str, frozenset[str]]:
+    """Argument names each tool declares, from the same catalogs ``tools/list`` serves."""
+    from omnigent.server.agent_onboarding import onboarding_tool_definitions
+    from omnigent.server.mcp_chat import chat_tool_definitions
+    from omnigent.server.mcp_extensions import automation_tool_definitions
+
+    tools = [
+        *tool_definitions(),
+        *automation_tool_definitions(),
+        *chat_tool_definitions(),
+        *onboarding_tool_definitions(),
+    ]
+    return {tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools}
+
+
+def _dispatchable(name: str) -> bool:
+    """Whether ``_call_tool`` would dispatch *name*, catalogs aside.
+
+    Reads the live handler registries, so a handler patched in without a
+    declared schema (a test or plugin tool) is still recognized — and fails
+    closed in :func:`validate_tool_arguments` instead of skipping validation.
+    """
+    from omnigent.server.agent_onboarding import TOOL_NAMES as ONBOARDING_NAMES
+    from omnigent.server.mcp_chat import CHAT_TOOL_NAMES
+    from omnigent.server.mcp_extensions import _HANDLERS
+
+    return (
+        name in _HANDLERS
+        or name in CHAT_TOOL_NAMES
+        or name in ONBOARDING_NAMES
+        or name in _CORE_TOOL_NAMES
+    )
+
+
+def validate_tool_arguments(
+    name: str, args: Mapping[str, Any], *, dispatchable: bool = False
+) -> None:
+    """Refuse arguments outside the called tool's schema before any side effect.
+
+    Every schema says ``additionalProperties: false``; this enforces it for
+    core, extension, chat, automation, and onboarding tools alike (the
+    pattern ``_automation_args`` introduced). ``confirm`` and ``wait`` drive
+    writes, so a non-boolean value (the string ``"true"``, the number 1) is
+    refused instead of being silently treated as false. An unknown tool name
+    is left to ``_call_tool`` so it keeps its own error.
+
+    :param name: Called tool name.
+    :param args: Caller-supplied arguments object.
+    :param dispatchable: Whether ``_call_tool`` would dispatch this name even
+        though no catalog declares it (a monkeypatched or plugin handler).
+        Such a name fails closed with ``invalid_arguments`` instead of
+        skipping validation.
+    :raises ToolFailure: ``invalid_arguments`` on an unknown key, a
+        non-boolean ``confirm``/``wait``, or a dispatchable-but-undeclared name.
+    """
+    properties = _declared_tool_properties().get(name)
+    if properties is None:
+        if dispatchable:
+            raise ToolFailure(
+                f"invalid arguments for {name}: tool declares no argument schema",
+                code="invalid_arguments",
+            )
+        return
+    unknown = sorted(set(args) - properties)
+    if unknown:
+        raise ToolFailure(
+            f"invalid arguments for {name}: unknown argument {', '.join(unknown)}",
+            code="invalid_arguments",
+        )
+    for field in ("confirm", "wait"):
+        if field in args and not isinstance(args[field], bool):
+            raise ToolFailure(
+                f"invalid arguments for {name}: {field} must be a boolean",
+                code="invalid_arguments",
+            )
+
+
 async def _perform_call(
     request: Request,
     auth_provider: AuthProvider | None,
     params: Mapping[str, Any],
 ) -> dict[str, Any]:
     from omnigent.server.mcp_chat import CHAT_TOOL_NAMES
+    from omnigent.server.mcp_extensions import AUTOMATION_TOOL_NAMES
 
     name = params.get("name")
     args = params.get("arguments", {})
@@ -869,6 +1095,13 @@ async def _perform_call(
                 version=version,
             )
         try:
+            from omnigent.server.agent_onboarding import reject_blocked_write
+
+            # Fail closed: a name _call_tool can dispatch (e.g. a patched-in
+            # handler) but no catalog declares must not skip validation.
+            # Truly unknown names fall through and keep their Unknown tool error.
+            validate_tool_arguments(name, args, dispatchable=_dispatchable(name))
+            reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)
         except ToolFailure as exc:
             code = exc.code or ("validation_error" if name in CHAT_TOOL_NAMES else None)
@@ -881,12 +1114,24 @@ async def _perform_call(
                     version=version,
                     retry_after_s=exc.retry_after_seconds,
                 )
+            if name in AUTOMATION_TOOL_NAMES:
+                # REST errors pass through with their status, structured.
+                status = exc.http_status
+                return _tool_error(
+                    str(exc),
+                    code=exc.code or (f"http_{status}" if status else "error"),
+                    http_status=status,
+                    retry_after_seconds=exc.retry_after_seconds,
+                )
             return _tool_error(
                 str(exc), code=exc.code, retry_after_seconds=exc.retry_after_seconds
             )
         if name in CHAT_TOOL_NAMES and isinstance(data, dict):
             return _chat_success_result(name, data, version)
-        return _tool_result(json.dumps(data, indent=2))
+        # A watched turn that ended failed keeps its observed fields but is
+        # an error result; the marker never reaches the serialized payload.
+        failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
+        return _tool_result(json.dumps(data, indent=2), is_error=failed_turn)
     finally:
         if isinstance(name, str) and name:
             account_id = request.scope.get("mcp_account_id") if agent else None
@@ -955,6 +1200,14 @@ def _reject_bot_session_quota(app: Any, account_id: str) -> None:
         )
 
 
+def _is_session_events_post(method: str, path: str) -> bool:
+    """True for the session event POST that must retry without duplicating an item."""
+    if method.upper() != "POST":
+        return False
+    clean = path.split("?", 1)[0].rstrip("/")
+    return "/sessions/" in clean and clean.endswith("/events")
+
+
 class _Api:
     """In-process client for the app that received the MCP call."""
 
@@ -980,18 +1233,9 @@ class _Api:
             and isinstance(account_id, str)
         ):
             _reject_bot_session_quota(self._app, account_id)
-        transport = httpx.ASGITransport(app=_InProcessApp(self._app), raise_app_exceptions=False)
-        try:
-            async with httpx.AsyncClient(
-                transport=transport, base_url="http://omnigent"
-            ) as client:
-                response = await client.request(
-                    method, path, headers=headers, content=content, timeout=timeout
-                )
-        except httpx.TimeoutException as exc:
-            raise ToolFailure(f"Omnigent {method} {path} timed out") from exc
-        except httpx.HTTPError as exc:
-            raise ToolFailure(f"Omnigent {method} {path} failed: {exc}") from exc
+        response = await self._transport_request(
+            method, path, headers=headers, content=content, timeout=timeout
+        )
         self.last_status = response.status_code
         text = response.text
         if (
@@ -1006,8 +1250,19 @@ class _Api:
             note_bot_session_start(account_id, at_us=now_epoch_us())
         if response.status_code >= 400:
             code, retry_after, detail = _error_details(text, response.headers.get("retry-after"))
+            if detail is None:
+                # Raw bodies (proxy HTML, plain-text stacks) can carry internals;
+                # they stay in the server log, never in the tool result.
+                _logger.warning(
+                    "mcp: %s %s answered HTTP %s without a structured error: %s",
+                    method,
+                    path,
+                    response.status_code,
+                    _clip(text, 1500),
+                )
             message = detail or (
-                f"Omnigent {method} {path} returned HTTP {response.status_code}: {_snippet(text)}"
+                f"Omnigent {method} {path} failed with HTTP {response.status_code}; "
+                "check the arguments and retry, or read the session state."
             )
             raise ToolFailure(
                 message,
@@ -1021,6 +1276,62 @@ class _Api:
             return json.loads(text)
         except json.JSONDecodeError:
             return text
+
+    async def _transport_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str],
+        content: bytes | None,
+        timeout: float,
+    ) -> httpx.Response:
+        """Perform one in-process call. Event POSTs retry with one idempotency key."""
+
+        async def _once(attempt_headers: dict[str, str]) -> httpx.Response:
+            transport = httpx.ASGITransport(
+                app=_InProcessApp(self._app), raise_app_exceptions=False
+            )
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://omnigent"
+            ) as client:
+                return await client.request(
+                    method,
+                    path,
+                    headers=attempt_headers,
+                    content=content,
+                    timeout=timeout,
+                )
+
+        try:
+            if _is_session_events_post(method, path):
+                idem_key = str(uuid.uuid4())
+
+                async def _with_key(key: str) -> httpx.Response:
+                    attempt_headers = dict(headers)
+                    attempt_headers["Idempotency-Key"] = key
+                    return await _once(attempt_headers)
+
+                return await retry_same_key(
+                    _with_key,
+                    key=idem_key,
+                    retry_exceptions=(
+                        httpx.TimeoutException,
+                        httpx.NetworkError,
+                        httpx.RemoteProtocolError,
+                    ),
+                )
+            return await _once(headers)
+        except httpx.TimeoutException as exc:
+            raise ToolFailure(f"Omnigent {method} {path} timed out") from exc
+        except httpx.HTTPError as exc:
+            # Transport exception text can name internal hosts and paths; log it
+            # server-side and give the caller only the generic next step.
+            _logger.warning("mcp: %s %s transport failure: %s", method, path, exc)
+            raise ToolFailure(
+                f"Omnigent {method} {path} failed; "
+                "check the arguments and retry, or read the session state."
+            ) from exc
 
 
 def _forwarded_headers(request: Request, auth_provider: AuthProvider | None) -> dict[str, str]:
@@ -1048,12 +1359,6 @@ def _forwarded_headers(request: Request, auth_provider: AuthProvider | None) -> 
         if value:
             headers[name] = value
     return headers
-
-
-def _snippet(text: str) -> str:
-    if len(text) <= 1500:
-        return text
-    return f"{text[:1500]}…"
 
 
 def _with_query(path: str, params: Mapping[str, Any]) -> str:
@@ -1221,6 +1526,7 @@ def _compact_session(item: Any) -> Any:
         "project_id": item.get("project_id"),
         "working_directory": working_directory_from_labels(labels),
         "updated_at": item.get("updated_at"),
+        "stalled": item.get("stalled", False),
     }
 
 
@@ -1271,8 +1577,12 @@ async def _call_tool(
     args: dict[str, Any],
 ) -> Any:
     api = _Api(request, auth_provider)
+    from omnigent.server.agent_onboarding import NOT_ONBOARDING, call_onboarding_tool
     from omnigent.server.mcp_chat import NOT_A_CHAT_TOOL, call_chat_tool
 
+    onboarding_result = await call_onboarding_tool(request, auth_provider, name, args)
+    if onboarding_result is not NOT_ONBOARDING:
+        return onboarding_result
     chat_result = await call_chat_tool(api, name, args)
     if chat_result is not NOT_A_CHAT_TOOL:
         return chat_result
@@ -1375,8 +1685,14 @@ async def _call_tool(
         return await _control(api, args, "interrupt")
     if name == "stop_session":
         return await _control(api, args, "stop_session")
-    from omnigent.server.mcp_extensions import NOT_AN_EXTENSION, call_extension
+    from omnigent.server.mcp_extensions import (
+        AUTOMATION_TOOL_NAMES,
+        NOT_AN_EXTENSION,
+        call_extension,
+    )
 
+    if name in AUTOMATION_TOOL_NAMES and not _automations_enabled(request):
+        raise ToolFailure("automations disabled", code="automations_disabled", http_status=404)
     extended = await call_extension(api, name, args)
     if extended is not NOT_AN_EXTENSION:
         return extended
@@ -1506,6 +1822,9 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
     host_id = _optional_str(args.get("host_id"), "host_id")
     workspace = _optional_str(args.get("workspace"), "workspace")
     title = _optional_str(args.get("title"), "title")
+    project_id = _blank_to_none(_optional_str(args.get("project_id"), "project_id"))
+    if project_id is not None:
+        project_id = _require_id(project_id, "project_id")
     parent_session_id = _blank_to_none(
         _optional_str(args.get("parent_session_id"), "parent_session_id")
     )
@@ -1519,6 +1838,33 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         raise ToolFailure("host_id must be omitted when host_type is managed")
     if host_id and not workspace:
         raise ToolFailure("workspace is required when host_id is set")
+    git_raw = args.get("git")
+    git_body: dict[str, Any] | None = None
+    if git_raw is not None:
+        if not isinstance(git_raw, dict):
+            raise ToolFailure("git must be an object")
+        branch_name = git_raw.get("branch_name")
+        if not isinstance(branch_name, str) or not branch_name:
+            raise ToolFailure("git.branch_name is required and must be a non-empty string")
+        git_body = {"branch_name": branch_name}
+        if "base_branch" in git_raw:
+            base_branch = git_raw["base_branch"]
+            if base_branch is not None:
+                if not isinstance(base_branch, str) or not base_branch:
+                    raise ToolFailure("git.base_branch must be a non-empty string when set")
+                git_body["base_branch"] = base_branch
+        existing_branch = git_raw.get("existing_branch")
+        if existing_branch is not None:
+            if existing_branch is not True:
+                raise ToolFailure("git.existing_branch must be a boolean true when set")
+            git_body["existing_branch"] = True
+        existing_worktree = git_raw.get("existing_worktree")
+        if existing_worktree is not None:
+            if existing_worktree is not True:
+                raise ToolFailure("git.existing_worktree must be a boolean true when set")
+            git_body["existing_worktree"] = True
+        if not host_id:
+            raise ToolFailure("git requires host_id")
     body: dict[str, Any] = {"agent_id": agent_id}
     if host_type:
         body["host_type"] = host_type
@@ -1528,12 +1874,19 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         body["workspace"] = workspace
     if title:
         body["title"] = title
+    if project_id:
+        body["project_id"] = project_id
     if parent_session_id:
         body["parent_session_id"] = parent_session_id
     if sub_agent_name:
         body["sub_agent_name"] = sub_agent_name
     if message:
         body["initial_items"] = [_user_message_event(message)]
+    if git_body is not None:
+        body["git"] = git_body
+    model_override = _blank_to_none(_optional_str(args.get("model_override"), "model_override"))
+    if model_override:
+        body["model_override"] = model_override
     return body
 
 
@@ -1954,7 +2307,7 @@ class _TurnState:
             self.finish(status)
 
     def to_result(self, accepted: Any, timed_out: bool) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "accepted": accepted,
             "status": self.status,
             "reply": self.reply_text(),
@@ -1965,3 +2318,12 @@ class _TurnState:
             "end_reason": "timeout" if timed_out else self.end_reason,
             "event_count": self.event_count,
         }
+        if self.status == "failed":
+            # A failed turn is an error result (isError), with the observed
+            # reply and fields kept. Popped by _perform_call before serializing.
+            result["_mcp_is_error"] = True
+        if timed_out:
+            # A timeout is not an error: the turn may still finish. Point the
+            # client at the transcript instead of another blocking wait.
+            result["next"] = "poll get_session_items"
+        return result

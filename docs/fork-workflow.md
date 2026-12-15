@@ -1,5 +1,8 @@
 # Fork workflow (jholze/omnigent)
 
+For the full index of features this fork adds on top of upstream, see
+[docs/fork-features.md](fork-features.md).
+
 How changes reach the fork's `main` and the local server on Jens's Mac.
 `origin` is the fork. `upstream` (omnigent-ai/omnigent) is fetch-only:
 its push URL is set to `DISABLED_no_push_to_upstream`. Nothing is ever pushed
@@ -14,11 +17,34 @@ upstream.
 | Exit | Meaning |
 |---|---|
 | 0 | PR opened, or `main` already contains `upstream/main` |
-| 2 | Merge conflict. Files are listed; nothing is pushed |
-| 3 | An open `sync/upstream-*` PR exists. Finish it first |
+| 2 | Merge conflict. An `ERROR:` block on stderr names the upstream sha, the commit count, the conflicting files and the next step; nothing is pushed |
+| 3 | An open `sync/upstream-*` PR exists and is healthy. Finish it first |
+| 4 | The open sync PR is blocked: older than 7 days (`UPSTREAM_SYNC_STALE_DAYS`), conflicting, or a required check failed |
+| 1 | Any other error. An `ERROR:` line goes to stderr |
 
 `--dry-run` does the merge locally and reports conflicts and alembic heads
-without pushing.
+without pushing and without notifying.
+
+A stuck sync PR must not block the job silently. Every run writes
+`~/.omnigent/upstream-sync-status.json` (`state`: `current`, `pr_opened`,
+`open_pr`, `blocked`, `conflict`, `error`; plus the PR number, age,
+mergeability and failing required checks) for the crash-report routine to
+read. A dry run skips the status file for a conflict and an error. A merge
+conflict (exit 2), a blocked PR (exit 4) and any other error (exit 1) also
+notify the owner, except under `--dry-run`:
+
+- A macOS notification through `osascript`, which needs no secret.
+  `UPSTREAM_SYNC_DESKTOP_NOTIFY` is `auto` (default, macOS only), `1` or `0`.
+- When configured, a short POST to the webhook back channel in
+  `~/.config/omnigent/upstream-sync.env` (mode 600, never committed):
+
+```sh
+UPSTREAM_SYNC_WEBHOOK_URL=<webhook url>
+UPSTREAM_SYNC_WEBHOOK_KEY=<bearer key>
+```
+
+Without that file there is no webhook notice. The script never prints either
+value.
 
 Conflicts are resolved by hand (or by a PM HUB coder) on a
 `sync/upstream-*` branch, then the PR is opened. Rules for a resolution:
@@ -30,10 +56,13 @@ Conflicts are resolved by hand (or by a PM HUB coder) on a
   (`uv run python scripts/dump_openapi.py`, `pnpm install`).
 
 Schedule: weekly is enough while the fork carries its own features. Run it
-from a launchd agent at 05:00 (template below) or let PM HUB run it on its
+from a launchd agent on Mondays at 05:00 (template below; keep `Weekday` 1,
+without it launchd runs the job daily) or let PM HUB run it on its
 daily loop (`mkdir -p ~/.omnigent/logs` first for the launchd log). On a
 conflict the script removes its scratch branch; recreate `sync/upstream-*`
 by hand to resolve. The sync PR goes through the same review and CI as any PR.
+launchd runs the script file from the live checkout (`~/dev/omnigent-src`), so keep that checkout on
+current `main` (`git pull --ff-only`) or fixes to the script never reach it.
 
 ```xml
 <!-- ~/Library/LaunchAgents/ai.omnigent.upstream-sync.plist -->
@@ -64,12 +93,30 @@ with `launchctl kickstart -k` while interrupting live sessions.
    pinned to a commit SHA. A `BLOCK` stops the merge; nits do not. Commits that
    only merge `main` into the branch (plus regenerated `openapi.json`) do not
    need a new review.
-3. Fork CI (`.github/workflows/fork-ci.yml`, the only enabled workflow) runs on
-   the two self-hosted Mac runners. Required: `Python lint (ruff, pyrefly)`,
-   `Web (lint, typecheck, vitest, build)`, `Pytest (SQLite)`. `E2E UI` is
-   non-blocking. Drafts do not run CI.
+3. Fork CI runs on pull requests and pushes. Drafts do not run CI.
+
+   **`fork-ci.yml`** — runs on two self-hosted Apple Silicon Mac runners
+   (label `omnigent-ci`). Jobs run concurrently across the two runners.
+   Required checks: `Python lint (ruff, pyrefly)`, `Pytest (SQLite)`,
+   `Web (lint, typecheck, vitest, build)`. The `E2E UI` Playwright job is
+   non-blocking. `uv` and `pnpm` caches live in the runner user's home;
+   Playwright browsers are in each runner's tool cache.
+
+   **`fork-ci-linux.yml`** — runs Linux-only pytest groups on GitHub-hosted
+   `ubuntu-24.04` for pull requests to `main` and pushes to `main`. Groups
+   are read from `.github/scripts/ci/python-matrix.json`; groups requiring
+   extras or `markexpr` are excluded. Not required for merge.
 4. Merge with a merge commit (`gh pr merge N --merge --match-head-commit SHA`),
    then delete the merged branch.
+5. **MCP tool or API change gate:** a PR that adds or changes an MCP tool
+   schema or REST API route may be merged, but the change is **not reported
+   done** and the linked issue stays open until after a local deploy
+   (`scripts/fork/deploy-local.sh`), a live test has been recorded as a PR
+   comment: a `tools/list` call confirming the new field is present, plus
+   one real call exercising it, against the deployed server
+   (e.g. http://127.0.0.1:6767). If the connector shows the old schema
+   after a deploy, that is a client-side cache: reconnect or refresh, then
+   recheck. Record the result as a comment on the PR.
 
 Merge order:
 

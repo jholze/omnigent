@@ -8,6 +8,7 @@ creation is refused and an ``ogc_`` bearer cannot be verified.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
@@ -26,6 +27,31 @@ def agent_account_secret() -> str | None:
     """Return ``OMNIGENT_CHAT_AGENT_SECRET``, or ``None`` when it is unset."""
     raw = os.environ.get(_SECRET_ENV, "").strip()
     return raw or None
+
+
+_LIMIT_ENV = "OMNIGENT_AGENT_ACCOUNT_LIMIT"
+DEFAULT_AGENT_ACCOUNT_LIMIT = 5
+_MAX_AGENT_ACCOUNT_LIMIT = 100
+
+
+def agent_account_limit() -> int:
+    """Return the active-agent-account limit per owner.
+
+    Reads ``OMNIGENT_AGENT_ACCOUNT_LIMIT`` from the process environment on
+    every call, so the server and the ``omnigent admin`` CLI each honor their
+    own environment. Unset, non-integer, or non-positive values fall back to the default
+    of 5; values above 100 are capped. A typo never makes the limit unbounded.
+    """
+    raw = os.environ.get(_LIMIT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_AGENT_ACCOUNT_LIMIT
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_AGENT_ACCOUNT_LIMIT
+    if value <= 0:
+        return DEFAULT_AGENT_ACCOUNT_LIMIT
+    return min(value, _MAX_AGENT_ACCOUNT_LIMIT)
 
 
 def agent_token_path_allowed(path: str) -> bool:
@@ -66,6 +92,66 @@ def derive_webhook_secret(account_id: str, secret_version: int) -> str:
         raise RuntimeError("OMNIGENT_CHAT_AGENT_SECRET is not set")
     material = f"chat-webhook:{account_id}:{secret_version}".encode()
     return hmac.new(secret.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+
+def derive_push_secret(account_id: str, push_secret_version: int) -> str:
+    """Derive the bot-push signing secret (ADR-0012). Only the version is stored.
+
+    Separate from :func:`derive_webhook_secret` so a push-secret rotation does
+    not touch the token, and a token rotation does not change the push secret.
+    """
+    secret = agent_account_secret()
+    if secret is None:
+        raise RuntimeError("OMNIGENT_CHAT_AGENT_SECRET is not set")
+    material = f"bot-push:{account_id}:{push_secret_version}".encode()
+    return hmac.new(secret.encode("utf-8"), material, hashlib.sha256).hexdigest()
+
+
+_CALLBACK_AUTH_PREFIX = "v1:"
+
+
+def _callback_auth_key() -> bytes:
+    secret = agent_account_secret()
+    if secret is None:
+        raise RuntimeError("OMNIGENT_CHAT_AGENT_SECRET is not set")
+    return hmac.new(secret.encode("utf-8"), b"bot-push-callback-auth", hashlib.sha256).digest()
+
+
+def encrypt_callback_auth(account_id: str, value: str) -> str:
+    """Encrypt a callback Bearer value with AES-GCM bound to *account_id*.
+
+    :raises RuntimeError: When the server secret or ``cryptography`` is missing.
+    """
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError as exc:
+        raise RuntimeError("cryptography is not installed") from exc
+
+    nonce = secrets.token_bytes(12)
+    sealed = AESGCM(_callback_auth_key()).encrypt(
+        nonce, value.encode("utf-8"), account_id.encode("utf-8")
+    )
+    return _CALLBACK_AUTH_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
+
+
+def decrypt_callback_auth(account_id: str, stored: str | None) -> str | None:
+    """Return the callback Bearer value, or ``None`` when absent or unreadable."""
+    if not stored or not stored.startswith(_CALLBACK_AUTH_PREFIX):
+        return None
+    try:
+        from cryptography.exceptions import InvalidTag
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        return None
+
+    try:
+        raw = base64.urlsafe_b64decode(stored[len(_CALLBACK_AUTH_PREFIX) :])
+        plain = AESGCM(_callback_auth_key()).decrypt(
+            raw[:12], raw[12:], account_id.encode("utf-8")
+        )
+    except (InvalidTag, ValueError, RuntimeError):
+        return None
+    return plain.decode("utf-8")
 
 
 def mint_agent_token() -> tuple[str, str, str]:

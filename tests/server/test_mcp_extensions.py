@@ -41,6 +41,8 @@ _WRITE_ARGS = {
     "interrupt_turn": {},
     "stop_session": {},
     "answer_elicitation": {"elicitation_id": "elicit_dry", "action": "accept"},
+    "bot_push_retry": {"event_id": "event_dry"},
+    "bot_push_rotate_secret": {},
     "session_files": {"action": "delete", "file_id": "file_dry"},
     "session_workspace": {"action": "delete", "path": "notes.txt"},
     "session_github": {"action": "attach_pr", "url": "https://github.com/example/repo/pull/1"},
@@ -54,7 +56,14 @@ _WRITE_ARGS = {
     "sharing": {"action": "set", "sharing_mode": "read_only"},
 }
 
-_NO_SESSION = {"create_session", "project", "host_fs", "sharing"}
+_NO_SESSION = {
+    "create_session",
+    "project",
+    "host_fs",
+    "sharing",
+    "bot_push_retry",
+    "bot_push_rotate_secret",
+}
 _LOSS = {
     "session_files",
     "session_workspace",
@@ -126,9 +135,22 @@ def _error(response: httpx.Response) -> str:
     return str(result["content"][0]["text"])
 
 
+_RAW_BODY_MARKER = "RAW-BODY-MARKER-9c41"
+# (method, path) -> the exact error text the sanitized contract allows,
+# filled by _record_calls: the route's structured detail verbatim, or the
+# generic line for a body that carried no structured message.
+_expected_error_text: dict[tuple[str, str], str] = {}
+
+
 def _record_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any]]:
-    """Record every in-process route call ``/mcp`` makes, then perform it."""
-    from omnigent.server.mcp_endpoint import _UNSET, _Api
+    """Record every in-process route call ``/mcp`` makes, then perform it.
+
+    Every >=400 response without a structured ``error.message`` is replaced
+    with a raw non-JSON body carrying a planted marker, so the shared
+    :func:`_assert_upstream` can prove the sanitizing (AC-MSF-003): the tool
+    text must be the generic line, never the body.
+    """
+    from omnigent.server.mcp_endpoint import _UNSET, _Api, _error_details
 
     seen: list[tuple[str, str, Any]] = []
     original = _Api.call
@@ -144,19 +166,61 @@ def _record_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any]]
         seen.append((method, path, None if body is _UNSET else body))
         return await original(self, method, path, body, timeout=timeout)
 
+    original_transport = _Api._transport_request
+
+    async def transport(
+        self: _Api,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str],
+        content: bytes | None,
+        timeout: float,
+    ) -> httpx.Response:
+        response = await original_transport(
+            self, method, path, headers=headers, content=content, timeout=timeout
+        )
+        if response.status_code >= 400:
+            _, _, detail = _error_details(response.text, None)
+            if detail is None:
+                _expected_error_text[(method, path)] = (
+                    f"Omnigent {method} {path} failed with HTTP {response.status_code}; "
+                    "check the arguments and retry, or read the session state."
+                )
+                return httpx.Response(
+                    response.status_code,
+                    headers={"content-type": "text/html"},
+                    text=f"<html><body>{_RAW_BODY_MARKER}</body></html>",
+                    request=response.request,
+                )
+            _expected_error_text[(method, path)] = detail
+        return response
+
     monkeypatch.setattr(_Api, "call", recording)
+    monkeypatch.setattr(_Api, "_transport_request", transport)
     return seen
 
 
 def _assert_upstream(
     response: httpx.Response, method: str, path: str, body: Any, seen: list[tuple[str, str, Any]]
 ) -> None:
-    """The tool both called this exact request and reported that request."""
+    """The tool called this exact request; errors are sanitized (AC-MSF-003).
+
+    An error text is either the route's structured message or the generic
+    ``failed with HTTP <status>`` line — and never the planted raw-body
+    marker that :func:`_record_calls` injects into unstructured error bodies.
+    """
     assert (method, path, body) in seen
     result = response.json()["result"]
     text = str(result["content"][0]["text"])
     if result.get("isError") is True:
-        assert f"Omnigent {method} {path} returned HTTP" in text
+        assert _RAW_BODY_MARKER not in text
+        assert "<html>" not in text
+        # Exactly the route's structured detail (verbatim) or the generic
+        # sanitized line for the raw body _record_calls planted — nothing else.
+        expected = _expected_error_text.get((method, path))
+        assert expected is not None, (method, path)
+        assert text == expected, text
         return
     parsed = json.loads(text)
     assert isinstance(parsed, dict | list | str)
@@ -167,10 +231,14 @@ async def _session(client: httpx.AsyncClient, name: str) -> str:
     return str(agent["_session_id"])
 
 
-async def test_every_write_tool_dry_run_ignores_string_confirm(
+async def test_every_write_tool_dry_run_and_string_confirm_is_refused(
     mcp_client: httpx.AsyncClient,
 ) -> None:
-    """Every write tool previews unless confirm is boolean true. The string is not enough."""
+    """Every write tool previews unless confirm is boolean true.
+
+    A non-boolean confirm (the string "true", the number 1) is refused with
+    invalid_arguments (AC-MSF-001), never silently downgraded to a dry run.
+    """
     assert _write_names() == set(_WRITE_ARGS)
     agent = await create_test_agent(mcp_client, name="catalog-agent")
     session_id = agent["_session_id"]
@@ -193,15 +261,13 @@ async def test_every_write_tool_dry_run_ignores_string_confirm(
         else:
             assert "will_lose" not in planned, name
 
-        quoted = dict(payload)
-        quoted["confirm"] = "true"
-        still_dry = await _call(mcp_client, name, quoted)
-        assert _tool_text(still_dry)["dry_run"] is True, name
-
-        numbered = dict(payload)
-        numbered["confirm"] = 1
-        still_number = await _call(mcp_client, name, numbered)
-        assert _tool_text(still_number)["dry_run"] is True, name
+        for not_true in ("true", 1):
+            quoted = dict(payload)
+            quoted["confirm"] = not_true
+            refused = await _call(mcp_client, name, quoted)
+            result = refused.json()["result"]
+            assert result.get("isError") is True, (name, result)
+            assert "confirm must be a boolean" in result["content"][0]["text"], name
 
     after = {
         row["id"] for row in (await mcp_client.get("/v1/sessions?visibility=all")).json()["data"]
@@ -1100,7 +1166,7 @@ async def test_sharing_dry_run_and_confirm(
 async def test_permissions_grant_and_revoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Local single-user can grant and revoke. A string confirm does not grant."""
+    """Local single-user can grant and revoke. An omitted confirm does not grant."""
     monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
     provider = UnifiedAuthProvider(
         source="header", local_single_user=True, header_name="X-Forwarded-Email"
@@ -1118,7 +1184,6 @@ async def test_permissions_grant_and_revoke(
                     "action": "grant",
                     "user_id": "alice@example.com",
                     "level": 1,
-                    "confirm": "true",
                 },
             )
         )

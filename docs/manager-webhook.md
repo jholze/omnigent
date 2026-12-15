@@ -16,6 +16,10 @@ The event names `session.completed`, `session.failed`,
 `X-Omnigent-Signature: v1=<hex>` scheme, match the upstream durable
 session-lifecycle push. `session.decision_resolved` is a fork extension.
 
+This webhook has one server-wide receiver. Per-bot pushes to project member
+bots (approval requests, results) use a separate outbox and per-account
+secrets; see [Approval policy and bot push](APPROVAL_POLICY.md#bot-push).
+
 ## Setup
 
 Add a block to the server config (`~/.omnigent/config.yaml`, or the file
@@ -308,7 +312,8 @@ Schema property names are kept so the receiver can still render the form.
 `target_session_id` is the child session when the elicitation belongs to a
 sub-agent, and the session itself otherwise. The resolve path uses that
 id. `web_url` and `resolve.url` are present only when `public_base_url`
-is set. `web_url` opens the approval page
+is set (falling back to `OMNIGENT_PUBLIC_BASE_URL` / the `public_base_url`
+CLI config key when unset). `web_url` opens the approval page
 `{public_base_url}/approve/{session}/{elicitation_id}`.
 
 ### Answering
@@ -332,6 +337,11 @@ do not emit this event. `decision.content` is redacted the same way as a
 summary: secret-shaped keys and credential-shaped strings become
 `[redacted]`. `decided_by` on the ledger is the authenticated user when
 the verdict arrived through the resolve route or an approval event.
+
+A decision made by the approval policy (automatic allow or deny, a project
+bot's answer, or the escalation timeout) adds an `approval` block with
+`risk_class`, `rule_id`, `outcome`, `decided_by`, and `policy_hash`. Those
+cards never reach a human. See [Approval policy](APPROVAL_POLICY.md#audit).
 
 ```json
 {

@@ -322,7 +322,8 @@ async def test_dry_run_writes_change_nothing(mcp_client: httpx.AsyncClient) -> N
                     "agent_name": "dry-run-agent",
                     "title": "not created",
                     "message": "do not send",
-                    "confirm": "true",
+                    # A string confirm is refused outright (AC-MSF-001);
+                    # omitting confirm is the dry run.
                 },
             },
         ),
@@ -629,8 +630,10 @@ async def test_confirmed_create_and_send(
         )
         assert sent.status_code == 200, sent.text
         envelope = sent.json()["result"]
-        assert envelope.get("isError") is not True, envelope
         outcome = json.loads(envelope["content"][0]["text"])
+        # A failed turn is now an error result (AC-MSF-002); a completed or
+        # timed-out watch stays a normal result.
+        assert (envelope.get("isError") is True) == (outcome.get("status") == "failed")
         print(
             "MCP_TURN",
             json.dumps(
@@ -922,7 +925,7 @@ async def test_confirmed_interrupt_and_stop_reach_the_runner(
                 "/mcp",
                 json=_rpc_body(
                     "tools/call",
-                    {"name": name, "arguments": {"session_id": session_id, "confirm": "true"}},
+                    {"name": name, "arguments": {"session_id": session_id}},
                 ),
             )
             assert _tool_text(dry)["dry_run"] is True
@@ -1707,3 +1710,464 @@ async def test_wait_stops_when_the_client_disconnects() -> None:
     assert time.monotonic() - started < 2
     assert api.calls == [("GET", "/v1/sessions/sess-disconnect?include_items=false")]
     assert request.drop is True
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# create_session git passthrough
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+async def test_create_session_git_schema_exposed(mcp_client: httpx.AsyncClient) -> None:
+    """The create_session tool catalog includes the git object with branch_name required.
+
+    A missing git property means the MCP schema is stale and clients cannot
+    discover the worktree option.
+    """
+    catalog = await mcp_client.post("/mcp", json=_rpc_body("tools/list"))
+    tools = {tool["name"]: tool for tool in catalog.json()["result"]["tools"]}
+    git_schema = tools["create_session"]["inputSchema"]["properties"].get("git")
+    assert git_schema is not None, "git property missing from create_session schema"
+    assert git_schema.get("type") == "object"
+    assert "branch_name" in git_schema.get("required", [])
+    props = git_schema.get("properties", {})
+    assert "branch_name" in props
+    assert "base_branch" in props
+    assert "existing_branch" in props
+    assert "existing_worktree" in props
+    assert git_schema.get("additionalProperties") is False
+
+
+async def test_dry_run_includes_git_create_mode(mcp_client: httpx.AsyncClient) -> None:
+    """Dry-run preview includes the git object exactly as it would be sent (create mode).
+
+    AC-12: the preview body must include git so callers can inspect what will be
+    POSTed before confirming.
+    """
+    agent = await create_test_agent(mcp_client, name="git-preview-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {"branch_name": "feat/my-task", "base_branch": "main"},
+                    # no confirm → dry-run
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["method"] == "POST"
+    assert body["path"] == "/v1/sessions"
+    assert body["body"]["git"] == {"branch_name": "feat/my-task", "base_branch": "main"}
+
+
+async def test_dry_run_git_bind_mode(mcp_client: httpx.AsyncClient) -> None:
+    """Dry-run shows the git object in bind mode (existing_worktree: true)."""
+    agent = await create_test_agent(mcp_client, name="git-bind-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo-worktrees/feat-x",
+                    "git": {"branch_name": "feat/x", "existing_worktree": True},
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["body"]["git"] == {"branch_name": "feat/x", "existing_worktree": True}
+
+
+async def test_dry_run_git_existing_branch(mcp_client: httpx.AsyncClient) -> None:
+    """Dry-run shows the git object when existing_branch is set."""
+    agent = await create_test_agent(mcp_client, name="git-existing-branch-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {"branch_name": "feat/x", "existing_branch": True},
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["body"]["git"] == {"branch_name": "feat/x", "existing_branch": True}
+
+
+async def test_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None:
+    """Without git, the body is identical to today — no git key added."""
+    agent = await create_test_agent(mcp_client, name="no-git-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert "git" not in body["body"]
+
+
+async def test_git_without_host_id_is_error(mcp_client: httpx.AsyncClient) -> None:
+    """git without host_id is refused as a tool failure before the preview."""
+    agent = await create_test_agent(mcp_client, name="git-no-host-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "git": {"branch_name": "feat/x"},
+                    # no host_id
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    assert "host_id" in result["content"][0]["text"]
+
+
+async def test_git_existing_worktree_with_base_branch_rejected(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """existing_worktree + base_branch is rejected by the server (422).
+
+    The server validates SessionGitOptions and returns 422 for invalid combinations.
+    The MCP layer surfaces this as a tool failure so the caller can fix the call.
+    """
+    agent = await create_test_agent(mcp_client, name="git-invalid-combo-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        "existing_worktree": True,
+                        "base_branch": "main",
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert "base_branch" in err or "existing_worktree" in err
+
+
+async def test_git_existing_branch_with_existing_worktree_rejected(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """existing_branch + existing_worktree is rejected by the server (422)."""
+    agent = await create_test_agent(mcp_client, name="git-both-existing-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        "existing_branch": True,
+                        "existing_worktree": True,
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert "existing_branch" in err or "existing_worktree" in err
+
+
+async def test_git_existing_branch_with_base_branch_rejected(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """existing_branch + base_branch is rejected by the server (422).
+
+    The SessionGitOptions validator on the server forbids base_branch when
+    existing_branch is set, because there is nothing to branch from.
+    """
+    agent = await create_test_agent(mcp_client, name="git-existing-branch-base-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        "existing_branch": True,
+                        "base_branch": "main",
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert "base_branch" in err or "existing_branch" in err
+
+
+# create_session model_override passthrough
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+async def test_create_session_schema_has_git_and_model_override(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """The create_session schema exposes both git (AC-17) and model_override.
+
+    A missing model_override means the MCP schema is stale and clients cannot
+    discover the model selection option. A missing git regression means the
+    worktree option regressed.
+    """
+    catalog = await mcp_client.post("/mcp", json=_rpc_body("tools/list"))
+    tools = {tool["name"]: tool for tool in catalog.json()["result"]["tools"]}
+    props = tools["create_session"]["inputSchema"]["properties"]
+
+    # git regression guard (AC-17)
+    git_schema = props.get("git")
+    assert git_schema is not None, "git property missing from create_session schema"
+    git_props = git_schema.get("properties", {})
+    assert "branch_name" in git_props
+    assert "base_branch" in git_props
+    assert "existing_branch" in git_props
+    assert "existing_worktree" in git_props
+
+    # model_override
+    assert "model_override" in props, "model_override property missing from create_session schema"
+    assert props["model_override"]["type"] == "string"
+
+
+async def test_dry_run_includes_model_override(mcp_client: httpx.AsyncClient) -> None:
+    """Dry-run body includes model_override when set."""
+    agent = await create_test_agent(mcp_client, name="model-override-dry-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "model_override": "claude-sonnet-4-6",
+                    # no confirm → dry-run
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["body"]["model_override"] == "claude-sonnet-4-6"
+
+
+async def test_dry_run_includes_git_and_model_override_together(
+    mcp_client: httpx.AsyncClient,
+) -> None:
+    """Dry-run body includes both git and model_override when both are supplied.
+
+    Verifies the full POST /v1/sessions body that would be forwarded on confirm.
+    """
+    agent = await create_test_agent(mcp_client, name="git-model-override-dry-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {"branch_name": "feat/my-task", "base_branch": "main"},
+                    "model_override": "claude-sonnet-4-6",
+                    # no confirm → dry-run
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert body["body"]["git"] == {"branch_name": "feat/my-task", "base_branch": "main"}
+    assert body["body"]["model_override"] == "claude-sonnet-4-6"
+
+
+async def test_confirmed_create_forwards_model_override(mcp_client: httpx.AsyncClient) -> None:
+    """A confirmed create with model_override stores the value in the session.
+
+    Verifies that model_override actually reached POST /v1/sessions — not just
+    that a session was created — by checking the field in the create response and
+    then in a follow-up get_session call.
+    """
+    agent = await create_test_agent(mcp_client, name="model-override-confirm-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "model_override": "claude-sonnet-4-6",
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = _tool_text(response)
+    assert "session" in result
+    session = result["session"]
+    session_id = session["id"]
+    # The create response already carries the stored value from the DB row.
+    assert session.get("model_override") == "claude-sonnet-4-6", (
+        f"model_override not in create response or wrong value: {session}"
+    )
+    # Verify persistence: get_session echoes the same value from the DB.
+    fetched = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {"name": "get_session", "arguments": {"session_id": session_id}},
+        ),
+    )
+    fetched_session = _tool_text(fetched)
+    assert fetched_session.get("model_override") == "claude-sonnet-4-6", (
+        f"model_override not persisted: {fetched_session}"
+    )
+
+
+async def test_model_override_non_string_rejected(mcp_client: httpx.AsyncClient) -> None:
+    """A non-string model_override is rejected before the dry-run or POST."""
+    agent = await create_test_agent(mcp_client, name="model-override-nonstr-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "model_override": 42,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    assert "model_override" in result["content"][0]["text"]
+
+
+async def test_model_override_blank_treated_as_unset(mcp_client: httpx.AsyncClient) -> None:
+    """Blank or whitespace-only model_override is treated as unset (not in body)."""
+    agent = await create_test_agent(mcp_client, name="model-override-blank-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "model_override": "   ",
+                    # no confirm → dry-run so we can inspect the body
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert "model_override" not in body["body"]
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [
+        ("existing_branch", "false"),
+        ("existing_branch", 1),
+        ("existing_worktree", "false"),
+        ("existing_worktree", 0),
+    ],
+)
+async def test_git_non_boolean_flag_rejected(
+    mcp_client: httpx.AsyncClient,
+    flag: str,
+    value: object,
+) -> None:
+    """Non-boolean values for existing_branch / existing_worktree are rejected.
+
+    Python truthiness would otherwise coerce a string "false" to True and
+    silently select the wrong worktree mode.
+    """
+    agent = await create_test_agent(mcp_client, name=f"git-nonbool-{flag}-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {
+                        "branch_name": "feat/x",
+                        flag: value,
+                    },
+                    "confirm": True,
+                },
+            },
+        ),
+    )
+    result = response.json()["result"]
+    assert result.get("isError") is True
+    err = result["content"][0]["text"]
+    assert flag in err or "boolean" in err

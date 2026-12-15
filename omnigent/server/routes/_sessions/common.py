@@ -13,7 +13,9 @@ import math
 import re
 import time
 import weakref
+from collections import deque
 from dataclasses import dataclass
+from itertools import count
 from typing import Any
 
 import cachetools
@@ -26,12 +28,13 @@ from omnigent._wrapper_labels import (
     ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE,
     WRAPPER_LABEL_KEY,
 )
+from omnigent.ci_runs.model import CI_RUN_EVENT_TYPE
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.workspace_cache import WorkspaceScopedCache, WorkspaceScopedSet
 from omnigent.entities.conversation import (
     ITEM_TYPE_TO_DATA_CLS,
 )
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import WrongReplicaError
 from omnigent.harness_capabilities import ForkHistory
 from omnigent.harness_plugins import (
     ANTIGRAVITY_NATIVE_CODING_AGENT,
@@ -45,6 +48,7 @@ from omnigent.harness_plugins import (
     PI_NATIVE_CODING_AGENT,
     harness_capabilities,
 )
+from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.runner.routing import RunnerRouter
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.schemas import (
@@ -53,10 +57,14 @@ from omnigent.server.schemas import (
     SandboxStatus,
     ServerStreamEvent,
 )
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     StateUpdate,
 )
-from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY,
+    RUNNER_LIVENESS_TTL_S,
+)
 
 # Pinned to the historical module path so log records keep landing on the
 # ``omnigent.server.routes.sessions`` logger after the split into this package.
@@ -73,6 +81,10 @@ _MCP_ELICITATION_TYPE: str = "mcp_elicitation"
 
 
 _COMPACT_TYPE: str = "compact"
+
+
+# Starts a fresh context in a native session's own terminal (the vendor /clear).
+_CLEAR_TYPE: str = "clear"
 
 
 _SLASH_COMMAND_TYPE: str = "slash_command"
@@ -127,6 +139,11 @@ _EXTERNAL_SESSION_STATUS_VALUES: frozenset[str] = frozenset(
 )
 
 
+# Work that outlives the ended turn (a background shell, a Codex goal running
+# between turns). Sidebar-only: it publishes no status edge.
+_EXTERNAL_BACKGROUND_WORK_TYPE: str = "external_background_work"
+
+
 _EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT: int = 1000
 
 
@@ -147,6 +164,9 @@ _EXTERNAL_MCP_STARTUP_STATUS_VALUES: frozenset[str] = frozenset(
 
 
 _EXTERNAL_SESSION_USAGE_TYPE: str = "external_session_usage"
+
+# PRs a runner discovered for its session, as ``{"prs": [...]}``; the server merges them.
+_EXTERNAL_PULL_REQUESTS_TYPE: str = "external_pull_requests"
 
 
 _EXTERNAL_MODEL_CHANGE_TYPE: str = "external_model_change"
@@ -218,7 +238,7 @@ _CODEX_NATIVE_SUBAGENT_NICKNAME_LABEL_KEY = "omnigent.codex_native.agent_nicknam
 _CODEX_NATIVE_SUBAGENT_ROLE_LABEL_KEY = "omnigent.codex_native.agent_role"
 
 
-_CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration_mode"
+_CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
 
 
 # Current approval/sandbox mode of a live codex-native session. ``terminal_launch_args``
@@ -291,6 +311,9 @@ _LAST_CONTEXT_TOKENS_LABEL_KEY: str = "omnigent.last_context_tokens"
 
 
 _LAST_CONTEXT_WINDOW_LABEL_KEY: str = "omnigent.last_context_window"
+
+
+_LAST_TASK_ERROR_AT_LABEL_KEY: str = "omnigent.last_task_error_at"
 
 
 _LAST_TASK_ERROR_CODE_LABEL_KEY: str = "omnigent.last_task_error_code"
@@ -426,6 +449,16 @@ _HOST_RECONNECT_GRACE_S = 30.0
 _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S = 30.0
 
 
+# A host that confirmed the spawn has a runner process that may still be
+# booting (slow imports on a busy machine), so it earns a longer connect wait.
+_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR = 2.0
+
+
+# A launch stops following runners that messages relaunch after this long, so a
+# host that keeps failing to start one still settles the launch and its rollback.
+_MANAGED_RUNNER_REPLACEMENT_WAIT_S = 15 * 60.0
+
+
 _HOST_RUNNER_STATUS_TIMEOUT_S = 3.0
 
 
@@ -503,7 +536,10 @@ _CURSOR_NATIVE_PERMISSION_HOOK_TIMEOUT_S = 86400.0
 _NATIVE_PERMISSION_HOOK_TIMEOUT_S = 86400.0
 
 
-_HARNESS_PRE_RESOLVED_ELICITATION_TTL_S = 300.0
+_PI_EXTENSION_UI_HOOK_TIMEOUT_S = 86400.0
+
+
+_HARNESS_PRE_RESOLVED_ELICITATION_TTL_S = PRE_RESOLVED_ELICITATION_TTL_S
 
 
 _HARNESS_PRE_RESOLVED_ELICITATION_MAX_ENTRIES = 1024
@@ -552,21 +588,16 @@ _RUNNER_RELAY_READY_TIMEOUT_S = 5.0
 _RUNNER_FORWARD_TIMEOUT = httpx.Timeout(connect=5.0, read=60.0, write=10.0, pool=10.0)
 
 
-_ALLOWED_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.keys()) | {
+# Event types clients post; ``/v1/info`` advertises these as ``session_event_types``.
+CLIENT_SESSION_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.keys()) | {
     _INTERRUPT_TYPE,
     _APPROVAL_TYPE,
     _MCP_ELICITATION_TYPE,
     _COMPACT_TYPE,
+    _CLEAR_TYPE,
     _STOP_SESSION_TYPE,
     _RETRY_SESSION_TYPE,
-    _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
-    _EXTERNAL_CONVERSATION_ITEM_TYPE,
-    _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
-    _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
-    _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
-    _EXTERNAL_SESSION_INTERRUPTED_TYPE,
-    _EXTERNAL_SESSION_SUPERSEDED_TYPE,
-    _EXTERNAL_BTW_SIDECHAT_TYPE,
+    # The web posts this when the user closes its /btw side chat.
     _EXTERNAL_BTW_DISMISS_TYPE,
     _EXTERNAL_ELICITATION_RESOLVED_TYPE,
     _EXTERNAL_SESSION_STATUS_TYPE,
@@ -587,9 +618,48 @@ _ALLOWED_EVENT_TYPES: frozenset[str] = frozenset(ITEM_TYPE_TO_DATA_CLS.keys()) |
     _EXTERNAL_DEVIN_SUBAGENT_START_TYPE,
     _EXTERNAL_CODEX_COLLABORATION_MODE_CHANGE_TYPE,
     _EXTERNAL_CODEX_APPROVAL_MODE_CHANGE_TYPE,
-    # Learned router: CI result event posted by the runner.
-    "ci_run",
+    # ``omnigent ci run`` posts test-run progress with the user's credentials.
+    CI_RUN_EVENT_TYPE,
 }
+
+
+# Event types only hosts and harness forwarders post.
+_RUNNER_SESSION_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
+        _EXTERNAL_CONVERSATION_ITEM_TYPE,
+        _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE,
+        _EXTERNAL_TOOL_OUTPUT_DELTA_TYPE,
+        _EXTERNAL_OUTPUT_REASONING_DELTA_TYPE,
+        _EXTERNAL_SESSION_INTERRUPTED_TYPE,
+        _EXTERNAL_SESSION_SUPERSEDED_TYPE,
+        _EXTERNAL_BTW_SIDECHAT_TYPE,
+        _EXTERNAL_ELICITATION_RESOLVED_TYPE,
+        _EXTERNAL_SESSION_STATUS_TYPE,
+        _EXTERNAL_BACKGROUND_WORK_TYPE,
+        _SUBAGENT_STATUS_TYPE,
+        _EXTERNAL_SESSION_USAGE_TYPE,
+        _EXTERNAL_PULL_REQUESTS_TYPE,
+        _EXTERNAL_COMPACTION_STATUS_TYPE,
+        _EXTERNAL_MCP_STARTUP_TYPE,
+        _EXTERNAL_MODEL_CHANGE_TYPE,
+        _EXTERNAL_MODEL_OPTIONS_TYPE,
+        _EXTERNAL_PERMISSION_MODE_CHANGE_TYPE,
+        _EXTERNAL_REASONING_EFFORT_CHANGE_TYPE,
+        _EXTERNAL_SESSION_TITLE_TYPE,
+        _EXTERNAL_SESSION_TODOS_TYPE,
+        _EXTERNAL_SUBAGENT_START_TYPE,
+        _EXTERNAL_ACP_SUBAGENT_START_TYPE,
+        _EXTERNAL_CODEX_SUBAGENT_START_TYPE,
+        _EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE,
+        _EXTERNAL_DEVIN_SUBAGENT_START_TYPE,
+        _EXTERNAL_CODEX_COLLABORATION_MODE_CHANGE_TYPE,
+        _EXTERNAL_CODEX_APPROVAL_MODE_CHANGE_TYPE,
+    }
+)
+
+
+_ALLOWED_EVENT_TYPES: frozenset[str] = CLIENT_SESSION_EVENT_TYPES | _RUNNER_SESSION_EVENT_TYPES
 
 
 _SERVER_STREAM_EVENT_ADAPTER: TypeAdapter[ServerStreamEvent] = TypeAdapter(ServerStreamEvent)
@@ -599,7 +669,25 @@ _SERVER_STREAM_EVENT_ADAPTER: TypeAdapter[ServerStreamEvent] = TypeAdapter(Serve
 _WATCHER_TASKS: set[asyncio.Task[None]] = set()
 
 
+_SESSION_TURN_END_HISTORY_LIMIT = 8
+_status_intake_sequence = count(1)
+
+
 _session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+_session_last_applied_intake: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+_session_turn_end_notifications: WorkspaceScopedCache[str, tuple[int, deque[str]]] = (
+    WorkspaceScopedCache()
+)
+
+
+def running_session_ids() -> list[tuple[int, str]]:
+    """Snapshot this replica's running sessions across workspaces without SQL."""
+    return [key for key, status in _session_status_cache.all_items() if status == "running"]
+
+
+def _next_status_intake() -> int:
+    """Order status intake across all sessions without reusing numbers after cleanup."""
+    return next(_status_intake_sequence)
 
 
 @dataclass
@@ -641,6 +729,19 @@ _session_background_task_count_cache: WorkspaceScopedCache[str, int] = Workspace
 _session_background_tasks_cache: WorkspaceScopedCache[str, list[BackgroundTaskInfo]] = (
     WorkspaceScopedCache()
 )
+
+
+# Background agents a finished claude-native turn left running, as of this
+# replica's last ``waiting`` edge. Any other status edge drops the entry.
+_session_background_agents_cache: WorkspaceScopedCache[str, list[BackgroundTaskInfo]] = (
+    WorkspaceScopedCache()
+)
+
+
+# Why a running session's agent is parked on a terminal prompt, as of the last
+# status edge this replica published; ``""`` when that edge was not parked.
+# Absent when this replica has no edge, in which case the list reads the row.
+_session_blocked_on_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 
 
 _read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
@@ -908,6 +1009,11 @@ _SUBAGENT_FORWARD_RECONNECT_WAIT_S = 5.0
 
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _managed_launch_tasks: set[asyncio.Task[None]] = set()
+# The subset not yet bound to their host. Shutdown waits for these: once a
+# session is bound, whichever replica its host tunnels to finishes the launch.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_unbound_managed_launch_tasks: set[asyncio.Task[Any]] = set()
+_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S = 5.0
 
 
 _RUNNER_SESSION_INIT_TIMEOUT_S = 10.0
@@ -947,6 +1053,13 @@ _CURSOR_FORK_HISTORY_HARNESSES: frozenset[str] = _fork_history_harness_ids(ForkH
 
 
 _DENY_SENTINEL_PREFIX = "[Denied by policy: "
+
+
+def deny_sentinel(reason: str) -> str:
+    """Bracket denial text without repeating an existing policy prefix."""
+    if reason.startswith("Denied by policy '"):
+        return f"[{reason}]"
+    return f"{_DENY_SENTINEL_PREFIX}{reason}]"
 
 
 _MAX_TERMINAL_LAUNCH_ARGS = 256
@@ -1036,10 +1149,7 @@ def host_interactive_shells_for_request(
         and runner_router is not None
         and runner_router.host_is_on_another_replica(host_id)
     ):
-        raise OmnigentError(
-            "host shell inventory is on another replica",
-            code=ErrorCode.WRONG_REPLICA,
-        )
+        raise WrongReplicaError("host shell inventory is on another replica", host_id=host_id)
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
@@ -1064,8 +1174,10 @@ def get_server_host_registry() -> HostRegistry | None:
 
 
 __all__ = [
+    "CLIENT_SESSION_EVENT_TYPES",
     "COST_CONTROL_OVERRIDE_VALUES",
     "SUBAGENT_ROUTING_OVERRIDE_VALUES",
+    "_ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR",
     "_ALLOWED_EVENT_TYPES",
     "_ANTIGRAVITY_NATIVE_ELICITATION_HOOK_TIMEOUT_S",
     "_ANTIGRAVITY_NATIVE_HARNESS",
@@ -1098,6 +1210,7 @@ __all__ = [
     "_CLAUDE_NATIVE_UI_LABEL_VALUE",
     "_CLAUDE_NATIVE_WRAPPER_LABEL_KEY",
     "_CLAUDE_NATIVE_WRAPPER_LABEL_VALUE",
+    "_CLEAR_TYPE",
     "_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY",
     "_CODEX_NATIVE_COLLABORATION_MODES",
     "_CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY",
@@ -1128,6 +1241,7 @@ __all__ = [
     "_EVALUATE_HOOK_ELICITATION_ID_RE",
     "_EXTERNAL_ANTIGRAVITY_SUBAGENT_START_TYPE",
     "_EXTERNAL_ASSISTANT_MESSAGE_TYPE",
+    "_EXTERNAL_BACKGROUND_WORK_TYPE",
     "_EXTERNAL_BTW_DISMISS_TYPE",
     "_EXTERNAL_BTW_SIDECHAT_TYPE",
     "_EXTERNAL_CODEX_APPROVAL_MODE_CHANGE_TYPE",
@@ -1145,6 +1259,7 @@ __all__ = [
     "_EXTERNAL_OUTPUT_REASONING_DELTA_TYPE",
     "_EXTERNAL_OUTPUT_TEXT_DELTA_TYPE",
     "_EXTERNAL_PERMISSION_MODE_CHANGE_TYPE",
+    "_EXTERNAL_PULL_REQUESTS_TYPE",
     "_EXTERNAL_REASONING_EFFORT_CHANGE_TYPE",
     "_EXTERNAL_SESSION_INTERRUPTED_TYPE",
     "_EXTERNAL_SESSION_STATUS_TYPE",
@@ -1178,7 +1293,9 @@ __all__ = [
     "_LAST_TASK_ERROR_MESSAGE_LABEL_KEY",
     "_LAST_TASK_ERROR_REMEDIATION_LABEL_KEY",
     "_LAST_TASK_ERROR_TITLE_LABEL_KEY",
+    "_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S",
     "_MANAGED_RESUMABLE_TUNNEL_STALE_S",
+    "_MANAGED_RUNNER_REPLACEMENT_WAIT_S",
     "_MAX_TERMINAL_LAUNCH_ARGS",
     "_MAX_TERMINAL_LAUNCH_ARG_LEN",
     "_MCP_ELICITATION_TYPE",
@@ -1190,6 +1307,7 @@ __all__ = [
     "_NATIVE_TERMINAL_ENSURE_FAILED_CODE",
     "_NATIVE_TERMINAL_START_FAILED_CODE",
     "_OPENCODE_NATIVE_WRAPPER_LABEL_VALUE",
+    "_PI_EXTENSION_UI_HOOK_TIMEOUT_S",
     "_PI_NATIVE_WRAPPER_LABEL_VALUE",
     "_RACE_TASK_REAP_TIMEOUT_S",
     "_RETRY_SESSION_TYPE",
@@ -1201,6 +1319,7 @@ __all__ = [
     "_RUNNER_SESSION_INIT_TIMEOUT_S",
     "_SERVER_STREAM_EVENT_ADAPTER",
     "_SESSION_STREAM_HEARTBEAT_INTERVAL_S",
+    "_SESSION_TURN_END_HISTORY_LIMIT",
     "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S",
     "_SESSION_UPDATES_MAX_WATCHED",
     "_SESSION_UPDATES_RESCAN_INTERVAL_S",
@@ -1213,6 +1332,7 @@ __all__ = [
     "_SUBAGENT_STATUS_TYPE",
     "_TERMINAL_RESPONSE_EVENT_TYPES",
     "_TURN_ACTOR_LABEL",
+    "_TURN_LEVEL_CAP_LABEL",
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",
@@ -1238,6 +1358,7 @@ __all__ = [
     "_model_options_stale",
     "_native_ask_gate_locks",
     "_native_popup_forward_tasks",
+    "_next_status_intake",
     "_pending_policy_ask_writes",
     "_pushed_model_options_cache",
     "_read_explicit_unread",
@@ -1249,15 +1370,22 @@ __all__ = [
     "_server_host_registry",
     "_server_runner_router",
     "_session_active_response_cache",
+    "_session_background_agents_cache",
     "_session_background_task_count_cache",
     "_session_background_tasks_cache",
+    "_session_blocked_on_cache",
+    "_session_last_applied_intake",
     "_session_mcp_startup_cache",
     "_session_sandbox_status_cache",
     "_session_status_cache",
     "_session_terminal_pending_cache",
+    "_session_turn_end_notifications",
+    "_unbound_managed_launch_tasks",
+    "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",
     "host_interactive_shells_for_request",
+    "running_session_ids",
     "set_server_host_registry",
     "set_server_runner_router",
 ]

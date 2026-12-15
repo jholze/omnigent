@@ -1,0 +1,33 @@
+# Categories for GitHub's generated release notes (fork releases, see
+# .github/fork/README.md). Keep in step with release-drafter.yml; a test checks it.
+changelog:
+  exclude:
+    labels:
+      - duplicate
+      - invalid
+      - wontfix
+  categories:
+    - title: Breaking changes
+      labels:
+        - intentional-api-break
+    - title: Upstream syncs
+      labels:
+        - fork:upstream-sync
+    - title: Features
+      labels:
+        - Feature
+        - fork:own-feature
+    - title: Bug fixes
+      labels:
+        - Bug
+    - title: Documentation
+      labels:
+        - Docs
+    - title: Maintenance
+      labels:
+        - fork:chore
+        - fork:deploy
+        - dependencies
+    - title: Other changes
+      labels:
+        - "*"
