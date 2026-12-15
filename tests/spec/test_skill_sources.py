@@ -1988,7 +1988,10 @@ def test_framework_skills_gate_each_on_its_own_tool_group(
 
     Non-claude-native specs do not get ECC advisory skills; those are gated on harness.
     """
-    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False))
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False, chrome_devtools=False),
+    )
 
     names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
 

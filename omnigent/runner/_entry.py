@@ -1776,7 +1776,16 @@ async def _resolve_agent_spec_from_server(
         if resp.is_server_error or resp.status_code == 429:
             raise AgentSpecFetchError(message)
         raise RuntimeError(message)
-    return await spec_cache.resolve(resp, agent_id)
+    resolved = await spec_cache.resolve(resp, agent_id)
+    # Per-session copy: the cached spec is shared, and each session needs its own Chrome.
+    from dataclasses import replace
+
+    from omnigent.chrome_devtools_mcp import with_chrome_devtools
+
+    return replace(
+        resolved,
+        spec=with_chrome_devtools(resolved.spec, session_id, _runner_workspace_from_env()),
+    )
 
 
 def create_app(

@@ -26,6 +26,7 @@ from typing import Literal, cast
 
 import yaml
 
+from omnigent.chrome_devtools_mcp import CHROME_DEVTOOLS_SKILLS
 from omnigent.errors import OmnigentError
 from omnigent.spec.parser import (
     _FRONTMATTER_RE,
@@ -285,6 +286,7 @@ _FRAMEWORK_SKILL_GROUPS = {
     "save-workflow": "journal",
     "import-memory": "memory",
     "space": "spaces",
+    **dict.fromkeys(CHROME_DEVTOOLS_SKILLS, "chrome_devtools"),
 }
 # These also need the server's workflows feature; the others follow their tool group alone
 # (the runner turns ``spaces`` off for a server without spaces).

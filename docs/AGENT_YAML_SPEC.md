@@ -1363,6 +1363,7 @@ tool_groups:
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
   spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
+  chrome_devtools: false # chrome-devtools MCP server and its skills (see docs/chrome-devtools-mcp.md)
 ```
 
 Every group except `files` defaults to `true`, so omitting the block changes
