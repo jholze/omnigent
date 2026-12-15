@@ -118,7 +118,7 @@ def _make_app(
         skills=bundled,
         skills_filter=skills_filter,
         executor=ExecutorSpec(config={"harness": harness}),
-        tool_groups=ToolGroupsConfig(journal=journal_enabled, memory=False),
+        tool_groups=ToolGroupsConfig(journal=journal_enabled, memory=False, chrome_devtools=False),
     )
     entry = ResolvedSpec(spec=spec, workdir=bundle_dir)
 

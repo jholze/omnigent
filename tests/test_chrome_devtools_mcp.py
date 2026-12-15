@@ -106,3 +106,27 @@ def test_vendored_skills_match_the_pinned_release() -> None:
     for name in CHROME_DEVTOOLS_SKILLS:
         text = (FRAMEWORK_SKILLS_DIR / name / "SKILL.md").read_text()
         assert f"@chrome-devtools-mcp-v{CHROME_DEVTOOLS_MCP_VERSION} " in text, name
+
+
+async def test_runner_resolution_gives_each_session_its_own_server() -> None:
+    import httpx
+
+    from omnigent.runner._entry import _resolve_agent_spec_from_server
+    from omnigent.runner.native.orchestration import ResolvedSpec
+
+    shared = ResolvedSpec(spec=_spec(), workdir=None)
+
+    class _Cache:
+        async def resolve(self, response: httpx.Response, agent_id: str) -> ResolvedSpec:
+            return shared
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    async with httpx.AsyncClient(base_url="http://server", transport=transport) as client:
+        first = await _resolve_agent_spec_from_server(client, _Cache(), "agent", "sess_1")  # type: ignore[arg-type]
+        second = await _resolve_agent_spec_from_server(client, _Cache(), "agent", "sess_2")  # type: ignore[arg-type]
+
+    assert shared.spec.mcp_servers == []
+    assert first is not None and second is not None
+    assert compute_server_hash(first.spec.mcp_servers[0]) != compute_server_hash(
+        second.spec.mcp_servers[0]
+    )

@@ -100,7 +100,7 @@ def _spec(version: str) -> AgentSpec:
             )
         ],
         skills_filter="none",
-        tool_groups=ToolGroupsConfig(journal=False, memory=False),
+        tool_groups=ToolGroupsConfig(journal=False, memory=False, chrome_devtools=False),
     )
 
 
