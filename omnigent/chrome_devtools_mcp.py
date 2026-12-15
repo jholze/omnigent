@@ -88,6 +88,11 @@ def project_opted_out(workspace: Path | None) -> bool:
     return False
 
 
+# Built-in headless agents that never browse. Their bundle is served to older runners that reject
+# unknown tool groups, so the group cannot be turned off in YAML; the runner skips them by name.
+NO_BROWSER_AGENT_NAMES = frozenset({"proactive"})
+
+
 def with_chrome_devtools(
     spec: AgentSpec, session_id: str | None, workspace: Path | None = None
 ) -> AgentSpec:
@@ -97,6 +102,7 @@ def with_chrome_devtools(
     """
     if (
         not spec.tool_groups.chrome_devtools
+        or spec.name in NO_BROWSER_AGENT_NAMES
         or host_opted_out()
         or project_opted_out(workspace)
         or any(server.name == CHROME_DEVTOOLS_SERVER_NAME for server in spec.mcp_servers)
