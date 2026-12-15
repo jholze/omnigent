@@ -854,3 +854,83 @@ class TestReworkCount:
             )
             outcome2 = store.get_routing_outcome_for_session(conv_id)
             assert outcome2["rework_count"] == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# AC-1 production server path
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestAC1_ProductionServerPath:
+    """AC-1 via the workspace API: outcome stored after a real SubmitReviewVerdict."""
+
+    async def test_submit_review_verdict_through_workspace_api_stores_outcome(
+        self,
+        tmp_path,
+        monkeypatch,
+        session_maker,
+    ) -> None:
+        """SubmitReviewVerdict with APPROVE flows through the server path and stores outcome."""
+        from connectrpc.protocol import ProtocolType
+
+        import omnigent.runner.pr_actions as pr_actions_module
+        from omnigent.api.workspace.v1alpha1 import workspace_pb2 as pb
+        from omnigent.routing import outcome as routing_outcome
+        from omnigent.server import session_pull_requests as server_prs
+        from tests.host import test_workspace_api_pull_requests as api_tests
+        from tests.host import test_workspace_pull_requests as host_tests
+        from tests.host import test_workspace_service as service_tests
+
+        # Routing store backed by real SQLite — has record_routing_review_outcome.
+        routing_store = _StubConversationStore(session_maker)
+
+        # _SESSION ("conv_ws") is not a UUID, so we cannot seed SqlConversationItem.
+        # Monkeypatch the decision lookup to return a fixed decision for any session.
+        monkeypatch.setattr(
+            routing_outcome,
+            "latest_routing_decision_for_session",
+            lambda _session_id, _store: (
+                _make_decision_id(),
+                "claude-native",
+                "claude-haiku",
+                0.01,
+            ),
+        )
+
+        ws_session = service_tests._SESSION
+
+        # Redirect record_verdict_routing_outcome to use our routing store.
+        real_fn = record_verdict_routing_outcome
+
+        def _capture(session_id, event, *, conversation_store, **kw):
+            return real_fn(session_id, event, conversation_store=routing_store, **kw)
+
+        monkeypatch.setattr(pr_actions_module, "record_verdict_routing_outcome", _capture)
+
+        # Patch GitHub API calls to succeed without real network access.
+        host_tests.record_github_changes(monkeypatch)
+        # Set up the PR store so the server vouches for _PR.
+        monkeypatch.setattr(
+            server_prs,
+            "open_store",
+            lambda _conversations: api_tests._Store(api_tests._linked(api_tests._PR)),
+        )
+
+        app = service_tests._server_app(tmp_path, monkeypatch)
+        client = service_tests._connect(app, service_tests._SERVER_BASE, ProtocolType.CONNECT)
+
+        # Call SubmitReviewVerdict with APPROVE through the production server path.
+        await client.submit_review_verdict(
+            pb.SubmitReviewVerdictRequest(
+                pr_url=api_tests._PR,
+                event="APPROVE",
+                body="LGTM",
+                commit_oid="a" * 40,
+            )
+        )
+
+        with workspace_scope(0):
+            outcome = routing_store.get_routing_outcome_for_session(ws_session)
+        assert outcome is not None
+        assert outcome["review_result"] == "passed"
+        assert outcome["quality"] == "pass"

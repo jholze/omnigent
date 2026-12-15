@@ -3122,6 +3122,7 @@ def register_resources_routes(
         from omnigent.host.frames import CAP_WORKSPACE_API
         from omnigent.host.workspace_methods import WORKSPACE_METHODS
         from omnigent.host.workspace_pull_request_input import MAX_ATTACHMENT_BYTES
+        from omnigent.runner.pr_actions import record_verdict_routing_outcome
         from omnigent.server.workspace_access import WorkspaceGate, callable_methods, gate_for
         from omnigent.server.workspace_api import (
             VIEWER_SHAPED_METHODS,
@@ -3183,6 +3184,9 @@ def register_resources_routes(
                 ),
                 viewer=PullRequestViewer.OWNER if session_owner else PullRequestViewer.VIEWER,
                 read_only_code_hosts=read_only_patterns,
+                on_review_verdict=lambda event: record_verdict_routing_outcome(
+                    session_id, event, conversation_store=conversation_store
+                ),
             ),
             # Only GetCapabilities lists methods, and it needs the browse gate.
             callable_methods=callable_methods(
