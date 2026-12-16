@@ -309,7 +309,8 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             event = getattr(request, "event", "")
             if event:
                 try:
-                    route.on_review_verdict(event)
+                    _handler = route.on_review_verdict
+                    await asyncio.to_thread(_handler, event)
                 except Exception:
                     _logger.exception(
                         "workspace_api: routing outcome recording failed for session=%s",

@@ -3662,7 +3662,7 @@ class SqlRoutingOutcome(OmnigentBase):
             "quality IN ('pass','fail','unknown')",
             name="ck_routing_outcomes_quality",
         ),
-        Index("ix_routing_outcomes_decision_id", "workspace_id", "decision_id"),
+        Index("ix_routing_outcomes_decision_id", "workspace_id", "decision_id", unique=True),
         Index("ix_routing_outcomes_session_id", "workspace_id", "session_id"),
         Index(
             "ix_routing_outcomes_harness_model_quality",

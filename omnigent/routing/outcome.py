@@ -19,7 +19,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 if TYPE_CHECKING:
     from omnigent.db.db_models import SqlRoutingOutcome
@@ -190,8 +190,15 @@ def _create_or_get_outcome(
         quality=QUALITY_UNKNOWN,
         recorded_at=_now_epoch(),
     )
-    db_session.add(row)
-    db_session.flush()
+    try:
+        db_session.add(row)
+        db_session.flush()
+    except IntegrityError:
+        db_session.rollback()
+        existing = get_outcome_by_decision_id(decision_id, db_session)
+        if existing is not None:
+            return existing
+        raise
     return row
 
 
@@ -320,8 +327,15 @@ def record_ci_result_v2(
                 quality=compute_quality(ci_result, REVIEW_RESULT_UNKNOWN),
                 recorded_at=_now_epoch(),
             )
-            db_session.add(row)
-            db_session.flush()
+            try:
+                db_session.add(row)
+                db_session.flush()
+            except IntegrityError:
+                db_session.rollback()
+                existing = get_outcome_by_decision_id(decision_id, db_session)
+                if existing is not None:
+                    existing.ci_result = ci_result
+                    _refresh_quality(existing)
         else:
             # Compute rework: each failure after the first increments.
             prior_ci = existing.ci_result
@@ -388,8 +402,15 @@ def record_review_result(
                 quality=compute_quality(CI_RESULT_UNKNOWN, review_result),
                 recorded_at=_now_epoch(),
             )
-            db_session.add(row)
-            db_session.flush()
+            try:
+                db_session.add(row)
+                db_session.flush()
+            except IntegrityError:
+                db_session.rollback()
+                existing = get_outcome_by_decision_id(decision_id, db_session)
+                if existing is not None:
+                    existing.review_result = review_result
+                    _refresh_quality(existing)
         else:
             existing.review_result = review_result
             _refresh_quality(existing)
@@ -447,8 +468,12 @@ def finalize_session_outcome(
                 quality=QUALITY_UNKNOWN,
                 recorded_at=_now_epoch(),
             )
-            db_session.add(row)
-            db_session.flush()
+            try:
+                db_session.add(row)
+                db_session.flush()
+            except IntegrityError:
+                db_session.rollback()
+                existing = get_outcome_by_decision_id(decision_id, db_session)
         elif existing.cost_usd is None and current_cost_usd is not None:
             cost_at = existing.cost_at_decision_usd
             if cost_at is not None:

@@ -171,6 +171,18 @@ class AvailabilityRegistry:
             self._rows.pop(target, None)
             self._rows.pop(self._pool(target), None)
 
+    def any_unavailable(self, provider: str, model: str) -> bool:
+        """Return True if any recorded health entry for *provider*+*model* is not closed.
+
+        Checked across all tenants so a provider that is down in any workspace
+        is excluded from the learned router's candidate set regardless of tenant.
+        """
+        with self._lock:
+            return any(
+                t.provider == provider and t.model in (model, "") and h.state != "closed"
+                for t, h in self._rows.items()
+            )
+
 
 # AC-13, AC-15
 @dataclass(frozen=True)

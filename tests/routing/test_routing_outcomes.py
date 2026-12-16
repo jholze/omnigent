@@ -573,18 +573,53 @@ class TestAC4_FallbackOnTimeout:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+def _make_monitor(
+    *,
+    deny: list[str] | None = None,
+    chains: dict[str, list[tuple[str, str]]] | None = None,
+    open_targets: list[tuple[str, str]] | None = None,
+):
+    """Build a minimal ProviderMonitor for tests.
+
+    :param deny: Provider names to deny.
+    :param chains: ``{chain_name: [(provider, model), ...]}`` pairs.
+    :param open_targets: ``[(provider, model)]`` whose circuit is open.
+    """
+    import time
+
+    from omnigent.fallback import Entry, Fallback
+    from omnigent.server.model_availability import ProviderMonitor, Target
+
+    raw_chains: dict[str, list[Entry]] = {}
+    for name, pairs in (chains or {}).items():
+        raw_chains[name] = [Entry(provider=p, model=m) for p, m in pairs]
+
+    fallback = Fallback(
+        enabled=True,
+        chains=raw_chains,
+        deny_providers=deny or [],
+    )
+    monitor = ProviderMonitor(fallback)
+
+    for provider, model in open_targets or []:
+        target = Target(tenant="", provider=provider, connection=provider, model=model)
+        monitor.registry.failure(target, f"attempt-{model}", "rate_limit", time.time())
+
+    return monitor
+
+
 class TestAC5_DenyProviders:
-    """AC-5: Models from deny_providers are excluded from candidates."""
+    """AC-5: Models whose provider is in deny_providers are excluded from candidates."""
 
     def test_denied_provider_models_filtered_out(self, session_maker) -> None:
-        """Models matching deny_providers are removed from candidates."""
+        """When the only seeded model's provider is denied, the learned path falls to judge."""
         import time
 
         judge = AsyncMock()
         judge.route = AsyncMock(return_value=MagicMock(model="claude-haiku"))
         store = _StubConversationStore(session_maker)
 
-        # Seed passing examples for openai-gpt4o only (not haiku).
+        # Seed passing examples for gpt-4o only (not haiku).
         with workspace_scope(0):
             with session_maker("seed") as sess:
                 from omnigent.db.db_models import SqlRoutingOutcome, current_workspace_id
@@ -597,7 +632,7 @@ class TestAC5_DenyProviders:
                             decision_id=f"dec-o{i}",
                             session_id=f"sess-o{i}",
                             harness="claude-native",
-                            model="openai/gpt-4o",
+                            model="gpt-4o",
                             ci_result="passed",
                             review_result="unknown",
                             quality="pass",
@@ -607,33 +642,40 @@ class TestAC5_DenyProviders:
                     )
                 sess.flush()
 
+        # Provider monitor: "openai" provider is denied; gpt-4o belongs to openai.
+        monitor = _make_monitor(
+            deny=["openai"],
+            chains={"economy": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
+        )
         client = LearnedRoutingClient(
             judge=judge,
             conversation_store=store,
-            deny_providers=frozenset({"openai"}),
+            provider_monitor=monitor,
         )
         with workspace_scope(0):
             asyncio.run(
                 client.route(
                     "task",
-                    {"claude-native": ["openai/gpt-4o", "claude-haiku"]},
+                    {"claude-native": ["gpt-4o", "claude-haiku"]},
                 )
             )
-        # openai/gpt-4o is denied; claude-haiku has no comparable examples → judge.
+        # gpt-4o is denied; claude-haiku has no comparable examples → judge.
         judge.route.assert_awaited_once()
 
     def test_denied_models_not_selected(self) -> None:
-        """_filter_denied removes models matching deny_providers."""
-        store = MagicMock()
+        """_filter_available removes models whose provider is in deny_providers."""
+        monitor = _make_monitor(
+            deny=["openai"],
+            chains={"ec": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
+        )
         client = LearnedRoutingClient(
             judge=MagicMock(),
-            conversation_store=store,
-            deny_providers=frozenset({"openai"}),
+            conversation_store=MagicMock(),
+            provider_monitor=monitor,
         )
-        filtered = client._filter_denied(["openai/gpt-4o", "claude-haiku", "anthropic/claude-3"])
-        assert "openai/gpt-4o" not in filtered
+        filtered = client._filter_available(["gpt-4o", "claude-haiku"])
+        assert "gpt-4o" not in filtered
         assert "claude-haiku" in filtered
-        assert "anthropic/claude-3" in filtered
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -730,21 +772,26 @@ class TestAC7_SameRoutingPathAllHarnesses:
     @pytest.mark.parametrize(
         "harness,model,expect_learned",
         [
-            ("claude-native", "claude-haiku", True),  # supported: learned path used
-            ("unknown-harness", "some-model", False),  # unsupported: judge fallback
+            ("claude-native", "claude-haiku", True),  # native harness: learned path used
+            ("claude-sdk", "claude-haiku", True),  # SDK harness: also supported
+            ("unknown-harness-xyz", "some-model", False),  # unsupported: judge fallback
         ],
     )
     def test_routes_across_harnesses_with_applied_flag(
         self, session_maker, harness: str, model: str, expect_learned: bool
     ) -> None:
-        """Supported harnesses use the learned path; unsupported ones skip it with a reason."""
+        """Supported harnesses: learned path. Unsupported: judge fallback, reason in rationale."""
         import time
 
         from omnigent.routing.learned import LEARNED_ROUTER_SOURCE
+        from omnigent.server.smart_routing import RoutingResult
 
-        judge_result = MagicMock()
-        judge_result.model = model
-        judge_result.source = None
+        judge_result = RoutingResult(
+            model=model,
+            rationale="judge verdict",
+            harness=harness,
+            raw_model=None,
+        )
         judge = AsyncMock()
         judge.route = AsyncMock(return_value=judge_result)
         store = _StubConversationStore(session_maker)
@@ -782,9 +829,11 @@ class TestAC7_SameRoutingPathAllHarnesses:
             assert result.source == LEARNED_ROUTER_SOURCE
             judge.route.assert_not_called()
         else:
-            # Judge was the fallback for an unsupported harness.
+            # Judge was the fallback; rationale must carry the skip reason (B5-R).
             judge.route.assert_called_once()
             assert result.model == model
+            assert "learned skip" in result.rationale
+            assert harness in result.rationale
 
     def test_multi_harness_skips_learned_path(self, session_maker) -> None:
         """FR-3: when available_models has more than one harness, the learned path is skipped."""
@@ -856,6 +905,22 @@ class TestB2_ErrorPropagation:
         assert result is None
         assert client.last_error == "judge permanently unavailable"
 
+    def test_harness_skip_reason_preserved_when_judge_fails(self, session_maker) -> None:
+        """When harness is unsupported and judge returns None, skip reason survives."""
+        store = _StubConversationStore(session_maker)
+        judge = AsyncMock()
+        judge.route = AsyncMock(return_value=None)
+        judge.last_error = "judge no model"
+
+        client = LearnedRoutingClient(judge=judge, conversation_store=store)
+        with workspace_scope(0):
+            result = asyncio.run(client.route("hi", {"unknown-harness-xyz": ["some-model"]}))
+
+        assert result is None
+        # Both skip reason and judge error must appear so the caller knows why.
+        assert "unknown-harness-xyz" in (client.last_error or "")
+        assert "judge" in (client.last_error or "")
+
     def test_last_error_reset_between_calls(self, session_maker) -> None:
         """last_error from a previous call is cleared at the start of the next route()."""
         store = _StubConversationStore(session_maker)
@@ -881,56 +946,91 @@ class TestB2_ErrorPropagation:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# B3: Deny-providers filtering
+# B3-R: Deny-providers and failover health filtering
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
 class TestB3_DenyProviders:
-    """B3: Models whose provider prefix is in deny_providers are excluded."""
+    """B3-R: Provider-name deny and health filtering using ProviderMonitor."""
 
-    def test_denied_provider_excluded_from_candidates(self, session_maker) -> None:
-        """When the only candidate's provider is denied, the learned path returns None."""
-        from omnigent.routing.learned import _ModelStats, select_cheapest_comparable
-
-        stats = {
-            "openai/gpt-4": _ModelStats(model="openai/gpt-4", pass_count=5, total_count=5),
-        }
-        result = select_cheapest_comparable(["openai/gpt-4"], stats)
-        assert result is not None  # without filter it would select
-
-        # Now apply deny filter via the client.
-        store = _StubConversationStore(session_maker)
-        judge_result = MagicMock()
-        judge_result.model = "openai/gpt-4"
-        judge_result.source = None
-        judge = AsyncMock()
-        judge.route = AsyncMock(return_value=judge_result)
-
-        client = LearnedRoutingClient(
-            judge=judge,
-            conversation_store=store,
-            deny_providers=frozenset(["openai"]),
+    def test_anthropic_deny_removes_claude_haiku(self) -> None:
+        """'anthropic' in deny_providers removes 'claude-haiku' (resolved via chains)."""
+        monitor = _make_monitor(
+            deny=["anthropic"],
+            chains={"ec": [("anthropic", "claude-haiku"), ("openai", "gpt-4o")]},
         )
-        # Denied prefix means no candidates left; falls through to judge.
-        filtered = client._filter_denied(["openai/gpt-4", "openai-gpt-4-mini"])
-        assert filtered == []
+        client = LearnedRoutingClient(
+            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+        )
+        filtered = client._filter_available(["claude-haiku", "gpt-4o"])
+        assert "claude-haiku" not in filtered
+        assert "gpt-4o" in filtered
 
-    def test_prefix_match_does_not_match_unrelated(self) -> None:
-        """'openai' deny does not match 'openai-compat/model' that starts with same chars."""
-        from omnigent.routing.learned import LearnedRoutingClient
+    def test_openai_deny_removes_gpt4o(self) -> None:
+        """'openai' in deny_providers removes 'gpt-4o' (resolved via chains)."""
+        monitor = _make_monitor(
+            deny=["openai"],
+            chains={"ec": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
+        )
+        client = LearnedRoutingClient(
+            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+        )
+        filtered = client._filter_available(["gpt-4o", "claude-haiku"])
+        assert "gpt-4o" not in filtered
+        assert "claude-haiku" in filtered
 
-        client = LearnedRoutingClient.__new__(LearnedRoutingClient)
-        client._deny_providers = frozenset(["open"])
+    def test_failover_unavailable_provider_excluded(self) -> None:
+        """A model whose circuit is open (from a recorded failure) is excluded."""
+        monitor = _make_monitor(
+            chains={"ec": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
+            open_targets=[("openai", "gpt-4o")],  # circuit is open
+        )
+        client = LearnedRoutingClient(
+            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+        )
+        filtered = client._filter_available(["gpt-4o", "claude-haiku"])
+        assert "gpt-4o" not in filtered, "circuit-open model must be excluded"
+        assert "claude-haiku" in filtered
 
-        # 'openai/gpt-4' starts with 'open' + 'ai' — not a prefix separator match.
-        # Only exact match, or <prefix>- / <prefix>/ patterns count.
-        assert client._filter_denied(["openai/gpt-4"]) == ["openai/gpt-4"]
-        # But 'open/model' IS denied (open + /).
-        assert client._filter_denied(["open/model"]) == []
-        # And 'open-model' IS denied (open + -).
-        assert client._filter_denied(["open-model"]) == []
-        # And exact match 'open' is denied.
-        assert client._filter_denied(["open"]) == []
+    def test_deny_read_live_from_monitor(self) -> None:
+        """deny_providers is read live from provider_monitor at routing time, not at startup."""
+        from omnigent.fallback import Entry, Fallback
+        from omnigent.server.model_availability import ProviderMonitor
+
+        # Build monitor with no initial deny list.
+        fallback = Fallback(
+            enabled=True,
+            chains={"ec": [Entry(provider="openai", model="gpt-4o")]},
+            deny_providers=[],
+        )
+        monitor = ProviderMonitor(fallback)
+        client = LearnedRoutingClient(
+            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+        )
+        # Before adding to deny list: gpt-4o passes through.
+        assert client._filter_available(["gpt-4o"]) == ["gpt-4o"]
+        # Mutate the live deny list (simulates an operator change without restart).
+        monitor.settings.deny_providers.append("openai")
+        # After mutation: gpt-4o is excluded without recreating the client.
+        assert client._filter_available(["gpt-4o"]) == []
+
+    def test_cli_wiring_passes_provider_monitor(self) -> None:
+        """LearnedRoutingClient constructed with provider_monitor resolves providers correctly."""
+        from omnigent.fallback import Entry, Fallback
+        from omnigent.server.model_availability import ProviderMonitor
+
+        fallback = Fallback(
+            enabled=True,
+            chains={"ec": [Entry(provider="anthropic", model="claude-haiku")]},
+            deny_providers=["anthropic"],
+        )
+        monitor = ProviderMonitor(fallback)
+        client = LearnedRoutingClient(
+            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+        )
+        # CLI passes provider_monitor; anthropic is denied → claude-haiku filtered.
+        assert client._filter_available(["claude-haiku"]) == []
+        assert client._provider_monitor is monitor
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

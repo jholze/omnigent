@@ -21,11 +21,13 @@ or marked unavailable by failover are excluded from the candidate set.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from omnigent.server.model_availability import ProviderMonitor
     from omnigent.server.smart_routing import RoutingClient, RoutingResult
     from omnigent.stores.conversation_store import ConversationStore
 
@@ -133,13 +135,13 @@ class LearnedRoutingClient:
         judge: RoutingClient,
         *,
         conversation_store: ConversationStore,
-        deny_providers: frozenset[str] | None = None,
+        provider_monitor: ProviderMonitor | None = None,
         max_quality_drop: float = DEFAULT_MAX_QUALITY_DROP,
         timeout: float = 2.0,
     ) -> None:
         self._judge = judge
         self._conversation_store = conversation_store
-        self._deny_providers = deny_providers or frozenset()
+        self._provider_monitor = provider_monitor
         self._max_quality_drop = max_quality_drop
         self._timeout = timeout
         self.last_error: str | None = None
@@ -150,20 +152,30 @@ class LearnedRoutingClient:
         """Delegate permanent-unavailability to the judge."""
         return bool(getattr(self._judge, "permanently_unavailable", False))
 
-    def _filter_denied(self, models: list[str]) -> list[str]:
-        """Remove models whose provider prefix matches the deny list."""
-        if not self._deny_providers:
-            return models
+    def _get_model_provider(self, model: str) -> str | None:
+        """Resolve provider name for *model* from the failover chain catalogue."""
+        if self._provider_monitor is None:
+            return None
+        for chain in self._provider_monitor.chains.values():
+            for entry in chain:
+                if entry.model == model:
+                    return entry.provider
+        return None
 
-        def _is_denied(m: str) -> bool:
-            ml = m.lower()
-            for p in self._deny_providers:
-                pl = p.lower()
-                if ml == pl or ml.startswith((pl + "-", pl + "/")):
-                    return True
+    def _is_model_available(self, model: str) -> bool:
+        """Return False if the model's provider is denied or its circuit is open."""
+        if self._provider_monitor is None:
+            return True
+        provider = self._get_model_provider(model)
+        if provider is None:
+            return True  # unknown provider — no filtering info available
+        if provider in self._provider_monitor.settings.deny_providers:
             return False
+        return not self._provider_monitor.registry.any_unavailable(provider, model)
 
-        return [m for m in models if not _is_denied(m)]
+    def _filter_available(self, models: list[str]) -> list[str]:
+        """Remove models whose provider is denied or whose circuit is open."""
+        return [m for m in models if self._is_model_available(m)]
 
     async def route(
         self,
@@ -190,10 +202,12 @@ class LearnedRoutingClient:
         if learned is not None:
             return learned
 
-        # Carry unsupported-harness reason so callers can read it.
-        if self._unsupported_harness_reason is not None:
-            self.last_error = self._unsupported_harness_reason
-            self._unsupported_harness_reason = None
+        # Latch and clear the skip reason before calling the judge so it is
+        # always visible even when the judge succeeds and clears last_error.
+        harness_skip_reason = self._unsupported_harness_reason
+        self._unsupported_harness_reason = None
+        if harness_skip_reason:
+            self.last_error = harness_skip_reason
 
         # Fall back to judge.
         try:
@@ -201,11 +215,26 @@ class LearnedRoutingClient:
             if result is None:
                 from omnigent.server.smart_routing import routing_last_error
 
-                self.last_error = routing_last_error(self._judge)
+                judge_error = routing_last_error(self._judge)
+                if harness_skip_reason:
+                    self.last_error = f"{harness_skip_reason}; judge: {judge_error}"
+                else:
+                    self.last_error = judge_error
+                return None
+            if harness_skip_reason:
+                # Persist the skip reason in the rationale so it reaches the
+                # routing-decision record even when the judge succeeds.
+                result = dataclasses.replace(
+                    result,
+                    rationale=f"{result.rationale} (learned skip: {harness_skip_reason})",
+                )
             return result
         except Exception:
             _logger.warning("learned router: judge also failed", exc_info=True)
-            self.last_error = "learned router and judge both failed"
+            if harness_skip_reason:
+                self.last_error = f"{harness_skip_reason}; judge also failed"
+            else:
+                self.last_error = "learned router and judge both failed"
             return None
 
     async def _learned_route(
@@ -228,7 +257,7 @@ class LearnedRoutingClient:
                     f"harness {harness!r} does not support model override"
                 )
                 continue
-            candidates = self._filter_denied(models)
+            candidates = self._filter_available(models)
             if not candidates:
                 continue
             outcomes = await asyncio.to_thread(

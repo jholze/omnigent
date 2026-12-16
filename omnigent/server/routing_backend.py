@@ -158,7 +158,7 @@ async def route_with_fallback(
     if choice.source != "databricks-aigw" or backends.local is None:
         raw = await choice.client.route(message, available_models)
         effective_source: RouterSource = (
-            raw.source if raw is not None and raw.source else choice.source  # type: ignore[assignment]
+            getattr(raw, "source", None) or choice.source  # type: ignore[assignment]
         )
         return RoutedCall(result=raw, source=effective_source, client=choice.client)
     try:
@@ -178,7 +178,7 @@ async def route_with_fallback(
         )
     local_result = await backends.local.route(message, available_models)
     local_source: RouterSource = (
-        local_result.source if local_result is not None and local_result.source else "oss-llm"  # type: ignore[assignment]
+        getattr(local_result, "source", None) or "oss-llm"  # type: ignore[assignment]
     )
     return RoutedCall(result=local_result, source=local_source, client=backends.local)
 
