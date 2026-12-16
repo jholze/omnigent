@@ -7,7 +7,7 @@ without assigning a separate service principal to every workflow.
 
 ## Workflow coverage
 
-[The maintained inventory](../.github/model-usage.json) classifies all 94 workflow
+[The maintained inventory](../.github/model-usage.json) classifies all 102 workflow
 definitions: 13 model consumers, five mock test lanes, and 76 workflows without
 model calls. Tests require new workflow files to be classified and check that
 shared actions and reusable workflows keep their caller's pipeline identity.
