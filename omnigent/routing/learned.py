@@ -143,19 +143,27 @@ class LearnedRoutingClient:
         self._max_quality_drop = max_quality_drop
         self._timeout = timeout
         self.last_error: str | None = None
+        self._unsupported_harness_reason: str | None = None
+
+    @property
+    def permanently_unavailable(self) -> bool:
+        """Delegate permanent-unavailability to the judge."""
+        return bool(getattr(self._judge, "permanently_unavailable", False))
 
     def _filter_denied(self, models: list[str]) -> list[str]:
-        """Remove models whose provider is in the deny list."""
+        """Remove models whose provider prefix matches the deny list."""
         if not self._deny_providers:
             return models
-        return [
-            m
-            for m in models
-            if not any(
-                m.lower().startswith(p.lower()) or p.lower() in m.lower()
-                for p in self._deny_providers
-            )
-        ]
+
+        def _is_denied(m: str) -> bool:
+            ml = m.lower()
+            for p in self._deny_providers:
+                pl = p.lower()
+                if ml == pl or ml.startswith((pl + "-", pl + "/")):
+                    return True
+            return False
+
+        return [m for m in models if not _is_denied(m)]
 
     async def route(
         self,
@@ -168,22 +176,34 @@ class LearnedRoutingClient:
         :param available_models: Harness id → model ids, cheapest first.
         :returns: A :class:`RoutingResult` or ``None``.
         """
+        self.last_error = None
+        self._unsupported_harness_reason = None
         try:
             learned = await asyncio.wait_for(
                 self._learned_route(available_models),
                 timeout=self._timeout,
             )
-        except (asyncio.TimeoutError, Exception):  # noqa: BLE001
+        except (TimeoutError, Exception):  # noqa: BLE001
             _logger.warning("learned router: failed or timed out, falling back to judge")
             learned = None
 
         if learned is not None:
             return learned
 
+        # Carry unsupported-harness reason so callers can read it.
+        if self._unsupported_harness_reason is not None:
+            self.last_error = self._unsupported_harness_reason
+            self._unsupported_harness_reason = None
+
         # Fall back to judge.
         try:
-            return await self._judge.route(message, available_models)
-        except Exception:  # noqa: BLE001
+            result = await self._judge.route(message, available_models)
+            if result is None:
+                from omnigent.server.smart_routing import routing_last_error
+
+                self.last_error = routing_last_error(self._judge)
+            return result
+        except Exception:
             _logger.warning("learned router: judge also failed", exc_info=True)
             self.last_error = "learned router and judge both failed"
             return None
@@ -196,9 +216,17 @@ class LearnedRoutingClient:
         from omnigent.models.model_override import harness_supports_model_override
         from omnigent.server.smart_routing import RoutingResult
 
+        # FR-3: for multi-harness calls, the judge selects the harness first;
+        # the learned path only acts within a single already-chosen harness.
+        if len(available_models) > 1:
+            return None
+
         result: RoutingResult | None = None
         for harness, models in available_models.items():
             if not harness_supports_model_override(harness):
+                self._unsupported_harness_reason = (
+                    f"harness {harness!r} does not support model override"
+                )
                 continue
             candidates = self._filter_denied(models)
             if not candidates:
@@ -217,6 +245,7 @@ class LearnedRoutingClient:
                     rationale=rationale,
                     harness=harness,
                     raw_model=None,
+                    source=LEARNED_ROUTER_SOURCE,
                 )
                 break
 

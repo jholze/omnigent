@@ -145,10 +145,10 @@ async def record_ci_run_event(
         await asyncio.to_thread(push_finished_to_bots, session_id, run)
         if conversation_store is not None:
             try:
-                conversation_store.record_routing_ci_outcome(
-                    session_id,
-                    run.status,
-                    current_cost_usd=current_cost_usd,
+                _store = conversation_store
+                _sid, _status, _cost = session_id, run.status, current_cost_usd
+                await asyncio.to_thread(
+                    lambda: _store.record_routing_ci_outcome(_sid, _status, current_cost_usd=_cost)
                 )
             except Exception:
                 _logger.exception(

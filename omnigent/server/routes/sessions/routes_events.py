@@ -4943,11 +4943,16 @@ def register_events_routes(
         _current_cost = (
             getattr(conv.session_usage, "total_cost_usd", None) if conv.session_usage else None
         )
-        await asyncio.to_thread(
-            conversation_store.finalize_routing_outcome,
-            session_id,
-            current_cost_usd=_current_cost,
-        )
+        try:
+            await asyncio.to_thread(
+                conversation_store.finalize_routing_outcome,
+                session_id,
+                current_cost_usd=_current_cost,
+            )
+        except Exception:
+            _logger.warning(
+                "routing outcome recording failed for session=%s", session_id, exc_info=True
+            )
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()

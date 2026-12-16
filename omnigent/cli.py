@@ -5332,11 +5332,15 @@ def server(
         from omnigent.routing.learned import LearnedRoutingClient
         from omnigent.server.routing_backend import RoutingBackends
 
+        _deny: frozenset[str] = frozenset()
+        if provider_monitor is not None:
+            _deny = frozenset(provider_monitor.settings.deny_providers)
         routing_backends = RoutingBackends(
             external=routing_backends.external,
             local=LearnedRoutingClient(
                 judge=routing_backends.local,
                 conversation_store=conversation_store,
+                deny_providers=_deny,
             ),
         )
 

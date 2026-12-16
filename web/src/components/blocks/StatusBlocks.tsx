@@ -1091,6 +1091,15 @@ export function RoutingDecisionCard({
             <DatabricksIcon className="size-3 shrink-0" />
           </span>
         ) : null}
+        {routerSource === "learned" ? (
+          <span
+            className="rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground"
+            title="Routed by the learned model router"
+            data-testid="routing-decision-source-learned"
+          >
+            learned
+          </span>
+        ) : null}
         <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
         {harnessLabel ? (
           <span className="text-muted-foreground" data-testid="routing-decision-harness">

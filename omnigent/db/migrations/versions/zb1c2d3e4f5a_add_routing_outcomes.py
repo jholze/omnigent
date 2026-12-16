@@ -57,6 +57,7 @@ def upgrade() -> None:
         "ix_routing_outcomes_decision_id",
         "routing_outcomes",
         ["workspace_id", "decision_id"],
+        unique=True,
     )
     op.create_index(
         "ix_routing_outcomes_session_id",

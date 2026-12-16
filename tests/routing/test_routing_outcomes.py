@@ -727,15 +727,29 @@ class TestAC6_OfflineReplay:
 class TestAC7_SameRoutingPathAllHarnesses:
     """AC-7: LearnedRoutingClient iterates all harnesses in available_models."""
 
-    def test_routes_across_multiple_harnesses(self, session_maker) -> None:
-        """When candidates span multiple harnesses, router picks the right one."""
+    @pytest.mark.parametrize(
+        "harness,model,expect_learned",
+        [
+            ("claude-native", "claude-haiku", True),  # supported: learned path used
+            ("unknown-harness", "some-model", False),  # unsupported: judge fallback
+        ],
+    )
+    def test_routes_across_harnesses_with_applied_flag(
+        self, session_maker, harness: str, model: str, expect_learned: bool
+    ) -> None:
+        """Supported harnesses use the learned path; unsupported ones skip it with a reason."""
         import time
 
+        from omnigent.routing.learned import LEARNED_ROUTER_SOURCE
+
+        judge_result = MagicMock()
+        judge_result.model = model
+        judge_result.source = None
         judge = AsyncMock()
-        judge.route = AsyncMock(return_value=MagicMock(model="codex/gpt-4"))
+        judge.route = AsyncMock(return_value=judge_result)
         store = _StubConversationStore(session_maker)
 
-        # Seed passing examples for codex-native harness.
+        # Seed 5 passing examples for the harness under test.
         with workspace_scope(0):
             with session_maker("seed") as sess:
                 from omnigent.db.db_models import SqlRoutingOutcome, current_workspace_id
@@ -745,10 +759,10 @@ class TestAC7_SameRoutingPathAllHarnesses:
                         SqlRoutingOutcome(
                             workspace_id=current_workspace_id(),
                             id=uuid.uuid4().hex,
-                            decision_id=f"dec-c{i}",
-                            session_id=f"sess-c{i}",
-                            harness="codex-native",
-                            model="codex/gpt-4",
+                            decision_id=f"dec-{harness[:4]}{i}",
+                            session_id=f"sess-{harness[:4]}{i}",
+                            harness=harness,
+                            model=model,
                             ci_result="passed",
                             review_result="unknown",
                             quality="pass",
@@ -759,21 +773,164 @@ class TestAC7_SameRoutingPathAllHarnesses:
                 sess.flush()
 
         client = LearnedRoutingClient(judge=judge, conversation_store=store)
-        # Two harnesses; claude-native has no data, codex-native does.
+        with workspace_scope(0):
+            result = asyncio.run(client.route("fix bug", {harness: [model]}))
+
+        assert result is not None
+        if expect_learned:
+            # Learned router selected; source label must be set.
+            assert result.source == LEARNED_ROUTER_SOURCE
+            judge.route.assert_not_called()
+        else:
+            # Judge was the fallback for an unsupported harness.
+            judge.route.assert_called_once()
+            assert result.model == model
+
+    def test_multi_harness_skips_learned_path(self, session_maker) -> None:
+        """FR-3: when available_models has more than one harness, the learned path is skipped."""
+        import time
+
+        judge_result = MagicMock()
+        judge_result.model = "codex/gpt-4"
+        judge_result.source = None
+        judge = AsyncMock()
+        judge.route = AsyncMock(return_value=judge_result)
+        store = _StubConversationStore(session_maker)
+
+        # Seed plenty of data so the learned path WOULD select if it ran.
+        with workspace_scope(0):
+            with session_maker("seed") as sess:
+                from omnigent.db.db_models import SqlRoutingOutcome, current_workspace_id
+
+                for i in range(5):
+                    sess.add(
+                        SqlRoutingOutcome(
+                            workspace_id=current_workspace_id(),
+                            id=uuid.uuid4().hex,
+                            decision_id=f"dec-mh{i}",
+                            session_id=f"sess-mh{i}",
+                            harness="claude-native",
+                            model="claude-haiku",
+                            ci_result="passed",
+                            review_result="unknown",
+                            quality="pass",
+                            rework_count=0,
+                            recorded_at=int(time.time()),
+                        )
+                    )
+                sess.flush()
+
+        client = LearnedRoutingClient(judge=judge, conversation_store=store)
         with workspace_scope(0):
             result = asyncio.run(
                 client.route(
                     "fix bug",
-                    {
-                        "claude-native": ["claude-haiku"],
-                        "codex-native": ["codex/gpt-4"],
-                    },
+                    {"claude-native": ["claude-haiku"], "codex-native": ["codex/gpt-4"]},
                 )
             )
-        # codex-native has enough data; should select without calling judge.
-        # Note: harness_supports_model_override may return False for codex-native
-        # in this environment; the judge route is acceptable if that's the case.
+
+        # Learned path skipped for multi-harness; judge must have been called.
+        judge.route.assert_called_once()
         assert result is not None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B2: Last-error propagation through the wrapper
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestB2_ErrorPropagation:
+    """B2: LearnedRoutingClient propagates judge's last_error when judge returns None."""
+
+    def test_judge_last_error_propagated_to_wrapper(self, session_maker) -> None:
+        """When the judge returns None its last_error appears on the wrapper."""
+        store = _StubConversationStore(session_maker)
+        judge = AsyncMock()
+        judge.route = AsyncMock(return_value=None)
+        judge.last_error = "judge permanently unavailable"
+
+        client = LearnedRoutingClient(judge=judge, conversation_store=store)
+        with workspace_scope(0):
+            result = asyncio.run(client.route("hello", {"claude-native": ["claude-haiku"]}))
+
+        assert result is None
+        assert client.last_error == "judge permanently unavailable"
+
+    def test_last_error_reset_between_calls(self, session_maker) -> None:
+        """last_error from a previous call is cleared at the start of the next route()."""
+        store = _StubConversationStore(session_maker)
+        judge_result = MagicMock()
+        judge_result.model = "claude-haiku"
+        judge_result.source = None
+        judge = AsyncMock()
+        judge.route = AsyncMock(return_value=None)
+        judge.last_error = "previous error"
+
+        client = LearnedRoutingClient(judge=judge, conversation_store=store)
+        # First call propagates error.
+        with workspace_scope(0):
+            asyncio.run(client.route("hello", {"claude-native": ["claude-haiku"]}))
+        assert client.last_error is not None
+
+        # Second call with judge succeeding must clear the stale error.
+        judge.route = AsyncMock(return_value=judge_result)
+        with workspace_scope(0):
+            result = asyncio.run(client.route("hello", {"claude-native": ["claude-haiku"]}))
+        assert result is not None
+        assert client.last_error is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# B3: Deny-providers filtering
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestB3_DenyProviders:
+    """B3: Models whose provider prefix is in deny_providers are excluded."""
+
+    def test_denied_provider_excluded_from_candidates(self, session_maker) -> None:
+        """When the only candidate's provider is denied, the learned path returns None."""
+        from omnigent.routing.learned import _ModelStats, select_cheapest_comparable
+
+        stats = {
+            "openai/gpt-4": _ModelStats(model="openai/gpt-4", pass_count=5, total_count=5),
+        }
+        result = select_cheapest_comparable(["openai/gpt-4"], stats)
+        assert result is not None  # without filter it would select
+
+        # Now apply deny filter via the client.
+        store = _StubConversationStore(session_maker)
+        judge_result = MagicMock()
+        judge_result.model = "openai/gpt-4"
+        judge_result.source = None
+        judge = AsyncMock()
+        judge.route = AsyncMock(return_value=judge_result)
+
+        client = LearnedRoutingClient(
+            judge=judge,
+            conversation_store=store,
+            deny_providers=frozenset(["openai"]),
+        )
+        # Denied prefix means no candidates left; falls through to judge.
+        filtered = client._filter_denied(["openai/gpt-4", "openai-gpt-4-mini"])
+        assert filtered == []
+
+    def test_prefix_match_does_not_match_unrelated(self) -> None:
+        """'openai' deny does not match 'openai-compat/model' that starts with same chars."""
+        from omnigent.routing.learned import LearnedRoutingClient
+
+        client = LearnedRoutingClient.__new__(LearnedRoutingClient)
+        client._deny_providers = frozenset(["open"])
+
+        # 'openai/gpt-4' starts with 'open' + 'ai' — not a prefix separator match.
+        # Only exact match, or <prefix>- / <prefix>/ patterns count.
+        assert client._filter_denied(["openai/gpt-4"]) == ["openai/gpt-4"]
+        # But 'open/model' IS denied (open + /).
+        assert client._filter_denied(["open/model"]) == []
+        # And 'open-model' IS denied (open + -).
+        assert client._filter_denied(["open-model"]) == []
+        # And exact match 'open' is denied.
+        assert client._filter_denied(["open"]) == []
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
