@@ -167,14 +167,17 @@ In `observe` mode no snapshot is sent. When the session's primary can be
 resolved, the server records a preview decision instead.
 
 A reported used percent at or above `low_used_percent` marks that quota pool
-low until the window resets. Low is listed on the Usage page and dropped
-from routing candidates. It does not by itself switch a running session.
+low until the window resets. Low is listed on the Usage page when the
+`usage_page` feature flag is enabled, and it is dropped from routing
+candidates. It does not by itself switch a running session.
 
-`GET /v1/usage` adds `provider_health` when fallback is enabled. Each row
-has `provider`, `connection`, `model`, `quota_pool`, and the in-memory
-health fields: `state`, `reason`, `failures`, `open_until`, `last_probe`,
-`last_failure`, `last_success`, and `low_until`. The Usage page renders
-these under **Provider health**. **Reset breaker** calls:
+`GET /v1/usage` adds `provider_health` when fallback is enabled. The API
+answers whether or not the Usage page is on. Each row has `provider`,
+`connection`, `model`, `quota_pool`, and the in-memory health fields:
+`state`, `reason`, `failures`, `open_until`, `last_probe`,
+`last_failure`, `last_success`, and `low_until`. The Usage page, including
+**Provider health** and **Reset breaker**, is shown only when the server
+feature flag `usage_page` is enabled. **Reset breaker** calls:
 
 ```http
 POST /v1/model-availability/reset?provider=<provider>&model=<model>
@@ -205,7 +208,8 @@ Fallback is off unless `fallback.enabled` is true. Put the same block on
 the server and the runner. `mode` is `observe` or `enforce`; `enforce` is
 the default and is what switches. `observe` records an advisory decision
 and leaves the target in place. `max_switches_per_turn` defaults to 2.
-Zero disables switching.
+Zero disables switching. A non-empty `fallback.provider_allowlist` disables
+chain switching as well.
 
 A chain is a name mapped to a list of `{provider, model}` entries, or to
 an object with `entries`. Optional `quota_pool` marks entries that share
