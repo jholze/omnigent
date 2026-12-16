@@ -84,7 +84,8 @@ def latest_routing_decision_for_session(
         )
         return None
 
-    for item in items:
+    item_list = items.data if hasattr(items, "data") else items
+    for item in item_list:
         data = item.data if hasattr(item, "data") else {}
         if isinstance(data, dict):
             decision_id = data.get("decision_id")

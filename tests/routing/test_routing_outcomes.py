@@ -247,9 +247,7 @@ class TestAC1_DurableOutcomeRecord:
                 "updated_at": 1.0,
                 "finished_at": 1.0,
             }
-            asyncio.get_event_loop().run_until_complete(
-                record_ci_run_event(conv_id, _ci_payload, conversation_store=store)
-            )
+            asyncio.run(record_ci_run_event(conv_id, _ci_payload, conversation_store=store))
 
             outcome = store.get_routing_outcome_for_session(conv_id)
             assert outcome is not None
@@ -274,9 +272,7 @@ class TestAC1_DurableOutcomeRecord:
                 "started_at": 0.0,
                 "updated_at": 0.5,
             }
-            asyncio.get_event_loop().run_until_complete(
-                record_ci_run_event(conv_id, _ci_payload, conversation_store=store)
-            )
+            asyncio.run(record_ci_run_event(conv_id, _ci_payload, conversation_store=store))
             assert store.get_routing_outcome_for_session(conv_id) is None
 
     def test_outcome_created_on_review_verdict(self, session_maker) -> None:
@@ -336,9 +332,7 @@ class TestAC1_DurableOutcomeRecord:
                 "updated_at": 1.0,
                 "finished_at": 1.0,
             }
-            asyncio.get_event_loop().run_until_complete(
-                record_ci_run_event(conv_id, _ci_payload, conversation_store=store)
-            )
+            asyncio.run(record_ci_run_event(conv_id, _ci_payload, conversation_store=store))
 
         # Reopen a fresh session maker from the same engine — simulates restart.
         new_session_maker = make_named_managed_session_maker(
@@ -369,7 +363,7 @@ class TestAC2_JudgeFallback:
         client = LearnedRoutingClient(judge=judge, conversation_store=store)
 
         with workspace_scope(0):
-            result = asyncio.get_event_loop().run_until_complete(
+            result = asyncio.run(
                 client.route("fix this bug", {"claude-native": ["claude-haiku", "claude-sonnet"]})
             )
 
@@ -409,9 +403,7 @@ class TestAC2_JudgeFallback:
 
         client = LearnedRoutingClient(judge=judge, conversation_store=store)
         with workspace_scope(0):
-            asyncio.get_event_loop().run_until_complete(
-                client.route("task", {"claude-native": ["claude-haiku"]})
-            )
+            asyncio.run(client.route("task", {"claude-native": ["claude-haiku"]}))
         judge.route.assert_awaited_once()
 
 
@@ -508,7 +500,7 @@ class TestAC3_CheapestModelQualityBar:
 
         client = LearnedRoutingClient(judge=judge, conversation_store=store)
         with workspace_scope(0):
-            result = asyncio.get_event_loop().run_until_complete(
+            result = asyncio.run(
                 client.route("fix bug", {"claude-native": ["claude-haiku", "claude-sonnet"]})
             )
 
@@ -539,9 +531,7 @@ class TestAC4_FallbackOnTimeout:
         client._learned_route = _slow_route
 
         with workspace_scope(0):
-            result = asyncio.get_event_loop().run_until_complete(
-                client.route("task", {"claude-native": ["claude-haiku"]})
-            )
+            result = asyncio.run(client.route("task", {"claude-native": ["claude-haiku"]}))
         assert result.model == "sonnet"
         judge.route.assert_awaited_once()
 
@@ -558,9 +548,7 @@ class TestAC4_FallbackOnTimeout:
         client._learned_route = _bad_route
 
         with workspace_scope(0):
-            result = asyncio.get_event_loop().run_until_complete(
-                client.route("task", {"claude-native": ["claude-haiku"]})
-            )
+            result = asyncio.run(client.route("task", {"claude-native": ["claude-haiku"]}))
         assert result.model == "sonnet"
 
     def test_returns_none_when_both_fail(self, session_maker) -> None:
@@ -576,9 +564,7 @@ class TestAC4_FallbackOnTimeout:
         client._learned_route = _bad_route
 
         with workspace_scope(0):
-            result = asyncio.get_event_loop().run_until_complete(
-                client.route("task", {"claude-native": ["claude-haiku"]})
-            )
+            result = asyncio.run(client.route("task", {"claude-native": ["claude-haiku"]}))
         assert result is None
 
 
@@ -627,7 +613,7 @@ class TestAC5_DenyProviders:
             deny_providers=frozenset({"openai"}),
         )
         with workspace_scope(0):
-            asyncio.get_event_loop().run_until_complete(
+            asyncio.run(
                 client.route(
                     "task",
                     {"claude-native": ["openai/gpt-4o", "claude-haiku"]},
@@ -775,7 +761,7 @@ class TestAC7_SameRoutingPathAllHarnesses:
         client = LearnedRoutingClient(judge=judge, conversation_store=store)
         # Two harnesses; claude-native has no data, codex-native does.
         with workspace_scope(0):
-            result = asyncio.get_event_loop().run_until_complete(
+            result = asyncio.run(
                 client.route(
                     "fix bug",
                     {
@@ -841,17 +827,13 @@ class TestReworkCount:
                 "finished_at": 1.0,
             }
             # First failure.
-            asyncio.get_event_loop().run_until_complete(
-                record_ci_run_event(conv_id, _fail_payload, conversation_store=store)
-            )
+            asyncio.run(record_ci_run_event(conv_id, _fail_payload, conversation_store=store))
             outcome1 = store.get_routing_outcome_for_session(conv_id)
             assert outcome1["rework_count"] == 0
 
             # Second failure — same run_id arrives again after a fix attempt.
             _fail2 = {**_fail_payload, "run_id": "ci_test_2"}
-            asyncio.get_event_loop().run_until_complete(
-                record_ci_run_event(conv_id, _fail2, conversation_store=store)
-            )
+            asyncio.run(record_ci_run_event(conv_id, _fail2, conversation_store=store))
             outcome2 = store.get_routing_outcome_for_session(conv_id)
             assert outcome2["rework_count"] == 1
 
