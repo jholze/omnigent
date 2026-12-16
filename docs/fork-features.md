@@ -74,6 +74,12 @@ every upstream sync.
 |---|---|---|---|
 | MCP agent onboarding | Guided questionnaire (`onboarding_*` MCP tools); states: `invited` → `submitted` → `awaiting_owner` → `active` (or `rework`/`blocked`); guide lookup: `OMNIGENT_ONBOARDING_GUIDES_DIR/<id>.yaml` → `~/dev/omnigent-agents/<id>/onboarding.yaml` → bundled default; write tools refused until `active` | `OMNIGENT_FEATURES=agent_onboarding`, `OMNIGENT_ONBOARDING_GUIDES_DIR`, `OMNIGENT_ONBOARDING_ORCHESTRATOR_HANDLES`, `OMNIGENT_ONBOARDING_ALLOW_CLOCK` (allow `now_us` for testing) | [docs/agent-onboarding.md](agent-onboarding.md) |
 
+### Model routing
+
+| Feature | What it adds | Flag / Env / CLI | Reference |
+|---|---|---|---|
+| Model routing | Built-in judge from the server `llm:` block, learned router from labelled outcomes, quota pre-check, and fallback chains | `llm:`, `fallback:`, `omnigent claude --smart-routing`, `omnigent codex --smart-routing`, `python -m omnigent.routing.replay` | [docs/model-routing.md](model-routing.md) |
+
 ### Agents and process docs (fork-local)
 
 | Feature | What it adds | Reference |
