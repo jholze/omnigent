@@ -259,7 +259,7 @@ def _make_spec(
         # ~/.claude/skills and every .claude/skills above cwd, and these tests
         # assert on whatever the developer happens to have installed.
         skills_filter="none",
-        tool_groups=ToolGroupsConfig(spaces=spaces),
+        tool_groups=ToolGroupsConfig(spaces=spaces, chrome_devtools=False),
     )
 
 

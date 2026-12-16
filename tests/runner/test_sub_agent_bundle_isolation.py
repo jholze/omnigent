@@ -360,7 +360,10 @@ def test_isolated_framework_bundle_carries_only_the_framework_skill(
 
     skills_dir = isolated / "skills"
     seeded = {p.name for p in skills_dir.iterdir()} if skills_dir.is_dir() else set()
-    assert seeded <= {"build-omnigent", "workflow", "save-workflow", "import-memory", "space"}
+    from omnigent.chrome_devtools_mcp import CHROME_DEVTOOLS_SKILLS
+
+    framework = {"build-omnigent", "workflow", "save-workflow", "import-memory", "space"}
+    assert seeded <= framework | set(CHROME_DEVTOOLS_SKILLS)
     # No parent asset reached the isolated bundle by any route.
     assert not list(isolated.rglob("parent-only"))
     assert not list(isolated.rglob("config.yaml"))

@@ -41,7 +41,7 @@ def _bundle(files: dict[str, str], **config: object) -> bytes:
         "name": "test-agent",
         "llm": {"model": "test", "connection": {"api_key": "test-key"}},
         "executor": {"config": {"harness": "claude-sdk"}},
-        "tool_groups": {"journal": False},
+        "tool_groups": {"journal": False, "chrome_devtools": False},
         **config,
     }
     output = io.BytesIO()
@@ -111,8 +111,12 @@ def test_session_catalog_matches_invocation_scope(
 
 def test_session_catalog_ends_with_the_framework_workflow_skills(tmp_path: Path) -> None:
     """Agents with the journal tools get ``/workflow`` and ``/save-workflow``; their own wins."""
-    plain = _bundle({"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={})
-    own = _bundle({"skills/workflow/SKILL.md": _skill("workflow")}, tool_groups={})
+    plain = _bundle(
+        {"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={"chrome_devtools": False}
+    )
+    own = _bundle(
+        {"skills/workflow/SKILL.md": _skill("workflow")}, tool_groups={"chrome_devtools": False}
+    )
     frame = HostSkillsFrame("request", "session", str(tmp_path), "session", "agent", "1")
     discovery = HostSkillDiscovery(lambda _: _response(plain))
     spec = load(plain, dest=tmp_path / "runner-bundle", expand_env=False)
@@ -145,7 +149,8 @@ def test_session_catalog_offers_the_memory_skill_only_when_the_server_has_memory
 ) -> None:
     """The session's memory group follows the bundle response's memory header, as in the runner."""
     bundle = _bundle(
-        {"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={"journal": False}
+        {"skills/bundled/SKILL.md": _skill("bundled")},
+        tool_groups={"journal": False, "chrome_devtools": False},
     )
     response = _response(bundle)
     if memory_header is not None:
@@ -212,7 +217,7 @@ def test_nested_subagent_uses_directory_name_and_own_filter(tmp_path: Path) -> N
             "llm": {"model": "test", "connection": {"api_key": "test"}},
             "skills": "none",
             "executor": {"config": {"harness": "claude-sdk"}},
-            "tool_groups": {"journal": False},
+            "tool_groups": {"journal": False, "chrome_devtools": False},
         }
     )
     bundle = _bundle(

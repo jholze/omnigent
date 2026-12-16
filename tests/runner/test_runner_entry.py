@@ -4563,7 +4563,11 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
             )
             for _ in range(4)
         ]
-    assert [[s.name for s in result.spec.mcp_servers] for result in results] == [
+    # The default chrome-devtools server is covered in tests/test_chrome_devtools_mcp.py.
+    assert [
+        [s.name for s in result.spec.mcp_servers if s.name != "chrome-devtools"]
+        for result in results
+    ] == [
         ["tracker"],
         [],
         [],
