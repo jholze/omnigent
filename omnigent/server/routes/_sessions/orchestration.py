@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
 import math
@@ -16,7 +17,8 @@ import re
 import secrets
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
@@ -8960,6 +8962,13 @@ async def _forward_event_to_runner(
     _auto_route_failed = False
     # The resolved harness, read back at card-emission time below.
     _auto_harness: str | None = None
+    # Shared provider-health tenant; ``None`` while the quota pre-check is off.
+    _precheck_tenant: str | None = None
+    if body.type == "message" and get_caps().provider_monitor is not None:
+        try:
+            _precheck_tenant = await asyncio.to_thread(_quota_tenant, conversation_store, conv)
+        except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
+            _logger.warning("Quota pre-check tenant unavailable for session=%s", session_id)
     if conv.harness_override == "auto" and body.type == "message":
         from omnigent.server.smart_routing import (
             _AUTO_ROUTING_HARNESSES,
@@ -8984,6 +8993,7 @@ async def _forward_event_to_runner(
                 runner_client=runner_client,
                 gateway_backed=_auto_backed,
                 allow_static_fallback=_auto_backed,
+                quota_tenant=_precheck_tenant,
             )
             try:
                 # Always clear the "auto" sentinel even when routing
@@ -8995,7 +9005,9 @@ async def _forward_event_to_runner(
                     else {"_unset_harness_override": True}
                 )
                 if _auto_model is not None and effective_runner_override is None:
-                    _conv_updates["model_override"] = _auto_model
+                    # FR-020 A pick that avoided an exhausted model runs this turn only.
+                    if not (_auto_verdict or {}).get("quota_filtered"):
+                        _conv_updates["model_override"] = _auto_model
                     effective_runner_override = _auto_model
                 _updated = await asyncio.to_thread(
                     conversation_store.update_conversation,
@@ -9133,6 +9145,7 @@ async def _forward_event_to_runner(
                     harness_candidates=_child_candidates,
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_backed,
+                    quota_tenant=_precheck_tenant,
                 )
                 if _routed_model is not None:
                     effective_runner_override = _routed_model
@@ -9191,6 +9204,7 @@ async def _forward_event_to_runner(
                     catalog=await _native_turn_catalog(session_id, conv, runner_client),
                     gateway_backed=_turn_backed,
                     allow_static_fallback=_turn_backed,
+                    quota_tenant=_precheck_tenant,
                 )
                 if _turn_route_err is not None:
                     # Not routed, and visibly so — the turn runs on the
@@ -9210,11 +9224,14 @@ async def _forward_event_to_runner(
                         # Persist as the session's model_override so all
                         # subsequent turns use this model automatically.
                         try:
-                            await asyncio.to_thread(
-                                conversation_store.update_conversation,
-                                session_id,
-                                model_override=_routed_model,
-                            )
+                            # FR-020 A pick that avoided an exhausted model is not
+                            # pinned, so the preferred model returns after recovery.
+                            if not (_verdict or {}).get("quota_filtered"):
+                                await asyncio.to_thread(
+                                    conversation_store.update_conversation,
+                                    session_id,
+                                    model_override=_routed_model,
+                                )
                             _publish_routed_model(session_id, _turn_spelling)
                         except (OSError, ValueError):
                             _logger.warning(
@@ -9225,6 +9242,18 @@ async def _forward_event_to_runner(
                                 extra={"session_id": session_id},
                             )
     # ────────────────────────────────────────────────────────────────
+    # FR-004, FR-008, FR-021 Shared provider health for this turn.
+    _precheck = (
+        await _quota_precheck(
+            session_id, conv, runner_client, _precheck_tenant, effective_runner_override
+        )
+        if body.type == "message"
+        else _QuotaPrecheck()
+    )
+    if _precheck.provider_health is not None:
+        runner_body["provider_health"] = _precheck.provider_health
+    if _precheck.model_override is not None:
+        effective_runner_override = _precheck.model_override
     if effective_runner_override is not None:
         runner_body["model_override"] = effective_runner_override
     # Forward the persisted create-time effort on every downward event, like
@@ -9402,6 +9431,10 @@ async def _forward_event_to_runner(
                     decision_id=_decision_id,
                     attempted_override=_overridden,
                 )
+        if _precheck.card is not None:
+            await _emit_server_routing_decision(
+                session_id, conversation_store, _precheck.card[0], _precheck.card[1]
+            )
     except (httpx.HTTPError, ConnectionError) as exc:
         # Transport failure — the runner never answered. The message is already
         # persisted (invariant I1), and a trailing user item is what
@@ -10987,6 +11020,8 @@ def _observe_provider_result(
             return None
     elif event.get("type") != "response.completed":
         return None
+    else:
+        monitor.forget_failed_target(session_id)
     conv = store.get_conversation(session_id)
     if not conv:
         return None
@@ -11005,12 +11040,227 @@ def _observe_provider_result(
     owner = (
         store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
     )
+    if reason is not None:
+        # FR-011 A fallback decision of this turn names the target more precisely.
+        monitor.note_failed_target(
+            session_id,
+            owner,
+            f"{provider.name}/{model}",
+            time.time(),
+            replace=False,
+            retry_after=retry_after,
+        )
     return monitor.observe(
         Target(owner, provider.name, provider.name, model),
         attempt,
         reason,
         time.time(),
         retry_after,
+    )
+
+
+def _quota_tenant(store: ConversationStore, conv: Conversation) -> str | None:
+    """The shared-health tenant of *conv*, or ``None`` while the pre-check is off."""
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    monitor = get_caps().provider_monitor
+    if monitor is None or not monitor.settings.precheck.enabled:
+        return None
+    return (
+        store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
+    )
+
+
+def _harness_has_fallback_plan(harness: str | None) -> bool:
+    """Whether the harness runs ``TurnFallback`` itself (ACP and OpenAI Agents SDK)."""
+    from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+    from omnigent.harness_aliases import canonicalize_harness
+
+    canonical = canonicalize_harness(harness) if harness else None
+    return canonical in ("acp", "openai-agents") or canonical in ACP_CLI_HARNESSES
+
+
+@dataclass
+class _QuotaPrecheck:
+    """What the pre-check adds to one turn (FR-004, FR-008, FR-021)."""
+
+    provider_health: list[dict[str, Any]] | None = None
+    #: Turn-only model for a harness without a fallback plan; never persisted.
+    model_override: str | None = None
+    #: ``(model, verdict)`` of the routing card to emit after the forward.
+    card: tuple[str, dict[str, Any]] | None = None
+
+
+def _observe_precheck_card(
+    conv: Conversation, tenant: str, now: float
+) -> tuple[str, dict[str, Any]] | None:
+    """FR-008 Preview the switch the pre-check would make, without changing anything."""
+    monitor = get_caps().provider_monitor
+    provider = _resolve_session_provider_entry(conv)
+    if monitor is None or provider is None:
+        return None
+    model = conv.reported_model or conv.model_override or _resolve_llm_model(conv)
+    target = monitor.target(tenant, provider.name, model) if isinstance(model, str) else None
+    if target is None:
+        return None
+    health = monitor.registry.health(target)
+    if not health.blocks(now) or health.reason is None:
+        return None
+    preview = monitor.preview(target, health.reason)
+    if preview is None:
+        return None
+    preview = dataclasses.replace(preview, skipped_before_request=True)
+    return preview.candidate.model, preview.verdict()
+
+
+async def _turn_only_failover(
+    session_id: str,
+    conv: Conversation,
+    runner_client: httpx.AsyncClient,
+    snapshot: list[dict[str, Any]],
+    turn_model: str | None,
+    tenant: str,
+    now: float,
+) -> tuple[str, tuple[str, dict[str, Any]]] | None:
+    """FR-021 Run this turn on the next chain entry the session's own catalog lists."""
+    from omnigent.fallback import candidates
+    from omnigent.models.model_override import harness_supports_model_override
+    from omnigent.server.smart_routing import _fetch_runner_catalog
+
+    monitor = get_caps().provider_monitor
+    harness = _resolve_harness(conv)
+    if (
+        monitor is None
+        or _harness_has_fallback_plan(harness)
+        or not harness_supports_model_override(harness)
+    ):
+        return None
+    model = turn_model or conv.model_override or conv.reported_model
+    if not model:
+        return None
+    providers = {row["provider"] for row in snapshot if row["model"] == model}
+    if len(providers) != 1:
+        if providers:
+            _logger.debug("Quota pre-check: %s is open on several providers", model)
+        return None
+    row = next(row for row in snapshot if row["model"] == model)
+    chain_id, entries = candidates(monitor.settings, row["provider"], model)
+    if not entries:
+        return None
+    catalog = await _fetch_runner_catalog(session_id, runner_client)
+    listed = {entry.id for entry in (catalog or {}).get("self", [])}
+    if not listed:
+        _logger.warning(
+            "Quota pre-check: model catalog unavailable for session=%s harness=%s",
+            session_id,
+            harness,
+        )
+        return None
+    for entry in entries:
+        target = monitor.target(tenant, entry.provider, entry.model)
+        if entry.model not in listed or (
+            target is not None and monitor.registry.health(target).blocks(now)
+        ):
+            continue
+        if _routed_turn_model_spelling(session_id, conv, entry.model) is None:
+            continue
+        origin = f"{row['provider']}/{model}"
+        destination = f"{entry.provider}/{entry.model}"
+        verdict = {
+            "router_source": "fallback",
+            "source": "fallback",
+            "applied": True,
+            "reason": row["reason"],
+            "chain_id": chain_id,
+            "from_target": origin,
+            "would_switch_to": destination,
+            "skipped_before_request": True,
+            "rationale": f"{chain_id} · {row['reason']} · {origin} → {destination}",
+        }
+        return entry.model, (entry.model, verdict)
+    return None
+
+
+async def _quota_precheck(
+    session_id: str,
+    conv: Conversation,
+    runner_client: httpx.AsyncClient,
+    tenant: str | None,
+    turn_model: str | None,
+) -> _QuotaPrecheck:
+    """Attach shared provider health to a turn; never blocks it (NFR-003)."""
+    monitor = get_caps().provider_monitor
+    if monitor is None or tenant is None:
+        return _QuotaPrecheck()
+    try:
+        now = time.time()
+        if monitor.settings.mode == "observe":
+            return _QuotaPrecheck(
+                card=await asyncio.to_thread(_observe_precheck_card, conv, tenant, now)
+            )
+        snapshot = monitor.snapshot(tenant, now)
+        switched = await _turn_only_failover(
+            session_id, conv, runner_client, snapshot, turn_model, tenant, now
+        )
+        return _QuotaPrecheck(
+            provider_health=snapshot,
+            model_override=switched[0] if switched else None,
+            card=switched[1] if switched else None,
+        )
+    except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
+        _logger.warning(
+            "Quota pre-check unavailable for session=%s; the turn runs unchanged",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return _QuotaPrecheck()
+
+
+def _record_fallback_decision(
+    store: ConversationStore, session_id: str, item: Mapping[str, Any]
+) -> None:
+    """FR-002, FR-019 Share an executor's failed fallback target with every session."""
+    from omnigent.server.model_availability import QUOTA_REASONS
+
+    monitor = get_caps().provider_monitor
+    if monitor is None or item.get("router_source") != "fallback":
+        return
+    conv = store.get_conversation(session_id)
+    if conv is None:
+        return
+    tenant = _quota_tenant(store, conv)
+    if tenant is None:
+        return
+    now = time.time()
+    monitor.record_decision(tenant, item, now)
+    source = item.get("from_target")
+    if (
+        isinstance(source, str)
+        and item.get("reason") in QUOTA_REASONS
+        and item.get("skipped_before_request") is not True
+    ):
+        monitor.note_failed_target(session_id, tenant, source, now)
+
+
+def _record_provider_quota(
+    store: ConversationStore, session_id: str, event: Mapping[str, Any]
+) -> None:
+    """FR-007 Mark a provider quota pool low (or clear it) from a harness report."""
+    monitor = get_caps().provider_monitor
+    pool, used, resets_at = event.get("pool"), event.get("used_percent"), event.get("resets_at")
+    if monitor is None or not isinstance(pool, str) or not isinstance(used, (int, float)):
+        return
+    conv = store.get_conversation(session_id)
+    tenant = _quota_tenant(store, conv) if conv is not None else None
+    if tenant is None:
+        return
+    monitor.record_quota(
+        tenant,
+        pool,
+        float(used),
+        float(resets_at) if isinstance(resets_at, (int, float)) else None,
+        time.time(),
     )
 
 
@@ -11675,8 +11925,29 @@ async def _relay_runner_stream_once(
                     # snapshot refetch dedup by the same id. Handled
                     # exclusively here (persist + publish + continue) so the
                     # raw, id-less runner event is not also forwarded below.
+                    # FR-007 Quota usage from the harness: shared health only.
+                    if evt_type == "provider.quota":
+                        try:
+                            await asyncio.to_thread(
+                                _record_provider_quota, conversation_store, session_id, event
+                            )
+                        except Exception:  # noqa: BLE001 never break the relay
+                            _logger.warning("Relay: provider quota not recorded")
+                        continue
+
                     routing_item = _routing_decision_item_from_sse(event)
                     if routing_item is not None:
+                        # FR-002, FR-019 Other sessions skip a target this one found exhausted.
+                        if get_caps().provider_monitor is not None:
+                            try:
+                                await asyncio.to_thread(
+                                    _record_fallback_decision,
+                                    conversation_store,
+                                    session_id,
+                                    event["item"],
+                                )
+                            except Exception:  # noqa: BLE001 never break the relay
+                                _logger.warning("Relay: fallback decision not recorded")
                         # Persist failure must NOT suppress the live chip
                         # (the owner's hard requirement: the pick shows the
                         # moment the turn starts). On a store error, log and
@@ -14168,6 +14439,22 @@ async def _create_session_from_existing_agent(
             await asyncio.to_thread(
                 _validate_acp_spec_models, selection_spec, model_override, harness_override
             )
+        elif (
+            selection_spec is not None
+            and model_override
+            and not configured_snapshot(inference_snapshot)
+        ):
+            # FR-013 Reject a model the harness cannot run before the session exists.
+            _create_harness = canonicalize_harness(
+                harness_override or _spec_harness(selection_spec)
+            )
+            if _create_harness and _harness_catalog_check_applies(_create_harness):
+                _check_model_in_harness_catalog(
+                    None,
+                    _create_harness,
+                    model_override,
+                    await _spec_catalog_models(selection_spec, _create_harness),
+                )
 
     # Inherit runner affinity from the parent session so the child
     # is assigned to the same runner (sub-agent co-location).
@@ -15882,14 +16169,98 @@ def _resolve_harness_impl_is_acp(
     return canonicalize_harness(harness) == "acp"
 
 
+def _harness_catalog_check_applies(harness: str | None) -> bool:
+    """Whether FR-013 checks a model against this harness's catalog.
+
+    ACP has its own check. Native terminals are left out: their pickers also
+    take aliases and custom gateway models that no catalog lists.
+    """
+    from omnigent.harness_aliases import canonicalize_harness, is_native_harness
+    from omnigent.models.model_override import harness_supports_model_override
+
+    canonical = canonicalize_harness(harness) if harness else None
+    return (
+        canonical not in (None, "auto", "omnigent")
+        and not is_native_harness(canonical)
+        and not _harness_has_fallback_plan(canonical)
+        and harness_supports_model_override(canonical)
+    )
+
+
+# FR-013, FR-014
+def _check_model_in_harness_catalog(
+    session_id: str | None, harness: str, model: str, listed: Iterable[str] | None
+) -> None:
+    """Reject a model the harness catalog does not list; accept it when no catalog is known."""
+    from omnigent.server.smart_routing import _bare_id
+
+    models = set(listed or ())
+    if not models:
+        _logger.warning(
+            "Model catalog unavailable; accepting model_override for session=%s harness=%s",
+            session_id or "(new)",
+            harness,
+            extra={"session_id": session_id} if session_id else None,
+        )
+        return
+    if model in models or _bare_id(model) in {_bare_id(entry) for entry in models}:
+        return
+    raise OmnigentError(
+        f"Model {model!r} is not available on the {harness} harness of this session.",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
+def _session_needs_catalog(conv: Conversation) -> bool:
+    """Whether a model change of *conv* is checked against its live catalog (FR-013)."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    if not conv.harness_override:
+        return not _is_native_terminal_session(conv)
+    return _harness_catalog_check_applies(canonicalize_harness(conv.harness_override))
+
+
+async def _session_catalog_models(
+    session_id: str, runner_router: RunnerRouter | None
+) -> set[str] | None:
+    """The live catalog of a session's own harness, or ``None`` when it is unavailable."""
+    from omnigent.server.smart_routing import _fetch_runner_catalog
+
+    runner_client = await _get_runner_client(session_id, runner_router)
+    if runner_client is None:
+        return None
+    try:
+        catalog = await _fetch_runner_catalog(session_id, runner_client)
+    except Exception:  # noqa: BLE001 FR-014: an unavailable catalog accepts the value
+        return None
+    return {entry.id for entry in (catalog or {}).get("self", [])} or None
+
+
+async def _spec_catalog_models(spec: AgentSpec, harness: str) -> set[str] | None:
+    """Create-time catalog of *harness* for *spec*, bounded by the runner catalog timeout."""
+    from omnigent.models.model_catalog import list_models_for_worker
+
+    try:
+        listing = await asyncio.wait_for(
+            asyncio.to_thread(list_models_for_worker, spec, harness), timeout=5.0
+        )
+    except Exception:  # noqa: BLE001 FR-014: an unavailable catalog accepts the value
+        return None
+    return {entry.id for entry in listing.models} or None
+
+
 def _validate_session_model_selection(
-    conv: Conversation, model: str | None, agent_store: AgentStore
+    conv: Conversation,
+    model: str | None,
+    agent_store: AgentStore,
+    catalog_models: set[str] | None = None,
 ) -> None:
     """Validate a model mutation against the resolved harness and current provider config.
 
     :param conv: The conversation whose model is changing.
     :param model: Requested model id, or ``None`` to restore the configured default.
     :param agent_store: Store for loading the conversation's bound agent spec.
+    :param catalog_models: The session harness's live catalog, or ``None`` when unavailable.
     :raises OmnigentError: If the harness cannot be resolved or its model policy rejects the pick.
     """
     from omnigent.harness_aliases import canonicalize_harness
@@ -15901,6 +16272,8 @@ def _validate_session_model_selection(
 
     harness = canonicalize_harness(conv.harness_override)
     if harness and harness != "acp":
+        if model is not None and _harness_catalog_check_applies(harness):
+            _check_model_in_harness_catalog(conv.id, harness, model, catalog_models)
         return
     if not harness and native_coding_agent_for_wrapper_label(
         conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
@@ -15935,6 +16308,8 @@ def _validate_session_model_selection(
         )
     if harness == "acp":
         _validate_acp_spec_models(selection_spec, model, conv.harness_override)
+    elif model is not None and _harness_catalog_check_applies(harness):
+        _check_model_in_harness_catalog(conv.id, harness, model, catalog_models)
 
 
 async def _load_acp_model_options(

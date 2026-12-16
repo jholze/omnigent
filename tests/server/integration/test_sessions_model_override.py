@@ -1040,3 +1040,305 @@ async def test_bundled_child_create_survives_a_failed_notify_read(
     child = await client.get(f"/v1/sessions/{created['session_id']}")
     assert child.status_code == 200, child.text
     assert child.json()["parent_session_id"] == parent_id
+
+
+# ── Quota pre-check (specs/quota-precheck) ─────────────────────────
+
+
+class _CatalogClient(_CaptureClient):
+    """Capturing runner stub whose model catalog answers like the runner.
+
+    :param models: The ``self`` worker's model ids; ``"5xx"`` answers 503 and
+        ``[]`` an empty listing.
+    """
+
+    def __init__(self, captured: dict[str, Any], models: list[str] | str) -> None:
+        super().__init__(captured)
+        self._models = models
+
+    async def get(self, path: str, **_: Any) -> httpx.Response:
+        request = httpx.Request("GET", f"http://runner.example{path}")
+        if self._models == "5xx":
+            return httpx.Response(503, request=request)
+        workers = {"self": {"models": [{"id": model} for model in self._models]}}
+        return httpx.Response(
+            200, json={"workers": workers if self._models else {}}, request=request
+        )
+
+
+def _stub_catalog_runner(
+    monkeypatch: pytest.MonkeyPatch, models: list[str] | str | None
+) -> dict[str, Any]:
+    """Like :func:`_stub_runner_client`, with a model catalog; ``None`` means no runner."""
+    from omnigent.server.routes import sessions as sessions_mod
+
+    captured: dict[str, Any] = {}
+
+    async def _stub(*_: Any, **__: Any) -> _CatalogClient | None:
+        return None if models is None else _CatalogClient(captured, models)
+
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", _stub)
+    return captured
+
+
+def _install_monitor(monkeypatch: pytest.MonkeyPatch, **overrides: Any) -> Any:
+    """A provider monitor for chain primary/small-model → reserve/medium-model."""
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+
+    raw = {
+        "enabled": True,
+        "chains": {
+            "economy": [
+                {"provider": "primary", "model": "small-model"},
+                {"provider": "reserve", "model": "medium-model"},
+            ]
+        },
+        **overrides,
+    }
+    catalog: dict[str, set[str]] = {name: set() for name in ("primary", "reserve", "mirror")}
+    monitor = ProviderMonitor(parse_fallback(raw, catalog))
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    return monitor
+
+
+def _exhaust(monitor: Any, target: str = "primary/small-model") -> None:
+    import time
+
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    monitor.record_decision(
+        RESERVED_USER_LOCAL,
+        {"router_source": "fallback", "reason": "credit", "from_target": target},
+        time.time(),
+    )
+
+
+async def _send(client: httpx.AsyncClient, sid: str) -> None:
+    resp = await client.post(
+        f"/v1/sessions/{sid}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        },
+    )
+    assert resp.status_code == 202, resp.text
+
+
+async def _harness_session(
+    client: httpx.AsyncClient, harness: str, model: str | None = None
+) -> str:
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "initial_items": [], "harness_override": harness},
+    )
+    assert resp.status_code == 201, resp.text
+    sid = resp.json()["id"]
+    if model is not None:
+        patch_resp = await client.patch(f"/v1/sessions/{sid}", json={"model_override": model})
+        assert patch_resp.status_code == 200, patch_resp.text
+    return sid
+
+
+async def _fallback_decisions(client: httpx.AsyncClient, sid: str) -> list[dict[str, Any]]:
+    items = (await client.get(f"/v1/sessions/{sid}/items", params={"limit": 100})).json()
+    return [
+        item
+        for item in items["data"]
+        if item["type"] == "routing_decision" and item.get("router_source") == "fallback"
+    ]
+
+
+# AC-017, AC-023
+@pytest.mark.parametrize("monitor", [None, "enforce", "precheck-off"])
+async def test_runner_body_carries_provider_health_only_while_on(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, monitor: str | None
+) -> None:
+    """Without a fallback block nothing changes; with the pre-check on the field is always sent."""
+    from omnigent.runtime import get_caps
+
+    if monitor is None:
+        monkeypatch.setattr(get_caps(), "provider_monitor", None)
+    else:
+        _install_monitor(monkeypatch, precheck={"enabled": monitor == "enforce"})
+    captured = _stub_catalog_runner(monkeypatch, ["small-model"])
+    sid = await _harness_session(client, "pi", "small-model")
+    await _send(client, sid)
+    if monitor == "enforce":
+        assert captured["body"]["provider_health"] == []
+    else:
+        assert "provider_health" not in captured["body"]
+    assert captured["body"]["model_override"] == "small-model"
+
+
+# AC-028, AC-013
+async def test_turn_only_failover_for_a_harness_without_a_plan(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pi session runs this turn on the next chain entry; nothing is stored."""
+    monitor = _install_monitor(monkeypatch)
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "pi", "small-model")
+    _exhaust(monitor)
+    await _send(client, sid)
+    assert captured["body"]["model_override"] == "medium-model"
+    assert captured["body"]["provider_health"][0]["provider"] == "primary"
+    assert (await client.get(f"/v1/sessions/{sid}")).json()["model_override"] == "small-model"
+    (decision,) = await _fallback_decisions(client, sid)
+    assert decision["applied"] and decision["skipped_before_request"]
+    assert decision["reason"] == "credit"
+    assert decision["from_target"] == "primary/small-model"
+    assert decision["would_switch_to"] == "reserve/medium-model"
+
+
+# AC-029
+@pytest.mark.parametrize("case", ["not-listed", "unavailable", "two-providers"])
+async def test_turn_only_failover_edge_cases_forward_unchanged(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    monitor = _install_monitor(
+        monkeypatch,
+        chains={
+            "economy": [
+                {"provider": "primary", "model": "small-model"},
+                {"provider": "reserve", "model": "medium-model"},
+            ],
+            "other": [{"provider": "mirror", "model": "small-model"}],
+        },
+    )
+    models = {
+        "not-listed": ["small-model"],
+        "unavailable": [],
+        "two-providers": ["small-model", "medium-model"],
+    }[case]
+    captured = _stub_catalog_runner(monkeypatch, models)
+    sid = await _harness_session(client, "pi", "small-model")
+    _exhaust(monitor)
+    if case == "two-providers":
+        _exhaust(monitor, "mirror/small-model")
+    with caplog.at_level("WARNING"):
+        await _send(client, sid)
+    assert captured["body"]["model_override"] == "small-model"
+    assert await _fallback_decisions(client, sid) == []
+    warned = "Quota pre-check: model catalog unavailable" in caplog.text
+    assert warned is (case == "unavailable")
+
+
+# AC-008
+async def test_observe_mode_previews_without_changing_the_turn(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions import orchestration
+
+    monitor = _install_monitor(monkeypatch, mode="observe")
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "pi", "small-model")
+    _exhaust(monitor)
+    monkeypatch.setattr(
+        orchestration,
+        "_resolve_session_provider_entry",
+        lambda conv: SimpleNamespace(name="primary"),
+    )
+    await _send(client, sid)
+    assert "provider_health" not in captured["body"]
+    assert captured["body"]["model_override"] == "small-model"
+    (decision,) = await _fallback_decisions(client, sid)
+    assert not decision["applied"] and decision["skipped_before_request"]
+    assert decision["would_switch_to"] == "reserve/medium-model"
+    # The primary cannot be resolved: no preview, turn unchanged.
+    monkeypatch.setattr(orchestration, "_resolve_session_provider_entry", lambda conv: None)
+    await _send(client, sid)
+    assert len(await _fallback_decisions(client, sid)) == 1
+
+
+# AC-027
+async def test_quota_filtered_route_is_not_pinned(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import smart_routing
+
+    _install_monitor(monkeypatch)
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "pi")
+    on = await client.patch(f"/v1/sessions/{sid}", json={"cost_control_mode_override": "on"})
+    assert on.status_code == 200, on.text
+    filtered = {"quota_filtered": True}
+
+    async def _route(*_: Any, **kwargs: Any) -> tuple[str, dict[str, Any], None]:
+        assert kwargs["quota_tenant"] is not None
+        return "medium-model", {"model": "medium-model", "rationale": "simple", **filtered}, None
+
+    monkeypatch.setattr(smart_routing, "route_turn_or_decline", _route)
+    await _send(client, sid)
+    assert captured["body"]["model_override"] == "medium-model"
+    assert (await client.get(f"/v1/sessions/{sid}")).json()["model_override"] is None
+    # After recovery the router is asked again and may pin as before.
+    filtered = {}
+    await _send(client, sid)
+    assert (await client.get(f"/v1/sessions/{sid}")).json()["model_override"] == "medium-model"
+
+
+# AC-014, AC-015
+@pytest.mark.parametrize("catalog", [["gpt-a", "gpt-b"], None, "5xx", []])
+async def test_patch_rejects_a_model_the_harness_catalog_does_not_list(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    catalog: list[str] | str | None,
+) -> None:
+    _stub_catalog_runner(monkeypatch, ["gpt-a", "gpt-b"])
+    sid = await _harness_session(client, "codex", "gpt-a")
+    from omnigent.server.smart_routing import invalidate_runner_catalog
+
+    invalidate_runner_catalog(sid)
+    _stub_catalog_runner(monkeypatch, catalog)
+    with caplog.at_level("WARNING"):
+        resp = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "claude-x"})
+    stored = (await client.get(f"/v1/sessions/{sid}")).json()["model_override"]
+    if catalog == ["gpt-a", "gpt-b"]:
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["error"]["code"] == "invalid_input"
+        assert "not available on the codex harness" in resp.json()["error"]["message"]
+        assert stored == "gpt-a"
+        assert (
+            await client.patch(f"/v1/sessions/{sid}", json={"model_override": "gpt-b"})
+        ).status_code == 200
+    else:
+        assert resp.status_code == 200, resp.text
+        assert stored == "claude-x"
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if "Model catalog unavailable" in record.getMessage()
+        ]
+        assert len(warnings) == 1 and sid in warnings[0] and "codex" in warnings[0]
+
+
+# AC-020
+async def test_create_rejects_a_model_the_harness_catalog_does_not_list(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    async def _catalog(_spec: Any, harness: str) -> set[str]:
+        assert harness == "codex"
+        return {"gpt-a", "gpt-b"}
+
+    monkeypatch.setattr(orchestration, "_spec_catalog_models", _catalog)
+    agent = await create_test_agent(client)
+    before = (await client.get("/v1/sessions")).json()["data"]
+    body = {"agent_id": agent["id"], "initial_items": [], "harness_override": "codex"}
+    resp = await client.post("/v1/sessions", json={**body, "model_override": "claude-x"})
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_input"
+    assert "not available on the codex harness" in resp.json()["error"]["message"]
+    assert (await client.get("/v1/sessions")).json()["data"] == before
+    ok = await client.post("/v1/sessions", json={**body, "model_override": "gpt-b"})
+    assert ok.status_code == 201, ok.text

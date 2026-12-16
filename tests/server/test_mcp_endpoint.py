@@ -2171,3 +2171,39 @@ async def test_git_non_boolean_flag_rejected(
     assert result.get("isError") is True
     err = result["content"][0]["text"]
     assert flag in err or "boolean" in err
+
+
+# AC-020 The MCP tool carries the REST rejection of a model the harness cannot run.
+async def test_create_session_rejects_a_model_the_harness_catalog_does_not_list(
+    mcp_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+
+    async def _catalog(_spec: Any, harness: str) -> set[str]:
+        assert harness == "codex"
+        return {"gpt-a", "gpt-b"}
+
+    monkeypatch.setattr(orchestration, "_spec_catalog_models", _catalog)
+    agent = await create_test_agent(
+        mcp_client,
+        name="codex-agent",
+        executor={"type": "omnigent", "config": {"harness": "codex"}},
+    )
+    before = {row["id"] for row in (await mcp_client.get("/v1/sessions")).json()["data"]}
+    arguments = {"agent_id": agent["id"], "model_override": "claude-x", "confirm": True}
+    rejected = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body("tools/call", {"name": "create_session", "arguments": arguments}),
+    )
+    result = rejected.json()["result"]
+    assert result["isError"] is True
+    assert "not available on the codex harness" in result["content"][0]["text"]
+    assert {row["id"] for row in (await mcp_client.get("/v1/sessions")).json()["data"]} == before
+    accepted = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {"name": "create_session", "arguments": {**arguments, "model_override": "gpt-a"}},
+        ),
+    )
+    assert _tool_text(accepted)["session"]["id"] not in before

@@ -24,9 +24,13 @@ export interface ProviderHealth {
   provider: string;
   connection: string;
   model: string;
+  /** Models of one provider/connection that share credit and usage limits. */
+  quota_pool?: string | null;
   state: string;
   reason: string | null;
   open_until: number | null;
+  /** Epoch seconds until which the quota is nearly used up; not a breaker state. */
+  low_until?: number | null;
   last_success: number | null;
   last_failure: number | null;
   last_probe: number | null;
@@ -106,4 +110,24 @@ export async function resetProviderHealth({ provider, model }: ProviderHealth): 
     method: "POST",
   });
   if (!response.ok || (await response.json()) !== true) throw new Error("Reset failed");
+}
+
+/** Provider health times are shown in the operator's zone, Europe/Berlin (FR-017). */
+export const PROVIDER_HEALTH_TIME_ZONE = "Europe/Berlin";
+
+const providerHealthTime = new Intl.DateTimeFormat(undefined, {
+  timeZone: PROVIDER_HEALTH_TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hourCycle: "h23",
+  timeZoneName: "short",
+});
+
+/** Format an epoch-seconds provider health time, e.g. ``15.12.2026, 22:15:00 CET``. */
+export function formatProviderHealthTime(epochSeconds: number): string {
+  return providerHealthTime.format(new Date(epochSeconds * 1000));
 }

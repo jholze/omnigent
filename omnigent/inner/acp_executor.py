@@ -477,6 +477,9 @@ if TYPE_CHECKING:
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
+    #: Reads the server's ``provider_health`` snapshot from ``config.extra`` (FR-005).
+    accepts_provider_health = True
+
     def __init__(
         self,
         config: AcpAgentConfig,
@@ -1953,6 +1956,8 @@ class AcpExecutor(Executor):
             async for event in worker._attempt(messages, tools, system_prompt, turn_config):
                 yield event
 
+        # FR-005
+        self._fallback.sync_turn(config.extra if config else None)
         async for event in self._fallback.run(attempt):
             yield event
 

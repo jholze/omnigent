@@ -114,6 +114,7 @@ from .executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    QuotaSignal,
     ReasoningChunk,
     TextChunk,
     ToolArgs,
@@ -437,6 +438,47 @@ def _codex_turn_usage_from_totals(
     if model:
         usage["model"] = model
     return usage
+
+
+#: Codex rate-limit buckets that describe the account's general Codex quota.
+_CODEX_QUOTA_POOL = "codex"
+
+
+# FR-007
+def _codex_quota_signal(params: object) -> QuotaSignal | None:
+    """Numbers from ``account/rateLimits/updated``; ``None`` for other buckets or shapes.
+
+    Shape per the app-server schema: ``{rateLimits: {limitId, primary, secondary}}``,
+    each window ``{usedPercent, resetsAt (epoch s), windowDurationMins}``.
+    """
+    if not isinstance(params, dict):
+        return None
+    snapshot = params.get("rateLimits", params)
+    if not isinstance(snapshot, dict):
+        return None
+    limit_id = snapshot.get("limitId")
+    if limit_id not in (None, _CODEX_QUOTA_POOL):
+        return None
+    windows = [
+        window
+        for window in (snapshot.get("primary"), snapshot.get("secondary"))
+        if isinstance(window, dict)
+        and isinstance(window.get("usedPercent"), (int, float))
+        and not isinstance(window.get("usedPercent"), bool)
+    ]
+    if not windows:
+        return None
+    top = max(windows, key=lambda window: window["usedPercent"])
+    resets_at = top.get("resetsAt")
+    return QuotaSignal(
+        pool=_CODEX_QUOTA_POOL,
+        used_percent=float(top["usedPercent"]),
+        resets_at=(
+            float(resets_at)
+            if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool)
+            else None
+        ),
+    )
 
 
 def _extract_codex_context_tokens(params: object) -> int | None:
@@ -4322,6 +4364,14 @@ class _CodexAppServerSession:
                 raw_method = message.get("method")
                 method: str | None = raw_method if isinstance(raw_method, str) else None
                 params = message.get("params", {})
+
+                if method == "account/rateLimits/updated":
+                    quota = _codex_quota_signal(params)
+                    if quota is None:
+                        logger.debug("Codex rate-limit update with an unknown shape ignored")
+                    else:
+                        yield quota
+                    continue
 
                 if method == "item/started":
                     if not _event_turn_matches(params):

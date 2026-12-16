@@ -276,8 +276,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _publish_runner_recovered_status,
     _read_session_snapshot_inputs,
     _run_managed_launch,
+    _session_catalog_models,
     _session_is_moving,
     _session_is_starting,
+    _session_needs_catalog,
     _settle_orphaned_running_rows,
     _spawn_archive_stop,
     _validate_session_model_selection,
@@ -4902,11 +4904,19 @@ def register_core_routes(
                 )
                 clear_model = False
             else:
+                # FR-013 A non-ACP harness must list the model in its live catalog.
+                catalog_models = (
+                    await _session_catalog_models(session_id, runner_router)
+                    if not clear_model
+                    and await asyncio.to_thread(_session_needs_catalog, conv_for_model)
+                    else None
+                )
                 await asyncio.to_thread(
                     _validate_session_model_selection,
                     conv_for_model,
                     None if clear_model else model_override,
                     agent_store,
+                    catalog_models,
                 )
 
         # Cost-control switch: ``"off"`` is a real stored value here,

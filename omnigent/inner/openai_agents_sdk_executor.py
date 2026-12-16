@@ -1325,6 +1325,9 @@ if TYPE_CHECKING:
 class OpenAIAgentsSDKExecutor(Executor):
     """Execute turns using the OpenAI Agents SDK."""
 
+    #: Reads the server's ``provider_health`` snapshot from ``config.extra`` (FR-005).
+    accepts_provider_health = True
+
     def __init__(
         self,
         *,
@@ -1858,6 +1861,8 @@ class OpenAIAgentsSDKExecutor(Executor):
             async for event in worker._attempt(messages, tools, system_prompt, turn_config):
                 yield event
 
+        # FR-005
+        fallback.sync_turn(config.extra if config else None)
         async for event in fallback.run(attempt):
             yield event
 
