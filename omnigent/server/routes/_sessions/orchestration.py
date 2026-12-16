@@ -11043,7 +11043,12 @@ def _observe_provider_result(
     if reason is not None:
         # FR-011 A fallback decision of this turn names the target more precisely.
         monitor.note_failed_target(
-            session_id, owner, f"{provider.name}/{model}", time.time(), replace=False
+            session_id,
+            owner,
+            f"{provider.name}/{model}",
+            time.time(),
+            replace=False,
+            retry_after=retry_after,
         )
     return monitor.observe(
         Target(owner, provider.name, provider.name, model),

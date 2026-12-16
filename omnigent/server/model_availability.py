@@ -246,8 +246,8 @@ class ProviderMonitor:
         self.registry = AvailabilityRegistry(settings.cooldown)
         self.chains = chain_entries(settings)
         self._lock = Lock()
-        # Session id -> (tenant, "provider/model", noted at epoch s), newest last.
-        self._failed_targets: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
+        # Session id -> (tenant, "provider/model", noted at epoch s, provider retry hint s).
+        self._failed_targets: OrderedDict[str, tuple[str, str, float, float]] = OrderedDict()
         self._low_warned: set[tuple[str, str, float | None]] = set()
 
     @property
@@ -315,14 +315,27 @@ class ProviderMonitor:
 
     # FR-011
     def note_failed_target(
-        self, session_id: str, tenant: str, target: str, now: float, *, replace: bool = True
+        self,
+        session_id: str,
+        tenant: str,
+        target: str,
+        now: float,
+        *,
+        replace: bool = True,
+        retry_after: float = 0,
     ) -> None:
-        """Remember the target a session's turn last failed on, for ``session.failed``."""
+        """Remember the target a session's turn last failed on, for ``session.failed``.
+
+        A provider *retry_after* hint is kept even when an earlier note wins the target.
+        """
         with self._lock:
-            if not replace and session_id in self._failed_targets:
+            noted = self._failed_targets.get(session_id)
+            if not replace and noted is not None:
+                if retry_after > 0:
+                    self._failed_targets[session_id] = (*noted[:3], retry_after)
                 return
             self._failed_targets.pop(session_id, None)
-            self._failed_targets[session_id] = (tenant, target, now)
+            self._failed_targets[session_id] = (tenant, target, now, retry_after)
             while len(self._failed_targets) > 4096:
                 self._failed_targets.popitem(last=False)
 
@@ -336,9 +349,12 @@ class ProviderMonitor:
             noted = self._failed_targets.pop(session_id, None)
         target = retry_at = None
         if noted is not None and now - noted[2] <= _FAILURE_NOTE_TTL_S:
-            tenant, target = noted[0], noted[1]
+            tenant, target, noted_at, hint = noted
             provider, _, model = target.partition("/")
-            retry_at = self.open_until(tenant, provider, model, now)
+            # The provider's own retry hint wins over the breaker cooldown.
+            retry_at = (
+                noted_at + hint if hint > 0 else self.open_until(tenant, provider, model, now)
+            )
         return {
             "reason": reason,
             "target": target,
@@ -454,7 +470,8 @@ def eligible_models(
     model offered by a harness named after the pool's provider.
     """
     unchanged = {name: list(models) for name, models in candidates.items()}
-    if monitor is None or tenant is None or not monitor.settings.precheck.enabled:
+    # FR-008 Observe mode changes no target.
+    if monitor is None or tenant is None or not monitor.precheck_enforced:
         return unchanged
     workspace = current_workspace_id()
     blocked_models: set[str] = set()

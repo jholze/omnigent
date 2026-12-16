@@ -494,6 +494,21 @@ def test_routing_drops_exhausted_and_low_models():
     assert eligible_models(None, "owner", catalog, 10) == catalog
 
 
+# AC-008, FR-008
+def test_observe_mode_records_but_drops_no_model():
+    from omnigent.server.model_availability import eligible_models
+
+    monitor = _monitor(mode="observe")
+    catalog = {"pi": ["small", "medium"]}
+    assert monitor.record_decision(
+        "owner",
+        {"router_source": "fallback", "reason": "credit", "from_target": "primary/small"},
+        0,
+    )
+    assert monitor.registry.health(monitor.target("owner", "primary", "small")).state == "open"
+    assert eligible_models(monitor, "owner", catalog, 10) == catalog
+
+
 # AC-007, AC-025
 def test_codex_rate_limits_mark_the_pool_low():
     from omnigent.inner.codex_executor import _codex_quota_signal
@@ -547,3 +562,20 @@ def test_session_failed_quota_block():
     }
     monitor.note_failed_target("s2", "owner", "reserve/large", 0)
     assert monitor.quota_block("s2", "credit", 1_800_000_000)["target"] is None
+
+
+# AC-011, FR-011
+def test_session_failed_prefers_the_provider_retry_hint():
+    monitor = _monitor()
+    item = {"router_source": "fallback", "reason": "rate_limit", "decision_id": "a"}
+    monitor.record_decision("owner", item | {"from_target": "reserve/large"}, 1_800_000_000)
+    monitor.note_failed_target("s1", "owner", "reserve/large", 1_800_000_000)
+    # The relayed response.failed names the same turn's provider hint after the decision.
+    monitor.note_failed_target(
+        "s1", "owner", "primary/small", 1_800_000_001, replace=False, retry_after=30
+    )
+    assert monitor.quota_block("s1", "rate_limit", 1_800_000_005) == {
+        "reason": "rate_limit",
+        "target": "reserve/large",
+        "retry_after_at": "2027-01-15T08:00:30Z",
+    }

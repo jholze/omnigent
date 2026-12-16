@@ -10,6 +10,7 @@ from typing import Any
 from fastapi import APIRouter, Request
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Conversation
 from omnigent.errors import restart_on_stale_cursor
 from omnigent.runtime import get_caps
@@ -275,10 +276,12 @@ def create_usage_router(
             tenant = user_id or RESERVED_USER_LOCAL
             targets = monitor.targets(tenant)
             # FR-017 A quota pool reported low by its harness is listed even outside a chain.
+            workspace = current_workspace_id()
             targets += [
                 target
                 for target, health in monitor.registry.rows()
                 if target.tenant == tenant
+                and target.workspace == workspace
                 and not target.model
                 and health.low_until is not None
                 and target not in targets
@@ -302,10 +305,12 @@ def create_usage_router(
         monitor = get_caps().provider_monitor
         if monitor is not None:
             # FR-017 Executors pick the reset up at their next turn via the health snapshot.
+            workspace = current_workspace_id()
             rows = [target for target, _health in monitor.registry.rows()]
             for target in [*monitor.targets(tenant), *rows]:
                 if (
                     target.tenant == tenant
+                    and target.workspace == workspace
                     and target.provider == provider
                     and target.model == model
                 ):

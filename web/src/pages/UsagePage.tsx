@@ -7,7 +7,12 @@ import { UsageBreakdownCharts } from "@/components/usage/UsageBreakdownCharts";
 import { UsageSessionTable } from "@/components/usage/UsageSessionTable";
 import { useUsageReport } from "@/hooks/useUsageReport";
 import { formatSessionCostUsd } from "@/lib/formatCost";
-import { resetProviderHealth, type DailyCost, type SessionUsage } from "@/lib/usageApi";
+import {
+  formatProviderHealthTime,
+  resetProviderHealth,
+  type DailyCost,
+  type SessionUsage,
+} from "@/lib/usageApi";
 import { cn } from "@/lib/utils";
 
 type RangeKey = "7d" | "30d" | "90d" | "all" | "custom";
@@ -228,7 +233,7 @@ export function UsagePage() {
                           return (
                             <p key={field} className="text-xs text-muted-foreground">
                               {field.replaceAll("_", " ")} ·{" "}
-                              {value == null ? "—" : new Date(value * 1000).toLocaleString()}
+                              {value == null ? "—" : formatProviderHealthTime(value)}
                             </p>
                           );
                         })}

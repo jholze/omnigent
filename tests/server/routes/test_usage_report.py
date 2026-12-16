@@ -333,6 +333,7 @@ def test_low_quota_pool_is_listed_and_reset(db_uri, monkeypatch):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
+    from omnigent.db.db_models import workspace_scope
     from omnigent.fallback import parse_fallback
     from omnigent.runtime import get_caps
     from omnigent.server.model_availability import ProviderMonitor
@@ -367,6 +368,14 @@ def test_low_quota_pool_is_listed_and_reset(db_uri, monkeypatch):
     rows = {row["provider"]: row for row in client.get("/usage").json()["provider_health"]}
     assert rows["primary"]["quota_pool"] == "account"
     assert rows["codex"]["low_until"] == resets_at and rows["codex"]["state"] == "closed"
+    # Another workspace neither sees nor resets this workspace's low pool.
+    with workspace_scope(2):
+        assert "codex" not in {
+            row["provider"] for row in client.get("/usage").json()["provider_health"]
+        }
+        assert not client.post(
+            "/model-availability/reset", params={"provider": "codex", "model": ""}
+        ).json()
     assert client.post(
         "/model-availability/reset", params={"provider": "codex", "model": ""}
     ).json()

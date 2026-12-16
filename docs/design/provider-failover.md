@@ -41,8 +41,8 @@ Each session executor holds an independent in-memory breaker. Rate cooldown doub
 
 - In `enforce` mode the server adds `provider_health` to each forwarded turn: every open, unexpired chain target with its reason and the seconds it stays open. An executor with a plan mirrors it into its own breaker before the turn. The existing selection then skips those targets without sending them a request, and the routing decision says `skipped before request` with the reason. A target the snapshot omits is reset unless the executor saw it fail in the last 5 seconds. An executor started by an older server keeps its own health.
 - A harness without a plan that accepts a per-turn model (for example pi, claude-sdk or codex) runs the turn on the first later chain entry its live catalog lists and that is not open. Nothing is stored. Without such an entry, or when the catalog is unavailable, the turn is sent unchanged.
-- Smart Routing drops models with an open or low row from its candidates, unless that leaves none. A pick made that way runs for this turn only, so the preferred model returns after recovery.
-- `observe` mode sends no snapshot. When the server can resolve the session's primary, it records a preview decision instead.
+- In `enforce` mode, Smart Routing drops models with an open or low row from its candidates, unless that leaves none. A pick made that way runs for this turn only, so the preferred model returns after recovery.
+- `observe` mode sends no snapshot and drops no routing candidate. When the server can resolve the session's primary, it records a preview decision instead.
 - Codex rate-limit windows at or above `low_used_percent` mark the Codex pool low until the window resets. Low is shown in Usage and avoided by routing; it does not switch a running session.
 - When nothing is left, the executor names the last failed target in a final decision before the terminal error. Bots receive `session.failed` with `quota: {reason, target, retry_after_at}`; `reason.code` is unchanged.
 

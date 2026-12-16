@@ -748,6 +748,58 @@ def test_quota_failure_tells_bots_the_reason_target_and_retry_time(
     assert secret not in json.dumps(quota) and secret not in json.dumps(snapshot)
 
 
+# AC-012
+def test_codex_usage_limit_without_a_plan_fails_once_with_usage_limit(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.inner.codex_executor import _format_codex_error_params
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import helpers as session_helpers
+    from omnigent.server.schemas import ErrorDetail
+
+    _enable(tmp_path, monkeypatch)
+    lifecycle = SqlAlchemySessionLifecycleStore(db_uri)
+    session_outbox.configure(lifecycle)
+    # Fallback is on, but no chain covers the Codex session: it has no plan.
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "large"}]
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {"enabled": True, "chains": {"economy": chain}}, {"primary": set(), "reserve": set()}
+        )
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    session_id = _sid()
+    # The message the Codex executor reports for a final usage-limit error frame.
+    detail = _format_codex_error_params(
+        {
+            "error": {
+                "message": "You've hit your usage limit. Try again later.",
+                "codexErrorInfo": "usageLimitExceeded",
+            },
+            "willRetry": False,
+        }
+    )
+    error = ErrorDetail(code="RuntimeError", message=f"inner executor error: {detail}")
+    started = time.monotonic()
+    # The failed edge is published again by the runner-offline sweep; bots hear it once.
+    for _ in range(2):
+        session_helpers._publish_status(
+            session_id, "failed", error=error, response_id="resp_usage_limit"
+        )
+    rows = [
+        row
+        for row in lifecycle.list_deliveries(session_id)[0]
+        if row.event_type == "session.failed"
+    ]
+    assert time.monotonic() - started < 60
+    assert len(rows) == 1
+    payload = json.loads(rows[0].payload)
+    assert payload["reason"]["code"] == "RuntimeError"
+    assert payload["quota"] == {"reason": "usage_limit", "target": None, "retry_after_at": None}
+
+
 # FR-016 Without a fallback block the payload is unchanged.
 def test_failure_payload_has_no_quota_without_fallback(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
