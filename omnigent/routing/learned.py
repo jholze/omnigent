@@ -124,7 +124,11 @@ class LearnedRoutingClient:
 
     :param judge: The existing judge routing client.
     :param conversation_store: Store that provides labelled outcome data.
-    :param deny_providers: Provider ids to exclude from the candidate set.
+    :param provider_monitor: Live health and deny-list source; ``None`` disables
+        provider filtering (deny list unreachable when fallback is off).
+    :param provider_model_map: ``{model_id: provider_name}`` built from the
+        provider catalog at startup.  Used to resolve a model's provider without
+        relying on the failover chains (which never contain denied providers).
     :param max_quality_drop: Quality drop threshold (default 0.02).
     :param timeout: Per-call timeout in seconds (default 2.0, well under the
         judge's own 9s budget — the learned path adds no live model call).
@@ -136,12 +140,14 @@ class LearnedRoutingClient:
         *,
         conversation_store: ConversationStore,
         provider_monitor: ProviderMonitor | None = None,
+        provider_model_map: dict[str, str] | None = None,
         max_quality_drop: float = DEFAULT_MAX_QUALITY_DROP,
         timeout: float = 2.0,
     ) -> None:
         self._judge = judge
         self._conversation_store = conversation_store
         self._provider_monitor = provider_monitor
+        self._provider_model_map: dict[str, str] = provider_model_map or {}
         self._max_quality_drop = max_quality_drop
         self._timeout = timeout
         self.last_error: str | None = None
@@ -153,25 +159,32 @@ class LearnedRoutingClient:
         return bool(getattr(self._judge, "permanently_unavailable", False))
 
     def _get_model_provider(self, model: str) -> str | None:
-        """Resolve provider name for *model* from the failover chain catalogue."""
-        if self._provider_monitor is None:
-            return None
-        for chain in self._provider_monitor.chains.values():
-            for entry in chain:
-                if entry.model == model:
-                    return entry.provider
-        return None
+        """Resolve provider name for *model* from the startup catalog map.
+
+        Uses the catalog map (not the failover chains) because parse_fallback
+        rejects chains that contain denied providers, so denied models are never
+        in a chain and would be invisible to chain-based lookups.
+        """
+        return self._provider_model_map.get(model)
 
     def _is_model_available(self, model: str) -> bool:
-        """Return False if the model's provider is denied or its circuit is open."""
+        """Return False if the model's provider is denied or its circuit is open.
+
+        When provider_monitor is None (fallback disabled) no deny list is
+        available and all models are treated as available.
+        """
         if self._provider_monitor is None:
             return True
         provider = self._get_model_provider(model)
         if provider is None:
-            return True  # unknown provider — no filtering info available
+            return True  # not in catalog — allow; unknown models are not filtered
         if provider in self._provider_monitor.settings.deny_providers:
             return False
-        return not self._provider_monitor.registry.any_unavailable(provider, model)
+        from omnigent.db.db_models import current_workspace_id
+
+        return not self._provider_monitor.registry.any_unavailable(
+            provider, model, current_workspace_id()
+        )
 
     def _filter_available(self, models: list[str]) -> list[str]:
         """Remove models whose provider is denied or whose circuit is open."""

@@ -576,36 +576,57 @@ class TestAC4_FallbackOnTimeout:
 def _make_monitor(
     *,
     deny: list[str] | None = None,
+    catalog: dict[str, set[str]] | None = None,
     chains: dict[str, list[tuple[str, str]]] | None = None,
     open_targets: list[tuple[str, str]] | None = None,
-):
-    """Build a minimal ProviderMonitor for tests.
+) -> tuple[object, dict[str, str]]:
+    """Build a minimal ProviderMonitor and provider_model_map for tests.
+
+    Goes through ``parse_fallback`` so the same constraint applies as in
+    production: chains must not contain denied providers.  The
+    *catalog* (provider → {models}) is used for both the parse_fallback
+    catalog argument and to build the ``provider_model_map`` returned to
+    callers.
 
     :param deny: Provider names to deny.
+    :param catalog: Full ``{provider: {models}}`` known at startup.
     :param chains: ``{chain_name: [(provider, model), ...]}`` pairs.
+        Must not include entries for providers in *deny*.
     :param open_targets: ``[(provider, model)]`` whose circuit is open.
+    :returns: ``(monitor, provider_model_map)``; ``monitor`` is ``None``
+        when no chains are provided and no deny list exists.
     """
     import time
 
-    from omnigent.fallback import Entry, Fallback
+    from omnigent.fallback import parse_fallback
     from omnigent.server.model_availability import ProviderMonitor, Target
 
-    raw_chains: dict[str, list[Entry]] = {}
-    for name, pairs in (chains or {}).items():
-        raw_chains[name] = [Entry(provider=p, model=m) for p, m in pairs]
+    effective_catalog: dict[str, set[str]] = catalog or {}
+    raw_chains: list[dict] = []
+    for chain_name, pairs in (chains or {}).items():
+        raw_chains.append(
+            {"name": chain_name, "entries": [{"provider": p, "model": m} for p, m in pairs]}
+        )
 
-    fallback = Fallback(
-        enabled=True,
-        chains=raw_chains,
-        deny_providers=deny or [],
-    )
+    raw_fallback: dict = {
+        "enabled": True,
+        "deny_providers": deny or [],
+        "chains": {
+            name: [{"provider": p, "model": m} for p, m in pairs]
+            for name, pairs in (chains or {}).items()
+        },
+    }
+    fallback = parse_fallback(raw_fallback, effective_catalog)
     monitor = ProviderMonitor(fallback)
 
     for provider, model in open_targets or []:
         target = Target(tenant="", provider=provider, connection=provider, model=model)
         monitor.registry.failure(target, f"attempt-{model}", "rate_limit", time.time())
 
-    return monitor
+    provider_model_map = {
+        model: provider for provider, models in effective_catalog.items() for model in models
+    }
+    return monitor, provider_model_map
 
 
 class TestAC5_DenyProviders:
@@ -642,15 +663,18 @@ class TestAC5_DenyProviders:
                     )
                 sess.flush()
 
-        # Provider monitor: "openai" provider is denied; gpt-4o belongs to openai.
-        monitor = _make_monitor(
+        # Provider monitor: "openai" is denied; catalog has both providers.
+        # Chains must NOT include openai (parse_fallback rejects denied providers in chains).
+        monitor, provider_model_map = _make_monitor(
             deny=["openai"],
-            chains={"economy": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
+            catalog={"openai": {"gpt-4o"}, "anthropic": {"claude-haiku"}},
+            chains={"economy": [("anthropic", "claude-haiku")]},
         )
         client = LearnedRoutingClient(
             judge=judge,
             conversation_store=store,
             provider_monitor=monitor,
+            provider_model_map=provider_model_map,
         )
         with workspace_scope(0):
             asyncio.run(
@@ -664,14 +688,16 @@ class TestAC5_DenyProviders:
 
     def test_denied_models_not_selected(self) -> None:
         """_filter_available removes models whose provider is in deny_providers."""
-        monitor = _make_monitor(
+        monitor, provider_model_map = _make_monitor(
             deny=["openai"],
-            chains={"ec": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
+            catalog={"openai": {"gpt-4o"}, "anthropic": {"claude-haiku"}},
+            chains={"ec": [("anthropic", "claude-haiku")]},
         )
         client = LearnedRoutingClient(
             judge=MagicMock(),
             conversation_store=MagicMock(),
             provider_monitor=monitor,
+            provider_model_map=provider_model_map,
         )
         filtered = client._filter_available(["gpt-4o", "claude-haiku"])
         assert "gpt-4o" not in filtered
@@ -951,86 +977,132 @@ class TestB2_ErrorPropagation:
 
 
 class TestB3_DenyProviders:
-    """B3-R: Provider-name deny and health filtering using ProviderMonitor."""
+    """B3-R: Provider-name deny and health filtering using ProviderMonitor.
+
+    parse_fallback rejects chains that contain denied providers, so denied
+    providers' models can never appear in the failover chains.  The learned
+    router resolves model→provider from a catalog map built at startup
+    (provider_model_map), not from the chains.
+    """
 
     def test_anthropic_deny_removes_claude_haiku(self) -> None:
-        """'anthropic' in deny_providers removes 'claude-haiku' (resolved via chains)."""
-        monitor = _make_monitor(
+        """'anthropic' deny removes 'claude-haiku' via catalog map, not via chains."""
+        # Catalog has both; chains must NOT include anthropic (parse_fallback rejects it).
+        monitor, provider_model_map = _make_monitor(
             deny=["anthropic"],
-            chains={"ec": [("anthropic", "claude-haiku"), ("openai", "gpt-4o")]},
+            catalog={"anthropic": {"claude-haiku"}, "openai": {"gpt-4o"}},
+            chains={"ec": [("openai", "gpt-4o")]},
         )
         client = LearnedRoutingClient(
-            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+            judge=MagicMock(),
+            conversation_store=MagicMock(),
+            provider_monitor=monitor,
+            provider_model_map=provider_model_map,
         )
         filtered = client._filter_available(["claude-haiku", "gpt-4o"])
         assert "claude-haiku" not in filtered
         assert "gpt-4o" in filtered
 
     def test_openai_deny_removes_gpt4o(self) -> None:
-        """'openai' in deny_providers removes 'gpt-4o' (resolved via chains)."""
-        monitor = _make_monitor(
+        """'openai' deny removes 'gpt-4o' via catalog map; unknown model still passes."""
+        monitor, provider_model_map = _make_monitor(
             deny=["openai"],
-            chains={"ec": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
+            catalog={"openai": {"gpt-4o"}, "anthropic": {"claude-haiku"}},
+            chains={"ec": [("anthropic", "claude-haiku")]},
         )
         client = LearnedRoutingClient(
-            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+            judge=MagicMock(),
+            conversation_store=MagicMock(),
+            provider_monitor=monitor,
+            provider_model_map=provider_model_map,
         )
-        filtered = client._filter_available(["gpt-4o", "claude-haiku"])
+        filtered = client._filter_available(["gpt-4o", "claude-haiku", "unknown-model"])
         assert "gpt-4o" not in filtered
         assert "claude-haiku" in filtered
+        assert "unknown-model" in filtered  # not in catalog → treated as available
 
     def test_failover_unavailable_provider_excluded(self) -> None:
         """A model whose circuit is open (from a recorded failure) is excluded."""
-        monitor = _make_monitor(
+        monitor, provider_model_map = _make_monitor(
+            catalog={"openai": {"gpt-4o"}, "anthropic": {"claude-haiku"}},
             chains={"ec": [("openai", "gpt-4o"), ("anthropic", "claude-haiku")]},
-            open_targets=[("openai", "gpt-4o")],  # circuit is open
+            open_targets=[("openai", "gpt-4o")],
         )
         client = LearnedRoutingClient(
-            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+            judge=MagicMock(),
+            conversation_store=MagicMock(),
+            provider_monitor=monitor,
+            provider_model_map=provider_model_map,
         )
-        filtered = client._filter_available(["gpt-4o", "claude-haiku"])
+        with workspace_scope(0):
+            filtered = client._filter_available(["gpt-4o", "claude-haiku"])
         assert "gpt-4o" not in filtered, "circuit-open model must be excluded"
         assert "claude-haiku" in filtered
 
     def test_deny_read_live_from_monitor(self) -> None:
-        """deny_providers is read live from provider_monitor at routing time, not at startup."""
-        from omnigent.fallback import Entry, Fallback
-        from omnigent.server.model_availability import ProviderMonitor
-
-        # Build monitor with no initial deny list.
-        fallback = Fallback(
-            enabled=True,
-            chains={"ec": [Entry(provider="openai", model="gpt-4o")]},
-            deny_providers=[],
+        """deny_providers is read live from provider_monitor, not cached at startup."""
+        monitor, provider_model_map = _make_monitor(
+            catalog={"openai": {"gpt-4o"}},
+            chains={"ec": [("openai", "gpt-4o")]},
         )
-        monitor = ProviderMonitor(fallback)
         client = LearnedRoutingClient(
-            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+            judge=MagicMock(),
+            conversation_store=MagicMock(),
+            provider_monitor=monitor,
+            provider_model_map=provider_model_map,
         )
-        # Before adding to deny list: gpt-4o passes through.
         assert client._filter_available(["gpt-4o"]) == ["gpt-4o"]
-        # Mutate the live deny list (simulates an operator change without restart).
         monitor.settings.deny_providers.append("openai")
-        # After mutation: gpt-4o is excluded without recreating the client.
         assert client._filter_available(["gpt-4o"]) == []
 
-    def test_cli_wiring_passes_provider_monitor(self) -> None:
-        """LearnedRoutingClient constructed with provider_monitor resolves providers correctly."""
-        from omnigent.fallback import Entry, Fallback
+    def test_deny_filtering_through_parse_fallback(self) -> None:
+        """Full production path: parse_fallback → ProviderMonitor → LearnedRoutingClient.
+
+        parse_fallback rejects anthropic in the chains (since it is denied), so
+        the catalog map must be used instead to resolve claude-haiku → anthropic.
+        """
+        from omnigent.fallback import parse_fallback
         from omnigent.server.model_availability import ProviderMonitor
 
-        fallback = Fallback(
-            enabled=True,
-            chains={"ec": [Entry(provider="anthropic", model="claude-haiku")]},
-            deny_providers=["anthropic"],
-        )
+        catalog = {"anthropic": {"claude-haiku"}, "openai": {"gpt-4o"}}
+        # anthropic is denied → cannot appear in any chain
+        raw_fallback = {
+            "enabled": True,
+            "deny_providers": ["anthropic"],
+            "chains": {"ec": [{"provider": "openai", "model": "gpt-4o"}]},
+        }
+        fallback = parse_fallback(raw_fallback, catalog)
         monitor = ProviderMonitor(fallback)
+        provider_model_map = {m: p for p, models in catalog.items() for m in models}
+
         client = LearnedRoutingClient(
-            judge=MagicMock(), conversation_store=MagicMock(), provider_monitor=monitor
+            judge=MagicMock(),
+            conversation_store=MagicMock(),
+            provider_monitor=monitor,
+            provider_model_map=provider_model_map,
         )
-        # CLI passes provider_monitor; anthropic is denied → claude-haiku filtered.
-        assert client._filter_available(["claude-haiku"]) == []
-        assert client._provider_monitor is monitor
+        # claude-haiku's provider is in the deny list → excluded
+        assert client._filter_available(["claude-haiku", "gpt-4o"]) == ["gpt-4o"]
+        # unknown model not in catalog → available
+        assert client._filter_available(["unknown-model"]) == ["unknown-model"]
+
+    def test_cli_wiring_builds_provider_model_map(self) -> None:
+        """_build_provider_model_map inverts the catalog into {model: provider}."""
+        from unittest.mock import MagicMock as _MM
+
+        from omnigent.cli import _build_provider_model_map
+
+        haiku = _MM()
+        haiku.models = {"default": "claude-haiku", "fast": "claude-haiku-fast"}
+        opus = _MM()
+        opus.models = {"default": "claude-opus"}
+        provider = _MM()
+        provider.families = {"standard": haiku, "pro": opus}
+
+        result = _build_provider_model_map({"anthropic": provider})
+        assert result["claude-haiku"] == "anthropic"
+        assert result["claude-haiku-fast"] == "anthropic"
+        assert result["claude-opus"] == "anthropic"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

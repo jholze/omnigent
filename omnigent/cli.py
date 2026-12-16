@@ -272,6 +272,22 @@ def _routing_config_text(routing_cfg: Mapping[str, object], key: str) -> str:
     raise click.ClickException(f"routing.{key} must be a string")
 
 
+def _build_provider_model_map(providers: dict) -> dict[str, str]:  # type: ignore[type-arg]
+    """Build ``{model_id: provider_name}`` from the parsed provider catalog.
+
+    :param providers: Mapping returned by ``load_providers``.
+    :returns: Flat model-to-provider lookup; used by the learned router so it
+        can resolve a model's provider without scanning the failover chains
+        (which never contain denied providers after ``parse_fallback`` runs).
+    """
+    result: dict[str, str] = {}
+    for name, provider in providers.items():
+        for family in provider.families.values():
+            for model in family.models.values():
+                result[model] = name
+    return result
+
+
 def parse_routing_settings(
     routing_cfg: Any,  # type: ignore[explicit-any]  # parsed YAML block
 ) -> Any:  # type: ignore[explicit-any]  # RoutingSettings
@@ -5298,6 +5314,7 @@ def server(
 
     server_llm = parse_server_llm(cfg.get("llm"))
 
+    providers: dict = {}  # type: ignore[type-arg]
     provider_monitor = None
     # AC-1, AC-4
     raw_fallback = cfg.get("fallback")
@@ -5338,6 +5355,7 @@ def server(
                 judge=routing_backends.local,
                 conversation_store=conversation_store,
                 provider_monitor=provider_monitor,
+                provider_model_map=_build_provider_model_map(providers),
             ),
         )
 

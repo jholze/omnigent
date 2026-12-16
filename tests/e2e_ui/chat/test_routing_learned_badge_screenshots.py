@@ -4,7 +4,8 @@ Seeds a session with a routing_decision item whose ``router_source`` is
 ``"learned"``, navigates to it, and captures screenshots at the two evidence
 viewports required by the spec.
 
-Screenshots are written outside the repo to ``/tmp/pr240-shots/``.
+Screenshots are written to the directory in ``ROUTING_BADGE_SHOT_DIR``
+(defaults to ``/tmp/routing-learned-badge-shots/``).
 No real router, no LLM call, no paid API traffic — the decision is seeded
 directly into the spawned server's database using the same seam as
 ``test_smart_routing_session.py``.
@@ -12,13 +13,14 @@ directly into the spawned server's database using the same seam as
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from playwright.sync_api import Browser, expect
 
 from tests.e2e_ui.conftest import seed_committed_turn
 
-_SHOT_DIR = Path("/tmp/pr240-shots")
+_SHOT_DIR = Path(os.environ.get("ROUTING_BADGE_SHOT_DIR", "/tmp/routing-learned-badge-shots"))
 _DESKTOP = {"width": 1440, "height": 900}
 _PHONE = {"width": 390, "height": 844}
 
