@@ -131,6 +131,12 @@ def _fake_env(tmp_path: Path, pr_list: list[dict[str, Any]]) -> tuple[Path, dict
     osascript.chmod(osascript.stat().st_mode | stat.S_IEXEC)
     env = {
         "HOME": str(home),
+        # HOME points at an empty directory, so give git the identity a real
+        # machine has in ~/.gitconfig; without it the merge stops before conflicting.
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "UPSTREAM_SYNC_STATUS_FILE": str(tmp_path / "status.json"),
         "UPSTREAM_SYNC_ENV_FILE": str(tmp_path / "upstream-sync.env"),

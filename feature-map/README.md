@@ -182,6 +182,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   native `!` shell mode.
 - [Chrome browser](./chrome-browser.md) covers the live view of a Chrome on
   the session's host: opening it, input, tab switching and owner-only access.
+- [CI runs in sessions](./ci-runs.md) covers the CI run command, live pytest
+  progress, the composer chip, run cards and the agent wake-up.
 - [Terminals](./terminals.md) covers the Chat/Terminal switcher, the agent
   terminal, shell terminals, and terminal reattachment.
 - [Native harnesses](./native-harnesses.md) is the matrix of every native

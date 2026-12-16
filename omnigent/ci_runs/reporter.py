@@ -263,6 +263,7 @@ def detached_command(
     """The ``omnigent ci run`` invocation a detached run re-executes in the background."""
     return [
         sys.executable,
+        "-P",
         "-m",
         "omnigent",
         "ci",

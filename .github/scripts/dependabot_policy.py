@@ -154,11 +154,13 @@ def require_refresh_permissions(workflows: dict[str, str], paths: set[str], head
                 f"{location}: environment or secrets prevent automatic branch refresh",
             )
             # Preserve Trivy's existing SARIF upload, without granting code or OIDC writes.
-            writes = (
-                {"security-events"}
-                if (path, name) == (".github/workflows/trivy.yml", "scan")
-                else set()
-            )
+            # Fork triage only labels: both jobs check out the default branch's .github, never
+            # the candidate code; pull-request skips Dependabot authors, issue runs on issues only.
+            writes = {
+                (".github/workflows/trivy.yml", "scan"): {"security-events"},
+                (".github/workflows/fork-triage.yml", "pull-request"): {"issues", "pull-requests"},
+                (".github/workflows/fork-triage.yml", "issue"): {"issues"},
+            }.get((path, name), set())
             permissions(job.get("permissions", workflow.get("permissions")), location, writes)
             if "uses" in job:
                 reusable = job["uses"]

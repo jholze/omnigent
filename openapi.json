@@ -9080,6 +9080,18 @@
             ],
             "title": "Chain Id"
           },
+          "cost_at_decision_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost At Decision Usd"
+          },
           "decision_id": {
             "anyOf": [
               {
@@ -9171,6 +9183,17 @@
             ],
             "title": "Scope",
             "type": "string"
+          },
+          "skipped_before_request": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skipped Before Request"
           },
           "source": {
             "anyOf": [
@@ -15574,6 +15597,18 @@
             ],
             "title": "Chain Id"
           },
+          "cost_at_decision_usd": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cost At Decision Usd"
+          },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
@@ -15686,6 +15721,17 @@
             ],
             "title": "Scope",
             "type": "string"
+          },
+          "skipped_before_request": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Skipped Before Request"
           },
           "source": {
             "anyOf": [
