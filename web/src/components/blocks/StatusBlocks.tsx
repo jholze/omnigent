@@ -43,6 +43,7 @@ import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
 import {
   type RoutingDecisionExtras,
+  fallbackChainExhausted,
   fallbackDecisionTitle,
   harnessDisplayLabel,
   subagentScopeLabel,
@@ -1071,7 +1072,7 @@ export function RoutingDecisionCard({
       data-testid="routing-decision-card"
       data-applied={applied ? "true" : "false"}
     >
-      <div className="flex items-center gap-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm">
         <BrainCircuitIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">
           {/* AC-13 */}
@@ -1093,7 +1094,9 @@ export function RoutingDecisionCard({
             <DatabricksIcon className="size-3 shrink-0" />
           </span>
         ) : null}
-        <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        {routerSource === "fallback" && fallbackChainExhausted(applied, routing) ? null : (
+          <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        )}
         {harnessLabel ? (
           <span className="text-muted-foreground" data-testid="routing-decision-harness">
             · {harnessLabel}

@@ -113,12 +113,19 @@ export function routingExtras(
  * @param routing - The decision's routing extras.
  * @returns e.g. `"No provider left · credit"` or `"Provider switched"`.
  */
+export function fallbackChainExhausted(
+  applied: boolean,
+  routing: RoutingDecisionExtras | null | undefined,
+): boolean {
+  return !applied && routing?.wouldSwitchTo == null && Boolean(routing?.reason);
+}
+
 export function fallbackDecisionTitle(
   applied: boolean,
   routing: RoutingDecisionExtras | null | undefined,
 ): string {
-  if (!applied && routing?.wouldSwitchTo == null && routing?.reason) {
-    return `No provider left · ${routing.reason}`;
+  if (fallbackChainExhausted(applied, routing)) {
+    return `No provider left · ${routing?.reason}`;
   }
   return applied ? "Provider switched" : "Fallback preview";
 }
