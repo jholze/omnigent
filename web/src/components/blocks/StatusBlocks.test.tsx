@@ -1117,6 +1117,37 @@ describe("RoutingDecisionCard — session-level auto-routing", () => {
     expect(card.getAttribute("data-applied")).toBe("false");
   });
 
+  // FR-018
+  it("fallback cards name a skipped target and an exhausted chain without 'advisory'", () => {
+    render(
+      <>
+        <RoutingDecisionCard
+          model="compact"
+          applied
+          rationale="economy · credit · primary/small → reserve/compact"
+          routing={{
+            routerSource: "fallback",
+            reason: "credit",
+            wouldSwitchTo: "reserve/compact",
+            skippedBeforeRequest: true,
+          }}
+        />
+        <RoutingDecisionCard
+          model="compact"
+          applied={false}
+          rationale="economy · credit · reserve/compact → no provider left"
+          routing={{ routerSource: "fallback", reason: "credit" }}
+        />
+      </>,
+    );
+    const [skipped, exhausted] = screen.getAllByTestId("routing-decision-card");
+    expect(skipped).toHaveTextContent("Provider switched");
+    expect(skipped).toHaveTextContent("· skipped before request · credit");
+    expect(skipped).toHaveTextContent("· applied");
+    expect(exhausted).toHaveTextContent("No provider left · credit");
+    expect(exhausted).not.toHaveTextContent("advisory");
+  });
+
   it("shows agent name as row label when mirrored into parent session", () => {
     render(
       <RoutingDecisionCard

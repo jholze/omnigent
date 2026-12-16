@@ -7248,6 +7248,42 @@ async def _run_turn_with_events(session: _CodexAppServerSession, events: list[di
     return collected
 
 
+def _usage_limit_event(*, will_retry: bool) -> dict:
+    """The ``error`` notification Codex sends when the account's usage window is spent."""
+    return {
+        "method": "error",
+        "params": {
+            "error": {
+                "message": "You've hit your usage limit. Try again later.",
+                "codexErrorInfo": "usageLimitExceeded",
+                "additionalDetails": None,
+            },
+            "willRetry": will_retry,
+            "threadId": "thread-1",
+            "turnId": "turn-1",
+        },
+    }
+
+
+# AC-012
+def test_usage_limit_without_retry_ends_the_turn_once_with_a_usage_limit_reason():
+    """Retried notices are skipped; the final one ends the turn with a classifiable error."""
+    from omnigent.server.model_availability import classify_failure
+
+    async def _t():
+        session = _session_with_scripted_turn()
+        events = await _run_turn_with_events(
+            session,
+            [_usage_limit_event(will_retry=True), _usage_limit_event(will_retry=False)],
+        )
+        errors = [event for event in events if isinstance(event, ExecutorError)]
+        assert len(errors) == 1, events
+        assert not any(isinstance(event, TurnComplete) for event in events)
+        assert classify_failure(f"inner executor error: {errors[0].message}") == "usage_limit"
+
+    _run(_t())
+
+
 def test_certificate_failure_on_stderr_fails_fast_on_connection_retry():
     """The launcher's certificate line plus Codex's first reconnect ends the turn."""
 

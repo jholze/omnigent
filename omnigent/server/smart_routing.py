@@ -472,6 +472,26 @@ async def fetch_runner_models(
     return {worker: [model.id for model in models] for worker, models in catalog.items()}
 
 
+def _quota_eligible(
+    candidates: dict[str, list[str]], quota_tenant: str | None
+) -> tuple[dict[str, list[str]], bool]:
+    """FR-010 Drop exhausted or low models; report whether anything was dropped."""
+    if quota_tenant is None:
+        return candidates, False
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import eligible_models
+
+    try:
+        eligible = eligible_models(
+            get_caps().provider_monitor, quota_tenant, candidates, time.time()
+        )
+    except Exception:  # noqa: BLE001 NFR-003: routing proceeds unfiltered
+        _logger.warning("smart_routing: quota filter unavailable; routing unfiltered")
+        return candidates, False
+    dropped = sum(map(len, eligible.values())) < sum(map(len, candidates.values()))
+    return eligible, dropped
+
+
 def _flatten_models(available_models: dict[str, list[str]]) -> list[str]:
     """Return a deduped, ordered flat model list from a harness → models map.
 
@@ -2159,6 +2179,7 @@ async def route_session_harness(
     catalog: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    quota_tenant: str | None = None,
 ) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
     """Pick the best harness + model for a new session via the routing client.
 
@@ -2280,6 +2301,7 @@ async def route_session_harness(
 
     if not harness_models:
         return None, None, None, "No routable harnesses are available on this runner."
+    harness_models, quota_filtered = _quota_eligible(harness_models, quota_tenant)
 
     try:
         call = await route_with_fallback(
@@ -2378,6 +2400,8 @@ async def route_session_harness(
     }
     if raw_model and _bare_id(raw_model, prefixes) != _bare_id(chosen_model, prefixes):
         verdict["raw_model"] = raw_model
+    if quota_filtered:
+        verdict["quota_filtered"] = True
 
     _logger.info(
         "smart_routing: auto-harness harness=%s model=%s",
@@ -2398,6 +2422,7 @@ async def route_turn(
     catalog: Sequence[str] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    quota_tenant: str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Pick the best model for a turn via the deployment's routing backends.
 
@@ -2500,6 +2525,7 @@ async def route_turn(
             )
             return None, None
 
+    available, quota_filtered = _quota_eligible(available, quota_tenant)
     _prep_s = time.monotonic() - _prep_started
     _route_started = time.monotonic()
     call = await route_with_fallback(
@@ -2561,6 +2587,8 @@ async def route_turn(
     }
     if raw_model and _bare_id(raw_model, prefixes) != _bare_id(model, prefixes):
         verdict["raw_model"] = raw_model
+    if quota_filtered:
+        verdict["quota_filtered"] = True
     return model, verdict
 
 

@@ -27,6 +27,14 @@ export interface RoutingDecisionExtras {
    * shares one subagent type. Absent on legacy rows and unlabeled spawns.
    */
   taskDescription?: string | null;
+  /** Provider fallback: why the session left `fromTarget`, e.g. `"credit"`. */
+  reason?: string | null;
+  /** Provider fallback: the `provider/model` the turn left. */
+  fromTarget?: string | null;
+  /** Provider fallback: the `provider/model` the turn moved to; absent when none was left. */
+  wouldSwitchTo?: string | null;
+  /** Provider fallback: the left target was known to be out of quota and got no request. */
+  skippedBeforeRequest?: boolean | null;
 }
 
 const SCOPES = new Set<string>(["session", "turn", "child_session", "native_subagent"]);
@@ -63,6 +71,10 @@ export function routingExtrasFromWire(rec: Record<string, unknown>): RoutingDeci
     ...(str(rec.task_description) !== undefined && {
       taskDescription: str(rec.task_description),
     }),
+    ...(str(rec.reason) !== undefined && { reason: str(rec.reason) }),
+    ...(str(rec.from_target) !== undefined && { fromTarget: str(rec.from_target) }),
+    ...(str(rec.would_switch_to) !== undefined && { wouldSwitchTo: str(rec.would_switch_to) }),
+    ...(rec.skipped_before_request === true && { skippedBeforeRequest: true }),
   };
 }
 
@@ -85,7 +97,37 @@ export function routingExtras(
     ...(source.attemptedOverride != null && { attemptedOverride: source.attemptedOverride }),
     ...(source.routerSource != null && { routerSource: source.routerSource }),
     ...(source.taskDescription != null && { taskDescription: source.taskDescription }),
+    ...(source.reason != null && { reason: source.reason }),
+    ...(source.fromTarget != null && { fromTarget: source.fromTarget }),
+    ...(source.wouldSwitchTo != null && { wouldSwitchTo: source.wouldSwitchTo }),
+    ...(source.skippedBeforeRequest != null && {
+      skippedBeforeRequest: source.skippedBeforeRequest,
+    }),
   };
+}
+
+/**
+ * Header text of a provider-fallback decision card.
+ *
+ * @param applied - Whether the switch happened.
+ * @param routing - The decision's routing extras.
+ * @returns e.g. `"No provider left · credit"` or `"Provider switched"`.
+ */
+export function fallbackChainExhausted(
+  applied: boolean,
+  routing: RoutingDecisionExtras | null | undefined,
+): boolean {
+  return !applied && routing?.wouldSwitchTo == null && Boolean(routing?.reason);
+}
+
+export function fallbackDecisionTitle(
+  applied: boolean,
+  routing: RoutingDecisionExtras | null | undefined,
+): string {
+  if (fallbackChainExhausted(applied, routing)) {
+    return `No provider left · ${routing?.reason}`;
+  }
+  return applied ? "Provider switched" : "Fallback preview";
 }
 
 /**

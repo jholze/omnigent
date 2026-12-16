@@ -41,6 +41,7 @@ from omnigent.inner.executor import (
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    QuotaSignal,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -293,6 +294,11 @@ class ExecutorAdapter(HarnessApp):
                 extra["reasoning_effort"] = effort
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
+        # FR-005 Only executors with a fallback plan read the shared health snapshot.
+        if request.provider_health is not None and getattr(
+            executor, "accepts_provider_health", False
+        ):
+            extra["provider_health"] = request.provider_health
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(model=request.model_override, extra=extra)
         tools = _normalize_tool_schemas(request.tools or [])
@@ -1440,6 +1446,18 @@ class ExecutorAdapter(HarnessApp):
         # AC-13
         elif isinstance(event, FallbackDecision):
             ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=dict(event.item)))
+        # FR-007
+        elif isinstance(event, QuotaSignal):
+            from omnigent.server.schemas import ProviderQuotaEvent
+
+            ctx.emit(
+                ProviderQuotaEvent(
+                    type="provider.quota",
+                    pool=event.pool,
+                    used_percent=event.used_percent,
+                    resets_at=event.resets_at,
+                )
+            )
         elif isinstance(event, SubAgentStarted):
             from omnigent.server.schemas import SubagentStartedEvent
 

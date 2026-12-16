@@ -9,13 +9,22 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import aclosing
 from dataclasses import replace
+from typing import Any
 
 from omnigent.fallback import Entry, TurnPlan
 from omnigent.inner.executor import ExecutorError, ExecutorEvent, FallbackDecision, TurnComplete
-from omnigent.server.model_availability import AvailabilityRegistry, Target, classify_failure
+from omnigent.server.model_availability import (
+    QUOTA_REASONS,
+    AvailabilityRegistry,
+    Target,
+    classify_failure,
+)
 from omnigent.spec.types import RetryPolicy
 
 _logger = logging.getLogger(__name__)
+
+#: A local failure this recent survives a snapshot that does not list it yet (R-7).
+_LOCAL_FAILURE_GRACE_S = 5.0
 
 
 # AC-9
@@ -32,29 +41,100 @@ class TurnFallback:
         self.effect_seen = False
         self.cancelled = False
 
+    def entries(self) -> list[Entry]:
+        origin = Entry(
+            provider=self.plan.primary, model=self.plan.model, quota_pool=self.plan.quota_pool
+        )
+        return [origin, *self.plan.alternatives]
+
+    @staticmethod
+    def target(entry: Entry) -> Target:
+        return Target("session", entry.provider, entry.provider, entry.model, entry.quota_pool)
+
+    # FR-005
+    def sync(self, rows: object) -> None:
+        """Mirror the server's shared health snapshot into this plan's registry.
+
+        ``None`` means an older server sent no snapshot, so local health is kept.
+        """
+        if rows is None:
+            return
+        if not isinstance(rows, list):
+            raise TypeError("provider_health must be a list")
+        now = time.monotonic()
+        for entry in self.entries():
+            target = self.target(entry)
+            match = next(
+                (
+                    row
+                    for row in rows
+                    if isinstance(row, dict)
+                    and row.get("provider") == entry.provider
+                    and (
+                        row.get("model") == entry.model
+                        or (entry.quota_pool and row.get("quota_pool") == entry.quota_pool)
+                    )
+                    and row.get("reason") in QUOTA_REASONS
+                    and isinstance(row.get("open_for_s"), (int, float))
+                    and row["open_for_s"] > 0
+                ),
+                None,
+            )
+            if match is not None:
+                self.registry.seed(target, match["reason"], now + float(match["open_for_s"]))
+                continue
+            health = self.registry.health(target)
+            if health.state != "closed" and (
+                health.last_failure is None or now - health.last_failure > _LOCAL_FAILURE_GRACE_S
+            ):
+                self.registry.reset(target)
+
+    def sync_turn(self, extra: object) -> None:
+        """Apply the turn's ``provider_health``; a bad snapshot never blocks the turn."""
+        try:
+            self.sync(extra.get("provider_health") if isinstance(extra, dict) else None)
+        except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
+            _logger.warning("Ignoring unusable provider health snapshot")
+
     # AC-13
     def decision(
-        self, origin: Entry, destination: Entry, reason: str, applied: bool
+        self,
+        origin: Entry,
+        destination: Entry | None,
+        reason: str,
+        applied: bool,
+        skipped_before_request: bool = False,
     ) -> FallbackDecision:
         source = f"{origin.provider}/{origin.model}"
-        target = f"{destination.provider}/{destination.model}"
-        rationale = f"{self.plan.chain_id} · {reason} · {source} → {target}"
+        target = f"{destination.provider}/{destination.model}" if destination else None
+        rationale = f"{self.plan.chain_id} · {reason} · {source} → {target or 'no provider left'}"
         _logger.info("fallback applied=%s %s", applied, rationale)
-        return FallbackDecision(
-            {
-                "type": "routing_decision",
-                "decision_id": uuid.uuid4().hex,
-                "router_source": "fallback",
-                "source": "fallback",
-                "applied": applied,
-                "model": destination.model,
-                "chain_id": self.plan.chain_id,
-                "from_target": source,
-                "would_switch_to": target,
-                "reason": reason,
-                "rationale": rationale,
-            }
-        )
+        item: dict[str, Any] = {
+            "type": "routing_decision",
+            "decision_id": uuid.uuid4().hex,
+            "router_source": "fallback",
+            "source": "fallback",
+            "applied": applied,
+            "model": (destination or origin).model,
+            "chain_id": self.plan.chain_id,
+            "from_target": source,
+            "reason": reason,
+            "rationale": rationale,
+        }
+        if target is not None:
+            item["would_switch_to"] = target
+        if skipped_before_request:
+            item["skipped_before_request"] = True
+        return FallbackDecision(item)
+
+    def _retry_after(self, now: float) -> float | None:
+        """Seconds until the earliest open plan target may be probed again."""
+        until = [
+            health.open_until
+            for health in (self.registry.health(self.target(entry)) for entry in self.entries())
+            if health.state != "closed" and health.open_until is not None
+        ]
+        return max(0.0, min(until) - now) if until else None
 
     # AC-3, AC-10, AC-11
     async def run(
@@ -65,12 +145,14 @@ class TurnFallback:
         last_failure = None
         policy = RetryPolicy()
         remaining = policy.backoff_max_s
-        origin = Entry(provider=self.plan.primary, model=self.plan.model)
+        entries = self.entries()
+        origin = entries[0]
         reason_label = "cooldown"
+        skipped = False
+        last_entry: Entry | None = None
         causes = []
         deferred, self._defer = self._defer, None
         # AC-3, AC-9 The launch environment cannot repair a missing binding mid-session.
-        entries = [origin, *self.plan.alternatives]
         indices = [index for index in range(len(entries)) if index not in self._invalid]
         if not self.plan.switches:
             indices = [0]
@@ -82,15 +164,19 @@ class TurnFallback:
                 continue
             if index and switches >= self.plan.switches:
                 break
-            target = Target("session", entry.provider, entry.provider, entry.model)
+            target = self.target(entry)
             registry = self.registry
             # AC-3 Never suppress the last possible request.
+            health = registry.health(target)
             if (
                 index < indices[-1]
                 and self.plan.switches
-                and registry.health(target).state != "closed"
+                and health.state != "closed"
                 and not registry.reserve_probe(target, time.monotonic())
             ):
+                # FR-006 A skipped origin names its known health, not a generic cooldown.
+                if entry is origin and health.reason:
+                    reason_label, skipped = health.reason, True
                 continue
             announce = index > 0
             self.effect_seen = False
@@ -102,7 +188,7 @@ class TurnFallback:
                             if announce:
                                 switches += 1
                                 announce = False
-                                yield self.decision(origin, entry, reason_label, True)
+                                yield self.decision(origin, entry, reason_label, True, skipped)
                             if isinstance(event, ExecutorError):
                                 failure = event
                                 break
@@ -156,7 +242,7 @@ class TurnFallback:
                         time.monotonic(),
                         retry_after=hint,
                     )
-                    origin, reason_label = entry, reason
+                    origin, reason_label, skipped, last_entry = entry, reason, False, entry
                     causes.append(failure.message)
                     if self.effect_seen and self.plan.switches and index < indices[-1]:
                         self._defer = index
@@ -176,12 +262,17 @@ class TurnFallback:
             finally:
                 registry.release_probe(target)
         if last_failure:
+            # FR-019 Name the last failed target so the server learns it too.
+            if last_entry is not None:
+                yield self.decision(last_entry, None, reason_label, False)
+            retry_after = self._retry_after(time.monotonic())
             yield replace(
                 last_failure,
                 message="No available provider in the configured chain. "
                 + " | ".join(dict.fromkeys(causes)),
                 retryable=False,
                 preserve_session=True,
+                retry_after=retry_after if retry_after is not None else last_failure.retry_after,
             )
         else:
             # AC-3 All attempted alternates failed before dispatch. Try the primary once.

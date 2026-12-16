@@ -324,3 +324,61 @@ def test_health_report_and_reset(db_uri, monkeypatch):
         assert monitor.registry.health(monitor.targets(RESERVED_USER_LOCAL)[0]).state == "closed"
     assert client.post("/model-availability/reset", params=target).json() is True
     assert client.get("/usage").json()["provider_health"][0]["state"] == "closed"
+
+
+# AC-007, AC-018 (API part), FR-017
+def test_low_quota_pool_is_listed_and_reset(db_uri, monkeypatch):
+    import time
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.usage import create_usage_router
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(title="example", agent_id=_AGENT_ID)
+    app = FastAPI()
+    app.include_router(create_usage_router(store))
+    client = TestClient(app)
+    entries = [
+        {"provider": "primary", "model": "small", "quota_pool": "account"},
+        {"provider": "reserve", "model": "large"},
+    ]
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {"enabled": True, "chains": {"economy": entries}},
+            {"primary": set(), "reserve": set()},
+        )
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    resets_at = time.time() + 3600
+    # The relay's handler for a harness ``provider.quota`` event.
+    for used in (97, 40, 97):
+        orchestration._record_provider_quota(
+            store,
+            session.id,
+            {"type": "provider.quota", "pool": "codex", "used_percent": used}
+            | {"resets_at": resets_at},
+        )
+    rows = {row["provider"]: row for row in client.get("/usage").json()["provider_health"]}
+    assert rows["primary"]["quota_pool"] == "account"
+    assert rows["codex"]["low_until"] == resets_at and rows["codex"]["state"] == "closed"
+    # Another workspace neither sees nor resets this workspace's low pool.
+    with workspace_scope(2):
+        assert "codex" not in {
+            row["provider"] for row in client.get("/usage").json()["provider_health"]
+        }
+        assert not client.post(
+            "/model-availability/reset", params={"provider": "codex", "model": ""}
+        ).json()
+    assert client.post(
+        "/model-availability/reset", params={"provider": "codex", "model": ""}
+    ).json()
+    assert "codex" not in {
+        row["provider"] for row in client.get("/usage").json()["provider_health"]
+    }

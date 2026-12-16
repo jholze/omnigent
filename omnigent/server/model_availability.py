@@ -5,16 +5,20 @@ from __future__ import annotations
 import logging
 import re
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from threading import Lock
-from typing import Literal
+from typing import Any, Literal, TypeVar, cast
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.fallback import Cooldown, Entry, Fallback
+from omnigent.fallback import Cooldown, Entry, Fallback, chain_entries
 from omnigent.llms.errors import is_capacity_rejection
 from omnigent.runner.launch_failure import classify_native_turn_error
 
 Reason = Literal["rate_limit", "usage_limit", "credit", "auth", "endpoint_disabled", "budget"]
+#: Reasons that mean a target has no quota left; only these feed the shared pre-check.
+QUOTA_REASONS: frozenset[str] = frozenset({"credit", "usage_limit", "rate_limit"})
 
 
 # AC-2
@@ -84,6 +88,12 @@ class Health:
     last_probe: float | None = None
     last_failure: float | None = None
     last_success: float | None = None
+    # Quota nearly used up until this time. Read by routing and the UI, never a breaker state.
+    low_until: float | None = None
+
+    def blocks(self, now: float) -> bool:
+        """Whether this row is open and unexpired at *now*."""
+        return self.state != "closed" and self.open_until is not None and self.open_until > now
 
 
 # AC-3
@@ -137,6 +147,30 @@ class AvailabilityRegistry:
         with self._lock:
             return replace(self._effective(target))
 
+    def seed(self, target: Target, reason: Reason, open_until: float) -> None:
+        """Open *target* until *open_until* without counting a failure (shared pre-check)."""
+        key = self._pool(target) if reason in ("usage_limit", "credit") else target
+        with self._lock:
+            row = self._rows.setdefault(key, Health())
+            row.state = "open"
+            row.reason = reason
+            row.open_until = open_until
+
+    def mark_low(self, target: Target, low_until: float) -> None:
+        with self._lock:
+            self._rows.setdefault(self._pool(target), Health()).low_until = low_until
+
+    def clear_low(self, target: Target) -> None:
+        with self._lock:
+            row = self._rows.get(self._pool(target))
+            if row is not None:
+                row.low_until = None
+
+    def rows(self) -> list[tuple[Target, Health]]:
+        """Copies of every stored row, pool rows included."""
+        with self._lock:
+            return [(key, replace(row)) for key, row in self._rows.items()]
+
     def _effective(self, target: Target) -> Health:
         row = self._rows.get(target, Health())
         pool = self._rows.get(self._pool(target))
@@ -163,7 +197,10 @@ class AvailabilityRegistry:
                 row = self._rows.setdefault(key, Health())
                 if row.state != "open" or (row.open_until is not None and now >= row.open_until):
                     self._rows[key] = Health(
-                        last_success=now, last_probe=row.last_probe, last_failure=row.last_failure
+                        last_success=now,
+                        last_probe=row.last_probe,
+                        last_failure=row.last_failure,
+                        low_until=row.low_until,
                     )
 
     def reset(self, target: Target) -> None:
@@ -196,11 +233,12 @@ class SwitchPreview:
     reason: Reason
     current: Entry
     candidate: Entry
+    skipped_before_request: bool = False
 
     def verdict(self) -> dict[str, str | bool]:
         origin = f"{self.current.provider}/{self.current.model}"
         destination = f"{self.candidate.provider}/{self.candidate.model}"
-        return {
+        verdict: dict[str, str | bool] = {
             "router_source": "fallback",
             "source": "fallback",
             "applied": False,
@@ -210,57 +248,191 @@ class SwitchPreview:
             "would_switch_to": destination,
             "rationale": f"{self.chain_id} · {self.reason} · {origin} → {destination}",
         }
+        if self.skipped_before_request:
+            verdict["skipped_before_request"] = True
+        return verdict
+
+
+#: A failed target is attributed to a session failure only within this window (NFR-009).
+_FAILURE_NOTE_TTL_S = 120.0
 
 
 class ProviderMonitor:
     def __init__(self, settings: Fallback) -> None:
         self.settings = settings
         self.registry = AvailabilityRegistry(settings.cooldown)
-        self.chains = {
-            name: chain if isinstance(chain, list) else chain.entries
-            for name, chain in settings.chains.items()
-        }
+        self.chains = chain_entries(settings)
+        self._lock = Lock()
+        # Session id -> (tenant, "provider/model", noted at epoch s, provider retry hint s).
+        self._failed_targets: OrderedDict[str, tuple[str, str, float, float]] = OrderedDict()
+        self._low_warned: set[tuple[str, str, float | None]] = set()
+
+    @property
+    def precheck_enforced(self) -> bool:
+        """Whether turns get a health snapshot (FR-004)."""
+        return self.settings.precheck.enabled and self.settings.mode == "enforce"
 
     def targets(self, tenant: str) -> list[Target]:
         return list(
             dict.fromkeys(
-                Target(tenant, entry.provider, entry.provider, entry.model)
+                Target(tenant, entry.provider, entry.provider, entry.model, entry.quota_pool)
                 for chain in self.chains.values()
                 for entry in chain
             )
         )
 
-    def observe(
-        self,
-        target: Target,
-        attempt: str,
-        reason: Reason | None,
-        now: float,
-        retry_after: float = 0,
-    ) -> SwitchPreview | None:
-        if target not in self.targets(target.tenant):
-            return None
-        if reason is None:
-            self.registry.success(target, now)
-            return None
+    def target(self, tenant: str, provider: str, model: str) -> Target | None:
+        """The chain target for *provider* and *model*, with its quota pool."""
+        return next(
+            (
+                target
+                for target in self.targets(tenant)
+                if target.provider == provider and target.model == model
+            ),
+            None,
+        )
+
+    # FR-004
+    def snapshot(self, tenant: str, now: float) -> list[dict[str, Any]]:
+        """Open, unexpired chain targets of *tenant*, with relative durations only."""
+        rows = []
+        for target in self.targets(tenant):
+            health = self.registry.health(target)
+            if not health.blocks(now) or health.reason is None:
+                continue
+            assert health.open_until is not None
+            rows.append(
+                {
+                    "provider": target.provider,
+                    "model": target.model,
+                    "quota_pool": target.quota_pool,
+                    "reason": health.reason,
+                    "open_for_s": round(health.open_until - now, 3),
+                }
+            )
+        return rows
+
+    # FR-002, FR-019
+    def record_decision(self, tenant: str, item: Mapping[str, Any], now: float) -> bool:
+        """Record the failed origin of an executor fallback decision in the shared registry."""
+        reason = item.get("reason")
+        source = item.get("from_target")
         if (
-            not self.registry.failure(target, attempt, reason, now, retry_after)
-            # AC-13 Only observation mode predicts a target.
-            or self.settings.mode != "observe"
-            or not self.settings.max_switches_per_turn
+            item.get("router_source") != "fallback"
+            or reason not in QUOTA_REASONS
+            or item.get("skipped_before_request") is True
+            or not isinstance(source, str)
+            or "/" not in source
         ):
+            return False
+        provider, model = source.split("/", 1)
+        target = self.target(tenant, provider, model) or Target(tenant, provider, provider, model)
+        attempt = str(item.get("decision_id") or source)
+        return self.registry.failure(target, attempt, cast(Reason, reason), now)
+
+    # FR-011
+    def note_failed_target(
+        self,
+        session_id: str,
+        tenant: str,
+        target: str,
+        now: float,
+        *,
+        replace: bool = True,
+        retry_after: float = 0,
+    ) -> None:
+        """Remember the target a session's turn last failed on, for ``session.failed``.
+
+        A provider *retry_after* hint is kept even when an earlier note wins the target.
+        """
+        with self._lock:
+            noted = self._failed_targets.get(session_id)
+            if not replace and noted is not None:
+                if retry_after > 0:
+                    self._failed_targets[session_id] = (*noted[:3], retry_after)
+                return
+            self._failed_targets.pop(session_id, None)
+            self._failed_targets[session_id] = (tenant, target, now, retry_after)
+            while len(self._failed_targets) > 4096:
+                self._failed_targets.popitem(last=False)
+
+    def forget_failed_target(self, session_id: str) -> None:
+        with self._lock:
+            self._failed_targets.pop(session_id, None)
+
+    def quota_block(self, session_id: str, reason: str, now: float) -> dict[str, Any]:
+        """``{reason, target, retry_after_at}`` for a quota failure of *session_id*."""
+        with self._lock:
+            noted = self._failed_targets.pop(session_id, None)
+        target = retry_at = None
+        if noted is not None and now - noted[2] <= _FAILURE_NOTE_TTL_S:
+            tenant, target, noted_at, hint = noted
+            provider, _, model = target.partition("/")
+            # The provider's own retry hint wins over the breaker cooldown.
+            retry_at = (
+                noted_at + hint if hint > 0 else self.open_until(tenant, provider, model, now)
+            )
+        return {
+            "reason": reason,
+            "target": target,
+            "retry_after_at": (
+                datetime.fromtimestamp(retry_at, UTC).isoformat().replace("+00:00", "Z")
+                if retry_at is not None
+                else None
+            ),
+        }
+
+    # FR-007
+    def record_quota(
+        self, tenant: str, pool: str, used_percent: float, resets_at: float | None, now: float
+    ) -> bool:
+        """Mark *pool* low until its window resets, or clear it. Returns whether it is low."""
+        target = Target(tenant, pool, pool, "", quota_pool=pool)
+        threshold = self.settings.precheck.low_used_percent
+        if used_percent >= threshold and resets_at is not None and resets_at > now:
+            self.registry.mark_low(target, resets_at)
+            key = (tenant, pool, resets_at)
+            with self._lock:
+                first = key not in self._low_warned
+                self._low_warned.add(key)
+                if len(self._low_warned) > 1024:
+                    self._low_warned.clear()
+            if first:
+                logging.getLogger(__name__).warning(
+                    "quota low, no eligible fallback: pool=%s used=%.0f%%", pool, used_percent
+                )
+            return True
+        self.registry.clear_low(target)
+        return False
+
+    def open_until(self, tenant: str, provider: str, model: str, now: float) -> float | None:
+        """Epoch seconds until which this target is open, or ``None``."""
+        target = self.target(tenant, provider, model) or Target(tenant, provider, provider, model)
+        health = self.registry.health(target)
+        return health.open_until if health.blocks(now) else None
+
+    def preview(self, target: Target, reason: Reason) -> SwitchPreview | None:
+        """The next closed chain entry after *target*, as an unapplied switch."""
+        if not self.settings.max_switches_per_turn or self.settings.provider_allowlist:
             return None
         current = Entry(provider=target.provider, model=target.model)
-        matches = [name for name, chain in self.chains.items() if current in chain]
-        if len(matches) != 1 or self.settings.provider_allowlist:
+        matches = [
+            name
+            for name, chain in self.chains.items()
+            if any(entry.same_target(current) for entry in chain)
+        ]
+        if len(matches) != 1:
             return None
         chain = self.chains[matches[0]]
-        for entry in chain[chain.index(current) + 1 :]:
+        position = next(index for index, entry in enumerate(chain) if entry.same_target(current))
+        for entry in chain[position + 1 :]:
             if entry.provider in self.settings.deny_providers or (
                 reason == "credit" and entry.provider == target.provider
             ):
                 continue
-            candidate = Target(target.tenant, entry.provider, entry.provider, entry.model)
+            candidate = Target(
+                target.tenant, entry.provider, entry.provider, entry.model, entry.quota_pool
+            )
             if self.registry.health(candidate).state == "closed":
                 logging.getLogger(__name__).info(
                     "provider failure reason=%s would_switch_to=%s/%s",
@@ -270,3 +442,84 @@ class ProviderMonitor:
                 )
                 return SwitchPreview(matches[0], reason, current, entry)
         return None
+
+    def observe(
+        self,
+        target: Target,
+        attempt: str,
+        reason: Reason | None,
+        now: float,
+        retry_after: float = 0,
+    ) -> SwitchPreview | None:
+        canonical = self.target(target.tenant, target.provider, target.model)
+        if canonical is None:
+            return None
+        if reason is None:
+            self.registry.success(canonical, now)
+            return None
+        if (
+            not self.registry.failure(canonical, attempt, reason, now, retry_after)
+            # AC-13 Only observation mode predicts a target.
+            or self.settings.mode != "observe"
+        ):
+            return None
+        return self.preview(canonical, reason)
+
+
+_Candidate = TypeVar("_Candidate")
+
+
+def _model_id(candidate: object) -> str:
+    return candidate if isinstance(candidate, str) else str(getattr(candidate, "id", ""))
+
+
+# FR-010
+def eligible_models(
+    monitor: ProviderMonitor | None,
+    tenant: str | None,
+    candidates: Mapping[str, Sequence[_Candidate]],
+    now: float,
+) -> dict[str, list[_Candidate]]:
+    """Drop models with an open or low shared row; keep the input if that empties it.
+
+    *candidates* maps a harness (or worker) name to model ids or catalog rows with
+    an ``id``. A pool row (no model) blocks the chain entries in that pool and every
+    model offered by a harness named after the pool's provider.
+    """
+    unchanged = {name: list(models) for name, models in candidates.items()}
+    # FR-008 Observe mode changes no target.
+    if monitor is None or tenant is None or not monitor.precheck_enforced:
+        return unchanged
+    workspace = current_workspace_id()
+    blocked_models: set[str] = set()
+    blocked_providers: set[str] = set()
+    for target, health in monitor.registry.rows():
+        if target.tenant != tenant or target.workspace != workspace:
+            continue
+        if not (health.blocks(now) or (health.low_until or 0) > now):
+            continue
+        if target.model:
+            blocked_models.add(target.model)
+            continue
+        blocked_providers.add(target.provider)
+        blocked_models.update(
+            entry.model
+            for chain in monitor.chains.values()
+            for entry in chain
+            if entry.provider == target.provider and entry.quota_pool == target.quota_pool
+        )
+    if not blocked_models and not blocked_providers:
+        return unchanged
+
+    def harness_blocked(name: str) -> bool:
+        return any(
+            name == provider or name.startswith(f"{provider}-") for provider in blocked_providers
+        )
+
+    filtered = {
+        name: [model for model in models if _model_id(model) not in blocked_models]
+        for name, models in candidates.items()
+        if not harness_blocked(name)
+    }
+    filtered = {name: models for name, models in filtered.items() if models}
+    return filtered or unchanged

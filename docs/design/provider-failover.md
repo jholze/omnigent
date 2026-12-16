@@ -10,9 +10,10 @@ fallback:
   mode: enforce
   max_switches_per_turn: 2
   deny_providers: [excluded]
+  precheck: {enabled: true, low_used_percent: 95}
   chains:
     economy:
-      - {provider: primary, model: small}
+      - {provider: primary, model: small, quota_pool: primary-account}
       - {provider: reserve, model: compact}
   cooldown:
     rate_limit: {base_s: 60, max_s: 900, honor_retry_after: true}
@@ -32,7 +33,22 @@ Any emitted executor item, observed ACP tool or permission request, or instrumen
 
 Each session executor holds an independent in-memory breaker. Rate cooldown doubles up to the configured cap. Credit uses the shorter of the credit and probe intervals. After expiry the next eligible turn probes the provider. The last candidate is tried even during cooldown so a stale breaker cannot prevent every request. No background probes run. Restarting the executor loses health and pending deferrals. Concurrent sessions can probe independently.
 
-**Usage → Provider health** shows a separate server-side registry based on attributable terminal results. It can miss intermediate failures or attribute a switched result to the session binding. Reset clears only that server record. It cannot clear executor cooldowns. Starting a fresh session gives a fresh executor.
+**Usage → Provider health** shows the server-side registry. It is fed by attributable terminal results and by the routing decisions executors relay for each failed target. A reset clears the server row, and executors drop their copy at their next turn because the next health snapshot no longer lists it.
+
+## Quota pre-check
+
+`fallback.precheck` (on by default while fallback is enabled) shares what one session learned about exhausted targets with every session of the same owner. Entries that share credit or usage limits within one provider can declare the same `quota_pool`.
+
+- In `enforce` mode the server adds `provider_health` to each forwarded turn: every open, unexpired chain target with its reason and the seconds it stays open. An executor with a plan mirrors it into its own breaker before the turn. The existing selection then skips those targets without sending them a request, and the routing decision says `skipped before request` with the reason. A target the snapshot omits is reset unless the executor saw it fail in the last 5 seconds. An executor started by an older server keeps its own health.
+- A harness without a plan that accepts a per-turn model (for example pi, claude-sdk or codex) runs the turn on the first later chain entry its live catalog lists and that is not open. Nothing is stored. Without such an entry, or when the catalog is unavailable, the turn is sent unchanged.
+- In `enforce` mode, Smart Routing drops models with an open or low row from its candidates, unless that leaves none. A pick made that way runs for this turn only, so the preferred model returns after recovery.
+- `observe` mode sends no snapshot and drops no routing candidate. When the server can resolve the session's primary, it records a preview decision instead.
+- Codex rate-limit windows at or above `low_used_percent` mark the Codex pool low until the window resets. Low is shown in Usage and avoided by routing; it does not switch a running session.
+- When nothing is left, the executor names the last failed target in a final decision before the terminal error. Bots receive `session.failed` with `quota: {reason, target, retry_after_at}`; `reason.code` is unchanged.
+
+Limits: no balance or billing API is read, so a credit-only provider is known to be empty only after its first 402. Health lives in memory, so a server restart forgets it. A native session cannot change provider without a relaunch; it fails fast with the reason and retry time instead.
+
+A non-ACP session rejects a `model_override` its harness catalog does not list, at create (including the MCP `create_session` tool) and on PATCH, with `invalid_input`. Native terminals are not checked, because their pickers also take aliases and custom gateway models. When the catalog is unavailable the value is accepted and one warning is logged.
 
 ## Boundaries and extension points (AC-19)
 

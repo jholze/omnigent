@@ -43,6 +43,8 @@ import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
 import {
   type RoutingDecisionExtras,
+  fallbackChainExhausted,
+  fallbackDecisionTitle,
   harnessDisplayLabel,
   subagentScopeLabel,
 } from "@/lib/routingDecision";
@@ -1070,16 +1072,17 @@ export function RoutingDecisionCard({
       data-testid="routing-decision-card"
       data-applied={applied ? "true" : "false"}
     >
-      <div className="flex items-center gap-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm">
         <BrainCircuitIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">
           {/* AC-13 */}
-          {routerSource === "fallback"
-            ? applied
-              ? "Provider switched"
-              : "Fallback preview"
-            : "Smart routing"}
+          {routerSource === "fallback" ? fallbackDecisionTitle(applied, routing) : "Smart routing"}
         </span>
+        {routerSource === "fallback" && routing?.skippedBeforeRequest && routing.reason ? (
+          <span className="text-muted-foreground" data-testid="routing-decision-skipped">
+            · skipped before request · {routing.reason}
+          </span>
+        ) : null}
         {routerSource === "databricks-aigw" ? (
           <span
             className="text-muted-foreground"
@@ -1109,7 +1112,9 @@ export function RoutingDecisionCard({
             judge
           </span>
         ) : null}
-        <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        {routerSource === "fallback" && fallbackChainExhausted(applied, routing) ? null : (
+          <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        )}
         {harnessLabel ? (
           <span className="text-muted-foreground" data-testid="routing-decision-harness">
             · {harnessLabel}

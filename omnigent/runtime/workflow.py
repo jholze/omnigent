@@ -2357,7 +2357,7 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     raw = config.get("fallback")
     if not isinstance(raw, dict) or raw.get("enabled") is not True:
         return
-    from omnigent.fallback import Fallback, TurnPlan, candidates
+    from omnigent.fallback import Fallback, TurnPlan, candidates, primary_pool
     from omnigent.onboarding.provider_config import load_providers
 
     settings = Fallback.model_validate(raw)
@@ -2393,6 +2393,7 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
         chain_id=chain_id,
         primary=primary,
         model=model,
+        quota_pool=primary_pool(settings, primary, model),
         cooldown=settings.cooldown,
         switches=settings.max_switches_per_turn,
         alternatives=alternatives,

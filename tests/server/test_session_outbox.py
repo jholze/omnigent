@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from pathlib import Path
 
@@ -684,3 +685,140 @@ async def test_status_write_from_the_event_loop_still_records_one_failure(
             break
         await asyncio.sleep(0.01)
     assert len(rows) == 1
+
+
+# AC-011, AC-012, AC-019, AC-025
+def test_quota_failure_tells_bots_the_reason_target_and_retry_time(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import helpers as session_helpers
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    _enable(tmp_path, monkeypatch)
+    lifecycle = SqlAlchemySessionLifecycleStore(db_uri)
+    session_outbox.configure(lifecycle)
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "large"}]
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {"enabled": True, "chains": {"economy": chain}}, {"primary": set(), "reserve": set()}
+        )
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id = conversations.create_conversation(title="example").id
+    secret = "sk-planted-secret"
+    # The relayed executor decisions of one exhausted turn (FR-002, FR-019).
+    for item in (
+        {"from_target": "primary/small", "would_switch_to": "reserve/large", "applied": True},
+        {"from_target": "reserve/large", "applied": False, "rationale": secret},
+    ):
+        orchestration._record_fallback_decision(
+            conversations,
+            session_id,
+            {"router_source": "fallback", "reason": "credit", "decision_id": item["from_target"]}
+            | item,
+        )
+    # AC-019 Another session's next turn learns both targets.
+    snapshot = monitor.snapshot(RESERVED_USER_LOCAL, time.time())
+    assert {row["provider"] for row in snapshot} == {"primary", "reserve"}
+    error = ErrorDetail(
+        code="runner_error",
+        message=f"No available provider in the configured chain. HTTP 402 {secret}",
+    )
+    session_helpers._publish_status(session_id, "failed", error=error)
+    session_helpers._publish_status(session_id, "failed", error=error)
+    (row,) = [
+        row
+        for row in lifecycle.list_deliveries(session_id)[0]
+        if row.event_type == "session.failed"
+    ]
+    payload = json.loads(row.payload)
+    assert payload["reason"]["code"] == "runner_error"
+    quota = payload["quota"]
+    assert quota["reason"] == "credit" and quota["target"] == "reserve/large"
+    assert quota["retry_after_at"].endswith("Z")
+    assert secret not in json.dumps(quota) and secret not in json.dumps(snapshot)
+
+
+# AC-012
+def test_codex_usage_limit_without_a_plan_fails_once_with_usage_limit(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.inner.codex_executor import _format_codex_error_params
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import helpers as session_helpers
+    from omnigent.server.schemas import ErrorDetail
+
+    _enable(tmp_path, monkeypatch)
+    lifecycle = SqlAlchemySessionLifecycleStore(db_uri)
+    session_outbox.configure(lifecycle)
+    # Fallback is on, but no chain covers the Codex session: it has no plan.
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "large"}]
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {"enabled": True, "chains": {"economy": chain}}, {"primary": set(), "reserve": set()}
+        )
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    session_id = _sid()
+    # The message the Codex executor reports for a final usage-limit error frame.
+    detail = _format_codex_error_params(
+        {
+            "error": {
+                "message": "You've hit your usage limit. Try again later.",
+                "codexErrorInfo": "usageLimitExceeded",
+            },
+            "willRetry": False,
+        }
+    )
+    error = ErrorDetail(code="RuntimeError", message=f"inner executor error: {detail}")
+    started = time.monotonic()
+    # The failed edge is published again by the runner-offline sweep; bots hear it once.
+    for _ in range(2):
+        session_helpers._publish_status(
+            session_id, "failed", error=error, response_id="resp_usage_limit"
+        )
+    rows = [
+        row
+        for row in lifecycle.list_deliveries(session_id)[0]
+        if row.event_type == "session.failed"
+    ]
+    assert time.monotonic() - started < 60
+    assert len(rows) == 1
+    payload = json.loads(rows[0].payload)
+    assert payload["reason"]["code"] == "RuntimeError"
+    assert payload["quota"] == {"reason": "usage_limit", "target": None, "retry_after_at": None}
+
+
+# FR-016 Without a fallback block the payload is unchanged.
+def test_failure_payload_has_no_quota_without_fallback(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.runtime import get_caps
+    from omnigent.server.routes._sessions import helpers as session_helpers
+    from omnigent.server.schemas import ErrorDetail
+
+    _enable(tmp_path, monkeypatch)
+    lifecycle = SqlAlchemySessionLifecycleStore(db_uri)
+    session_outbox.configure(lifecycle)
+    monkeypatch.setattr(get_caps(), "provider_monitor", None)
+    session_id = _sid()
+    session_helpers._publish_status(
+        session_id, "failed", error=ErrorDetail(code="runner_error", message="HTTP 402")
+    )
+    (row,) = [
+        row
+        for row in lifecycle.list_deliveries(session_id)[0]
+        if row.event_type == "session.failed"
+    ]
+    assert "quota" not in json.loads(row.payload)

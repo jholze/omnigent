@@ -15,6 +15,11 @@ class Settings(BaseModel):
 class Entry(Settings):
     provider: Name
     model: Annotated[str, Field(pattern=r"^\S+$")]
+    # Models of one provider/connection that share credit and usage limits.
+    quota_pool: Name | None = None
+
+    def same_target(self, other: "Entry") -> bool:
+        return self.provider == other.provider and self.model == other.model
 
 
 class Chain(Settings):
@@ -48,6 +53,13 @@ class Cooldown(Settings):
     budget: Budget = Budget()
 
 
+class Precheck(Settings):
+    """Skip targets the server already knows are out of quota before a turn starts."""
+
+    enabled: bool = True
+    low_used_percent: Annotated[int, Field(ge=1, le=100)] = 95
+
+
 class Fallback(Settings):
     enabled: bool = False
     mode: Literal["observe", "enforce"] = "enforce"
@@ -59,6 +71,7 @@ class Fallback(Settings):
     purposes: dict[Name, Name] = {}
     provider_allowlist: dict[Name, list[Name]] = {}
     budgets: dict[Name, object] = {}
+    precheck: Precheck = Precheck()
 
 
 # AC-4
@@ -107,6 +120,7 @@ class AcpBinding(Entry):
 class TurnPlan(Settings):
     primary: str
     model: str
+    quota_pool: str | None = None
     chain_id: str
     cooldown: Cooldown
     switches: NonNegativeInt
@@ -147,6 +161,7 @@ def configure_acp_fallback(
             AcpBinding(
                 provider=entry.provider,
                 model=entry.model,
+                quota_pool=entry.quota_pool,
                 command=agent.command,
                 session_id_mode=agent.session_id_mode,
                 send_model=agent.send_model,
@@ -162,8 +177,12 @@ def configure_acp_fallback(
         cooldown=settings.cooldown,
         switches=settings.max_switches_per_turn,
         model=model or provider,
+        quota_pool=primary_pool(settings, provider, model),
         bindings=alternatives,
-        alternatives=[Entry(provider=item.provider, model=item.model) for item in alternatives],
+        alternatives=[
+            Entry(provider=item.provider, model=item.model, quota_pool=item.quota_pool)
+            for item in alternatives
+        ],
     ).model_dump_json()
 
 
@@ -195,3 +214,20 @@ def candidates(settings: Fallback, provider: str, model: str | None) -> tuple[st
         seen.add(entry.provider)
         alternatives.append(entry)
     return name, alternatives
+
+
+def chain_entries(settings: Fallback) -> dict[str, list[Entry]]:
+    return {
+        name: chain if isinstance(chain, list) else chain.entries
+        for name, chain in settings.chains.items()
+    }
+
+
+def primary_pool(settings: Fallback, provider: str, model: str | None) -> str | None:
+    """Return the quota pool a chain declares for this provider and model, if any."""
+    for chain in chain_entries(settings).values():
+        for entry in chain:
+            if entry.provider == provider and (not model or entry.model == model):
+                if entry.quota_pool:
+                    return entry.quota_pool
+    return None

@@ -1270,6 +1270,9 @@ class CreateResponseRequest(BaseModel):
     # Per-request LLM model override (distinct from ``model``, which
     # carries the agent name). See class docstring for semantics.
     model_override: str | None = None
+    # Shared provider health from the server (FR-004): open, unexpired targets
+    # as {provider, model, quota_pool, reason, open_for_s}. None from older servers.
+    provider_health: list[dict[str, Any]] | None = None
     # Compaction strategy objects, e.g. [{"type": "compaction", ...}]
     context_management: list[dict[str, Any]] | None = None
     # Ignored fields — agent controls these; silently dropped.
@@ -6582,6 +6585,25 @@ class PolicyEvaluationRequestEvent(_SSEEventBase):
     data: dict[str, Any]
 
 
+class ProviderQuotaEvent(_SSEEventBase):
+    """
+    Runner-internal quota usage reported by a harness provider (FR-007).
+
+    Numbers only: the raw provider payload never leaves the executor. The
+    server relay consumes it to mark a quota pool low and never persists it.
+
+    :param type: Always ``"provider.quota"``.
+    :param pool: Quota pool, e.g. ``"codex"``.
+    :param used_percent: Highest used percentage across the reported windows.
+    :param resets_at: Epoch seconds when that window resets, or ``None``.
+    """
+
+    type: Literal["provider.quota"]
+    pool: str
+    used_percent: float
+    resets_at: float | None = None
+
+
 class SubagentStartedEvent(_SSEEventBase):
     """
     Runner-internal marker: the harness agent spawned a sub-agent.
@@ -6661,6 +6683,7 @@ HarnessStreamEvent = (
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
+    | ProviderQuotaEvent
 )
 
 

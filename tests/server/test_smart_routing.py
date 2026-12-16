@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -728,6 +729,55 @@ async def test_route_turn_prefers_the_callers_session_vocabulary() -> None:
     # in the vocabulary was still dropped.
     mock_client.get.assert_not_called()
     assert routing_client.offered == [{"claude-native": ["databricks-claude-opus-5"]}]
+
+
+# AC-010, AC-027
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhausted", [False, True])
+async def test_route_turn_skips_a_model_without_quota(exhausted: bool) -> None:
+    """An exhausted model is not offered, and the verdict says the pick must not be pinned."""
+    from omnigent.fallback import parse_fallback
+    from omnigent.server.model_availability import ProviderMonitor
+
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {
+                "enabled": True,
+                "chains": {
+                    "economy": [
+                        {"provider": "primary", "model": "small-model"},
+                        {"provider": "reserve", "model": "medium-model"},
+                    ]
+                },
+            },
+            {"primary": set(), "reserve": set()},
+        )
+    )
+    if exhausted:
+        monitor.record_decision(
+            "owner",
+            {
+                "router_source": "fallback",
+                "reason": "credit",
+                "from_target": "primary/small-model",
+            },
+            time.time(),
+        )
+    routing_client = FakeRoutingClient(
+        RoutingResult(model="medium-model", rationale="simple", harness="pi")
+    )
+    caps = FakeCaps(routing_client=routing_client, provider_monitor=monitor)
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        _model, verdict = await route_turn(
+            "pi",
+            "hello",
+            session_id="conv_quota",
+            catalog=["small-model", "medium-model"],
+            quota_tenant="owner",
+        )
+    offered = routing_client.offered[0]["pi"]
+    assert offered == (["medium-model"] if exhausted else ["small-model", "medium-model"])
+    assert verdict is not None and verdict.get("quota_filtered") is (True if exhausted else None)
 
 
 @pytest.mark.asyncio

@@ -5458,6 +5458,23 @@ def _failure_log_detail(error: ErrorDetail | None) -> str:
     return f"{message[:_FAILURE_LOG_DETAIL_MAX_CHARS]}… (+{dropped} chars)"
 
 
+def _session_failed_quota(session_id: str, error: ErrorDetail | None) -> dict[str, Any] | None:
+    """The FR-011 ``quota`` block for a failure caused by credit, usage or rate limits."""
+    from omnigent.server.model_availability import QUOTA_REASONS, classify_failure
+
+    monitor = get_caps().provider_monitor
+    if monitor is None or error is None:
+        return None
+    try:
+        reason = classify_failure(error.message, code=error.code or "native_turn_error")
+        if reason not in QUOTA_REASONS:
+            return None
+        return monitor.quota_block(session_id, reason, time.time())
+    except Exception:  # noqa: BLE001 the failure still reaches bots without the block
+        _logger.warning("session.failed quota block unavailable for %s", session_id)
+        return None
+
+
 def _record_manager_webhook_status(
     session_id: str,
     status: str,
@@ -5503,6 +5520,7 @@ def _record_manager_webhook_status(
                 response_id=response_id,
                 error_code=error.code if error is not None else "unknown",
                 error_message=error.message if error is not None else "",
+                quota=_session_failed_quota(session_id, error),
             )
         except Exception:  # noqa: BLE001 — webhook failure must not swallow the status edge
             _logger.exception(
@@ -9524,7 +9542,14 @@ async def _emit_server_routing_decision(
         "cost_at_decision_usd": cost_at_decision_usd,
     }
     if router_source == "fallback":
-        for key in ("source", "reason", "chain_id", "from_target", "would_switch_to"):
+        for key in (
+            "source",
+            "reason",
+            "chain_id",
+            "from_target",
+            "would_switch_to",
+            "skipped_before_request",
+        ):
             item_data[key] = verdict.get(key)
     if agent is not None:
         item_data["agent"] = agent

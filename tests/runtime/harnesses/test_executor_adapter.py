@@ -2721,7 +2721,10 @@ async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_bindi
 
 
 @pytest.mark.asyncio
-async def test_executor_adapter_forwards_model_override_to_config() -> None:
+@pytest.mark.parametrize("accepts_provider_health", [False, True])
+async def test_executor_adapter_forwards_model_override_to_config(
+    accepts_provider_health: bool,
+) -> None:
     """``request.model_override`` is threaded into ``ExecutorConfig.model``.
 
     Validates the harness-subprocess half of the ``/model`` slash
@@ -2751,8 +2754,12 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
         ):
             assert config is not None
             captured["model"] = config.model
+            captured["extra"] = dict(config.extra)
             yield TurnComplete(response="ok")
 
+    # FR-005 Only an executor with a fallback plan reads the health snapshot, so it
+    # never reaches an SDK whose call merges ``config.extra``.
+    _CaptureExecutor.accepts_provider_health = accepts_provider_health
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
     import asyncio
 
@@ -2763,14 +2770,36 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
         model="my_coding_agent",
         input="hi",
         model_override="openai/gpt-5.4-mini",
+        provider_health=[{"provider": "primary", "model": "small", "open_for_s": 60}],
     )
     await adapter.run_turn(request, ctx)
+    assert ("provider_health" in captured["extra"]) is accepts_provider_health
     # The override flowed into config.model. The inner executor's
     # per-turn precedence is tested separately at the inner-
     # executor layer; here we only assert the adapter's contract
     # — that request.model_override lands on the config it hands
     # to the executor.
     assert captured["model"] == "openai/gpt-5.4-mini"
+
+
+def test_executor_adapter_emits_quota_signal_numbers_only() -> None:
+    """FR-007 A harness quota report reaches the server as a ``provider.quota`` event."""
+    from unittest.mock import Mock
+
+    from omnigent.inner.executor import QuotaSignal
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    ctx = Mock()
+    ExecutorAdapter(executor_factory=Mock())._translate_event(
+        QuotaSignal(pool="codex", used_percent=97.0, resets_at=5000.0), ctx
+    )
+    emitted = ctx.emit.call_args.args[0].model_dump(exclude_none=True)
+    assert emitted == {
+        "type": "provider.quota",
+        "pool": "codex",
+        "used_percent": 97.0,
+        "resets_at": 5000.0,
+    }
 
 
 class _AcceptingInjectionExecutor:
