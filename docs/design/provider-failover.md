@@ -1,5 +1,8 @@
 # Provider failover
 
+Judge configuration, learned routing, quota pre-check, and chain setup are
+in [Model routing](../model-routing.md).
+
 ## Configuration (AC-1, AC-4, AC-5, AC-20)
 
 Fallback is off unless `fallback.enabled` is true. Configure the server and the runner with the same settings. Plans are built at harness launch. The following example assumes two configured OpenAI-compatible providers. Substitute their catalog names and model IDs.
