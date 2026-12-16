@@ -29,8 +29,9 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 #: Which router produced a decision. ``"databricks-aigw"`` is the external
-#: ``task_v1`` service; ``"oss-llm"`` is the built-in judge.
-RouterSource = Literal["databricks-aigw", "oss-llm"]
+#: ``task_v1`` service; ``"oss-llm"`` is the built-in judge; ``"learned"``
+#: is the learned model router wrapping the judge.
+RouterSource = Literal["databricks-aigw", "oss-llm", "learned"]
 
 
 @dataclass(frozen=True)
@@ -155,11 +156,11 @@ async def route_with_fallback(
     if choice is None:
         return None
     if choice.source != "databricks-aigw" or backends.local is None:
-        return RoutedCall(
-            result=await choice.client.route(message, available_models),
-            source=choice.source,
-            client=choice.client,
+        raw = await choice.client.route(message, available_models)
+        effective_source: RouterSource = (
+            getattr(raw, "source", None) or choice.source  # type: ignore[assignment]
         )
+        return RoutedCall(result=raw, source=effective_source, client=choice.client)
     try:
         result = await choice.client.route(message, available_models)
     except Exception:  # the judge is the fallback for any failure
@@ -175,11 +176,11 @@ async def route_with_fallback(
             "falling back to the built-in judge",
             getattr(choice.client, "last_error", None),
         )
-    return RoutedCall(
-        result=await backends.local.route(message, available_models),
-        source="oss-llm",
-        client=backends.local,
+    local_result = await backends.local.route(message, available_models)
+    local_source: RouterSource = (
+        getattr(local_result, "source", None) or "oss-llm"  # type: ignore[assignment]
     )
+    return RoutedCall(result=local_result, source=local_source, client=backends.local)
 
 
 def reported_gateway_inference(

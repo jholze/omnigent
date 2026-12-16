@@ -879,6 +879,11 @@ class RoutingDecisionData(BaseModel):
     )
 
     task_description: str | None = None
+    #: Snapshot of ``session_usage.total_cost_usd`` at the moment this decision
+    #: was stored.  Used by the learned-router outcome record to compute
+    #: ``cost_usd`` as the increase since the decision.  ``None`` for decisions
+    #: persisted before this field existed or when usage was not yet available.
+    cost_at_decision_usd: float | None = None
 
     @field_validator("model")
     @classmethod

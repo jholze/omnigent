@@ -3488,7 +3488,15 @@ def register_events_routes(
             await _store_reported_pull_requests(request, session_id, conv, user_id, body)
             return {"queued": False}
         if body.type == CI_RUN_EVENT_TYPE:
-            await record_ci_run_event(session_id, body.data)
+            _ci_cost = (
+                getattr(conv.session_usage, "total_cost_usd", None) if conv.session_usage else None
+            )
+            await record_ci_run_event(
+                session_id,
+                body.data,
+                conversation_store=conversation_store,
+                current_cost_usd=_ci_cost,
+            )
             return {"queued": False}
         if body.type == _EXTERNAL_SESSION_USAGE_TYPE:
             # Persist the harness-reported cumulative usage so the
@@ -4931,6 +4939,20 @@ def register_events_routes(
             )
         _interrupt_fenced_sessions.discard(session_id)
         _intentional_stop_sessions.pop(session_id, None)
+        # Persist routing outcome before the conversation row is gone.
+        _current_cost = (
+            getattr(conv.session_usage, "total_cost_usd", None) if conv.session_usage else None
+        )
+        try:
+            await asyncio.to_thread(
+                conversation_store.finalize_routing_outcome,
+                session_id,
+                current_cost_usd=_current_cost,
+            )
+        except Exception:
+            _logger.warning(
+                "routing outcome recording failed for session=%s", session_id, exc_info=True
+            )
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
             raise _session_not_found()

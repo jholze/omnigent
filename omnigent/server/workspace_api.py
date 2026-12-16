@@ -10,12 +10,13 @@ workspace; the host never sees client input other than the request message.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import secrets
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from connectrpc.code import Code
@@ -70,6 +71,8 @@ from omnigent.server.read_only_code_hosts import (
 )
 from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 
+_logger = logging.getLogger(__name__)
+
 # Each reply must arrive within this; a whole ReadFile can take longer.
 _REPLY_TIMEOUT_S = 30.0
 # GetCapabilities lists features in lower snake case and methods in PascalCase.
@@ -109,6 +112,8 @@ _REVIEW_WRITES = frozenset(
 )
 # Changes that stay on the session's host, such as which account it uses.
 _HOST_ONLY_CHANGES = frozenset({"SetPullRequestAccount"})
+# Review verdict methods whose success should trigger a routing outcome recording.
+_VERDICT_METHODS = frozenset({"SubmitReviewVerdict", "SubmitPendingReview"})
 # The refusal reasons a client may read; any other reason a host sends is dropped.
 PULL_REQUEST_FAILURE_REASONS = frozenset(
     {
@@ -176,6 +181,7 @@ class PullRequestRoute:
     overview: Callable[[dict[str, Any], float], Awaitable[dict[str, Any]]]
     viewer: PullRequestViewer = PullRequestViewer.VIEWER
     read_only_code_hosts: tuple[str, ...] = ()
+    on_review_verdict: Callable[[str], object] | None = field(default=None, compare=False)
 
 
 class HostWorkspaceService(WorkspaceServiceMethods):
@@ -299,6 +305,17 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         )
         # Every pull request response is one ``payload`` Struct, the REST route's JSON.
         response: Any = method.response_type.FromString(message)
+        if method.name in _VERDICT_METHODS and route.on_review_verdict is not None:
+            event = getattr(request, "event", "")
+            if event:
+                try:
+                    _handler = route.on_review_verdict
+                    await asyncio.to_thread(_handler, event)
+                except Exception:
+                    _logger.exception(
+                        "workspace_api: routing outcome recording failed for session=%s",
+                        route.session_id,
+                    )
         if method.name not in _OVERVIEW_METHODS and (shape is None or owner):
             return response
         payload = payload_dict(response.payload)

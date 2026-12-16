@@ -1400,6 +1400,66 @@ describe("routing decision — harness / scope / raw pick", () => {
     fireEvent.click(screen.getByTestId("routing-decision-raw-toggle"));
     expect(screen.queryByText(/"router_source"/)).toBeNull();
   });
+
+  // B1: learned-router source badge
+  const LEARNED_MARK = "routing-decision-source-learned";
+
+  it("card: shows learned badge when router_source is learned", () => {
+    render(
+      <RoutingDecisionCard
+        model="claude-haiku-3-5"
+        applied
+        rationale="learned router selected"
+        routing={{ routerSource: "learned" }}
+      />,
+    );
+    expect(screen.getByTestId(LEARNED_MARK)).toBeTruthy();
+    expect(screen.getByTestId(LEARNED_MARK)).toHaveAttribute(
+      "title",
+      "Routed by the learned model router",
+    );
+    expect(screen.queryByTestId(AIGW_MARK)).toBeNull();
+  });
+
+  it.each([
+    ["oss-llm", { routerSource: "oss-llm" }],
+    ["databricks-aigw", { routerSource: "databricks-aigw" }],
+    ["absent", {}],
+  ] as const)("card: does not show learned badge when router_source is %s", (_case, routing) => {
+    render(
+      <RoutingDecisionCard model="claude-haiku-3-5" applied rationale="x" routing={routing} />,
+    );
+    expect(screen.queryByTestId(LEARNED_MARK)).toBeNull();
+  });
+
+  // N-c: judge source badge for oss-llm decisions (FR-9)
+  const JUDGE_MARK = "routing-decision-source-judge";
+
+  it("card: shows judge badge when router_source is oss-llm", () => {
+    render(
+      <RoutingDecisionCard
+        model="claude-haiku-3-5"
+        applied
+        rationale="judge selected"
+        routing={{ routerSource: "oss-llm" }}
+      />,
+    );
+    expect(screen.getByTestId(JUDGE_MARK)).toBeTruthy();
+    expect(screen.getByTestId(JUDGE_MARK)).toHaveAttribute("title", "Routed by the built-in judge");
+    expect(screen.queryByTestId(LEARNED_MARK)).toBeNull();
+    expect(screen.queryByTestId(AIGW_MARK)).toBeNull();
+  });
+
+  it.each([
+    ["learned", { routerSource: "learned" }],
+    ["databricks-aigw", { routerSource: "databricks-aigw" }],
+    ["absent", {}],
+  ] as const)("card: does not show judge badge when router_source is %s", (_case, routing) => {
+    render(
+      <RoutingDecisionCard model="claude-haiku-3-5" applied rationale="x" routing={routing} />,
+    );
+    expect(screen.queryByTestId(JUDGE_MARK)).toBeNull();
+  });
 });
 
 describe("ErrorBanner — budget tone", () => {

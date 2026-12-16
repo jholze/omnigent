@@ -115,8 +115,18 @@ def publish_ci_run(session_id: str, run: CiRun) -> None:
     session_stream.publish(session_id, event.model_dump(mode="json"))
 
 
-async def record_ci_run_event(session_id: str, data: object) -> CiRun:
+async def record_ci_run_event(
+    session_id: str,
+    data: object,
+    *,
+    conversation_store: Any | None = None,
+    current_cost_usd: float | None = None,
+) -> CiRun:
     """Handle one ``ci_run`` session event.
+
+    When *conversation_store* is provided and the run reaches a final state,
+    the learned router's routing outcome is recorded via
+    ``conversation_store.record_routing_ci_outcome``.
 
     :raises OmnigentError: ``INVALID_INPUT`` when *data* is not a run.
     """
@@ -133,4 +143,15 @@ async def record_ci_run_event(session_id: str, data: object) -> CiRun:
         publish_ci_run(session_id, run)
     if finished:
         await asyncio.to_thread(push_finished_to_bots, session_id, run)
+        if conversation_store is not None:
+            try:
+                _store = conversation_store
+                _sid, _status, _cost = session_id, run.status, current_cost_usd
+                await asyncio.to_thread(
+                    lambda: _store.record_routing_ci_outcome(_sid, _status, current_cost_usd=_cost)
+                )
+            except Exception:
+                _logger.exception(
+                    "routing outcome recording failed for ci_run session=%s", session_id
+                )
     return stored

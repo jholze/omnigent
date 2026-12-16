@@ -9496,6 +9496,7 @@ async def _emit_server_routing_decision(
     harness: str | None = None,
     decision_id: str | None = None,
     attempted_override: str | None = None,
+    cost_at_decision_usd: float | None = None,
 ) -> str | None:
     """Persist and publish a ``routing_decision`` transcript chip.
 
@@ -9538,6 +9539,7 @@ async def _emit_server_routing_decision(
         "router_source": (
             router_source if isinstance(router_source, str) and router_source else None
         ),
+        "cost_at_decision_usd": cost_at_decision_usd,
     }
     if router_source == "fallback":
         for key in (

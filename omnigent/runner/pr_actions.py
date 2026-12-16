@@ -9,6 +9,7 @@ the GitHub code in :mod:`omnigent.runner.github_reviews`,
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from omnigent.runner import (
@@ -469,3 +470,57 @@ def read_pull_request_image(
 ) -> PullRequestImage:
     """The attachment image at ``image_url`` on the selected pull request's host."""
     return github_images.read_pull_request_image(root, _target(session_id, pr_url), image_url)
+
+
+# ── Learned-router: review verdict routing outcome recording ──────────────────
+
+_logger = logging.getLogger(__name__)
+
+#: GitHub review event strings that produce a routing quality verdict.
+_VERDICT_MAP: dict[str, str] = {
+    "APPROVE": "passed",
+    "REQUEST_CHANGES": "failed",
+}
+
+
+def record_verdict_routing_outcome(
+    session_id: str | None,
+    github_event: str,
+    *,
+    conversation_store: Any,
+    current_cost_usd: float | None = None,
+) -> bool:
+    """Record a PR review verdict as a routing outcome.
+
+    Call this after a successful ``submit_review_verdict`` or
+    ``submit_pending_review`` with an APPROVE or REQUEST_CHANGES event.
+
+    :param session_id: Session/conversation identifier.  ``None`` logs a miss
+        and returns ``False``.
+    :param github_event: GitHub review event string, e.g. ``"APPROVE"``.
+    :param conversation_store: Store to look up and update the routing outcome.
+    :param current_cost_usd: Current ``total_cost_usd`` for cost delta.
+    :returns: ``True`` when the outcome record was created or updated.
+    """
+    if session_id is None:
+        _logger.warning(
+            "pr_actions.record_verdict_routing_outcome: no session_id — verdict not linked"
+        )
+        return False
+
+    review_result = _VERDICT_MAP.get(github_event.upper() if isinstance(github_event, str) else "")
+    if review_result is None:
+        return False
+
+    try:
+        return conversation_store.record_routing_review_outcome(
+            session_id,
+            review_result,
+            current_cost_usd=current_cost_usd,
+        )
+    except Exception:
+        _logger.exception(
+            "pr_actions.record_verdict_routing_outcome: unexpected error for session=%s",
+            session_id,
+        )
+        return False

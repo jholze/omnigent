@@ -49,7 +49,14 @@ def test_upstream_sync_v0_25_0_merge_joins_fork_and_upstream_heads() -> None:
     merge = script.get_revision("us4d5e6f7a8b")
     assert merge is not None
     assert set(merge.down_revision) == {"ap1a2b3c4d5e", "6f11a0d98172"}
-    assert script.get_heads() == ["us4d5e6f7a8b"]
+
+
+def test_routing_outcomes_migration_is_the_single_head() -> None:
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    routing = script.get_revision("zb1c2d3e4f5a")
+    assert routing is not None
+    assert routing.down_revision == "us4d5e6f7a8b"
+    assert script.get_heads() == ["zb1c2d3e4f5a"]
 
 
 def test_upgrade_creates_table_downgrade_drops_it(tmp_path: Path) -> None:

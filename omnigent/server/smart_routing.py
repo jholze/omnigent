@@ -239,6 +239,9 @@ class RoutingResult:
     rationale: str
     harness: str | None = None
     raw_model: str | None = None
+    #: Source label written by a client that knows which router answered, e.g.
+    #: ``"learned"``.  ``None`` defers to the :class:`RoutedCall` source.
+    source: str | None = None
 
 
 class RoutingClient(Protocol):
