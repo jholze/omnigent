@@ -58,6 +58,12 @@ def callback_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         }
     )
     monkeypatch.setattr(workflow, "_build_claude_sdk_spawn_env", build)
+    # The fake darwin_seatbelt policy would take macOS's standalone shell path,
+    # which sends its config over a socket after spawn. These tests read the
+    # helper process's config pipe, so keep every platform on that path.
+    monkeypatch.setattr(
+        "omnigent.inner._posix_shell_request.supports_standalone_shell", lambda _policy: False
+    )
     spec = AgentSpec(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
