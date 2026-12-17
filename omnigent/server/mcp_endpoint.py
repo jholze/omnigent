@@ -62,6 +62,7 @@ _MCP_ENV = "OMNIGENT_MCP_ENABLED"
 _MAX_RESPONSE_ENV = "OMNIGENT_MCP_MAX_RESPONSE_BYTES"
 MCP_MAX_RESPONSE_BYTES = 65536
 _TRUNCATED_PREVIEW_CHARS = 2000
+_KEEP_NULL_TOOLS = frozenset({"send_message", "manage_session"})
 _COMPOSER_LABEL_PREFIX = "omnigent.composer_context.v1"
 _AGENT_FIELD_HINT = (
     "agent_id is data[].id from list_agents; agent_name is data[].name from list_agents"
@@ -1173,8 +1174,9 @@ async def _perform_call(
         # A watched turn that ended failed keeps its observed fields but is
         # an error result; the marker never reaches the serialized payload.
         failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
-        # Fixed-shape results where null is part of the contract.
-        keep_nulls = name == "send_message" or name in AUTOMATION_TOOL_NAMES
+        # Fixed-shape results where null is part of the contract
+        # (e.g. manage_session reports a cleared runner_id as null).
+        keep_nulls = name in _KEEP_NULL_TOOLS or name in AUTOMATION_TOOL_NAMES
         return _tool_result(_compact_json(data, strip_none=not keep_nulls), is_error=failed_turn)
     finally:
         if isinstance(name, str) and name:
