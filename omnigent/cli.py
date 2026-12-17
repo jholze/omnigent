@@ -8426,8 +8426,7 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
     default=None,
     metavar="BRANCH",
     help="Create a worktree on BRANCH (or bind to it with --git-existing-worktree). "
-    "Requires --host-id. workspace is the source repo in create mode and the "
-    "worktree itself in bind mode.",
+    "workspace is the source repo in create mode and the worktree itself in bind mode.",
 )
 @click.option(
     "--git-base-branch",
@@ -8447,6 +8446,12 @@ def session_import(input_path: str, title: str | None, server: str | None) -> No
     default=False,
     help="Bind to workspace as a pre-existing worktree; no worktree is created.",
 )
+@click.option(
+    "--no-worktree",
+    is_flag=True,
+    default=False,
+    help="Run directly in workspace: opt out of the server's default worktree (sends git: null).",
+)
 def session_create(
     agent: str | None,
     agent_id: str | None,
@@ -8465,6 +8470,7 @@ def session_create(
     git_base_branch: str | None,
     git_existing_branch: bool,
     git_existing_worktree: bool,
+    no_worktree: bool,
 ) -> None:
     """Create a session without a terminal, queue its first message, and print its id.
 
@@ -8505,15 +8511,16 @@ def session_create(
         raise click.UsageError("--workspace must be an absolute path on the --host-id host.")
     if host_id is None and workspace is not None:
         workspace = str(Path(workspace).expanduser().resolve())
-    if git_branch is not None and host_id is None:
-        raise click.UsageError("--git-branch requires --host-id")
-    if host_id is None and (
+    # AC-7: git options work on this machine's host too; the host id is resolved below.
+    if git_branch is None and (
         git_base_branch is not None or git_existing_branch or git_existing_worktree
     ):
         raise click.UsageError(
             "--git-base-branch, --git-existing-branch, and --git-existing-worktree"
-            " require --git-branch and --host-id"
+            " require --git-branch"
         )
+    if no_worktree and git_branch is not None:
+        raise click.UsageError("Pass --git-branch or --no-worktree, not both.")
 
     cfg = _load_effective_config()
     if host_id is None:
@@ -8560,6 +8567,7 @@ def session_create(
             git_base_branch=git_base_branch,
             git_existing_branch=git_existing_branch,
             git_existing_worktree=git_existing_worktree,
+            no_worktree=no_worktree,
         )
         session_id = create_session(client, spec)
 

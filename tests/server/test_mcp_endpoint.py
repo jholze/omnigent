@@ -1834,6 +1834,59 @@ async def test_no_git_body_unchanged(mcp_client: httpx.AsyncClient) -> None:
     assert "git" not in body["body"]
 
 
+async def test_ac8_no_worktree_sends_null_git(mcp_client: httpx.AsyncClient) -> None:
+    """AC-8: no_worktree opts out of the server's default worktree with git: null."""
+    agent = await create_test_agent(mcp_client, name="no-worktree-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "no_worktree": True,
+                },
+            },
+        ),
+    )
+    body = _tool_text(response)
+    assert body["dry_run"] is True
+    assert "git" in body["body"] and body["body"]["git"] is None
+
+
+async def test_ac8_no_worktree_with_git_is_error(mcp_client: httpx.AsyncClient) -> None:
+    """AC-8: git and no_worktree contradict each other and are refused."""
+    agent = await create_test_agent(mcp_client, name="no-worktree-git-agent")
+    response = await mcp_client.post(
+        "/mcp",
+        json=_rpc_body(
+            "tools/call",
+            {
+                "name": "create_session",
+                "arguments": {
+                    "agent_id": agent["id"],
+                    "host_id": "host_fake123",
+                    "workspace": "/repo",
+                    "git": {"branch_name": "feat/x"},
+                    "no_worktree": True,
+                },
+            },
+        ),
+    )
+    assert "Pass git or no_worktree, not both" in response.text
+
+
+async def test_ac8_no_worktree_in_schema(mcp_client: httpx.AsyncClient) -> None:
+    """AC-8: the create_session schema exposes the boolean no_worktree option."""
+    catalog = await mcp_client.post("/mcp", json=_rpc_body("tools/list"))
+    tools = {tool["name"]: tool for tool in catalog.json()["result"]["tools"]}
+    props = tools["create_session"]["inputSchema"]["properties"]
+    assert props["no_worktree"]["type"] == "boolean"
+
+
 async def test_git_without_host_id_is_error(mcp_client: httpx.AsyncClient) -> None:
     """git without host_id is refused as a tool failure before the preview."""
     agent = await create_test_agent(mcp_client, name="git-no-host-agent")

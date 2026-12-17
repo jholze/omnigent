@@ -422,7 +422,10 @@ def tool_definitions() -> list[dict[str, Any]]:
                             "Create mode: the server creates a worktree on a new branch and "
                             "runs the session there; workspace is the source repo directory. "
                             "Bind mode: workspace is already a worktree; branch_name is "
-                            "recorded as git_branch with no worktree created."
+                            "recorded as git_branch with no worktree created. "
+                            "Omitted: when the server's session worktree default is on, a "
+                            "session in a git workspace gets its own worktree and a child "
+                            "shares its parent's (see no_worktree to opt out)."
                         ),
                         "properties": {
                             "branch_name": {
@@ -457,6 +460,13 @@ def tool_definitions() -> list[dict[str, Any]]:
                         },
                         "required": ["branch_name"],
                         "additionalProperties": False,
+                    },
+                    "no_worktree": {
+                        "type": "boolean",
+                        "description": (
+                            "When true, run directly in workspace: opts out of the server's "
+                            "default worktree (sent as git: null). Invalid with git."
+                        ),
                     },
                     "model_override": {
                         "type": "string",
@@ -1840,6 +1850,14 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         raise ToolFailure("workspace is required when host_id is set")
     git_raw = args.get("git")
     git_body: dict[str, Any] | None = None
+    # AC-8: no_worktree (or an explicit git null) is sent as git: null, opting out of
+    # the server's default worktree.
+    no_worktree = args.get("no_worktree")
+    if no_worktree is not None and not isinstance(no_worktree, bool):
+        raise ToolFailure("no_worktree must be a boolean")
+    if no_worktree and git_raw is not None:
+        raise ToolFailure("Pass git or no_worktree, not both")
+    git_opt_out = bool(no_worktree) or ("git" in args and git_raw is None)
     if git_raw is not None:
         if not isinstance(git_raw, dict):
             raise ToolFailure("git must be an object")
@@ -1884,6 +1902,8 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         body["initial_items"] = [_user_message_event(message)]
     if git_body is not None:
         body["git"] = git_body
+    elif git_opt_out:
+        body["git"] = None
     model_override = _blank_to_none(_optional_str(args.get("model_override"), "model_override"))
     if model_override:
         body["model_override"] = model_override
