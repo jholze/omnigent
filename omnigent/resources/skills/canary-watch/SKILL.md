@@ -159,7 +159,7 @@ timer_id = sys_timer_set(
     delay_seconds=300,
     max_repetitions=24,
     callback="run_canary_check",
-    context={"base_url": "http://localhost:6767", "baseline": baseline_snapshot}
+    context={"base_url": "http://localhost:6767", "baseline": baseline_snapshot},
 )
 
 # Each tick: probe service, diff against baseline, log. On breach: escalate.
