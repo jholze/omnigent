@@ -40,6 +40,7 @@ from omnigent.server.agent_onboarding_guide import (
 from omnigent.server.agent_onboarding_secrets import contains_secret
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.feature_flags import Feature
+from omnigent.server.mcp_tool_meta import annotate_tools
 from omnigent.stores.onboarding_store import (
     AccountRef,
     OnboardingRecord,
@@ -953,11 +954,9 @@ def onboarding_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "onboarding_submit_answers",
-            "Submit questionnaire answers for the caller's own account. "
-            "A secret in answers is rejected and not stored. Optional callback_url "
-            "(https, public host) receives bot pushes: approvals, decisions, session "
-            "results. The first callback returns the signing secret once. "
-            "Dry-run unless confirm is true.",
+            "Submit questionnaire answers for the caller's own account; a secret in "
+            "answers is rejected. Optional callback_url (https) receives bot pushes; "
+            "the first one returns the signing secret once. Dry-run unless confirm is true.",
             {
                 "project_id": project,
                 "guide_hash": {"type": "string"},
@@ -1598,4 +1597,4 @@ def _tool(
     }
     if required:
         schema["required"] = required
-    return {"name": name, "description": description, "inputSchema": schema}
+    return annotate_tools([{"name": name, "description": description, "inputSchema": schema}])[0]
