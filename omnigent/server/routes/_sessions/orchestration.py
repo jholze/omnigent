@@ -13949,6 +13949,10 @@ async def _create_session_from_existing_agent(
     from omnigent.server.session_journal import initialize_workflow_plan, load_workflow_for_run
     from omnigent.server.workflows import require_workflows
 
+    # An explicit ``git`` (even JSON null) opts out of the server-side worktree
+    # default (AC-4); project resolution below re-validates the body and loses
+    # which fields the caller set.
+    git_explicit = "git" in body.model_fields_set
     workflow = None
     if body.workflow_id is not None:
         require_workflows(request)
@@ -14498,6 +14502,29 @@ async def _create_session_from_existing_agent(
             _require_registry_service(request, service_id, user_id)
         registry_labels = registry_selection_labels(selection_spec, body.mcp_registry_services)
 
+    # Server-side worktree defaults (Feature.SESSION_WORKTREE_DEFAULT). A child
+    # that would run in its parent's checkout shares the parent's worktree and
+    # branch (AC-3); explicit git, managed hosts and continuations are untouched
+    # (AC-4).
+    from omnigent.server.routes import _session_worktree_default as _wt_default
+
+    worktree_default_on = (
+        _wt_default.feature_enabled(request)
+        and not git_explicit
+        and body.git is None
+        and getattr(body, "host_type", None) != "managed"
+        and continuation is None
+    )
+    if worktree_default_on and _parent_for_routing is not None:
+        inherited_git = await _wt_default.inherited_child_git(
+            request,
+            parent=_parent_for_routing,
+            host_id=body.host_id,
+            workspace=body.workspace,
+        )
+        if inherited_git is not None:
+            body = body.model_copy(update={"workspace": inherited_git[0], "git": inherited_git[1]})
+
     # Validate the host workspace before creating a session or worktree.
     canonical_workspace: str | None = body.workspace
     if body.host_id is not None:
@@ -14845,6 +14872,37 @@ async def _create_session_from_existing_agent(
                 canonical_workspace = created_worktree.workspace or created_worktree.worktree_path
                 git_branch = created_worktree.branch
                 created_worktree_path = created_worktree.worktree_path
+
+    # A top-level create in a git workspace without git options gets a worktree
+    # (AC-1) or is bound to the linked worktree it starts in (AC-2). UI composers
+    # keep their own worktree choice (AC-5); a project that saved
+    # use_worktree=false opts out (AC-4).
+    if (
+        worktree_default_on
+        and body.parent_session_id is None
+        and body.git is None
+        and role_session is None
+        and project_identity_id is None
+        and body.host_id is not None
+        and canonical_workspace is not None
+        and not _wt_default.from_composer(request.headers)
+    ):
+        default_project = (
+            await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+            if project_store is not None and project_id is not None
+            else None
+        )
+        project_config = default_project.config if default_project is not None else {}
+        if project_config.get("use_worktree") is not False:
+            saved_base = project_config.get("base_branch")
+            default_git = await _wt_default.top_level_default_git(
+                request,
+                host_id=body.host_id,
+                workspace=canonical_workspace,
+                base_branch=saved_base if isinstance(saved_base, str) else None,
+            )
+            if default_git is not None:
+                body = body.model_copy(update={"git": default_git})
 
     await prepare_git_worktree()
 

@@ -55,6 +55,8 @@ class ScriptedSession:
     :param git_base_branch: Base ref to branch from, e.g. ``"main"`` (create mode only).
     :param git_existing_branch: When ``True``, ``git_branch`` already exists.
     :param git_existing_worktree: When ``True``, bind to workspace as a pre-existing worktree.
+    :param no_worktree: When ``True``, send ``git: null`` so the server's default
+        worktree does not apply and the session runs directly in *workspace*.
     """
 
     agent_id: str | None
@@ -70,6 +72,7 @@ class ScriptedSession:
     git_base_branch: str | None = None
     git_existing_branch: bool = False
     git_existing_worktree: bool = False
+    no_worktree: bool = False
 
 
 def resolve_agent_id(
@@ -134,6 +137,9 @@ def create_body(spec: ScriptedSession) -> JsonObject:
         if spec.git_existing_worktree:
             git["existing_worktree"] = True
         body["git"] = git
+    elif spec.no_worktree:
+        # AC-7: an explicit null opts out of the server-side worktree default.
+        body["git"] = None
     return body
 
 

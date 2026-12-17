@@ -107,7 +107,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `list_sessions` | Compact rows: `id`, `title`, `status`, `agent_name`, `project_id`, `working_directory`, `updated_at`, `stalled`. `project` / `project_id` filters to one project (an id from `list_projects`, or the project name). `working_directory` is parsed from the `omnigent.composer_context.v1.0` label |
 | `get_session` | One session, without the embedded transcript |
 | `get_session_items` | Newest 30 items by default, text truncated |
-| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), `model_override` (LLM model for the session), and `message`. Dry-run unless `confirm` is true |
+| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), `no_worktree` (opt out of the server's default worktree), `model_override` (LLM model for the session), and `message`. Dry-run unless `confirm` is true |
 | `send_message` | `POST /v1/sessions/{id}/events` with `type: "message"` and an `input_text` block. `wait: true` reads the live stream until `session.status` is `idle` or `failed`, an elicitation arrives (`needs_input`), or `timeout_seconds` (default 120) |
 | `interrupt_turn`, `stop_session` | `{type: "interrupt"}` / `{type: "stop_session"}` on the events route. Dry-run unless `confirm` is true |
 | `get_elicitation` | `GET .../elicitations/{elicitation_id}` |
@@ -189,8 +189,27 @@ The preview read changes no task.
 ### Git worktrees and `create_session`
 
 The `create_session` tool accepts an optional `git` object that tells the server
-to create or bind a git worktree for the session. Without `git` the body is
-identical to today and no worktree is touched. Requires `host_id`.
+to create or bind a git worktree for the session. Without `git` the body carries
+no `git` key. Requires `host_id`.
+
+**Server default (`session_worktree_default`).** When the deployment enables the
+`session_worktree_default` feature (`OMNIGENT_FEATURES=session_worktree_default`),
+a create without `git` is not left in the bare checkout any more:
+
+- A top-level session whose `workspace` is a repository's main checkout gets a
+  fresh worktree on a generated `worktree-xxxxxxxx` branch (from the project's
+  saved `base_branch`, else `HEAD`). One whose `workspace` is already inside a
+  linked worktree is bound to that worktree's branch.
+- A child session (`parent_session_id`) on its parent's host whose `workspace` is
+  the parent's workspace or the repository's main checkout runs in the parent's
+  worktree and records the parent's `git_branch`.
+- Pass `no_worktree: true` (sent as `git: null`) to run directly in `workspace`.
+  A project whose saved `use_worktree` is `false`, non-git directories, managed
+  hosts and creates from the web, desktop or mobile composer (which offer their
+  own worktree choice) are left unchanged.
+
+The same default applies to every `POST /v1/sessions` caller, including
+`omnigent session create` (`--no-worktree` opts out there).
 
 **Two modes, selected by `existing_worktree`:**
 

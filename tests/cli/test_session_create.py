@@ -277,6 +277,14 @@ def test_a_session_whose_task_was_not_queued_is_still_named(
             "--workspace must be an absolute path",
         ),
         (["--agent", "claude", "-m", "  "], "The first message is empty."),
+        (
+            ["--agent", "claude", "--git-base-branch", "main"],
+            "require --git-branch",
+        ),
+        (
+            ["--agent", "claude", "--git-branch", "feat/x", "--no-worktree"],
+            "Pass --git-branch or --no-worktree, not both.",
+        ),
     ],
 )
 def test_bad_arguments_fail_before_contacting_the_server(
@@ -290,3 +298,45 @@ def test_bad_arguments_fail_before_contacting_the_server(
     assert error in result.stderr
     assert not create.called
     assert server.routed_host_ids == []
+
+
+def test_ac7_git_options_work_on_this_host_without_host_id(
+    server: _FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-7: --git-branch no longer needs --host-id; this machine's host is used."""
+    monkeypatch.chdir(tmp_path)
+    create = server.create()
+
+    result = _invoke(["--agent", "claude", "--git-branch", "feat/x", "--git-base-branch", "main"])
+
+    assert result.exit_code == 0, result.output
+    body = json.loads(create.calls.last.request.content)
+    assert body["host_id"] == _LOCAL_HOST
+    assert body["git"] == {"branch_name": "feat/x", "base_branch": "main"}
+
+
+def test_ac7_no_worktree_sends_explicit_null_git(
+    server: _FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-7: --no-worktree opts out of the server's default worktree with git: null."""
+    monkeypatch.chdir(tmp_path)
+    create = server.create()
+
+    result = _invoke(["--agent", "claude", "--no-worktree"])
+
+    assert result.exit_code == 0, result.output
+    body = json.loads(create.calls.last.request.content)
+    assert "git" in body and body["git"] is None
+
+
+def test_ac7_without_git_options_the_body_has_no_git(
+    server: _FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-7: no git flag leaves git out, so the server's default applies."""
+    monkeypatch.chdir(tmp_path)
+    create = server.create()
+
+    result = _invoke(["--agent", "claude"])
+
+    assert result.exit_code == 0, result.output
+    assert "git" not in json.loads(create.calls.last.request.content)

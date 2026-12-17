@@ -90,6 +90,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    SESSION_WORKTREE_DEFAULT = "session_worktree_default"
 
 
 class FeatureIntent(StrEnum):
@@ -131,6 +132,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Share identical in-flight polling reads and let automations wait "
             "for a reconnecting host"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_WORKTREE_DEFAULT,
+        description=(
+            "Start sessions created without git options in a git workspace in their own "
+            "worktree and branch, and run child sessions in their parent's worktree"
         ),
         owner="server",
         review_by_release="0.32.0",
