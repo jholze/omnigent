@@ -39,6 +39,7 @@ from omnigent.server.mcp_endpoint import (
     _with_query,
     validate_tool_arguments,
 )
+from omnigent.server.mcp_tool_meta import annotate_tools
 
 NOT_AN_EXTENSION = object()
 
@@ -60,40 +61,9 @@ _ELICIT_ACTIONS = {
 }
 
 
-def extension_tool_definitions() -> list[dict[str, Any]]:
-    """Tool descriptors appended to the core catalog."""
+def bot_push_tool_definitions() -> list[dict[str, Any]]:
+    """``bot_push_*`` tools, listed only when agent onboarding is on."""
     return [
-        _tool(
-            "get_elicitation",
-            "Read one elicitation. GET .../elicitations/{elicitation_id}.",
-            {"session_id": _SESSION, "elicitation_id": {"type": "string"}},
-            ["session_id", "elicitation_id"],
-        ),
-        _tool(
-            "answer_elicitation",
-            "Answer a needs_input elicitation. approve/deny map to accept/decline. "
-            "text is sent as content. wait:true reads the live stream after the verdict. "
-            "Dry-run unless confirm is true.",
-            {
-                "session_id": _SESSION,
-                "elicitation_id": {"type": "string"},
-                "action": _enum(("accept", "approve", "decline", "deny", "cancel"), "Verdict."),
-                "content": {"type": "object", "description": "Form fields. Merged with text."},
-                "text": {"type": "string", "description": "Answer text. Stored as content.text."},
-                "wait": {"type": "boolean", "description": "After confirm, wait for the turn."},
-                "timeout_seconds": {"type": "number"},
-                "confirm": _CONFIRM,
-            },
-            ["session_id", "elicitation_id", "action"],
-        ),
-        _tool(
-            "approvals_pending",
-            "List tool approvals escalated to the project bots you are a member of "
-            "(state pending_bot). Answer one with answer_elicitation; the first answer wins. "
-            "GET /v1/approvals/pending.",
-            {"project_id": {"type": "string", "description": "Only this project."}},
-            [],
-        ),
         _tool(
             "bot_push_deliveries",
             "Bot-push delivery log: event, status, attempts, last HTTP code, next attempt. "
@@ -125,6 +95,42 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "account_id": {"type": "string", "description": "Account id; default self."},
                 "confirm": _CONFIRM,
             },
+            [],
+        ),
+    ]
+
+
+def extension_tool_definitions() -> list[dict[str, Any]]:
+    """Tool descriptors appended to the core catalog."""
+    return [
+        _tool(
+            "get_elicitation",
+            "Read one elicitation.",
+            {"session_id": _SESSION, "elicitation_id": {"type": "string"}},
+            ["session_id", "elicitation_id"],
+        ),
+        _tool(
+            "answer_elicitation",
+            "Answer a needs_input elicitation. approve/deny map to accept/decline. "
+            "text is sent as content. wait:true reads the live stream after the verdict. "
+            "Dry-run unless confirm is true.",
+            {
+                "session_id": _SESSION,
+                "elicitation_id": {"type": "string"},
+                "action": _enum(("accept", "approve", "decline", "deny", "cancel"), "Verdict."),
+                "content": {"type": "object", "description": "Form fields. Merged with text."},
+                "text": {"type": "string", "description": "Answer text. Stored as content.text."},
+                "wait": {"type": "boolean", "description": "After confirm, wait for the turn."},
+                "timeout_seconds": {"type": "number"},
+                "confirm": _CONFIRM,
+            },
+            ["session_id", "elicitation_id", "action"],
+        ),
+        _tool(
+            "approvals_pending",
+            "List tool approvals escalated to the project bots you are a member of "
+            "(state pending_bot). Answer one with answer_elicitation; the first answer wins.",
+            {"project_id": {"type": "string", "description": "Only this project."}},
             [],
         ),
         _tool(
@@ -205,12 +211,9 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "manage_session",
-            "Rename, archive, set labels, model_override, workspace, or host_id, fork, "
-            "delete, list children, read the agent, read labels, or compare-and-clear a "
-            "model override. workspace and host_id rebind an idle session and clear its "
-            "runner. Replacing the agent bundle is a tar.gz upload, not this tool. "
-            "reset_model clears only while expected_model_override is current. "
-            "update, fork, delete, and reset_model need confirm. delete names what is removed.",
+            "Session lifecycle: update (rename, archive, labels, model_override, workspace, "
+            "host_id), fork, delete, children, agent, labels, reset_model. "
+            "update, fork, delete and reset_model need confirm; delete names what is removed.",
             {
                 "action": _enum(
                     ("update", "fork", "delete", "children", "agent", "labels", "reset_model"),
@@ -311,8 +314,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         _tool(
             "policy",
             "Global or per-session policies: list, get, create, update, delete, evaluate, "
-            "or the handler registry. Evaluate is per session only and can rewrite content. "
-            "Global create is type python and a registry handler. Admin writes need confirm. "
+            "registry. evaluate is per session and can rewrite content. Writes need confirm; "
             "delete names the policy that stops applying.",
             {
                 "action": _enum(
@@ -407,11 +409,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
     ]
 
 
-_AUTOMATION_SCOPE = (
-    "Owner-scoped: only the caller's automations, or ones shared with them for reads. "
-    "Schedules are RFC 5545 RRULEs, not cron, with a 10 minute minimum interval. "
-    "Each run starts a new top-level session."
-)
+_AUTOMATION_SCOPE = "Owner-scoped. Schedules are RRULEs, not cron."
 _AUTOMATION_ID = {"type": "string", "description": "Automation id from automation_list."}
 _AUTOMATION_DRY_RUN = "Dry-run unless confirm is true."
 
@@ -474,16 +472,16 @@ def automation_tool_definitions() -> list[dict[str, Any]]:
     return [
         _tool(
             "automation_create",
-            "Create an automation. POST /v1/scheduled-tasks. "
-            f"{_AUTOMATION_SCOPE} timezone defaults to UTC. Pass agent_id or agent_name. "
+            "Create an automation; each run starts a new top-level session. "
+            f"{_AUTOMATION_SCOPE} Min interval 10 minutes. Pass agent_id or agent_name. "
             f"{_AUTOMATION_DRY_RUN}",
             {**_automation_fields(update=False), "confirm": _CONFIRM},
             ["name", "prompt", "rrule"],
         ),
         _tool(
             "automation_list",
-            "List the caller's automations as compact rows. GET /v1/scheduled-tasks. "
-            f"{_AUTOMATION_SCOPE} kind all also lists reminders and timers.",
+            f"List the caller's automations as compact rows. {_AUTOMATION_SCOPE} "
+            "kind all also lists reminders and timers.",
             {
                 "kind": _enum(("automation", "all"), "Defaults to automation."),
                 "project_id": {
@@ -499,16 +497,14 @@ def automation_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "automation_get",
-            "Read one automation unchanged. GET /v1/scheduled-tasks/{id}. "
-            f"{_AUTOMATION_SCOPE} Others' automations answer 404.",
+            f"Read one automation unchanged. {_AUTOMATION_SCOPE} Others' automations answer 404.",
             {"automation_id": _AUTOMATION_ID},
             ["automation_id"],
         ),
         _tool(
             "automation_update",
-            "Change an automation. PATCH /v1/scheduled-tasks/{id}. Sends only the fields "
-            "passed. pause:true and resume:true set state paused or active. "
-            f"{_AUTOMATION_SCOPE} timezone defaults to UTC on create. {_AUTOMATION_DRY_RUN}",
+            f"Change an automation; only passed fields are sent. {_AUTOMATION_SCOPE} "
+            f"pause:true and resume:true set state paused or active. {_AUTOMATION_DRY_RUN}",
             {
                 "automation_id": _AUTOMATION_ID,
                 **_automation_fields(update=True),
@@ -521,23 +517,22 @@ def automation_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "automation_delete",
-            "Delete an automation and its run history. DELETE /v1/scheduled-tasks/{id}. "
-            "Sessions its runs created stay. The preview names the task in will_lose. "
-            f"{_AUTOMATION_SCOPE} {_AUTOMATION_DRY_RUN}",
+            f"Delete an automation and its run history. {_AUTOMATION_SCOPE} "
+            f"The preview names the task in will_lose. {_AUTOMATION_DRY_RUN}",
             {"automation_id": _AUTOMATION_ID, "confirm": _CONFIRM},
             ["automation_id"],
         ),
         _tool(
             "automation_run_now",
-            "Start a run now, also for a paused automation. POST /v1/scheduled-tasks/{id}/run. "
-            f"Returns the 202 payload. {_AUTOMATION_SCOPE} {_AUTOMATION_DRY_RUN}",
+            f"Start a run now, also for a paused automation. {_AUTOMATION_SCOPE} "
+            f"{_AUTOMATION_DRY_RUN}",
             {"automation_id": _AUTOMATION_ID, "confirm": _CONFIRM},
             ["automation_id"],
         ),
         _tool(
             "automation_runs_list",
-            "List an automation's runs, newest first. GET /v1/scheduled-tasks/{id}/runs. "
-            f"Pass next_cursor as after for the next page. {_AUTOMATION_SCOPE}",
+            f"List an automation's runs, newest first. {_AUTOMATION_SCOPE} "
+            "Pass next_cursor as after for the next page.",
             {
                 "automation_id": _AUTOMATION_ID,
                 "limit": {"type": "integer", "description": "1 to 100. Defaults to 20."},
@@ -569,7 +564,7 @@ def _tool(
     }
     if required:
         schema["required"] = required
-    return {"name": name, "description": description, "inputSchema": schema}
+    return annotate_tools([{"name": name, "description": description, "inputSchema": schema}])[0]
 
 
 def _enum(values: tuple[str, ...], description: str) -> dict[str, Any]:

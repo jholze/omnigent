@@ -23,6 +23,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.mcp_endpoint import tool_definitions
+from omnigent.server.mcp_extensions import bot_push_tool_definitions
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -115,7 +116,7 @@ def test_manage_session_schema_includes_workspace() -> None:
 def _write_names() -> set[str]:
     return {
         tool["name"]
-        for tool in tool_definitions()
+        for tool in [*tool_definitions(), *bot_push_tool_definitions()]
         if "confirm" in tool["inputSchema"]["properties"]
     }
 
