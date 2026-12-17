@@ -147,16 +147,18 @@ Checkpoint: Alembic migration paired with schema change
 ```python
 review_a = sys_session_create(
     agent_id=LIGHTWEIGHT_REVIEWER,
-    messages=[{
-        "role": "user",
-        "content": (
-            "Assess this PR diff against the following checkpoints. "
-            "Return your assessment as JSON.\n\n"
-            f"CHECKPOINTS:\n{checkpoint_list}\n\n"
-            f"DIFF:\n{pr_diff}"
-        )
-    }],
-    model_override="claude-haiku-5-5"
+    messages=[
+        {
+            "role": "user",
+            "content": (
+                "Assess this PR diff against the following checkpoints. "
+                "Return your assessment as JSON.\n\n"
+                f"CHECKPOINTS:\n{checkpoint_list}\n\n"
+                f"DIFF:\n{pr_diff}"
+            ),
+        }
+    ],
+    model_override="claude-haiku-5-5",
 )
 review_b = sys_session_create(...)  # identical prompt, separate session
 ```

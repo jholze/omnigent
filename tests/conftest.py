@@ -103,7 +103,10 @@ for _test_env_name in tuple(os.environ):
 
 # A run started inside an Omnigent session must not hand that session's runner
 # identity, zygote fds or log file to the servers and runners it starts.
-from tests._helpers.session_env import drop_inherited_session_env  # noqa: E402
+from tests._helpers.session_env import (  # noqa: E402
+    drop_inherited_session_env,
+    is_inherited_session_env,
+)
 
 drop_inherited_session_env(os.environ)
 
@@ -743,6 +746,39 @@ def _isolate_claude_managed_settings(
     monkeypatch.setattr(
         "omnigent.inner.claude_model_access._claude_managed_preferences_paths", lambda: ()
     )
+
+
+@pytest.fixture(autouse=True)
+def _restore_session_env_after_test() -> Generator[None, None, None]:
+    """Undo session context that app code writes to ``os.environ`` during a test.
+
+    ``create_app`` and the CLI stamp runner/client identity into the process
+    environment. Without this, that identity outlives the test and later tests
+    in the same worker see it as inherited context.
+
+    :returns: Iterator yielding once around the test.
+    """
+    before = {name: value for name, value in os.environ.items() if is_inherited_session_env(name)}
+    yield
+    for name in [name for name in os.environ if is_inherited_session_env(name)]:
+        if name not in before:
+            del os.environ[name]
+    os.environ.update(before)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ambient_ollama(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep a local Ollama on the host from becoming an ambient provider.
+
+    A developer machine or runner with Ollama listening on ``localhost:11434``
+    would otherwise gain a detected openai provider, which changes model
+    resolution and launch env in every test that builds a harness config.
+    Tests that exercise detection patch ``_ollama_reachable`` themselves.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    monkeypatch.setattr("omnigent.onboarding.ambient._ollama_reachable", lambda: False)
 
 
 @pytest.fixture()

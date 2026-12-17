@@ -1773,6 +1773,9 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
     listener.bind(("127.0.0.1", 0))
     address = listener.getsockname()
     state.url = f"http://127.0.0.1:{address[1]}"
+    if failure == "refused":
+        # macOS times out on a bound, non-listening port; a closed one refuses everywhere.
+        listener.close()
     server = None
     connect = socket.socket.connect
 
@@ -1787,10 +1790,13 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
         return connect(sock, target)
 
     async def pause(seconds):
-        nonlocal server
+        nonlocal listener, server
         state.pauses.append(seconds)
         state.now += seconds
         if failure == "refused" and not persistent and server is None:
+            listener = socket.socket()
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(address)
             server = await asyncio.start_server(handle, sock=listener)
 
     monkeypatch.setattr(http_retry, "_clock", lambda: state.now, raising=False)

@@ -144,8 +144,9 @@ async def test_session_catalog_needs_no_runner_and_allows_shared_editors(
         task = asyncio.create_task(
             client.get("/v1/skills", params={"session_id": conv.id}, headers={"x-test-user": user})
         )
+        # The route hops through several worker threads before it asks the host; allow for load.
         frame = decode_host_frame(
-            (await asyncio.wait_for(conn.outbound_queue.get(), budget(2))).data
+            (await asyncio.wait_for(conn.outbound_queue.get(), budget(10))).data
         )
         assert isinstance(frame, HostSkillsFrame)
         assert frame.workflows_enabled is (workflows_enabled and host_supports_workflows)

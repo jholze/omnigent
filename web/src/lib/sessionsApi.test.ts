@@ -239,6 +239,7 @@ describe("createSession", () => {
       terminalLaunchArgs: null,
       kind: "default",
       backgroundTaskCount: undefined,
+      ciRuns: [],
       todos: [],
       codexModelOptions: [],
       sideChatSettingsSupported: false,

@@ -2170,6 +2170,9 @@ def test_create_app_native_pane_idle_windows_follow_runner_config(
     )
     monkeypatch.setattr(entry_mod.httpx, "AsyncClient", _TrackingAsyncClient)
     monkeypatch.setattr("omnigent.runner.identity.get_stable_runner_id", lambda: "runner-test-id")
+    # create_app assigns these in os.environ; setenv restores them afterwards.
+    monkeypatch.setenv(RUNNER_ID_ENV_VAR, "runner-test-id")
+    monkeypatch.setenv(OMNIGENT_SESSION_ENV_VAR, "1")
 
     app = entry_mod.create_app(auth_resolved=True)
     reaper = app.state.native_pane_reaper
