@@ -22,9 +22,15 @@ name: Fork CI
 # and codex-parity lanes stay out; pytest runs on SQLite.
 
 on:
+  schedule:
+    # Nightly at 02:00 Europe/Berlin (01:00 UTC in winter, 00:00 UTC in
+    # summer time shifts this to 03:00 local; both are off-hours).
+    - cron: "0 1 * * *"
   pull_request:
-    # The filter is the pull request's base branch. epic/** covers
-    # epic/team-chat and later epic branches; main stays included.
+    # The filter is the pull request's base branch. Only the weekly upstream
+    # sync (head branch sync/**) runs on the Mac per pull request; the job
+    # gates below skip every other head branch, so daytime pushes stay light.
+    # Linux CI (fork-ci-linux.yml) still runs on every pull request.
     branches:
       - main
       - "epic/**"
@@ -49,7 +55,7 @@ concurrency:
 jobs:
   python-lint:
     name: Python lint (ruff, pyrefly)
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true }}
+    if: ${{ (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 30
     steps:
@@ -80,7 +86,7 @@ jobs:
 
   pytest:
     name: Pytest (SQLite)
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true }}
+    if: ${{ (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 180
     steps:
@@ -188,7 +194,7 @@ jobs:
 
   web:
     name: Web (lint, typecheck, vitest, build)
-    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true }}
+    if: ${{ (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 45
     steps:
@@ -235,7 +241,7 @@ jobs:
     # Mac at the same time. !cancelled() still runs this job when pytest fails.
     name: E2E UI (Playwright, non-blocking)
     needs: [pytest]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true }}
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     continue-on-error: true
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 180
