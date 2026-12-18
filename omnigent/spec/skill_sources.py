@@ -290,7 +290,7 @@ _FRAMEWORK_SKILL_GROUPS = {
 # (the runner turns ``spaces`` off for a server without spaces).
 WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
 # Claude Code loads these advisory skills independently of its tool groups.
-_CLAUDE_NATIVE_ADVISORY_SKILLS = ("canary-watch", "loop-design-check", "santa-method")
+_ALWAYS_ON_FRAMEWORK_SKILLS = frozenset({"santa-method", "loop-design-check", "canary-watch"})
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
@@ -308,7 +308,7 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
         if spec is None or getattr(spec.tool_groups, group)
     ]
     if spec is None or native_terminal_name(spec.executor.harness_kind) == "claude":
-        group_gated.extend(_CLAUDE_NATIVE_ADVISORY_SKILLS)
+        group_gated.extend(sorted(_ALWAYS_ON_FRAMEWORK_SKILLS))
     return group_gated
 
 
