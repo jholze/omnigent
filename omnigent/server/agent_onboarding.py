@@ -345,7 +345,11 @@ class OnboardingService:
             except RuntimeError:
                 raise OnboardingError("unavailable", "callback_auth cannot be stored") from None
         if callback_type == bot_push.GROKBOT_ROUTINE and not (sealed or current.callback_auth):
-            raise OnboardingError("callback_auth_required", "grokbot_routine needs callback_auth")
+            raise OnboardingError(
+                "callback_auth_required",
+                "grokbot_routine needs a Bearer token: "
+                "use PATCH /v1/agent-accounts/{id}/callback-auth",
+            )
         store.set_callback(
             account.id,
             webhook_url=url,
@@ -970,10 +974,6 @@ def onboarding_tool_definitions() -> list[dict[str, Any]]:
                     "enum": ["omnigent_signed", "grokbot_routine"],
                     "description": "Default omnigent_signed (HMAC v1 signature).",
                 },
-                "callback_auth": {
-                    "type": "string",
-                    "description": "Bearer value for grokbot_routine. Encrypted; never returned.",
-                },
                 "events": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -1192,7 +1192,7 @@ async def call_onboarding_tool(
         body = {
             key: value
             for key, value in args.items()
-            if key not in {"answers", "findings", "reason", "confirm", "callback_auth"}
+            if key not in {"answers", "findings", "reason", "confirm"}
         }
         return _preview("ONBOARDING", f"/mcp/{name}", body)
     try:
@@ -1501,7 +1501,7 @@ def _callback_args(args: Mapping[str, Any]) -> CallbackInput | None:
     parsed = CallbackInput(
         url=_text(args.get("callback_url")),
         callback_type=_text(args.get("callback_type")),
-        auth=_text(args.get("callback_auth")),
+        auth=None,
         events=tuple(_string_list(events)) if events is not None else None,
     )
     return None if parsed == CallbackInput() else parsed

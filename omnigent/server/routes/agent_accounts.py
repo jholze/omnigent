@@ -511,6 +511,44 @@ def register_bot_push_routes(
             "previous_valid_seconds": bot_push.settings().rotation_overlap_seconds,
         }
 
+    class _CallbackAuthBody(BaseModel):
+        callback_auth: str
+
+    @router.patch(base_path + "/{account_id}/callback-auth")
+    async def set_callback_auth(
+        request: Request, account_id: str, body: _CallbackAuthBody
+    ) -> dict[str, object]:
+        """Store the grokbot_routine Bearer token for an account (owner/human only).
+
+        The token is encrypted before storage and is never returned or logged.
+        """
+        from omnigent.server.agent_account_tokens import encrypt_callback_auth
+
+        caller = resolve_caller(request)
+        _require_human(caller)
+        store = _push_store(chat_store)
+        account = await _accessible_account(request, store, caller, account_id)
+        if caller != account.owner_id and not await _is_admin(request, caller):
+            raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
+        try:
+            sealed = encrypt_callback_auth(account.account_id, body.callback_auth)
+        except RuntimeError as exc:
+            raise OmnigentError(
+                "callback_auth cannot be stored", code=ErrorCode.STORAGE_UNAVAILABLE
+            ) from exc
+        updated = await asyncio.to_thread(
+            store.set_callback_auth, account.account_id, callback_auth=sealed
+        )
+        if not updated:
+            raise OmnigentError("agent account is revoked", code=ErrorCode.CONFLICT)
+        audit_attrs(
+            action="chat.agent_account.callback_auth_set",
+            account_id=account.account_id,
+            owner_id=account.owner_id,
+            outcome="stored",
+        )
+        return {"account_id": account.account_id, "callback_auth_stored": True}
+
 
 def create_agent_accounts_router(
     chat_store: ChatStore,

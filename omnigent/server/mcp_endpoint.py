@@ -43,6 +43,9 @@ from omnigent.server.event_retry import retry_same_key
 from omnigent.server.feature_flags import Feature
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
+    ALIAS_PROPERTIES,
+    MIXED_ALIASES,
+    alias_canonical,
     annotate_tools,
     is_read_only,
     parse_toolsets,
@@ -1021,7 +1024,12 @@ def _declared_tool_properties() -> dict[str, frozenset[str]]:
         *chat_tool_definitions(),
         *onboarding_tool_definitions(),
     ]
-    return {tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools}
+    declared = {
+        tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools
+    }
+    for alias, props in ALIAS_PROPERTIES.items():
+        declared.setdefault(alias, props)
+    return declared
 
 
 def _dispatchable(name: str) -> bool:
@@ -1040,6 +1048,7 @@ def _dispatchable(name: str) -> bool:
         or name in CHAT_TOOL_NAMES
         or name in ONBOARDING_NAMES
         or name in _CORE_TOOL_NAMES
+        or name in MIXED_ALIASES
     )
 
 
@@ -1137,8 +1146,11 @@ async def _perform_call(
             # handler) but no catalog declares must not skip validation.
             # Truly unknown names fall through and keep their Unknown tool error.
             scope = _request_scope(request)
-            if not scope.allows(name):
-                if scope.toolsets is not None and toolset_of(name) not in scope.toolsets:
+            # Resolve backward-compat alias to the canonical split tool for scope checks.
+            action = args.get("action") if isinstance(args, dict) else None
+            scope_name = alias_canonical(name, action)
+            if not scope.allows(scope_name):
+                if scope.toolsets is not None and toolset_of(scope_name) not in scope.toolsets:
                     raise ToolFailure(
                         f"{name} is not in the selected toolsets", code="toolset_not_enabled"
                     )

@@ -148,6 +148,23 @@ class BotPushStore:
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback", _write)
 
+    def set_callback_auth(self, account_id: str, *, callback_auth: str) -> bool:
+        """Update only the callback_auth ciphertext of a live account.
+
+        :param callback_auth: AES-GCM ciphertext produced by ``encrypt_callback_auth``.
+        :returns: ``True`` when updated, ``False`` when the account is not live.
+        """
+
+        def _write(session: Session) -> bool:
+            row = _account_row(session, account_id)
+            if row is None or row.revoked_at is not None:
+                return False
+            row.callback_auth = callback_auth
+            session.flush()
+            return True
+
+        return run_write_transaction(self._session_immediate, "set_bot_push_callback_auth", _write)
+
     def issue_push_secret(self, account_id: str) -> int | None:
         """Set the first signing-secret version.
 

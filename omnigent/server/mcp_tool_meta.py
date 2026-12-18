@@ -18,10 +18,22 @@ _CORE = (
     "get_elicitation answer_elicitation approvals_pending"
 )
 _WORKSPACE = (
-    "list_hosts list_harnesses session_files session_workspace session_github "
-    "session_comments host_fs session_mcp list_skills list_extensions get_extension"
+    "list_hosts list_harnesses "
+    "session_files_read session_file_delete "
+    "session_workspace_read session_workspace_write "
+    "session_github_read session_github_write "
+    "session_comments_list session_comments_write "
+    "host_fs_read host_fs_mkdir "
+    "session_mcp_list session_mcp_write "
+    "list_skills list_extensions get_extension"
 )
-_ADMIN = "manage_session project policy session_access sharing"
+_ADMIN = (
+    "manage_session_read manage_session_write "
+    "project_read project_write "
+    "policy_read policy_write "
+    "session_access_read session_access_write "
+    "sharing_get sharing_set"
+)
 _AUTOMATIONS = (
     "automation_create automation_list automation_get automation_update "
     "automation_delete automation_run_now automation_runs_list"
@@ -57,25 +69,210 @@ READ_ONLY_TOOLS = _names(
     "get_session get_session_items get_elicitation approvals_pending bot_push_deliveries "
     "list_skills list_extensions get_extension automation_list automation_get "
     "automation_runs_list onboarding_get_guide onboarding_status "
-    "chat_list_channels chat_list_members chat_read chat_unread"
+    "chat_list_channels chat_list_members chat_read chat_unread "
+    # Split read tools
+    "session_files_read session_workspace_read session_github_read "
+    "manage_session_read session_comments_list host_fs_read "
+    "project_read policy_read session_mcp_list session_access_read sharing_get"
 )
 
 # Writes that can delete, revoke, reset, stop, or run a shell.
 DESTRUCTIVE_TOOLS = _names(
-    "session_files session_workspace manage_session session_comments project policy "
-    "session_mcp session_access automation_delete stop_session onboarding_reset "
+    "session_file_delete session_workspace_write manage_session_write "
+    "session_comments_write project_write policy_write "
+    "session_mcp_write session_access_write "
+    "automation_delete stop_session onboarding_reset "
     "onboarding_suspend bot_push_rotate_secret"
 )
 
 # Tools that reach beyond the server's own database: runners, hosts, GitHub,
 # shells, webhooks, or an LLM.
 OPEN_WORLD_TOOLS = _names(
-    "create_session send_message session_workspace session_github host_fs "
+    "create_session send_message "
+    "session_workspace_read session_workspace_write "
+    "session_github_read session_github_write "
+    "host_fs_read host_fs_mkdir "
     "bot_push_retry automation_run_now"
 )
 
 # Never allowed for an agent token, so not advertised to one.
 AGENT_HIDDEN_TOOLS = frozenset({"onboarding_approve", "bot_push_rotate_secret"})
+
+# Old mixed-action tool names kept as hidden aliases for backward compatibility.
+# These are not advertised in tools/list but tools/call still routes them.
+MIXED_ALIASES = frozenset(
+    {
+        "session_files",
+        "session_workspace",
+        "session_github",
+        "manage_session",
+        "session_comments",
+        "host_fs",
+        "project",
+        "policy",
+        "session_mcp",
+        "session_access",
+        "sharing",
+    }
+)
+
+# Which actions on each alias are reads (never change state).
+_ALIAS_READ_ACTIONS: dict[str, frozenset[str]] = {
+    "session_files": frozenset({"list", "get", "content"}),
+    "session_workspace": frozenset({"list", "read", "search", "changes", "diff"}),
+    "session_github": frozenset({"info", "changes", "diff"}),
+    "manage_session": frozenset({"children", "agent", "labels"}),
+    "session_comments": frozenset({"list"}),
+    "host_fs": frozenset({"list", "worktrees"}),
+    "project": frozenset({"get", "usage"}),
+    "policy": frozenset({"list", "get", "registry"}),
+    "session_mcp": frozenset({"list"}),
+    "session_access": frozenset({"list", "owner"}),
+    "sharing": frozenset({"get"}),
+}
+
+# Canonical read tool for each alias.
+_ALIAS_READ_TOOL: dict[str, str] = {
+    "session_files": "session_files_read",
+    "session_workspace": "session_workspace_read",
+    "session_github": "session_github_read",
+    "manage_session": "manage_session_read",
+    "session_comments": "session_comments_list",
+    "host_fs": "host_fs_read",
+    "project": "project_read",
+    "policy": "policy_read",
+    "session_mcp": "session_mcp_list",
+    "session_access": "session_access_read",
+    "sharing": "sharing_get",
+}
+
+# Canonical write tool for each alias.
+_ALIAS_WRITE_TOOL: dict[str, str] = {
+    "session_files": "session_file_delete",
+    "session_workspace": "session_workspace_write",
+    "session_github": "session_github_write",
+    "manage_session": "manage_session_write",
+    "session_comments": "session_comments_write",
+    "host_fs": "host_fs_mkdir",
+    "project": "project_write",
+    "policy": "policy_write",
+    "session_mcp": "session_mcp_write",
+    "session_access": "session_access_write",
+    "sharing": "sharing_set",
+}
+
+# Permissive argument sets for legacy mixed aliases used by validate_tool_arguments.
+# They accept the full union of old read+write arguments so existing bots keep working.
+ALIAS_PROPERTIES: dict[str, frozenset[str]] = {
+    "session_files": frozenset({"action", "session_id", "file_id", "limit", "confirm"}),
+    "session_workspace": frozenset(
+        {
+            "action",
+            "session_id",
+            "environment_id",
+            "path",
+            "base",
+            "q",
+            "content",
+            "old_text",
+            "new_text",
+            "command",
+            "timeout",
+            "confirm",
+        }
+    ),
+    "session_github": frozenset(
+        {
+            "action",
+            "session_id",
+            "path",
+            "pr_url",
+            "url",
+            "pr_action",
+            "account",
+            "remote",
+            "confirm",
+        }
+    ),
+    "manage_session": frozenset(
+        {
+            "action",
+            "session_id",
+            "title",
+            "archived",
+            "project_id",
+            "labels",
+            "model_override",
+            "workspace",
+            "host_id",
+            "expected_model_override",
+            "agent_id",
+            "host_type",
+            "delete_branch",
+            "limit",
+            "confirm",
+        }
+    ),
+    "session_comments": frozenset(
+        {
+            "action",
+            "session_id",
+            "comment_id",
+            "comment_ids",
+            "path",
+            "body",
+            "status",
+            "start_index",
+            "end_index",
+            "anchor_content",
+            "instruction",
+            "confirm",
+        }
+    ),
+    "host_fs": frozenset({"action", "host_id", "path", "confirm"}),
+    "project": frozenset(
+        {"action", "project_id", "name", "config", "ordered_project_ids", "confirm"}
+    ),
+    "policy": frozenset(
+        {
+            "action",
+            "scope",
+            "session_id",
+            "policy_id",
+            "name",
+            "type",
+            "handler",
+            "factory_params",
+            "enabled",
+            "event",
+            "confirm",
+        }
+    ),
+    "session_mcp": frozenset(
+        {
+            "action",
+            "session_id",
+            "name",
+            "transport",
+            "url",
+            "command",
+            "args",
+            "description",
+            "confirm",
+        }
+    ),
+    "session_access": frozenset({"action", "session_id", "user_id", "level", "confirm"}),
+    "sharing": frozenset(
+        {
+            "action",
+            "sharing_mode",
+            "public_sharing",
+            "public_sharing_max_level",
+            "default_public_sessions",
+            "confirm",
+        }
+    ),
+}
 
 
 def toolset_of(name: str) -> str | None:
@@ -86,6 +283,20 @@ def toolset_of(name: str) -> str | None:
 def is_read_only(name: str) -> bool:
     """Whether calling *name* can never change state."""
     return name in READ_ONLY_TOOLS
+
+
+def alias_canonical(name: str, action: str | None) -> str:
+    """Canonical tool name for a mixed-alias call.
+
+    Returns the read-side tool when *action* is a read action, otherwise the
+    write-side tool. Non-alias names are returned unchanged.
+    """
+    read_actions = _ALIAS_READ_ACTIONS.get(name)
+    if read_actions is None:
+        return name
+    if action in read_actions:
+        return _ALIAS_READ_TOOL[name]
+    return _ALIAS_WRITE_TOOL[name]
 
 
 def annotate_tools(tools: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:

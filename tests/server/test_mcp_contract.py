@@ -133,7 +133,9 @@ async def test_catalog_contract_owner_default(
         tools = await _tools(client)
     _assert_contract(tools)
     names = {tool["name"] for tool in tools}
-    assert "sharing" in names
+    assert "sharing_get" in names
+    assert "sharing_set" in names
+    assert "sharing" not in names
     assert not names & {n for n in TOOLSET_BY_TOOL if n.startswith(("chat_", "bot_push_"))}
 
 
@@ -356,3 +358,145 @@ async def test_oversized_results_become_a_valid_truncation_envelope(
     assert envelope["original_bytes"] > cap
     assert envelope["preview"].startswith('{"rows":["xxx')
     assert "paginate" in envelope["hint"]
+
+
+# ---------------------------------------------------------------------------
+# Step 2: split tools, aliases, read-only filtering
+# ---------------------------------------------------------------------------
+
+from omnigent.server.mcp_tool_meta import (  # noqa: E402
+    MIXED_ALIASES,
+    alias_canonical,
+)
+
+_SPLIT_PAIRS = [
+    ("session_files_read", "session_file_delete"),
+    ("session_workspace_read", "session_workspace_write"),
+    ("session_github_read", "session_github_write"),
+    ("manage_session_read", "manage_session_write"),
+    ("session_comments_list", "session_comments_write"),
+    ("host_fs_read", "host_fs_mkdir"),
+    ("project_read", "project_write"),
+    ("policy_read", "policy_write"),
+    ("session_mcp_list", "session_mcp_write"),
+    ("session_access_read", "session_access_write"),
+    ("sharing_get", "sharing_set"),
+]
+
+
+async def test_mixed_aliases_not_in_tools_list(
+    db_uri: str, runtime_init: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Old mixed names must NOT appear in tools/list."""
+    del runtime_init
+    async with _client(db_uri, tmp_path, monkeypatch) as client:
+        names = {t["name"] for t in await _tools(client)}
+    for alias in MIXED_ALIASES:
+        assert alias not in names, f"alias {alias!r} should not be in tools/list"
+
+
+async def test_split_tools_in_tools_list(
+    db_uri: str, runtime_init: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every new split tool must appear in tools/list (no read_only filter)."""
+    del runtime_init
+    async with _client(db_uri, tmp_path, monkeypatch) as client:
+        names = {t["name"] for t in await _tools(client)}
+    for read_name, write_name in _SPLIT_PAIRS:
+        assert read_name in names, f"{read_name!r} missing from tools/list"
+        assert write_name in names, f"{write_name!r} missing from tools/list"
+
+
+async def test_split_read_tools_visible_in_read_only_mode(
+    db_uri: str, runtime_init: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In ?read_only=true, only the read half of each pair must appear."""
+    del runtime_init
+    async with _client(db_uri, tmp_path, monkeypatch) as client:
+        names = {t["name"] for t in await _tools(client, query={"read_only": "true"})}
+    for read_name, write_name in _SPLIT_PAIRS:
+        assert read_name in names, f"{read_name!r} should be visible in read_only mode"
+        assert write_name not in names, f"{write_name!r} should be hidden in read_only mode"
+
+
+@pytest.mark.parametrize(
+    "alias,read_action,write_action",
+    [
+        ("session_files", "list", "delete"),
+        ("session_workspace", "read", "write"),
+        ("session_github", "info", "attach_pr"),
+        ("manage_session", "children", "update"),
+        ("session_comments", None, "add"),
+        ("host_fs", "list", "mkdir"),
+        ("project", "get", "create"),
+        ("policy", "list", "create"),
+        ("session_mcp", None, "create"),
+        ("session_access", "list", "grant"),
+        ("sharing", None, None),
+    ],
+)
+def test_alias_canonical_routing(
+    alias: str, read_action: str | None, write_action: str | None
+) -> None:
+    """alias_canonical must map each alias + action to the correct split tool."""
+    read_tool, write_tool = None, None
+    for r, w in _SPLIT_PAIRS:
+        # Match by alias prefix heuristic — exact pairs from the table
+        if alias == "session_files" and r == "session_files_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "session_workspace" and r == "session_workspace_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "session_github" and r == "session_github_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "manage_session" and r == "manage_session_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "session_comments" and r == "session_comments_list":
+            read_tool, write_tool = r, w
+            break
+        if alias == "host_fs" and r == "host_fs_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "project" and r == "project_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "policy" and r == "policy_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "session_mcp" and r == "session_mcp_list":
+            read_tool, write_tool = r, w
+            break
+        if alias == "session_access" and r == "session_access_read":
+            read_tool, write_tool = r, w
+            break
+        if alias == "sharing" and r == "sharing_get":
+            read_tool, write_tool = r, w
+            break
+
+    assert read_tool is not None, f"no pair found for alias {alias!r}"
+    if read_action is not None:
+        assert alias_canonical(alias, read_action) == read_tool
+    if write_action is not None:
+        assert alias_canonical(alias, write_action) == write_tool
+
+
+# ---------------------------------------------------------------------------
+# Step 3: callback_auth removed from onboarding MCP schema
+# ---------------------------------------------------------------------------
+
+
+def test_onboarding_submit_answers_has_no_callback_auth_field() -> None:
+    """onboarding_submit_answers must not declare callback_auth."""
+    from omnigent.server.agent_onboarding import onboarding_tool_definitions
+
+    for tool in onboarding_tool_definitions():
+        if tool["name"] == "onboarding_submit_answers":
+            props = tool["inputSchema"].get("properties", {})
+            assert "callback_auth" not in props, (
+                "callback_auth must not be in onboarding_submit_answers schema"
+            )
+            return
+    pytest.fail("onboarding_submit_answers tool not found")
