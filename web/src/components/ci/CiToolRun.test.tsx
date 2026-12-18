@@ -1,24 +1,39 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ToolCard } from "@/components/blocks/ToolCard";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { useCiRunsStore } from "@/store/ciRunsStore";
 import { ciRun } from "@/test/ciRunFixtures";
 
 beforeEach(() => useCiRunsStore.setState({ byConversation: {} }));
 afterEach(cleanup);
 
+function renderInSession(card: React.ReactElement) {
+  return render(
+    <ConversationScopeContext.Provider value="c1">{card}</ConversationScopeContext.Provider>,
+  );
+}
+
 const command = 'omnigent ci run --name "unit" -- pytest -n 8';
 
 describe("ToolCard for omnigent ci run", () => {
   it("titles the row by run name and shows the live run", () => {
-    useCiRunsStore.setState({ byConversation: { c1: [ciRun({ failed: 2 })] } });
-    render(<ToolCard name="Bash" arguments={{ command }} output={null} state="input-available" />);
+    useCiRunsStore.setState({
+      byConversation: {
+        c1: [ciRun({ failed: 2 })],
+        c2: [ciRun({ failed: 99, startedAt: 2000 })],
+      },
+    });
+    renderInSession(
+      <ToolCard name="Bash" arguments={{ command }} output={null} state="input-available" />,
+    );
     expect(screen.getByText("CI")).toBeInTheDocument();
     expect(screen.getByTestId("ci-run-card")).toHaveTextContent("2failed");
   });
 
-  it("falls back to the printed summary when the session forgot the run", () => {
-    render(
+  it("keeps a completed row's summary when another run shares its name", () => {
+    useCiRunsStore.setState({ byConversation: { c1: [ciRun({ failed: 2 })] } });
+    renderInSession(
       <ToolCard
         name="Bash"
         arguments={{ command }}
@@ -34,7 +49,7 @@ describe("ToolCard for omnigent ci run", () => {
       "omnigent ci run: NOT CONNECTED — session s1 on http://a.example (config): HTTP 401. " +
       "The run continues, but the session will not show it.\nStarted CI run ci_ab12 (unit) " +
       "in the background.";
-    render(
+    renderInSession(
       <ToolCard
         name="Bash"
         arguments={{ command: command.replace("run", "run --detach") }}
@@ -52,7 +67,7 @@ describe("ToolCard for omnigent ci run", () => {
 
   it("trusts a report that reached the session over a stale warning", () => {
     useCiRunsStore.setState({ byConversation: { c1: [ciRun({ runId: "ci_ab12" })] } });
-    render(
+    renderInSession(
       <ToolCard
         name="Bash"
         arguments={{ command }}
@@ -65,7 +80,7 @@ describe("ToolCard for omnigent ci run", () => {
 
   it("shows a run the agent typed into a terminal", () => {
     useCiRunsStore.setState({ byConversation: { c1: [ciRun({ failed: 1 })] } });
-    render(
+    renderInSession(
       <ToolCard
         name="sys_terminal_send"
         arguments={{ terminal: "zsh", session: "ci", text: command }}
@@ -77,7 +92,7 @@ describe("ToolCard for omnigent ci run", () => {
   });
 
   it("leaves other shell rows alone", () => {
-    render(
+    renderInSession(
       <ToolCard
         name="Bash"
         arguments={{ command: "pytest -q" }}

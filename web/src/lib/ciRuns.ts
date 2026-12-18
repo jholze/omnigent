@@ -116,7 +116,7 @@ export function isDetachedCiCommand(command: string): boolean {
 
 // `omnigent ci run: NOT CONNECTED — session s on http://x (session): HTTP 401 …`, or the
 // result line's `· NOT CONNECTED to http://x (HTTP 401, 3 reports lost)`.
-const NOT_CONNECTED_RE = /(?:omnigent ci run: NOT CONNECTED — | · NOT CONNECTED to )([^\n]+)/;
+const NOT_CONNECTED_RE = /(?:omnigent ci run: NOT CONNECTED — | · NOT CONNECTED (?:to )?)([^\n]+)/;
 
 /** Why `omnigent ci run` could not report to its session, from its output; else `null`. */
 export function ciNotConnectedReason(output: string | null): string | null {
@@ -124,7 +124,7 @@ export function ciNotConnectedReason(output: string | null): string | null {
   return reason ? reason.replace(/\. The run continues.*$/, "").trim() : null;
 }
 
-/** The run id a detached `omnigent ci run` printed. */
+/** The run id printed by `omnigent ci run`. */
 export function ciRunIdFromOutput(output: string | null): string | null {
   return output ? (/Started CI run (ci_[A-Za-z0-9_-]+)/.exec(output)?.[1] ?? null) : null;
 }
@@ -229,11 +229,12 @@ export function summarizeCi(
   const running = current.filter((run) => run.status === "running");
   const pendingChecks = checks.some((check) => check.pending > 0);
   const broken = current.some((run) => run.status === "failed" || run.status === "error");
+  const cancelled = current.some((run) => run.status === "cancelled");
   let percent: number | null = null;
   if (running.length > 0) {
     const known = running.filter((run) => run.percent !== null);
     if (known.length > 0) {
-      const weight = (run: CiRun) => run.total ?? 1;
+      const weight = (run: CiRun) => Math.max(1, run.total ?? 1);
       const totalWeight = known.reduce((sum, run) => sum + weight(run), 0);
       percent = Math.round(
         known.reduce((sum, run) => sum + (run.percent ?? 0) * weight(run), 0) / totalWeight,
@@ -245,9 +246,9 @@ export function summarizeCi(
       ? "running"
       : failures > 0 || broken
         ? "failed"
-        : current.length > 0 || checks.length > 0
-          ? "passed"
-          : "idle";
+        : cancelled
+          ? "idle"
+          : "passed";
   const failedText = `${failures} failed`;
   const label =
     state === "running"
@@ -255,7 +256,11 @@ export function summarizeCi(
         ? `CI ${percent}% · ${failedText}`
         : `CI running · ${failedText}`
       : state === "failed"
-        ? `CI ${failedText}`
-        : "CI passed";
+        ? failures > 0
+          ? `CI ${failedText}`
+          : "CI failed"
+        : state === "idle"
+          ? "CI cancelled"
+          : "CI passed";
   return { state, percent, failures, label };
 }

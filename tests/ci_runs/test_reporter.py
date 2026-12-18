@@ -63,7 +63,7 @@ def test_reports_progress_final_state_and_wakes_the_agent(tmp_path: Path) -> Non
 
     runs = [CiRun.model_validate(data) for kind, data in posted if kind == "ci_run"]
     assert runs[0].status == "running" and runs[-1].status == "failed"
-    assert all(item.run_id == "ci_test1" for item in runs)
+    assert all(item.run_id == "ci_test1" and item.command is None for item in runs)
     kind, wake = posted[-1]
     assert kind == "message" and wake["is_meta"] is True
     text = wake["content"][0]["text"]  # type: ignore[index]
@@ -71,11 +71,18 @@ def test_reports_progress_final_state_and_wakes_the_agent(tmp_path: Path) -> Non
     assert "first failure tests/a.py::test_c" in text
 
 
-def test_runs_without_a_session_and_reports_a_missing_program(tmp_path: Path) -> None:
+def test_missing_program_reports_and_wakes_the_agent(tmp_path: Path) -> None:
+    posted: Posted = []
     exit_code, run = run_and_report(
-        name="x", command=["/nonexistent/program"], post=None, log_path=tmp_path / "x.log"
+        name="x",
+        command=["/nonexistent/program"],
+        post=_poster(posted),
+        log_path=tmp_path / "x.log",
+        notify_agent=True,
     )
     assert exit_code == 127 and run.status == "error"
+    assert [kind for kind, _ in posted] == ["ci_run", "ci_run", "message"]
+    assert posted[1][1]["status"] == "error"
 
 
 @pytest.mark.parametrize("workers", [None, "2"])
@@ -108,6 +115,37 @@ def test_plugin_reports_each_outcome_live(tmp_path: Path, workers: str | None) -
     assert run.first_failure is not None
     assert run.first_failure.endswith(("test_sample.py::test_bad", "test_sample.py::test_error"))
     assert run.status == "failed"
+
+
+@pytest.mark.parametrize("workers", [None, "2"])
+def test_plugin_counts_teardown_failure_without_terminal_summary(
+    tmp_path: Path, workers: str | None
+) -> None:
+    suite = tmp_path / "test_teardown.py"
+    suite.write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+            @pytest.fixture
+            def resource():
+                yield
+                raise RuntimeError("could not release")
+
+            def test_teardown(resource):
+                pass
+            """
+        ),
+        encoding="utf-8",
+    )
+    command = [sys.executable, "-m", "pytest", "-p", "no:terminal", str(suite)]
+    if workers:
+        command[3:3] = ["-n", workers]
+    _, run = run_and_report(
+        name="teardown", command=command, post=None, log_path=tmp_path / "r.log"
+    )
+    assert (run.status, run.passed, run.errors, run.total) == ("failed", 0, 1, 1)
+    assert run.first_failure and run.first_failure.endswith("test_teardown.py::test_teardown")
 
 
 def test_plugin_environment_appends_to_existing_settings(tmp_path: Path) -> None:

@@ -51,6 +51,7 @@ describe("ciRunNameFromCommand", () => {
     expect(isDetachedCiCommand("omnigent ci run --detach --name a -- x")).toBe(true);
     expect(isDetachedCiCommand("omnigent ci run --name a -- x --detach")).toBe(false);
     expect(ciRunIdFromOutput("Started CI run ci_ab12 (a) in the background.")).toBe("ci_ab12");
+    expect(ciRunIdFromOutput("Started CI run ci_ab12 (a).")).toBe("ci_ab12");
   });
 });
 
@@ -119,6 +120,21 @@ describe("summarizeCi", () => {
     ]);
     expect(summary?.state).toBe("passed");
     expect(summary?.label).toBe("CI passed");
+  });
+
+  it("keeps zero-test progress finite", () => {
+    expect(summarizeCi([ciRun({ total: 0, percent: 42 })])?.percent).toBe(42);
+  });
+
+  it("gives correct labels for cancellation and command errors", () => {
+    expect(summarizeCi([ciRun({ status: "cancelled" })])).toMatchObject({
+      state: "idle",
+      label: "CI cancelled",
+    });
+    expect(summarizeCi([ciRun({ status: "error" })])).toMatchObject({
+      state: "failed",
+      label: "CI failed",
+    });
   });
 
   it("turns red on failing PR checks", () => {

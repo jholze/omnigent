@@ -90,6 +90,8 @@ async def test_ci_run_rejects_malformed_payloads(client: httpx.AsyncClient) -> N
         (_run(status="exploded"), "status"),
         (_run(run_id="../etc"), "run_id"),
         (_run(percent=140), "percent"),
+        (_run(updated_at="Infinity"), "updated_at"),
+        (_run(run_id="ci_0001\n"), "run_id"),
     ):
         resp = await _post(client, session_id, data)
         assert resp.status_code == 400, resp.text
@@ -113,3 +115,16 @@ def test_bot_push_carries_ids_and_counts_but_no_agent_text() -> None:
     data = ci_runs.bot_push_data(run)
     assert data["status"] == "failed" and data["failed"] == 1
     assert "Fork-CI" not in repr(data) and "test_b" not in repr(data)
+
+
+def test_ci_cache_evicts_old_sessions() -> None:
+    run = ci_runs.parse_ci_run(_run())
+    session_ids = [f"ci-session-{index}" for index in range(ci_runs.MAX_CACHED_SESSIONS + 1)]
+    try:
+        for session_id in session_ids:
+            ci_runs.store_ci_run(session_id, run)
+        assert ci_runs.ci_runs_for(session_ids[0]) == []
+        assert ci_runs.ci_runs_for(session_ids[-1]) == [run]
+    finally:
+        for session_id in session_ids:
+            ci_runs.forget_session(session_id)

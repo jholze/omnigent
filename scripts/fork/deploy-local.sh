@@ -137,8 +137,15 @@ restart_local_mode() {
     fi
     for _ in $(seq 1 "${LOCAL_KICKSTART_POLLS}"); do
       sleep "${POLL_SLEEP}"
-      curl -fsS -m 3 "${URL}/health" >/dev/null 2>&1 && { ok=1; break; }
+      if [ -n "$(server_pids)" ] && ! alive_old && curl -fsS -m 3 "${URL}/health" >/dev/null 2>&1; then
+        ok=1
+        break
+      fi
     done
+  fi
+  if [ "${ok}" != 1 ]; then
+    echo "local server did not restart with a new healthy process" >&2
+    return 1
   fi
 }
 
@@ -467,13 +474,13 @@ main() {
   "${HOME}/.local/bin/omnigent" --version
 
   # 4. Restart the active launch layout.
+  local restart=restart_local_mode
   if [ "${server_mode}" = 1 ]; then
-    if ! restart_server_mode; then
-      echo "DEPLOY CHECK FAILED. Backups: ${BACKUPS}/db-${ts}, ${BACKUPS}/plist-${ts}" >&2
-      exit 1
-    fi
-  else
-    restart_local_mode
+    restart=restart_server_mode
+  fi
+  if ! "${restart}"; then
+    echo "DEPLOY CHECK FAILED. Backups: ${BACKUPS}/db-${ts}, ${BACKUPS}/plist-${ts}" >&2
+    exit 1
   fi
 
   # 5. Verify.

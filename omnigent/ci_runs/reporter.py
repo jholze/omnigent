@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import queue
-import shlex
 import subprocess
 import sys
 import threading
@@ -76,13 +75,11 @@ class CiRunTracker:
         *,
         run_id: str,
         name: str,
-        command: Sequence[str],
         log_path: Path,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.run_id = run_id
         self.name = name
-        self.command = shlex.join(command)[:500]
         self.log_path = log_path
         self.clock = clock
         self.progress = PytestProgress()
@@ -96,7 +93,7 @@ class CiRunTracker:
         progress = self.progress
         eta: int | None = None
         if status == "running" and progress.percent and 0 < progress.percent < 100:
-            elapsed = now - self.started_at
+            elapsed = max(0, now - self.started_at)
             eta = round(elapsed * (100 - progress.percent) / progress.percent)
         return CiRun.model_validate(
             {
@@ -116,7 +113,6 @@ class CiRunTracker:
                 "exit_code": exit_code,
                 "first_failure": progress.first_failure,
                 "log_path": str(self.log_path),
-                "command": self.command,
             }
         )
 
@@ -180,9 +176,7 @@ def run_and_report(
     log_path.parent.mkdir(parents=True, exist_ok=True)
     events_path = log_path.with_name(f"{log_path.name}.events.jsonl")
     events_path.write_text("", encoding="utf-8")
-    tracker = CiRunTracker(
-        run_id=run_id, name=name, command=command, log_path=log_path, clock=clock
-    )
+    tracker = CiRunTracker(run_id=run_id, name=name, log_path=log_path, clock=clock)
 
     def report(run: CiRun, *, force: bool = False) -> None:
         if post is not None and tracker.due(run, force=force):
@@ -211,6 +205,8 @@ def run_and_report(
             log.write(f"omnigent ci run: cannot start {command[0]!r}: {exc}\n")
             run = tracker.snapshot(status="error", exit_code=127)
             report(run, force=True)
+            if notify_agent and post is not None:
+                post("message", wake_message(run))
             return 127, run
         assert process.stdout is not None
         reader = threading.Thread(target=_pump, args=(process.stdout, lines), daemon=True)

@@ -105,13 +105,13 @@ class PytestProgress:
             return False
         if match := (_VERBOSE_LINE.match(text) or _XDIST_VERBOSE_LINE.match(text)):
             self._count(_WORD_OUTCOMES[match.group("outcome")], match.group("nodeid"))
-            self.percent = int(match.group("percent"))
+            self.percent = min(100, int(match.group("percent")))
             return True
         if match := _PROGRESS_LINE.match(text):
             for char in match.group("chars"):
                 if outcome := _CHAR_OUTCOMES.get(char):
                     self._count(outcome)
-            self.percent = int(match.group("percent"))
+            self.percent = min(100, int(match.group("percent")))
             return True
         return False
 
@@ -127,13 +127,14 @@ class PytestProgress:
         if kind == "collected" and isinstance(event.get("total"), int):
             self.total = max(0, event["total"])
             return True
-        if kind == "report" and event.get("outcome") in PLUGIN_OUTCOMES:
+        outcome = event.get("outcome")
+        if kind == "report" and isinstance(outcome, str) and outcome in PLUGIN_OUTCOMES:
             if not self.from_plugin:
                 # Switch sources: drop counts already parsed from text.
                 self.passed = self.failed = self.skipped = self.errors = 0
                 self.from_plugin = True
             nodeid = event.get("nodeid")
-            self._count(event["outcome"], nodeid if isinstance(nodeid, str) else None)
+            self._count(outcome, nodeid if isinstance(nodeid, str) else None)
             if self.total:
                 self.percent = min(100, self.done * 100 // self.total)
             return True

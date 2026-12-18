@@ -75,6 +75,7 @@ def test_foreground_run_reports_and_passes_through_the_exit_code(
     result = _run_cli(tmp_path, code="print('3 passed in 0.01s'); raise SystemExit(0)")
     assert result.exit_code == 0, result.output
     assert result.output.strip().splitlines()[-1].startswith("CI unit: passed — 3 passed in ")
+    assert result.output.splitlines()[0].startswith("Started CI run ci_")
     assert "NOT CONNECTED" not in result.output
     assert seen[0].method == "GET" and seen[0].url.path == "/v1/sessions/s1"
     posts = [request for request in seen if request.method == "POST"]
@@ -114,11 +115,15 @@ def test_make_reporter_prefers_the_session_server_over_config(
 
 
 @pytest.mark.parametrize(
-    ("status", "promise"),
-    [(200, "no need to poll"), (401, "A message may not arrive when it ends")],
+    ("status", "notify", "promise"),
+    [
+        (200, True, "no need to poll"),
+        (401, True, "A message may not arrive when it ends"),
+        (200, False, "Session notification is disabled"),
+    ],
 )
 def test_detach_hands_the_checked_server_to_the_background_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, promise: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, notify: bool, promise: str
 ) -> None:
     from omnigent.cli import cli
 
@@ -134,6 +139,7 @@ def test_detach_hands_the_checked_server_to_the_background_run(
             "ci",
             "run",
             "--detach",
+            *([] if notify else ["--no-notify"]),
             "--name",
             "DB",
             "--log",
@@ -149,6 +155,7 @@ def test_detach_hands_the_checked_server_to_the_background_run(
     args = started[0]["args"]
     assert args[-3:] == ["--", "pytest", "-x"]
     assert "--notify" in args and args[args.index("--session") + 1] == "s9"
+    assert ("--no-notify" in args) is not notify
     assert args[args.index("--server") + 1] == "http://session.example"
     assert started[0]["start_new_session"] is True
 

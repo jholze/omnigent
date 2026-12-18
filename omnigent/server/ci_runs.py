@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict
 from typing import Any
 
+from cachetools import LRUCache
 from pydantic import ValidationError
 
 from omnigent.ci_runs.model import CiRun
@@ -19,7 +20,10 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 MAX_RUNS_PER_SESSION = 8
-_cache: WorkspaceScopedCache[str, OrderedDict[str, CiRun]] = WorkspaceScopedCache()
+MAX_CACHED_SESSIONS = 2048
+_cache: WorkspaceScopedCache[str, OrderedDict[str, CiRun]] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=MAX_CACHED_SESSIONS)
+)
 _lock = threading.Lock()
 
 

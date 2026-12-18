@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getMe, login, logout, signOutOfBrowserSession } from "./accountsApi";
+import { getGoogleStatus, getMe, login, logout, signOutOfBrowserSession } from "./accountsApi";
 
 const fetchMock = vi.fn();
 
@@ -38,6 +38,14 @@ describe("accountsApi base path", () => {
     fetchMock.mockResolvedValue(jsonResponse({ id: "u1", is_admin: false }));
     await getMe();
     expect(fetchMock.mock.calls[0][0]).toBe("/proxy/6767/auth/me");
+  });
+});
+
+describe("getGoogleStatus", () => {
+  it("falls back when the optional endpoint returns the SPA document", async () => {
+    fetchMock.mockResolvedValue(new Response("<!doctype html>", { status: 200 }));
+    await expect(getGoogleStatus()).resolves.toEqual({ configured: false, bindEmail: null });
+    expect(fetchMock.mock.calls[0][0]).toBe("/proxy/6767/auth/google/status");
   });
 });
 
