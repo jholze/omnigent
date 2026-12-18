@@ -1212,10 +1212,10 @@ async def retry_forward(
     if channel is None:
         raise OmnigentError("Message not found", code=ErrorCode.NOT_FOUND)
     await asyncio.to_thread(require_read, chat_store, channel, principal_id)
-    acting = await _acting_principal(chat_store, principal_id)
-    author_owner = await _acting_principal(chat_store, message.author_id)
-    if principal_id != message.author_id and (acting is None or acting != author_owner):
-        raise OmnigentError("only the author may retry this forward", code=ErrorCode.FORBIDDEN)
+    if principal_id != message.author_id:
+        author_owner = await _acting_principal(chat_store, message.author_id)
+        if principal_kind(principal_id) != "user" or principal_id != author_owner:
+            raise OmnigentError("only the author may retry this forward", code=ErrorCode.FORBIDDEN)
     if state == "forwarded":
         return state
     if state != "failed" or message.thread_root_id is None:

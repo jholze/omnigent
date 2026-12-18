@@ -270,10 +270,11 @@ async def test_ac_aap_025_grokbot_routine_payload_has_the_fixed_shape_and_no_mod
     """AC-AAP-025: fixed routine payload shape with Bearer auth and no model text."""
     monkeypatch.setenv("OMNIGENT_PUBLIC_BASE_URL", "https://omnigent.example.com")
     bot = world.make_bot("routine-bot", callback=False)
-    sealed = encrypt_callback_auth(bot.account_id, "routine-key-123")
+    url = "https://127.0.0.1:9150/hook"
+    sealed = encrypt_callback_auth(bot.account_id, "routine-key-123", callback_url=url)
     assert world.push_store.set_callback(
         bot.account_id,
-        webhook_url="https://127.0.0.1:9150/hook",
+        webhook_url=url,
         callback_type="grokbot_routine",
         callback_auth=sealed,
         push_events=None,
@@ -591,6 +592,18 @@ async def test_ac_aap_031_a_row_leased_by_a_dead_process_is_reclaimed_with_its_e
     assert [r.event_id for r in first] == [event_id]
     assert during == []
     assert [r.event_id for r in after] == [event_id]
+    assert not store.mark_delivered(first[0], http_code=200, now_us=now + 5_000_001)
+    assert store.mark_delivered(after[0], http_code=200, now_us=now + 5_000_002)
+    assert not store.mark_failed(
+        first[0],
+        http_code=503,
+        error_code="http_503",
+        next_attempt_at=now + 6_000_000,
+        dead_letter=False,
+    )
+    saved = store.get_row(event_id)
+    assert saved is not None
+    assert saved.status == "delivered"
 
 
 # ── DNS rebinding: deliveries pin the validated address (AC-AAP-026) ─
@@ -606,7 +619,9 @@ def _resolver(*addresses: str):
 
 
 def _plain_request(url: str) -> Any:
-    return bot_push._Request(url=url, body="{}", headers={"Content-Type": "application/json"})
+    return bot_push.CallbackRequest(
+        url=url, body="{}", headers={"Content-Type": "application/json"}
+    )
 
 
 async def test_ac_aap_026_pin_request_connects_to_the_checked_ip_with_host_and_sni() -> None:
@@ -649,6 +664,26 @@ async def test_ac_aap_026_ip_literal_callbacks_are_not_re_resolved() -> None:
     """AC-AAP-026: an IP literal was judged directly and is sent unchanged."""
     request = _plain_request(f"https://{PUBLIC_IP}/hook")
     assert bot_push.pin_request(request) is request
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://[invalid/hook", "https://bot.example.com:invalid/hook", "https://10.0.0.1/hook"],
+)
+async def test_invalid_callback_fails_closed_before_transport(url: str) -> None:
+    assert bot_push.pin_request(_plain_request(url), allow_localhost=False) == "callback_rejected"
+
+
+async def test_signature_verification_handles_malformed_receiver_input() -> None:
+    body = "{}"
+    signature = bot_push.sign_v1("test-key", 1, body)
+    headers = {"secrets": ["test-key"], "timestamp": 1, "now": 1}
+    malformed = "v1=" + "é" * 64
+    assert not bot_push.verify_signature(**headers, signature_header=malformed, body=body)
+    assert bot_push.verify_signature(
+        **headers, signature_header=f"{malformed}, {signature}", body=body
+    )
+    assert not bot_push.verify_signature(**headers, signature_header=signature, body=b"\xff")
 
 
 async def test_ac_aap_026_delivery_uses_the_pinned_address(

@@ -13,7 +13,7 @@ import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -130,7 +130,7 @@ class BotPushStore:
     ) -> bool:
         """Store the callback of a live account. ``callback_auth`` is ciphertext.
 
-        A ``None`` ``callback_auth`` keeps the stored value.
+        A ``None`` ``callback_auth`` keeps the stored value for the same callback.
         """
         events = None if push_events is None else json.dumps(sorted(set(push_events)))
 
@@ -138,30 +138,36 @@ class BotPushStore:
             row = _account_row(session, account_id)
             if row is None or row.revoked_at is not None:
                 return False
+            if (
+                callback_auth is not None
+                or row.webhook_url != webhook_url
+                or row.callback_type != callback_type
+            ):
+                row.callback_auth = callback_auth
             row.webhook_url = webhook_url
             row.callback_type = callback_type
-            if callback_auth is not None:
-                row.callback_auth = callback_auth
             row.push_events = events
             session.flush()
             return True
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback", _write)
 
-    def set_callback_auth(self, account_id: str, *, callback_auth: str) -> bool:
-        """Update only the callback_auth ciphertext of a live account.
-
-        :param callback_auth: AES-GCM ciphertext produced by ``encrypt_callback_auth``.
-        :returns: ``True`` when updated, ``False`` when the account is not live.
-        """
+    def set_callback_auth(self, account_id: str, *, callback_url: str, callback_auth: str) -> bool:
+        """Store ciphertext only for a live account with the authorized callback URL."""
 
         def _write(session: Session) -> bool:
-            row = _account_row(session, account_id)
-            if row is None or row.revoked_at is not None:
-                return False
-            row.callback_auth = callback_auth
-            session.flush()
-            return True
+            updated_id = session.execute(
+                update(SqlChatAgentAccount)
+                .where(
+                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                    SqlChatAgentAccount.id == account_id,
+                    SqlChatAgentAccount.revoked_at.is_(None),
+                    SqlChatAgentAccount.webhook_url == callback_url,
+                )
+                .values(callback_auth=callback_auth)
+                .returning(SqlChatAgentAccount.id)
+            ).scalar_one_or_none()
+            return updated_id is not None
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback_auth", _write)
 
@@ -265,6 +271,7 @@ class BotPushStore:
                     )
                     .order_by(SqlChatAgentOutbox.next_attempt_at.asc())
                     .limit(limit)
+                    .with_for_update(skip_locked=True)
                 )
                 .scalars()
                 .all()
@@ -284,7 +291,7 @@ class BotPushStore:
         """Lease one pending row now, regardless of ``next_attempt_at``."""
 
         def _write(session: Session) -> OutboxRow | None:
-            row = _outbox_row(session, event_id)
+            row = _outbox_row(session, event_id, lock=True)
             if row is None or row.status != PENDING:
                 return None
             row.status = LEASED
@@ -295,45 +302,45 @@ class BotPushStore:
 
         return run_write_transaction(self._session_immediate, "lease_bot_push_row", _write)
 
-    def mark_delivered(self, event_id: str, *, http_code: int, now_us: int) -> None:
-        """Record a 2xx answer."""
+    def mark_delivered(self, lease: OutboxRow, *, http_code: int, now_us: int) -> bool:
+        """Record a 2xx answer if this worker still holds the lease."""
 
-        def _write(session: Session) -> None:
-            row = _outbox_row(session, event_id)
+        def _write(session: Session) -> bool:
+            row = _leased_outbox_row(session, lease)
             if row is None:
-                return
+                return False
             row.status = DELIVERED
             row.lease_until = None
             row.last_http_code = http_code
             row.last_error_code = None
             row.delivered_at = now_us
-            session.flush()
+            return True
 
-        run_write_transaction(self._session_immediate, "mark_bot_push_delivered", _write)
+        return run_write_transaction(self._session_immediate, "mark_bot_push_delivered", _write)
 
     def mark_failed(
         self,
-        event_id: str,
+        lease: OutboxRow,
         *,
         http_code: int | None,
         error_code: str,
         next_attempt_at: int,
         dead_letter: bool,
-    ) -> None:
+    ) -> bool:
         """Record a failed attempt; schedule the next one or dead-letter the row."""
 
-        def _write(session: Session) -> None:
-            row = _outbox_row(session, event_id)
+        def _write(session: Session) -> bool:
+            row = _leased_outbox_row(session, lease)
             if row is None:
-                return
+                return False
             row.status = DEAD_LETTER if dead_letter else PENDING
             row.lease_until = None
             row.last_http_code = http_code
             row.last_error_code = error_code[:64]
             row.next_attempt_at = next_attempt_at
-            session.flush()
+            return True
 
-        run_write_transaction(self._session_immediate, "mark_bot_push_failed", _write)
+        return run_write_transaction(self._session_immediate, "mark_bot_push_failed", _write)
 
     def retry(self, event_id: str, *, account_ids: Iterable[str] | None, now_us: int) -> bool:
         """Move a dead-lettered row back to pending with a fresh attempt budget.
@@ -396,16 +403,31 @@ def _account_row(session: Session, account_id: str) -> SqlChatAgentAccount | Non
         return None
 
 
-def _outbox_row(session: Session, event_id: str) -> SqlChatAgentOutbox | None:
+def _outbox_row(
+    session: Session, event_id: str, *, lock: bool = False
+) -> SqlChatAgentOutbox | None:
     try:
+        statement = select(SqlChatAgentOutbox).where(
+            SqlChatAgentOutbox.workspace_id == current_workspace_id(),
+            SqlChatAgentOutbox.event_id == event_id,
+        )
         return session.execute(
-            select(SqlChatAgentOutbox).where(
-                SqlChatAgentOutbox.workspace_id == current_workspace_id(),
-                SqlChatAgentOutbox.event_id == event_id,
-            )
+            statement.with_for_update() if lock else statement
         ).scalar_one_or_none()
     except ValueError:
         return None
+
+
+def _leased_outbox_row(session: Session, lease: OutboxRow) -> SqlChatAgentOutbox | None:
+    row = _outbox_row(session, lease.event_id, lock=True)
+    if (
+        row is None
+        or row.status != LEASED
+        or row.attempts != lease.attempts
+        or row.lease_until != lease.lease_until
+    ):
+        return None
+    return row
 
 
 def _to_account(row: SqlChatAgentAccount) -> PushAccount:

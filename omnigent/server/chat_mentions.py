@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-_MENTION_RE = re.compile(r"<@(user|agent_account|omnigent_agent):([^>]+)>")
+_MENTION_RE = re.compile(r"<@(user|agent_account|omnigent_agent):([^<>\r\n]+)>")
 
 
 @dataclass(frozen=True)

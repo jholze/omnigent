@@ -235,7 +235,14 @@ def _parse_cursor(raw: str | None) -> tuple[int, str] | None:
     if raw is None or raw == "":
         return None
     created_raw, separator, message_id = raw.partition(":")
-    if separator != ":" or not created_raw.isdigit() or not message_id:
+    if (
+        separator != ":"
+        or not created_raw.isascii()
+        or not created_raw.isdecimal()
+        or len(created_raw) > 19
+        or int(created_raw) > 2**63 - 1
+        or not message_id
+    ):
         raise OmnigentError("cursor must be created_at:id", code=ErrorCode.INVALID_CURSOR)
     return int(created_raw), message_id
 
@@ -794,8 +801,7 @@ def create_chat_router(
 
         Unknown ids and a ``created_at`` that does not match the message are
         422 and leave the cursor unchanged. A forward move notifies only the
-        caller (FR-009). The body is returned with status 204 so MCP can read
-        the cursor.
+        caller (FR-009). The response contains the stored cursor.
         """
         caller = _resolve_caller(request, auth_provider)
         message_id = body.id or body.message_id
@@ -832,7 +838,6 @@ def create_chat_router(
                 message_id=cursor.last_read_id,
             )
         return JSONResponse(
-            status_code=204,
             content={
                 "channel_id": cursor.channel_id,
                 "thread_root_id": cursor.thread_root_id,

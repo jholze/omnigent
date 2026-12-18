@@ -18,7 +18,7 @@ import pytest
 import omnigent.server.mcp_endpoint as mcp_endpoint
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
-from omnigent.server.mcp_tool_meta import TOOLSET_BY_TOOL, toolset_of
+from omnigent.server.mcp_tool_meta import MIXED_ALIASES, TOOLSET_BY_TOOL, toolset_of
 from tests.server.chat_testkit import (
     AGENT_SECRET,
     JENS,
@@ -252,11 +252,44 @@ async def test_read_only_rejects_writes_before_the_backend(
     backend_guard: list[str],
 ) -> None:
     del runtime_init
-    async with _client(db_uri, tmp_path, monkeypatch, features=_ALL_FEATURES) as client:
-        for name in ("create_session", "session_files", "chat_post", "onboarding_reset"):
+    async with _client(
+        db_uri, tmp_path, monkeypatch, features=_ALL_FEATURES, automations=True
+    ) as client:
+        tools = await _tools(client)
+        writes = {tool["name"] for tool in tools if not tool["annotations"]["readOnlyHint"]}
+        for name in sorted(writes | MIXED_ALIASES):
             result = await _call(client, name, {"confirm": True}, query={"read_only": "true"})
             assert result["isError"] is True, name
             assert _error_code(result) == "read_only_mode", name
+        ordering = await _call(
+            client,
+            "project",
+            {"action": "order", "ordered_project_ids": None, "confirm": True},
+            query={"read_only": "true"},
+        )
+        assert _error_code(ordering) == "read_only_mode"
+    assert backend_guard == []
+
+
+async def test_malformed_tool_action_and_non_utf8_body(
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_guard: list[str],
+) -> None:
+    del runtime_init
+    async with _client(db_uri, tmp_path, monkeypatch) as client:
+        for name in ("session_files", "session_files_read"):
+            result = await _call(client, name, {"action": []})
+            assert _error_code(result) == "invalid_arguments"
+        response = await client.post(
+            "/mcp",
+            headers={**headers_for(JENS), "Content-Type": "application/json"},
+            content=b"\xff",
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == -32700
     assert backend_guard == []
 
 
@@ -348,8 +381,9 @@ async def test_oversized_results_become_a_valid_truncation_envelope(
         return {"rows": ["x" * 100] * 50}
 
     monkeypatch.setattr(mcp_endpoint, "_call_tool", fake)
-    async with _client(db_uri, tmp_path, monkeypatch) as client:
+    async with _client(db_uri, tmp_path, monkeypatch, features="team_chat") as client:
         result = await _call(client, "list_sessions", {})
+        chat_result = await _call(client, "chat_list_channels", {})
     text = result["content"][0]["text"]
     assert len(text.encode()) <= cap
     envelope = json.loads(text)
@@ -358,6 +392,9 @@ async def test_oversized_results_become_a_valid_truncation_envelope(
     assert envelope["original_bytes"] > cap
     assert envelope["preview"].startswith('{"rows":["xxx')
     assert "paginate" in envelope["hint"]
+    assert chat_result["isError"] is True
+    assert _error_code(chat_result) == "response_too_large"
+    assert len(chat_result["content"][0]["text"].encode()) <= cap
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +402,6 @@ async def test_oversized_results_become_a_valid_truncation_envelope(
 # ---------------------------------------------------------------------------
 
 from omnigent.server.mcp_tool_meta import (  # noqa: E402
-    MIXED_ALIASES,
     alias_canonical,
 )
 

@@ -48,7 +48,7 @@ async def test_ac_088c_agent_unread_then_read_then_human_403(chat_client, db_uri
         json={"created_at": message["created_at"], "id": message["id"]},
         headers=headers_for(token=token),
     )
-    assert marked.status_code == 204, marked.text
+    assert marked.status_code == 200, marked.text
     again = await chat_client.get("/v1/chat/unread", headers=headers_for(token=token))
     assert again.json()["items"] == []
 

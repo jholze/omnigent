@@ -588,7 +588,7 @@ async def _handle_post(request: Request, auth_provider: AuthProvider | None) -> 
     raw = await request.body()
     try:
         message = json.loads(raw) if raw else None
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return _rpc_error(None, -32700, "Parse error", status=400)
     if not isinstance(message, dict):
         return _rpc_error(None, -32600, "Invalid request", status=400)
@@ -810,10 +810,17 @@ class _Scope:
         return not self.read_only or is_read_only(name)
 
 
+def read_only_requested(request: Request) -> bool:
+    """Keep the request read-only if any supplied value opts in."""
+    return any(
+        value.strip().lower() in {"1", "true", "yes"}
+        for value in request.query_params.getlist("read_only")
+    )
+
+
 def _request_scope(request: Request) -> _Scope:
     """Read the scoping query. An unknown toolset is a clean ``-32602``."""
     query = request.query_params
-    read_only = query.get("read_only", "").strip().lower() in {"1", "true", "yes"}
     raw = query.get("toolsets", "").strip()
     toolsets = None
     if raw:
@@ -821,7 +828,7 @@ def _request_scope(request: Request) -> _Scope:
             toolsets = parse_toolsets(raw)
         except ValueError as exc:
             raise _RpcFailure(-32602, str(exc)) from None
-    return _Scope(read_only=read_only, toolsets=toolsets)
+    return _Scope(read_only=read_only_requested(request), toolsets=toolsets)
 
 
 def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list[dict[str, Any]]:
@@ -898,7 +905,7 @@ async def _guard_agent_call(
         )
     store = getattr(request.app.state, "team_chat_store", None)
     touch = getattr(store, "touch_agent_last_seen", None)
-    if touch is not None:
+    if touch is not None and not read_only_requested(request):
         await asyncio.to_thread(touch, user_id)
     return None
 
@@ -987,10 +994,16 @@ def _chat_success_result(name: str, data: dict[str, Any], version: str) -> dict[
     """Text block plus structured content when the protocol allows it."""
     from omnigent.server.mcp_chat import untrusted_text
 
-    if name in {"chat_read", "chat_unread"}:
-        text = untrusted_text(data)
-    else:
-        text = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    text = untrusted_text(data) if name in {"chat_read", "chat_unread"} else encoded
+    limit = _max_response_bytes()
+    if max(len(text.encode()), len(encoded.encode())) > limit:
+        return _chat_failure_result(
+            "Response exceeded size cap. Narrow filters or lower the page size.",
+            code="response_too_large",
+            http_status=413,
+            version=version,
+        )
     structured = data if _structured_output(version) else None
     return _tool_result(text, structured=structured)
 
@@ -1091,7 +1104,7 @@ def validate_tool_arguments(
     allowed_actions = SPLIT_TOOL_ACTIONS.get(name)
     if allowed_actions is not None:
         raw_action = args.get("action")
-        if raw_action not in allowed_actions:
+        if not isinstance(raw_action, str) or raw_action not in allowed_actions:
             raise ToolFailure(
                 f"invalid arguments for {name}: action must be one of "
                 + ", ".join(sorted(allowed_actions)),
@@ -1157,8 +1170,10 @@ async def _perform_call(
             # Truly unknown names fall through and keep their Unknown tool error.
             scope = _request_scope(request)
             # Resolve backward-compat alias to the canonical split tool for scope checks.
-            action = args.get("action") if isinstance(args, dict) else None
-            scope_name = alias_canonical(name, action, args if isinstance(args, dict) else None)
+            action = args.get("action")
+            if "action" in args and not isinstance(action, str):
+                raise ToolFailure("action must be a string", code="invalid_arguments")
+            scope_name = alias_canonical(name, action, args)
             if not scope.allows(scope_name):
                 if scope.toolsets is not None and toolset_of(scope_name) not in scope.toolsets:
                     raise ToolFailure(
@@ -1192,7 +1207,10 @@ async def _perform_call(
                 str(exc), code=exc.code, retry_after_seconds=exc.retry_after_seconds
             )
         if name in CHAT_TOOL_NAMES and isinstance(data, dict):
-            return _chat_success_result(name, data, version)
+            result = _chat_success_result(name, data, version)
+            if result.get("isError"):
+                outcome, error_code = "error", "response_too_large"
+            return result
         # A watched turn that ended failed keeps its observed fields but is
         # an error result; the marker never reaches the serialized payload.
         failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
