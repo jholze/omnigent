@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from dataclasses import replace
 from typing import Any
@@ -72,7 +72,11 @@ class TurnFallback:
                     and row.get("provider") == entry.provider
                     and (
                         row.get("model") == entry.model
-                        or (entry.quota_pool and row.get("quota_pool") == entry.quota_pool)
+                        or (
+                            row.get("reason") in ("usage_limit", "credit")
+                            and entry.quota_pool
+                            and row.get("quota_pool") == entry.quota_pool
+                        )
                     )
                     and row.get("reason") in QUOTA_REASONS
                     and isinstance(row.get("open_for_s"), (int, float))
@@ -84,8 +88,13 @@ class TurnFallback:
                 self.registry.seed(target, match["reason"], now + float(match["open_for_s"]))
                 continue
             health = self.registry.health(target)
-            if health.state != "closed" and (
-                health.last_failure is None or now - health.last_failure > _LOCAL_FAILURE_GRACE_S
+            if (
+                health.state != "closed"
+                and health.reason in QUOTA_REASONS
+                and (
+                    health.last_failure is None
+                    or now - health.last_failure > _LOCAL_FAILURE_GRACE_S
+                )
             ):
                 self.registry.reset(target)
 
@@ -139,7 +148,7 @@ class TurnFallback:
     # AC-3, AC-10, AC-11
     async def run(
         self, attempt: Callable[[int], AsyncGenerator[ExecutorEvent]]
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
         self.cancelled = False
         switches = 0
         last_failure = None
@@ -276,5 +285,6 @@ class TurnFallback:
             )
         else:
             # AC-3 All attempted alternates failed before dispatch. Try the primary once.
-            async for event in attempt(0):
-                yield event
+            async with aclosing(attempt(0)) as events:
+                async for event in events:
+                    yield event

@@ -15,6 +15,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakValueDictionary
 
 import cachetools
 from starlette.datastructures import Headers
@@ -53,7 +54,7 @@ _delivered: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache(
     lambda: cachetools.LRUCache(maxsize=_WAKE_MEMORY_MAX)
 )
 _locks: WorkspaceScopedCache[tuple[str, str], asyncio.Lock] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=_WAKE_MEMORY_MAX)
+    WeakValueDictionary
 )
 
 

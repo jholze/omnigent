@@ -17,6 +17,7 @@ from omnigent.stores.chat_store import (
     PostStatus,
 )
 from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture()
@@ -290,6 +291,53 @@ def test_omnigent_agent_mention_validates_handle(
     rows = _mention_rows(db_uri)
     assert ("omnigent_agent", "coder") in rows
     assert ("omnigent_agent", "ghost") not in rows
+
+
+def test_read_thread_mentions_cannot_fill_the_unread_page(
+    chat_store: SqlAlchemyChatStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("omnigent.stores.chat_store.sqlalchemy_store._UNREAD_LIMIT", 1)
+    author, reader = "writer@example.test", "reader@example.test"
+    channel = chat_store.bootstrap_channel("general", author)
+    chat_store.add_member(channel.id, reader)
+    root = chat_store.post_message(channel.id, author, "Thread").message
+    assert root is not None
+    first = chat_store.post_message(
+        channel.id, author, f"<@user:{reader}> First reply", thread_root_id=root.id
+    ).message
+    assert first is not None
+    chat_store.mark_read(channel.id, reader, first.id, thread_root_id=root.id)
+    second = chat_store.post_message(
+        channel.id, author, f"<@user:{reader}> Second reply", thread_root_id=root.id
+    ).message
+    assert second is not None
+    assert [item.message.id for item in chat_store.list_unread(reader)] == [second.id]
+
+
+def test_unread_dm_replies_classify_mentions_without_per_reply_queries(
+    chat_store: SqlAlchemyChatStore, db_uri: str
+) -> None:
+    author, reader = "writer@example.test", "reader@example.test"
+    channel = chat_store.get_or_create_dm([author, reader]).channel
+    assert channel is not None
+    root = chat_store.post_message(channel.id, author, "Thread").message
+    assert root is not None
+    assert (
+        chat_store.post_message(channel.id, author, "Reply", thread_root_id=root.id).message
+        is not None
+    )
+    with recorded_statements(db_uri) as first_read:
+        assert [item.reason for item in chat_store.list_unread(reader)] == ["dm", "dm"]
+
+    assert (
+        chat_store.post_message(
+            channel.id, author, f"<@user:{reader}> Another reply", thread_root_id=root.id
+        ).message
+        is not None
+    )
+    with recorded_statements(db_uri) as second_read:
+        assert [item.reason for item in chat_store.list_unread(reader)] == ["dm", "dm", "mention"]
+    assert len(second_read) == len(first_read)
 
 
 def test_paging_ascending_cursor(

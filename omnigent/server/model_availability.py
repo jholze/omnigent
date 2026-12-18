@@ -152,6 +152,8 @@ class AvailabilityRegistry:
         key = self._pool(target) if reason in ("usage_limit", "credit") else target
         with self._lock:
             row = self._rows.setdefault(key, Health())
+            if row.state != "closed" and (row.open_until is None or row.open_until >= open_until):
+                return
             row.state = "open"
             row.reason = reason
             row.open_until = open_until
@@ -263,8 +265,10 @@ class ProviderMonitor:
         self.registry = AvailabilityRegistry(settings.cooldown)
         self.chains = chain_entries(settings)
         self._lock = Lock()
-        # Session id -> (tenant, "provider/model", noted at epoch s, provider retry hint s).
-        self._failed_targets: OrderedDict[str, tuple[str, str, float, float]] = OrderedDict()
+        # (Workspace, session id) -> (tenant, target, time, retry hint).
+        self._failed_targets: OrderedDict[tuple[int, str], tuple[str, str, float, float]] = (
+            OrderedDict()
+        )
         self._low_warned: set[tuple[str, str, float | None]] = set()
 
     @property
@@ -345,25 +349,26 @@ class ProviderMonitor:
 
         A provider *retry_after* hint is kept even when an earlier note wins the target.
         """
+        key = (current_workspace_id(), session_id)
         with self._lock:
-            noted = self._failed_targets.get(session_id)
+            noted = self._failed_targets.get(key)
             if not replace and noted is not None:
                 if retry_after > 0:
-                    self._failed_targets[session_id] = (*noted[:3], retry_after)
+                    self._failed_targets[key] = (*noted[:3], retry_after)
                 return
-            self._failed_targets.pop(session_id, None)
-            self._failed_targets[session_id] = (tenant, target, now, retry_after)
+            self._failed_targets.pop(key, None)
+            self._failed_targets[key] = (tenant, target, now, retry_after)
             while len(self._failed_targets) > 4096:
                 self._failed_targets.popitem(last=False)
 
     def forget_failed_target(self, session_id: str) -> None:
         with self._lock:
-            self._failed_targets.pop(session_id, None)
+            self._failed_targets.pop((current_workspace_id(), session_id), None)
 
     def quota_block(self, session_id: str, reason: str, now: float) -> dict[str, Any]:
         """``{reason, target, retry_after_at}`` for a quota failure of *session_id*."""
         with self._lock:
-            noted = self._failed_targets.pop(session_id, None)
+            noted = self._failed_targets.pop((current_workspace_id(), session_id), None)
         target = retry_at = None
         if noted is not None and now - noted[2] <= _FAILURE_NOTE_TTL_S:
             tenant, target, noted_at, hint = noted

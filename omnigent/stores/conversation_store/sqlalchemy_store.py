@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -8800,14 +8800,15 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session, "finalize_routing_outcome", _write)
 
-    def get_labelled_routing_outcomes(
+    def get_routing_outcome_counts(
         self,
         harness: str,
-    ) -> list[dict[str, Any]]:
-        from omnigent.routing.outcome import labelled_outcomes_for_harness
+        models: Sequence[str],
+    ) -> dict[str, tuple[int, int]]:
+        from omnigent.routing.outcome import routing_outcome_counts
 
-        with self._session("get_labelled_routing_outcomes") as session:
-            return labelled_outcomes_for_harness(harness, session)
+        with self._session("get_routing_outcome_counts") as session:
+            return routing_outcome_counts(harness, models, session)
 
     def get_routing_outcome_for_session(
         self,

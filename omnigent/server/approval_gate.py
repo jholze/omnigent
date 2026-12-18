@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.approval_policy import (
     ApprovalDecision,
@@ -101,8 +102,7 @@ _stores_lock = threading.Lock()
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by unguessable elicitation_id
 _owner_cards: dict[str, tuple[float, _DecisionContext]] = {}
 # Escalations this process is waiting on, by session; read by the session snapshot.
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by session id; readers access-checked
-_waiting_by_session: dict[str, dict[str, Escalation]] = {}
+_waiting_by_session: WorkspaceScopedCache[str, dict[str, Escalation]] = WorkspaceScopedCache()
 
 
 def pending_approvals_for(session_id: str) -> list[dict[str, Any]]:
@@ -968,7 +968,7 @@ async def _wait_for_bots(
         if not disconnect.done():
             disconnect.cancel()
         waiting = _waiting_by_session.get(waiting_key)
-        if waiting is not None:
+        if waiting is not None and waiting.get(elicitation_id) is escalation:
             waiting.pop(elicitation_id, None)
             if not waiting:
                 _waiting_by_session.pop(waiting_key, None)

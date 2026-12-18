@@ -26,6 +26,8 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from omnigent.models.model_override import harness_supports_model_override
+
 if TYPE_CHECKING:
     from omnigent.server.model_availability import ProviderMonitor
     from omnigent.server.smart_routing import RoutingClient, RoutingResult
@@ -151,7 +153,6 @@ class LearnedRoutingClient:
         self._max_quality_drop = max_quality_drop
         self._timeout = timeout
         self.last_error: str | None = None
-        self._unsupported_harness_reason: str | None = None
 
     @property
     def permanently_unavailable(self) -> bool:
@@ -202,7 +203,11 @@ class LearnedRoutingClient:
         :returns: A :class:`RoutingResult` or ``None``.
         """
         self.last_error = None
-        self._unsupported_harness_reason = None
+        harness_skip_reason = None
+        if len(available_models) == 1:
+            harness = next(iter(available_models))
+            if not harness_supports_model_override(harness):
+                harness_skip_reason = f"harness {harness!r} does not support model override"
         try:
             learned = await asyncio.wait_for(
                 self._learned_route(available_models),
@@ -215,10 +220,6 @@ class LearnedRoutingClient:
         if learned is not None:
             return learned
 
-        # Latch and clear the skip reason before calling the judge so it is
-        # always visible even when the judge succeeds and clears last_error.
-        harness_skip_reason = self._unsupported_harness_reason
-        self._unsupported_harness_reason = None
         if harness_skip_reason:
             self.last_error = harness_skip_reason
 
@@ -255,7 +256,6 @@ class LearnedRoutingClient:
         available_models: dict[str, list[str]],
     ) -> RoutingResult | None:
         """Attempt learned selection; return None to fall back to judge."""
-        from omnigent.models.model_override import harness_supports_model_override
         from omnigent.server.smart_routing import RoutingResult
 
         # FR-3: for multi-harness calls, the judge selects the harness first;
@@ -266,19 +266,19 @@ class LearnedRoutingClient:
         result: RoutingResult | None = None
         for harness, models in available_models.items():
             if not harness_supports_model_override(harness):
-                self._unsupported_harness_reason = (
-                    f"harness {harness!r} does not support model override"
-                )
                 continue
             candidates = self._filter_available(models)
             if not candidates:
                 continue
-            outcomes = await asyncio.to_thread(
-                self._conversation_store.get_labelled_routing_outcomes, harness
+            counts = await asyncio.to_thread(
+                self._conversation_store.get_routing_outcome_counts, harness, candidates
             )
-            stats = _build_stats(outcomes)
+            stats = {
+                model: _ModelStats(model, passed, total)
+                for model, (passed, total) in counts.items()
+            }
             selection = select_cheapest_comparable(
-                candidates, stats, max_quality_drop=self._max_quality_drop
+                self._filter_available(candidates), stats, max_quality_drop=self._max_quality_drop
             )
             if selection is not None:
                 model, rationale = selection

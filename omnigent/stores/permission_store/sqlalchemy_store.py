@@ -689,11 +689,9 @@ class SqlAlchemyPermissionStore(PermissionStore):
             query_name_prefix="omnigent.permission_store",
             immediate=True,
         )
-        # resolve_access cache (see _RESOLVE_ACCESS_CACHE_TTL_ENV). An LRU keyed
-        # (conversation_id, user_id, account_generation) -> (expiry, access). IDs are
-        # globally unique, so grant/revoke can drop a whole session's entries —
-        # including the shared __public__ grant, which affects every user of
-        # that session — without depending on the ambient workspace context.
+        # The resolve_access cache is keyed by workspace, session and identity.
+        # Grant/revoke can invalidate every cached user for a session, including
+        # users whose access came from the public grant.
         # The hard entry cap bounds memory on a long-lived replica. Per store
         # instance, so each replica caches independently and tests get a fresh
         # cache with each store. ``_resolve_cache_clock`` is injectable for
@@ -701,7 +699,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         self._resolve_cache_ttl_s = _resolve_access_cache_ttl_s()
         self._resolve_cache_max_entries = _resolve_access_cache_max_entries()
         self._resolve_cache: collections.OrderedDict[
-            tuple[str, str, str | None, tuple[str, ...]],
+            tuple[str, int, str, str | None, tuple[str, ...]],
             tuple[float, ResolvedAccess],
         ] = collections.OrderedDict()
         self._resolve_cache_lock = threading.Lock()
@@ -1251,7 +1249,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
     def _resolve_cache_key(
         self, conversation_id: str, user_id: str
-    ) -> tuple[str, str, str | None, tuple[str, ...]]:
+    ) -> tuple[str, int, str, str | None, tuple[str, ...]]:
         """Cache identity includes the linked email so a new link is a miss.
 
         ``conversation_id`` stays first: invalidation scans ``key[0]``.
@@ -1260,6 +1258,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
         return (
             conversation_id,
+            current_workspace_id(),
             user_id,
             account_generation(user_id),
             tuple(sorted(principals(user_id))),

@@ -1826,11 +1826,14 @@ class OpenAIAgentsSDKExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
         fallback = self.fallback
         if fallback is None or self.build_alternate is None:
-            async for event in self._attempt(messages, tools, system_prompt, config):
-                yield event
+            async with contextlib.aclosing(
+                self._attempt(messages, tools, system_prompt, config)
+            ) as events:
+                async for event in events:
+                    yield event
             return
         build = self.build_alternate
 
@@ -1858,13 +1861,17 @@ class OpenAIAgentsSDKExecutor(Executor):
                 turn_config = replace(
                     config or ExecutorConfig(), model=fallback.plan.alternatives[index - 1].model
                 )
-            async for event in worker._attempt(messages, tools, system_prompt, turn_config):
-                yield event
+            async with contextlib.aclosing(
+                worker._attempt(messages, tools, system_prompt, turn_config)
+            ) as events:
+                async for event in events:
+                    yield event
 
         # FR-005
         fallback.sync_turn(config.extra if config else None)
-        async for event in fallback.run(attempt):
-            yield event
+        async with contextlib.aclosing(fallback.run(attempt)) as events:
+            async for event in events:
+                yield event
 
     async def _attempt(
         self,
@@ -1872,7 +1879,7 @@ class OpenAIAgentsSDKExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
         cfg = config or ExecutorConfig()
         # cfg.model (per-request /model override; agent name no longer
         # leaks here) wins over the spec default

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import desc, exists, select
+from sqlalchemy import desc, exists, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -442,7 +442,11 @@ class SqlAlchemySessionLifecycleStore(SessionLifecycleStore):
     ) -> None:
         leased_code = encode_session_lifecycle_outbox_status("leased")
         with self._session("mark_lifecycle_delivered") as session:
-            row = session.get(SqlSessionLifecycleOutbox, (workspace_id, event_id))
+            row = session.get(
+                SqlSessionLifecycleOutbox,
+                (workspace_id, event_id),
+                with_for_update=self._supports_for_update,
+            )
             if row is None or row.status != leased_code:
                 return
             if lease_owner is not None and row.lease_owner != lease_owner:
@@ -467,7 +471,11 @@ class SqlAlchemySessionLifecycleStore(SessionLifecycleStore):
     ) -> None:
         leased_code = encode_session_lifecycle_outbox_status("leased")
         with self._session("mark_lifecycle_delivery_failed") as session:
-            row = session.get(SqlSessionLifecycleOutbox, (workspace_id, event_id))
+            row = session.get(
+                SqlSessionLifecycleOutbox,
+                (workspace_id, event_id),
+                with_for_update=self._supports_for_update,
+            )
             if row is None or row.status != leased_code:
                 return
             if lease_owner is not None and row.lease_owner != lease_owner:
@@ -487,19 +495,20 @@ class SqlAlchemySessionLifecycleStore(SessionLifecycleStore):
         leased_code = encode_session_lifecycle_outbox_status("leased")
         pending_code = encode_session_lifecycle_outbox_status("pending")
         with self._session("reclaim_expired_lifecycle_leases") as session:
-            stmt = select(SqlSessionLifecycleOutbox).where(
-                SqlSessionLifecycleOutbox.status == leased_code,
-                SqlSessionLifecycleOutbox.lease_expires_at.is_not(None),
-                SqlSessionLifecycleOutbox.lease_expires_at < now,
+            result = session.execute(
+                update(SqlSessionLifecycleOutbox)
+                .where(
+                    SqlSessionLifecycleOutbox.status == leased_code,
+                    SqlSessionLifecycleOutbox.lease_expires_at <= now,
+                )
+                .values(
+                    status=pending_code,
+                    lease_owner=None,
+                    lease_expires_at=None,
+                    next_attempt_at=now,
+                )
             )
-            rows = session.execute(stmt).scalars().all()
-            for row in rows:
-                row.status = pending_code
-                row.lease_owner = None
-                row.lease_expires_at = None
-                row.next_attempt_at = now
-            session.flush()
-            return len(rows)
+            return int(getattr(result, "rowcount", 0))
 
     def list_deliveries(
         self,

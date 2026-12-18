@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.server.model_availability import AvailabilityRegistry, Target, classify_failure
 
 TARGET = Target("tenant", "primary", "account", "small", "shared")
@@ -436,7 +437,8 @@ async def test_snapshot_reset_and_expiry_reach_the_executor(monkeypatch):
 
 # R-7 A fresh local failure survives a snapshot that does not list it yet.
 @pytest.mark.asyncio
-async def test_fresh_local_failure_survives_a_stale_snapshot(monkeypatch):
+@pytest.mark.parametrize("includes_origin", [False, True])
+async def test_fresh_local_failure_survives_a_stale_snapshot(monkeypatch, includes_origin):
     from omnigent.inner import provider_fallback
     from omnigent.inner.provider_fallback import TurnFallback
 
@@ -446,7 +448,15 @@ async def test_fresh_local_failure_survives_a_stale_snapshot(monkeypatch):
     _events, requests = await _turn(fallback, failing={"primary"}, health=[])
     assert requests == ["primary", "middle"]
     clock.return_value = 2.0
-    _events, requests = await _turn(fallback, health=[])
+    health = (
+        [{"provider": "primary", "model": "small", "reason": "credit", "open_for_s": 1}]
+        if includes_origin
+        else []
+    )
+    fallback.sync(health)
+    if includes_origin:
+        clock.return_value = 4.0
+    _events, requests = await _turn(fallback)
     assert requests == ["middle"]
 
 
@@ -461,6 +471,26 @@ async def test_unusable_snapshot_never_blocks_the_turn(health, caplog):
     assert requests == ["primary"] and isinstance(events[-1], TurnComplete)
     if health == "not-a-list":
         assert "Ignoring unusable provider health snapshot" in caplog.text
+
+
+@pytest.mark.parametrize("reason, expected", [("rate_limit", "closed"), ("credit", "open")])
+def test_snapshot_shares_only_pool_wide_failures(reason, expected):
+    from omnigent.inner.provider_fallback import TurnFallback
+
+    fallback = TurnFallback(_plan().model_copy(update={"quota_pool": "shared"}))
+    fallback.sync(
+        [
+            {
+                "provider": "primary",
+                "model": "other",
+                "quota_pool": "shared",
+                "reason": reason,
+                "open_for_s": 100,
+            }
+        ]
+    )
+    primary = fallback.target(fallback.entries()[0])
+    assert fallback.registry.health(primary).state == expected
 
 
 # AC-010
@@ -579,3 +609,13 @@ def test_session_failed_prefers_the_provider_retry_hint():
         "target": "reserve/large",
         "retry_after_at": "2027-01-15T08:00:30Z",
     }
+
+
+def test_quota_block_notes_are_scoped_to_workspace():
+    monitor = _monitor()
+    with workspace_scope(1):
+        monitor.note_failed_target("shared-session", "owner", "reserve/large", 10)
+    with workspace_scope(2):
+        assert monitor.quota_block("shared-session", "credit", 11)["target"] is None
+    with workspace_scope(1):
+        assert monitor.quota_block("shared-session", "credit", 11)["target"] == "reserve/large"

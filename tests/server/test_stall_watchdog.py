@@ -325,6 +325,17 @@ def test_ac6_pending_elicitation_is_left_alone() -> None:
     assert stall_progress.get_clock("conv_ac6").stalled is False  # type: ignore[union-attr]
 
 
+async def test_watchdog_skips_store_reads_until_interrupt_is_due(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = MagicMock(spec=SqlAlchemyConversationStore)
+    monkeypatch.setattr(runtime_globals, "_conversation_store", store)
+    _ack(_SID_AC4, status="idle", now=0.0)
+    _ack(_SID_AC4, status="running", now=1.0)
+    await evaluate_session(_SID_AC4, now=400.0, settings=StallSettings())
+    store.get_conversation.assert_not_called()
+
+
 async def test_ac7_retry_with_same_key_stores_one_item() -> None:
     stored: list[str] = []
 
@@ -354,6 +365,31 @@ async def test_ac7_retry_with_same_key_stores_one_item() -> None:
     )
     assert result == {"ok": True}
     assert seen == ["same-key", "same-key"]
+
+
+async def test_in_flight_idempotency_survives_ack_cache_churn() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def produce() -> int:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return calls
+
+    async def other() -> int:
+        return 0
+
+    first = asyncio.create_task(resolve_idempotent("session", "pending", produce))
+    await started.wait()
+    for index in range(event_idempotency._ACK_MAX):
+        await resolve_idempotent("session", str(index), other)
+    retry = asyncio.create_task(resolve_idempotent("session", "pending", produce))
+    await asyncio.sleep(0)
+    release.set()
+    assert await asyncio.gather(first, retry) == [1, 1]
 
 
 def test_ac8_compaction_progress_is_not_stalled() -> None:

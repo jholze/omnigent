@@ -1496,6 +1496,29 @@ def _collect_channel_unread(
     threads the caller authored, joined, or was mentioned in.
     """
     channel_cursor = cursors.get((channel_id, ""))
+    # Read cursors store thread IDs as hex text. Messages store UUID bytes.
+    thread_id = SqlChatMessage.thread_root_id
+    if session.get_bind().dialect.name in {"postgresql", "cockroachdb"}:
+        thread_scope = func.encode(thread_id, "hex")
+    else:
+        thread_scope = func.lower(func.hex(thread_id))
+    read_cursor_covers_mention = (
+        select(1)
+        .where(
+            SqlChatRead.workspace_id == SqlChatMessage.workspace_id,
+            SqlChatRead.channel_id == SqlChatMessage.channel_id,
+            SqlChatRead.principal_id == principal_id,
+            SqlChatRead.thread_root_id == func.coalesce(thread_scope, ""),
+            or_(
+                SqlChatRead.last_read_at > SqlChatMessage.created_at,
+                and_(
+                    SqlChatRead.last_read_at == SqlChatMessage.created_at,
+                    SqlChatRead.last_read_id >= SqlChatMessage.id,
+                ),
+            ),
+        )
+        .exists()
+    )
     mention_query = (
         select(SqlChatMessage)
         .join(
@@ -1509,11 +1532,11 @@ def _collect_channel_unread(
             SqlChatMention.workspace_id == current_workspace_id(),
             SqlChatMention.target_id == principal_id,
             SqlChatMessage.channel_id == channel_id,
+            SqlChatMessage.author_id != principal_id,
+            ~read_cursor_covers_mention,
         )
     )
     after = _after_cursor(channel_cursor)
-    if after is not None:
-        mention_query = mention_query.where(or_(SqlChatMessage.thread_root_id.is_not(None), after))
     for row in session.execute(
         mention_query.order_by(SqlChatMessage.created_at.asc(), SqlChatMessage.id.asc()).limit(
             _UNREAD_LIMIT
@@ -1570,7 +1593,16 @@ def _consider_replies(
     default_reason: str,
 ) -> None:
     """Add unread replies in one thread. A mention outranks *default_reason*."""
-    reply_query = select(SqlChatMessage).where(
+    mentioned = (
+        select(1)
+        .where(
+            SqlChatMention.workspace_id == SqlChatMessage.workspace_id,
+            SqlChatMention.message_id == SqlChatMessage.id,
+            SqlChatMention.target_id == principal_id,
+        )
+        .exists()
+    )
+    reply_query = select(SqlChatMessage, mentioned).where(
         SqlChatMessage.workspace_id == current_workspace_id(),
         SqlChatMessage.channel_id == channel_id,
         SqlChatMessage.thread_root_id == thread_id,
@@ -1579,24 +1611,9 @@ def _consider_replies(
     reply_after = _after_cursor(cursors.get((channel_id, thread_id)))
     if reply_after is not None:
         reply_query = reply_query.where(reply_after)
-    for row in session.execute(
+    for row, is_mentioned in session.execute(
         reply_query.order_by(SqlChatMessage.created_at.asc(), SqlChatMessage.id.asc()).limit(
             _UNREAD_LIMIT
         )
-    ).scalars():
-        reason = (
-            "mention" if _mentions_principal(session, row.id, principal_id) else default_reason
-        )
-        consider(row, reason)
-
-
-def _mentions_principal(session: Session, message_id: str, principal_id: str) -> bool:
-    """Whether *message_id* has a validated mention of *principal_id*."""
-    found = session.execute(
-        select(SqlChatMention.message_id).where(
-            SqlChatMention.workspace_id == current_workspace_id(),
-            SqlChatMention.message_id == message_id,
-            SqlChatMention.target_id == principal_id,
-        )
-    ).first()
-    return found is not None
+    ):
+        consider(row, "mention" if is_mentioned else default_reason)

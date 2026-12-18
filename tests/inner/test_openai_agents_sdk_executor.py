@@ -624,6 +624,40 @@ def test_create_param_types_have_no_transform_annotations() -> None:
     assert _transform_annotations(completion_create_params.CompletionCreateParamsStreaming) == []
 
 
+async def test_closing_turn_unwinds_sdk_fallback_attempt(monkeypatch) -> None:
+    from omnigent.fallback import Cooldown, TurnPlan
+    from omnigent.inner.provider_fallback import TurnFallback
+
+    executor = OpenAIAgentsSDKExecutor(client=object())
+    executor.fallback = TurnFallback(
+        TurnPlan(
+            primary="primary",
+            model="small",
+            chain_id="pool",
+            cooldown=Cooldown(),
+            switches=0,
+            alternatives=[],
+        )
+    )
+    executor.build_alternate = lambda _index: executor
+    closed = False
+
+    async def attempt(*args):
+        nonlocal closed
+        try:
+            yield TextChunk(text="partial")
+        finally:
+            closed = True
+
+    monkeypatch.setattr(executor, "_attempt", attempt)
+    turn = executor.run_turn([], [], "")
+    try:
+        assert isinstance(await anext(turn), TextChunk)
+    finally:
+        await turn.aclose()
+    assert closed
+
+
 class TestOpenAIAgentsSDKExecutor(unittest.TestCase):
     def test_close_closes_owned_client_but_not_injected_client(self):
         class _ClosableClient:

@@ -1364,6 +1364,23 @@ def test_resolve_access_caches_positive_result(
     assert count[0] == 1, f"second resolve must hit cache (no checkout), got {count[0]}"
 
 
+def test_resolve_access_cache_isolates_workspace_grants(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    user_id = "reader@example.test"
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation_id = uuid.uuid4().hex
+    with workspace_scope(101):
+        conversations.create_conversation(conversation_id=conversation_id)
+        _ensure_user(store, user_id)
+        store.grant(user_id, conversation_id, LEVEL_EDIT)
+        assert store.resolve_access(user_id, conversation_id).user_grant_level == LEVEL_EDIT
+    with workspace_scope(102):
+        conversations.create_conversation(conversation_id=conversation_id)
+        _ensure_user(store, user_id)
+        assert store.resolve_access(user_id, conversation_id).user_grant_level is None
+
+
 def test_resolve_access_does_not_cache_no_access(
     store: SqlAlchemyPermissionStore, db_uri: str
 ) -> None:

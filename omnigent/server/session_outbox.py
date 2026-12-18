@@ -19,6 +19,7 @@ import re
 import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Any
 
@@ -217,7 +218,7 @@ def schedule_outbox_write(fn: Callable[[], None]) -> None:
     except RuntimeError:
         _safe()
         return
-    loop.run_in_executor(_OUTBOX_WRITER, _safe)
+    loop.run_in_executor(_OUTBOX_WRITER, copy_context().run, _safe)
 
 
 def _notify() -> None:

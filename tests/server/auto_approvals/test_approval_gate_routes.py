@@ -18,6 +18,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from omnigent.db.db_models import workspace_scope
 from omnigent.policies.approval_policy import default_policy_text
 from omnigent.server import approval_gate
 from omnigent.stores.approval_store import PENDING_BOT
@@ -466,6 +467,8 @@ async def test_ac_aap_008_pending_approvals_field_lives_only_while_pending_bot(
         await world.wait_pending(bot, eid)
         during = await _snapshot()
         info = json.loads(await _session_get_info_via_rest({}, world.session_id, world.client))
+        with workspace_scope(42):
+            assert approval_gate.pending_approvals_for(world.session_id) == []
     except BaseException:
         await _finish(task)
         raise

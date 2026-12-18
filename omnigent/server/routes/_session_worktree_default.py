@@ -144,7 +144,7 @@ async def top_level_default_git(
     if not worktrees:
         return None
     entry = containing_worktree(worktrees, workspace)
-    if entry is None:
+    if entry is None or entry.get("detached"):
         return None
     if entry.get("is_main"):
         # AC-1
@@ -152,7 +152,7 @@ async def top_level_default_git(
             branch_name=generated_worktree_branch(), base_branch=base_branch or None
         )
     branch = entry.get("branch")
-    if entry.get("detached") or not isinstance(branch, str) or not branch:
+    if not isinstance(branch, str) or not branch:
         return None
     # AC-2
     return SessionGitOptions(branch_name=branch, existing_worktree=True)

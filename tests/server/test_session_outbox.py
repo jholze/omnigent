@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -9,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.runtime import pending_elicitations
 from omnigent.server import session_outbox
 from omnigent.server.server_config import reset_manager_webhook_config_cache
@@ -20,6 +22,18 @@ from omnigent.stores.session_lifecycle_store.sqlalchemy_store import (
 
 def _sid() -> str:
     return uuid.uuid4().hex
+
+
+async def test_scheduled_outbox_write_keeps_workspace_context() -> None:
+    loop = asyncio.get_running_loop()
+    observed = loop.create_future()
+
+    def write() -> None:
+        loop.call_soon_threadsafe(observed.set_result, current_workspace_id())
+
+    with workspace_scope(42):
+        session_outbox.schedule_outbox_write(write)
+    assert await asyncio.wait_for(observed, 5) == 42
 
 
 def _enable(
