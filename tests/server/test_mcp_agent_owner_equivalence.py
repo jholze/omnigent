@@ -32,13 +32,14 @@ from tests.server.helpers import create_test_agent
 
 _ = chat_client
 _MUST_INCLUDE = {
-    "session_workspace",
-    "host_fs",
-    "policy",
-    "session_access",
-    "sharing",
-    "session_mcp",
-    "manage_session",
+    # Split read halves of the previously mixed tools
+    "session_workspace_read",
+    "host_fs_read",
+    "policy_read",
+    "session_access_read",
+    "sharing_get",
+    "session_mcp_list",
+    "manage_session_read",
     "get_elicitation",
     "answer_elicitation",
     *CHAT_TOOL_NAMES,

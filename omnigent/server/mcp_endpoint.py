@@ -45,6 +45,7 @@ from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
     ALIAS_PROPERTIES,
     MIXED_ALIASES,
+    SPLIT_TOOL_ACTIONS,
     alias_canonical,
     annotate_tools,
     is_read_only,
@@ -1087,6 +1088,15 @@ def validate_tool_arguments(
             f"invalid arguments for {name}: unknown argument {', '.join(unknown)}",
             code="invalid_arguments",
         )
+    allowed_actions = SPLIT_TOOL_ACTIONS.get(name)
+    if allowed_actions is not None:
+        raw_action = args.get("action")
+        if raw_action not in allowed_actions:
+            raise ToolFailure(
+                f"invalid arguments for {name}: action must be one of "
+                + ", ".join(sorted(allowed_actions)),
+                code="invalid_arguments",
+            )
     for field in ("confirm", "wait"):
         if field in args and not isinstance(args[field], bool):
             raise ToolFailure(
@@ -1148,7 +1158,7 @@ async def _perform_call(
             scope = _request_scope(request)
             # Resolve backward-compat alias to the canonical split tool for scope checks.
             action = args.get("action") if isinstance(args, dict) else None
-            scope_name = alias_canonical(name, action)
+            scope_name = alias_canonical(name, action, args if isinstance(args, dict) else None)
             if not scope.allows(scope_name):
                 if scope.toolsets is not None and toolset_of(scope_name) not in scope.toolsets:
                     raise ToolFailure(

@@ -500,3 +500,103 @@ def test_onboarding_submit_answers_has_no_callback_auth_field() -> None:
             )
             return
     pytest.fail("onboarding_submit_answers tool not found")
+
+
+# ---------------------------------------------------------------------------
+# Step 2b: action enforcement — read tools reject write actions and vice versa
+# ---------------------------------------------------------------------------
+
+# (alias_canonical signature update: now accepts args for project+order routing)
+
+
+@pytest.mark.parametrize(
+    "tool,own_actions,wrong_actions",
+    [
+        # Read tools — reject write actions
+        ("session_files_read", ("list", "get", "content"), ("delete",)),
+        ("session_workspace_read", ("list", "read", "search"), ("write", "delete", "shell")),
+        ("session_github_read", ("info", "changes", "diff"), ("attach_pr", "preferences")),
+        ("manage_session_read", ("children", "agent", "labels"), ("update", "delete")),
+        ("host_fs_read", ("list", "worktrees"), ("mkdir",)),
+        ("project_read", ("get", "usage", "order"), ("create", "delete")),
+        ("policy_read", ("list", "get", "registry"), ("create", "delete")),
+        ("session_access_read", ("list", "owner"), ("grant", "revoke")),
+        # Write tools — reject read actions
+        ("session_workspace_write", ("write", "edit", "delete", "shell"), ("list", "read")),
+        ("session_github_write", ("attach_pr", "preferences"), ("info", "diff")),
+        (
+            "manage_session_write",
+            ("update", "fork", "delete", "reset_model"),
+            ("children", "agent"),
+        ),
+        ("session_comments_write", ("add", "update", "delete", "send"), ("list",)),
+        ("project_write", ("create", "update", "delete", "order"), ("get", "usage")),
+        ("policy_write", ("create", "update", "delete", "evaluate"), ("list", "registry")),
+        ("session_mcp_write", ("create", "update", "delete"), ("list",)),
+        ("session_access_write", ("grant", "revoke"), ("list", "owner")),
+    ],
+)
+async def test_split_tool_rejects_wrong_actions(
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_guard: list[str],
+    tool: str,
+    own_actions: tuple[str, ...],
+    wrong_actions: tuple[str, ...],
+) -> None:
+    """Every split tool must reject wrong-side actions before any backend call."""
+    del runtime_init, own_actions
+    async with _client(db_uri, tmp_path, monkeypatch, features=_ALL_FEATURES) as client:
+        for bad_action in wrong_actions[:2]:
+            # Use minimal args; include session_id/confirm only when in the tool's schema.
+            args: dict[str, Any] = {"action": bad_action}
+            if "session" in tool:
+                args["session_id"] = "s1"
+            result = await _call(client, tool, args)
+            assert result["isError"] is True, (
+                f"{tool} with action={bad_action!r} should be rejected"
+            )
+            assert _error_code(result) == "invalid_arguments", (
+                f"{tool}+{bad_action}: expected invalid_arguments, got {_error_code(result)!r}"
+            )
+    assert backend_guard == [], f"backend was reached for wrong action: {backend_guard}"
+
+
+async def test_split_tool_rejects_wrong_actions_in_read_only_mode(
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend_guard: list[str],
+) -> None:
+    """In read_only mode, read tools still reject write actions as invalid_arguments."""
+    del runtime_init
+    async with _client(db_uri, tmp_path, monkeypatch) as client:
+        result = await _call(
+            client,
+            "project_read",
+            {"action": "delete", "project_id": "x"},
+            query={"read_only": "true"},
+        )
+        assert result["isError"] is True
+        assert _error_code(result) == "invalid_arguments", (
+            f"expected invalid_arguments, got {_error_code(result)!r}"
+        )
+    assert backend_guard == []
+
+
+def test_project_order_alias_read_without_ids() -> None:
+    """project+order without ordered_project_ids is a read (GET /v1/projects/order)."""
+    from omnigent.server.mcp_tool_meta import alias_canonical
+
+    # No args → read
+    assert alias_canonical("project", "order") == "project_read"
+    assert alias_canonical("project", "order", {}) == "project_read"
+    assert alias_canonical("project", "order", {"project_id": "x"}) == "project_read"
+    # With ordered_project_ids → write
+    assert alias_canonical("project", "order", {"ordered_project_ids": ["a", "b"]}) == (
+        "project_write"
+    )
+    assert alias_canonical("project", "order", {"ordered_project_ids": None}) == "project_write"

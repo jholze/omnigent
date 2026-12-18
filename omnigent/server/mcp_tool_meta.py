@@ -124,7 +124,7 @@ _ALIAS_READ_ACTIONS: dict[str, frozenset[str]] = {
     "manage_session": frozenset({"children", "agent", "labels"}),
     "session_comments": frozenset({"list"}),
     "host_fs": frozenset({"list", "worktrees"}),
-    "project": frozenset({"get", "usage"}),
+    "project": frozenset({"get", "usage", "order"}),
     "policy": frozenset({"list", "get", "registry"}),
     "session_mcp": frozenset({"list"}),
     "session_access": frozenset({"list", "owner"}),
@@ -275,6 +275,29 @@ ALIAS_PROPERTIES: dict[str, frozenset[str]] = {
 }
 
 
+# Allowed action values for each split tool, enforced before dispatch.
+# This is checked in validate_tool_arguments so a wrong action is caught
+# before _call_tool runs — before any backend HTTP call.
+SPLIT_TOOL_ACTIONS: dict[str, frozenset[str]] = {
+    "session_files_read": frozenset({"list", "get", "content"}),
+    "session_workspace_read": frozenset({"list", "read", "search", "changes", "diff"}),
+    "session_workspace_write": frozenset({"write", "edit", "delete", "shell"}),
+    "session_github_read": frozenset({"info", "changes", "diff"}),
+    "session_github_write": frozenset({"attach_pr", "preferences"}),
+    "manage_session_read": frozenset({"children", "agent", "labels"}),
+    "manage_session_write": frozenset({"update", "fork", "delete", "reset_model"}),
+    "session_comments_write": frozenset({"add", "update", "delete", "send"}),
+    "host_fs_read": frozenset({"list", "worktrees"}),
+    "project_read": frozenset({"get", "usage", "order"}),
+    "project_write": frozenset({"create", "update", "delete", "order"}),
+    "policy_read": frozenset({"list", "get", "registry"}),
+    "policy_write": frozenset({"create", "update", "delete", "evaluate"}),
+    "session_mcp_write": frozenset({"create", "update", "delete"}),
+    "session_access_read": frozenset({"list", "owner"}),
+    "session_access_write": frozenset({"grant", "revoke"}),
+}
+
+
 def toolset_of(name: str) -> str | None:
     """Toolset that owns *name*, or ``None`` for an unknown tool."""
     return TOOLSET_BY_TOOL.get(name)
@@ -285,15 +308,28 @@ def is_read_only(name: str) -> bool:
     return name in READ_ONLY_TOOLS
 
 
-def alias_canonical(name: str, action: str | None) -> str:
+def alias_canonical(
+    name: str,
+    action: str | None,
+    args: dict[str, object] | None = None,
+) -> str:
     """Canonical tool name for a mixed-alias call.
 
     Returns the read-side tool when *action* is a read action, otherwise the
     write-side tool. Non-alias names are returned unchanged.
+
+    *args* is used to disambiguate project+order: without ``ordered_project_ids``
+    the call reads the current order (GET); with it the call writes a new order
+    (PUT). Pass the full argument dict when available.
     """
     read_actions = _ALIAS_READ_ACTIONS.get(name)
     if read_actions is None:
         return name
+    # project+order is a read only when no ordered_project_ids is supplied.
+    if name == "project" and action == "order":
+        if args is None or "ordered_project_ids" not in args:
+            return _ALIAS_READ_TOOL[name]
+        return _ALIAS_WRITE_TOOL[name]
     if action in read_actions:
         return _ALIAS_READ_TOOL[name]
     return _ALIAS_WRITE_TOOL[name]

@@ -112,19 +112,37 @@ includes `will_lose`, a sentence naming what that call removes.
 | `interrupt_turn`, `stop_session` | `{type: "interrupt"}` / `{type: "stop_session"}` on the events route. Dry-run unless `confirm` is true |
 | `get_elicitation` | `GET .../elicitations/{elicitation_id}` |
 | `answer_elicitation` | `POST .../elicitations/{id}/resolve`. `approve`/`deny` map to `accept`/`decline`. `text` is sent as `content.text`. `wait: true` subscribes to the live stream before the verdict and reads until the turn ends |
-| `session_files` | `list`, `get`, `content`, `delete` on `.../resources/files`. `delete` needs confirm |
-| `session_workspace` | `list`, `read`, `search`, `changes`, `diff`, `write`, `edit`, `delete`, `shell` on `.../resources/environments/{environment_id}`. `environment_id` defaults to `default`. `write`, `edit`, `delete`, and `shell` need confirm. `shell` is owner-only and has no approval gate |
-| `session_github` | `info`, `changes`, `diff`, `attach_pr`, `preferences` on `.../resources/github`. `attach_pr` and `preferences` need confirm |
-| `manage_session` | `update` (title, archived, project, labels, model_override, workspace, host_id), `fork`, `delete`, `children`, `agent`, `labels`, `reset_model`. `workspace` is an absolute path on the session's host. `update`, `fork`, `delete`, and `reset_model` need confirm. `delete_branch` also removes a server-created worktree branch |
-| `session_comments` | `list`, `add`, `update`, `delete`, `send`. `send` is `POST .../comments/send`: it marks comments addressed and returns `formatted_message`. It does not post a turn |
-| `host_fs` | `list` (`GET /v1/hosts/{id}/filesystem` and `.../filesystem/{path}`), `worktrees`, `mkdir`. `mkdir` needs confirm. These need a live host |
-| `project` | `get`, `create`, `update`, `delete`, `order`, `usage`. `order` with no `ordered_project_ids` reads `GET /v1/projects/order`; a list or `null` is `PUT`. `usage` is `GET /v1/usage`. `delete` leaves member sessions unfiled |
-| `policy` | `list`, `get`, `create`, `update`, `delete`, `evaluate`, `registry`, with `scope` `session` (default) or `global`. `evaluate` is per session (`POST .../policies/evaluate`) and can rewrite content. `registry` is `GET /v1/policy-registry`. Writes need confirm |
-| `session_mcp` | `list`, `create`, `update`, `delete` on `.../agent/mcp-servers`. Writes change the agent bundle and need confirm |
+| `session_files_read` | `list`, `get`, `content` on `.../resources/files`. Read-only |
+| `session_file_delete` | Delete one session file. Needs confirm |
+| `session_workspace_read` | `list`, `read`, `search`, `changes`, `diff` on `.../resources/environments/{environment_id}`. `environment_id` defaults to `default`. Read-only |
+| `session_workspace_write` | `write`, `edit`, `delete`, `shell` on the same environment. Needs confirm. `shell` is owner-only and has no approval gate |
+| `session_github_read` | `info`, `changes`, `diff` on `.../resources/github`. Read-only. `pr_url` filters all three actions |
+| `session_github_write` | `attach_pr`, `preferences` on the same route. Needs confirm |
+| `manage_session_read` | `children`, `agent`, `labels` reads. Read-only |
+| `manage_session_write` | `update`, `fork`, `delete`, `reset_model`. Needs confirm. `delete_branch` also removes a server-created worktree branch |
+| `session_comments_list` | `GET .../comments` with optional `path` filter. Read-only |
+| `session_comments_write` | `add`, `update`, `delete`, `send`. `send` marks comments addressed. Needs confirm |
+| `host_fs_read` | `list`, `worktrees` on a live host. Read-only |
+| `host_fs_mkdir` | Create a directory on a live host. Needs confirm |
+| `project_read` | `get`, `usage`, `order` (GET /v1/projects/order). Read-only |
+| `project_write` | `create`, `update`, `delete`, `order` (PUT, with `ordered_project_ids`). Needs confirm. `delete` leaves sessions unfiled |
+| `policy_read` | `list`, `get`, `registry` with `scope` `session` (default) or `global`. `registry` is `GET /v1/policy-registry`. Read-only |
+| `policy_write` | `create`, `update`, `delete`, `evaluate`. `evaluate` can rewrite content. Needs confirm |
+| `session_mcp_list` | `GET .../agent/mcp-servers`. Read-only |
+| `session_mcp_write` | `create`, `update`, `delete` on the same route. Writes change the agent bundle and need confirm |
 | `list_skills` | `GET /v1/skills`. Pass `session_id`, or `host_id` plus `harness` and `path` |
 | `list_extensions`, `get_extension` | `GET /v1/extensions` and `GET /v1/extensions/{id}` |
-| `session_access` | `list`, `owner`, `grant`, `revoke` on `.../permissions`. `grant` and `revoke` need confirm. Level is 1–3 |
-| `sharing` | `get` or `set` on `/v1/sharing`. `set` needs confirm. A deployment-managed setting is refused by the route |
+| `session_access_read` | `list`, `owner` on `.../permissions`. Read-only |
+| `session_access_write` | `grant`, `revoke` on the same route. Needs confirm. Level is 1–3 |
+| `sharing_get` | `GET /v1/sharing`. Read-only |
+| `sharing_set` | `POST /v1/sharing`. Needs confirm. A deployment-managed setting is refused |
+
+**Hidden aliases (backward-compat):** The 11 old mixed-action names (`session_files`,
+`session_workspace`, `session_github`, `manage_session`, `session_comments`, `host_fs`,
+`project`, `policy`, `session_mcp`, `session_access`, `sharing`) are **not** advertised in
+`tools/list` but remain callable via `tools/call` for existing bots. Each alias is routed to
+its read or write split tool based on the `action` value. Callers should migrate to the new
+names; aliases may be removed in a future release.
 | `automation_create` | `POST /v1/scheduled-tasks`. `name`, `prompt`, `rrule`, `agent_id` or `agent_name`, plus optional `timezone`, `model` (sent as `model_override`), `reasoning_effort`, `permission_mode`, `mcp_services`, `max_cost_usd`, `workspace`, `host_id`, `execution_target`, `overlap_mode`, `max_retries`, `notifications`, `project_id`. Dry-run unless `confirm` is true |
 | `automation_list` | `GET /v1/scheduled-tasks`. Compact rows: `id`, `name`, `state`, `rrule`, `timezone`, `agent_id`, `project_id`, `next_run_at`, `last_run_at`, `last_run_status`, `viewer_role`. `kind` is `automation` (default) or `all`. `project_id` keeps one project (`""` keeps unfiled) and `name_contains` matches names ignoring case |
 | `automation_get` | `GET /v1/scheduled-tasks/{id}`, unchanged |

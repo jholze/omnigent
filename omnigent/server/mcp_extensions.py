@@ -218,8 +218,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             {
                 "action": _enum(("attach_pr", "preferences"), "What to do."),
                 "session_id": _SESSION,
-                "path": {"type": "string", "description": "File path for a per-file diff."},
-                "pr_url": {"type": "string"},
+                "pr_url": {"type": "string", "description": "PR URL for preferences."},
                 "url": {"type": "string", "description": "Pull request URL for attach_pr."},
                 "pr_action": _enum(
                     ("attach", "remove"),
@@ -336,9 +335,9 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- project (split) ---
         _tool(
             "project_read",
-            "Get a project by id or read usage. list_projects lists all projects.",
+            "Get a project by id, read usage, or read the current project order.",
             {
-                "action": _enum(("get", "usage"), "What to do."),
+                "action": _enum(("get", "usage", "order"), "What to do."),
                 "project_id": {"type": "string"},
             },
             ["action"],
@@ -692,6 +691,21 @@ def _fixed(action: str, handler: _Handler) -> _Handler:
 
     async def _wrapper(api: _Api, args: dict[str, Any]) -> Any:
         return await handler(api, {**args, "action": action})
+
+    return _wrapper
+
+
+def _restrict_actions(allowed: tuple[str, ...], handler: _Handler) -> _Handler:
+    """Reject actions outside the allowed set before the handler runs.
+
+    Enum values in the JSON Schema are advisory; this enforces the split
+    tool's declared action set at dispatch time so a read tool can never
+    reach a write route and vice versa.
+    """
+
+    async def _wrapper(api: _Api, args: dict[str, Any]) -> Any:
+        _action(args, allowed)
+        return await handler(api, args)
 
     return _wrapper
 
@@ -1771,30 +1785,38 @@ _HANDLERS: dict[str, _Handler] = {
     "bot_push_deliveries": _bot_push_deliveries,
     "bot_push_retry": _bot_push_retry,
     "bot_push_rotate_secret": _bot_push_rotate_secret,
-    # New split tool names
-    "session_files_read": _session_files,
+    # New split tool names — each enforces its own action set before dispatch.
+    "session_files_read": _restrict_actions(("list", "get", "content"), _session_files),
     "session_file_delete": _fixed("delete", _session_files),
-    "session_workspace_read": _session_workspace,
-    "session_workspace_write": _session_workspace,
-    "session_github_read": _session_github,
-    "session_github_write": _session_github,
-    "manage_session_read": _manage_session,
-    "manage_session_write": _manage_session,
+    "session_workspace_read": _restrict_actions(
+        ("list", "read", "search", "changes", "diff"), _session_workspace
+    ),
+    "session_workspace_write": _restrict_actions(
+        ("write", "edit", "delete", "shell"), _session_workspace
+    ),
+    "session_github_read": _restrict_actions(("info", "changes", "diff"), _session_github),
+    "session_github_write": _restrict_actions(("attach_pr", "preferences"), _session_github),
+    "manage_session_read": _restrict_actions(("children", "agent", "labels"), _manage_session),
+    "manage_session_write": _restrict_actions(
+        ("update", "fork", "delete", "reset_model"), _manage_session
+    ),
     "session_comments_list": _fixed("list", _session_comments),
-    "session_comments_write": _session_comments,
-    "host_fs_read": _host_fs,
+    "session_comments_write": _restrict_actions(
+        ("add", "update", "delete", "send"), _session_comments
+    ),
+    "host_fs_read": _restrict_actions(("list", "worktrees"), _host_fs),
     "host_fs_mkdir": _fixed("mkdir", _host_fs),
-    "project_read": _project,
-    "project_write": _project,
-    "policy_read": _policy,
-    "policy_write": _policy,
+    "project_read": _restrict_actions(("get", "usage", "order"), _project),
+    "project_write": _restrict_actions(("create", "update", "delete", "order"), _project),
+    "policy_read": _restrict_actions(("list", "get", "registry"), _policy),
+    "policy_write": _restrict_actions(("create", "update", "delete", "evaluate"), _policy),
     "session_mcp_list": _fixed("list", _session_mcp),
-    "session_mcp_write": _session_mcp,
+    "session_mcp_write": _restrict_actions(("create", "update", "delete"), _session_mcp),
     "list_skills": _list_skills,
     "list_extensions": _list_extensions,
     "get_extension": _get_extension,
-    "session_access_read": _session_access,
-    "session_access_write": _session_access,
+    "session_access_read": _restrict_actions(("list", "owner"), _session_access),
+    "session_access_write": _restrict_actions(("grant", "revoke"), _session_access),
     "sharing_get": _fixed("get", _sharing),
     "sharing_set": _fixed("set", _sharing),
     # Backward-compat aliases (callable but not advertised)

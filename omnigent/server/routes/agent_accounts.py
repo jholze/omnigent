@@ -78,6 +78,12 @@ class AgentAccountCreatedResponse(BaseModel):
     webhook_secret: str
 
 
+class CallbackAuthBody(BaseModel):
+    """``PATCH /v1/agent-accounts/{id}/callback-auth``."""
+
+    callback_auth: str
+
+
 class AgentAccountRotatedResponse(BaseModel):
     """``POST /v1/agent-accounts/{id}/rotate``. The previous token is dead."""
 
@@ -511,12 +517,11 @@ def register_bot_push_routes(
             "previous_valid_seconds": bot_push.settings().rotation_overlap_seconds,
         }
 
-    class _CallbackAuthBody(BaseModel):
-        callback_auth: str
+    _CALLBACK_AUTH_MAX_LENGTH = 2048
 
     @router.patch(base_path + "/{account_id}/callback-auth")
     async def set_callback_auth(
-        request: Request, account_id: str, body: _CallbackAuthBody
+        request: Request, account_id: str, body: CallbackAuthBody
     ) -> dict[str, object]:
         """Store the grokbot_routine Bearer token for an account (owner/human only).
 
@@ -530,8 +535,16 @@ def register_bot_push_routes(
         account = await _accessible_account(request, store, caller, account_id)
         if caller != account.owner_id and not await _is_admin(request, caller):
             raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
+        raw = body.callback_auth
+        if not raw or not raw.strip():
+            raise OmnigentError("callback_auth must not be empty", code=ErrorCode.INVALID_INPUT)
+        if len(raw) > _CALLBACK_AUTH_MAX_LENGTH:
+            raise OmnigentError(
+                f"callback_auth exceeds maximum length of {_CALLBACK_AUTH_MAX_LENGTH}",
+                code=ErrorCode.INVALID_INPUT,
+            )
         try:
-            sealed = encrypt_callback_auth(account.account_id, body.callback_auth)
+            sealed = encrypt_callback_auth(account.account_id, raw)
         except RuntimeError as exc:
             raise OmnigentError(
                 "callback_auth cannot be stored", code=ErrorCode.STORAGE_UNAVAILABLE

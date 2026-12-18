@@ -344,12 +344,6 @@ class OnboardingService:
                 sealed = encrypt_callback_auth(account.id, callback.auth)
             except RuntimeError:
                 raise OnboardingError("unavailable", "callback_auth cannot be stored") from None
-        if callback_type == bot_push.GROKBOT_ROUTINE and not (sealed or current.callback_auth):
-            raise OnboardingError(
-                "callback_auth_required",
-                "grokbot_routine needs a Bearer token: "
-                "use PATCH /v1/agent-accounts/{id}/callback-auth",
-            )
         store.set_callback(
             account.id,
             webhook_url=url,
@@ -357,13 +351,19 @@ class OnboardingService:
             callback_auth=sealed,
             push_events=events,
         )
+        auth_stored = bool(sealed or current.callback_auth)
         view: dict[str, Any] = {
             "callback_changed": (current.webhook_url or "") != url
             or (current.callback_type or bot_push.OMNIGENT_SIGNED) != callback_type,
             "callback_type": callback_type,
             "events": list(events) if events is not None else list(bot_push.EVENT_TYPES),
-            "callback_auth_stored": bool(sealed or current.callback_auth),
+            "callback_auth_stored": auth_stored,
         }
+        if callback_type == bot_push.GROKBOT_ROUTINE and not auth_stored:
+            view["callback_auth_hint"] = (
+                "Deliveries will fail until the account owner stores a Bearer token "
+                "via PATCH /v1/agent-accounts/{id}/callback-auth."
+            )
         if callback_type == bot_push.OMNIGENT_SIGNED:
             version = store.issue_push_secret(account.id)
             if version is not None:
