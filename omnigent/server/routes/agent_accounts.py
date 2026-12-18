@@ -21,6 +21,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.agent_account_tokens import (
     agent_account_secret,
     derive_webhook_secret,
+    webhook_host,
     webhook_url_rejected,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
@@ -82,6 +83,7 @@ class CallbackAuthBody(BaseModel):
     """``PATCH /v1/agent-accounts/{id}/callback-auth``."""
 
     callback_auth: str
+    callback_url: str
 
 
 class AgentAccountRotatedResponse(BaseModel):
@@ -519,10 +521,16 @@ def register_bot_push_routes(
 
     _CALLBACK_AUTH_MAX_LENGTH = 2048
 
-    @router.patch(base_path + "/{account_id}/callback-auth")
-    async def set_callback_auth(
-        request: Request, account_id: str, body: CallbackAuthBody
-    ) -> dict[str, object]:
+    @router.patch(
+        base_path + "/{account_id}/callback-auth",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": CallbackAuthBody.model_json_schema()}},
+            }
+        },
+    )
+    async def set_callback_auth(request: Request, account_id: str) -> dict[str, object]:
         """Store the grokbot_routine Bearer token for an account (owner/human only).
 
         The token is encrypted before storage and is never returned or logged.
@@ -535,6 +543,19 @@ def register_bot_push_routes(
         account = await _accessible_account(request, store, caller, account_id)
         if caller != account.owner_id and not await _is_admin(request, caller):
             raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
+        try:
+            body = CallbackAuthBody.model_validate(await request.json())
+        except ValueError:
+            raise OmnigentError(
+                "callback_auth and callback_url must be strings", code=ErrorCode.INVALID_INPUT
+            ) from None
+        if not webhook_host(body.callback_url):
+            raise OmnigentError("callback_url is invalid", code=ErrorCode.INVALID_WEBHOOK)
+        if body.callback_url != account.webhook_url:
+            raise OmnigentError(
+                "callback_url does not match the account's current callback",
+                code=ErrorCode.CONFLICT,
+            )
         raw = body.callback_auth
         if not raw or not raw.strip():
             raise OmnigentError("callback_auth must not be empty", code=ErrorCode.INVALID_INPUT)
@@ -543,17 +564,22 @@ def register_bot_push_routes(
                 f"callback_auth exceeds maximum length of {_CALLBACK_AUTH_MAX_LENGTH}",
                 code=ErrorCode.INVALID_INPUT,
             )
+        if raw != raw.strip() or any(not 32 <= ord(char) <= 126 for char in raw):
+            raise OmnigentError("callback_auth is invalid", code=ErrorCode.INVALID_INPUT)
         try:
-            sealed = encrypt_callback_auth(account.account_id, raw)
+            sealed = encrypt_callback_auth(account.account_id, raw, callback_url=body.callback_url)
         except RuntimeError as exc:
             raise OmnigentError(
                 "callback_auth cannot be stored", code=ErrorCode.STORAGE_UNAVAILABLE
             ) from exc
         updated = await asyncio.to_thread(
-            store.set_callback_auth, account.account_id, callback_auth=sealed
+            store.set_callback_auth,
+            account.account_id,
+            callback_url=body.callback_url,
+            callback_auth=sealed,
         )
         if not updated:
-            raise OmnigentError("agent account is revoked", code=ErrorCode.CONFLICT)
+            raise OmnigentError("agent account or callback changed", code=ErrorCode.CONFLICT)
         audit_attrs(
             action="chat.agent_account.callback_auth_set",
             account_id=account.account_id,

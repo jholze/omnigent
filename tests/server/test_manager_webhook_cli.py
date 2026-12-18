@@ -89,6 +89,9 @@ def test_test_command_posts_a_signed_probe(
     monkeypatch.setenv("OMNIGENT_MANAGER_WEBHOOK_SECRET", "cli-test-secret")
     result = CliRunner().invoke(cli, ["manager-webhook", "test"])
     assert result.exit_code == 0, result.output
+    assert "HTTP 200" in result.output
+    assert receiver.url not in result.output
+    assert "accepted" not in result.output
     assert receiver.bodies
     raw = receiver.bodies[0].decode("utf-8")
     payload = json.loads(raw)

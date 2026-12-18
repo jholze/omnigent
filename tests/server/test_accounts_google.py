@@ -19,6 +19,7 @@ import jwt
 import pytest
 from fastapi.testclient import TestClient
 
+from omnigent.server import login_lockout
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -669,6 +670,18 @@ def test_bind_wrong_password_is_uniform(
     success = _bind(google_app, "jens", _JENS_PASSWORD)
     assert success.status_code == 200, success.text
     assert _store(tmp_path).linked_email("jens") == "jens@example.com"
+
+
+def test_login_failure_counter_bounds_tracked_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import OrderedDict
+
+    monkeypatch.setattr(login_lockout, "_failures", OrderedDict())
+    monkeypatch.setattr(login_lockout, "_MAX_TRACKED_USERNAMES", 2)
+    for username in ("first", "second", " FIRST ", "third"):
+        login_lockout.record_failure(username)
+    assert failure_count("first") == 2
+    assert failure_count("second") == 0
+    assert failure_count("third") == 1
 
 
 def test_bind_expired_replayed_and_tampered(

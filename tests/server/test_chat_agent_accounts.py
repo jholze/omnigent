@@ -119,7 +119,7 @@ async def test_callback_auth_owner_stores_bearer(chat_client, monkeypatch) -> No
     account_id = created.json()["account"]["id"]
     resp = await chat_client.patch(
         f"/v1/chat/agent-accounts/{account_id}/callback-auth",
-        json={"callback_auth": "Bearer secret-token-xyz"},
+        json={"callback_url": WEBHOOK_OK, "callback_auth": "Bearer secret-token-xyz"},
         headers=headers_for(JENS),
     )
     assert resp.status_code == 200, resp.text
@@ -128,6 +128,19 @@ async def test_callback_auth_owner_stores_bearer(chat_client, monkeypatch) -> No
     assert body["account_id"] == account_id
     # Value must never appear in the response
     assert "secret-token-xyz" not in resp.text
+    for body, expected in (
+        ({"callback_auth": "example-bearer"}, 400),
+        ({"callback_url": WEBHOOK_OK, "callback_auth": {"token": "example-bearer"}}, 400),
+        ({"callback_url": WEBHOOK_OK, "callback_auth": "example-bearer\nx"}, 400),
+        ({"callback_url": WEBHOOK_OK + "/other", "callback_auth": "example-bearer"}, 409),
+    ):
+        rejected = await chat_client.patch(
+            f"/v1/chat/agent-accounts/{account_id}/callback-auth",
+            json=body,
+            headers=headers_for(JENS),
+        )
+        assert rejected.status_code == expected
+        assert "example-bearer" not in rejected.text
 
 
 async def test_callback_auth_agent_token_gets_403(chat_client, monkeypatch) -> None:
@@ -140,7 +153,7 @@ async def test_callback_auth_agent_token_gets_403(chat_client, monkeypatch) -> N
     agent_token = created.json()["token"]
     resp = await chat_client.patch(
         f"/v1/chat/agent-accounts/{account_id}/callback-auth",
-        json={"callback_auth": "Bearer secret"},
+        json={"callback_url": WEBHOOK_OK, "callback_auth": "Bearer secret"},
         headers=headers_for(None, agent_token),
     )
     assert resp.status_code == 403, resp.text
@@ -155,7 +168,7 @@ async def test_callback_auth_stranger_gets_404(chat_client, monkeypatch) -> None
     account_id = created.json()["account"]["id"]
     resp = await chat_client.patch(
         f"/v1/chat/agent-accounts/{account_id}/callback-auth",
-        json={"callback_auth": "Bearer secret"},
+        json={"callback_url": WEBHOOK_OK, "callback_auth": "Bearer secret"},
         headers=headers_for(ANNA),
     )
     assert resp.status_code == 404, resp.text
@@ -171,7 +184,7 @@ async def test_callback_auth_empty_value_rejected(chat_client, monkeypatch) -> N
     for empty in ("", "   "):
         resp = await chat_client.patch(
             f"/v1/chat/agent-accounts/{account_id}/callback-auth",
-            json={"callback_auth": empty},
+            json={"callback_url": WEBHOOK_OK, "callback_auth": empty},
             headers=headers_for(JENS),
         )
         assert resp.status_code in (400, 422), (
@@ -188,7 +201,7 @@ async def test_callback_auth_oversized_value_rejected(chat_client, monkeypatch) 
     account_id = created.json()["account"]["id"]
     resp = await chat_client.patch(
         f"/v1/chat/agent-accounts/{account_id}/callback-auth",
-        json={"callback_auth": "x" * 2049},
+        json={"callback_url": WEBHOOK_OK, "callback_auth": "x" * 2049},
         headers=headers_for(JENS),
     )
     assert resp.status_code in (400, 422), resp.text

@@ -450,6 +450,23 @@ async def test_ac_108b_revoke_or_rotate_makes_the_old_token_401(world) -> None:
         assert response.status_code == 401, response.text
 
 
+async def test_mcp_scope_and_authentication_share_one_account_lookup(world, monkeypatch) -> None:
+    lookups = 0
+    original = SqlAlchemyChatStore.account_for_token_hash
+
+    def lookup(store, digest):
+        nonlocal lookups
+        lookups += 1
+        return original(store, digest)
+
+    monkeypatch.setattr(SqlAlchemyChatStore, "account_for_token_hash", lookup)
+    for expected in (1, 2):
+        response = await rpc(world.client, "tools/list", token=world.token)
+        assert response.status_code == 200
+        assert response.json()["result"]["tools"]
+        assert lookups == expected
+
+
 async def test_ac_108c_adding_a_project_widens_the_next_list(world) -> None:
     widened = await _set_scope(world.client, world.account["id"], [world.ft_max, world.product_os])
     assert widened.status_code == 200, widened.text
@@ -747,6 +764,13 @@ def _forward_state(db_uri: str, message_id: str) -> str | None:
 async def test_ac_112a_owner_retry_outside_allow_list_is_404(world) -> None:
     outside = _failed_bot_reply(world, world.pos_session)
     inside = _failed_bot_reply(world, world.ft_session)
+    sibling = await _create_account(world.client, world.db_uri, "sibling-bot", [world.ft_max])
+    assert sibling.status_code == 201
+    sibling_retry = await world.client.post(
+        f"/v1/chat/messages/{inside}/forward", headers=headers_for(token=sibling.json()["token"])
+    )
+    assert sibling_retry.status_code == 403
+    assert _forward_state(world.db_uri, inside) == "failed"
 
     refused = await world.client.post(
         f"/v1/chat/messages/{outside}/forward", headers=headers_for(JENS)

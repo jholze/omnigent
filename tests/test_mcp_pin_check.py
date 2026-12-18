@@ -100,6 +100,8 @@ def test_classify_python_selector_ac2(case_id: str, case: PyCase) -> None:
 
 DOCKER_CASES: list[tuple[str, PinResult]] = [
     ("image@sha256:" + "a" * 64, PinResult.SAFE),
+    ("image@sha256:" + "a" * 65, PinResult.HIGH),
+    ("image@sha256:" + "a" * 64 + "extra", PinResult.HIGH),
     ("image:1.2.3", PinResult.HIGH),
     ("image:latest", PinResult.HIGH),
     ("image", PinResult.HIGH),
@@ -111,6 +113,20 @@ def test_classify_docker_image_ac3(image: str, expected: PinResult) -> None:
     """AC3: Docker image classification."""
     result, _reason = classify_docker_image(image)
     assert result == expected
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        [],
+        {"mcpServers": {"example": {"command": []}}},
+        {"mcpServers": {"example": {"command": "npx", "args": [1]}}},
+    ],
+)
+def test_malformed_mcp_config_does_not_abort_scan(tmp_path: Path, config: object) -> None:
+    path = tmp_path / "mcp.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert check_path(path).findings == []
 
 
 # ---------------------------------------------------------------------------

@@ -12,7 +12,6 @@ import httpx
 
 from omnigent.entities import LifecycleOutboxEvent
 from omnigent.server import manager_webhook_signing as signing
-from omnigent.server.manager_webhook_dispatcher import render_delivery_body
 from omnigent.server.server_config import (
     ManagerWebhookConfigError,
     _validate_webhook_url,
@@ -36,12 +35,18 @@ def register_manager_webhook_commands(cli: click.Group) -> None:
     )
     def test_command(database_uri: str | None) -> None:
         """POST one signed ``manager_webhook.test`` event to the configured endpoint."""
+        from omnigent.server.bot_push import CallbackRequest, pin_request
+        from omnigent.server.manager_webhook_dispatcher import render_delivery_body
+
         del database_uri
         reset_manager_webhook_config_cache()
         try:
             config = manager_webhook_config(refresh=True)
-        except ManagerWebhookConfigError as exc:
-            raise click.ClickException(str(exc)) from exc
+        except (ManagerWebhookConfigError, ValueError):
+            raise click.ClickException(
+                "Invalid manager webhook configuration. The endpoint must use HTTPS "
+                "unless http:// loopback is enabled."
+            ) from None
         if not config.endpoint:
             raise click.ClickException(
                 "manager_webhook.endpoint is not set. Add it to config.yaml first."
@@ -58,8 +63,10 @@ def register_manager_webhook_commands(cli: click.Group) -> None:
                 allow_insecure_localhost=config.allow_insecure_localhost,
                 block_private_hosts=True,
             )
-        except ManagerWebhookConfigError as exc:
-            raise click.ClickException(str(exc)) from exc
+        except (ManagerWebhookConfigError, ValueError):
+            raise click.ClickException(
+                "Invalid manager webhook endpoint. Use HTTPS unless http:// loopback is enabled."
+            ) from None
         event = LifecycleOutboxEvent(
             id=uuid.uuid4().hex,
             session_id="0" * 32,
@@ -89,21 +96,30 @@ def register_manager_webhook_commands(cli: click.Group) -> None:
         )
         for name, value in config.extra_headers.items():
             headers.setdefault(name, value)
+        request = pin_request(
+            CallbackRequest(config.endpoint, body, headers), allow_localhost=True
+        )
+        if isinstance(request, str):
+            raise click.ClickException(f"delivery failed: {request}")
         try:
-            response = httpx.post(
-                config.endpoint,
-                content=body,
-                headers=headers,
-                timeout=config.timeout_seconds,
-                follow_redirects=False,
-            )
-        except httpx.HTTPError as exc:
-            raise click.ClickException(f"delivery failed: {type(exc).__name__}: {exc}") from exc
-        click.echo(f"POST {config.endpoint} -> {response.status_code}")
-        snippet = response.text[:300].replace("\n", " ")
-        if snippet:
-            click.echo(snippet)
-        if response.status_code < 200 or response.status_code >= 300:
+            with (
+                httpx.Client(follow_redirects=False, trust_env=False) as client,
+                client.stream(
+                    "POST",
+                    request.url,
+                    content=request.body,
+                    headers=request.headers,
+                    timeout=config.timeout_seconds,
+                    extensions={"sni_hostname": request.sni_hostname}
+                    if request.sni_hostname
+                    else None,
+                ) as response,
+            ):
+                status = response.status_code
+        except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+            raise click.ClickException(f"delivery failed: {type(exc).__name__}") from None
+        click.echo(f"Manager webhook probe returned HTTP {status}")
+        if status < 200 or status >= 300:
             raise SystemExit(1)
 
     @manager_webhook.command("dead-letters")

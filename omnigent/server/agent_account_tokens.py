@@ -107,7 +107,7 @@ def derive_push_secret(account_id: str, push_secret_version: int) -> str:
     return hmac.new(secret.encode("utf-8"), material, hashlib.sha256).hexdigest()
 
 
-_CALLBACK_AUTH_PREFIX = "v1:"
+_CALLBACK_AUTH_PREFIX = "v2:"
 
 
 def _callback_auth_key() -> bytes:
@@ -117,8 +117,12 @@ def _callback_auth_key() -> bytes:
     return hmac.new(secret.encode("utf-8"), b"bot-push-callback-auth", hashlib.sha256).digest()
 
 
-def encrypt_callback_auth(account_id: str, value: str) -> str:
-    """Encrypt a callback Bearer value with AES-GCM bound to *account_id*.
+def _callback_auth_context(account_id: str, callback_url: str) -> bytes:
+    return f"{account_id}\0{callback_url}".encode()
+
+
+def encrypt_callback_auth(account_id: str, value: str, *, callback_url: str) -> str:
+    """Encrypt a callback Bearer value bound to the account and destination URL.
 
     :raises RuntimeError: When the server secret or ``cryptography`` is missing.
     """
@@ -129,12 +133,12 @@ def encrypt_callback_auth(account_id: str, value: str) -> str:
 
     nonce = secrets.token_bytes(12)
     sealed = AESGCM(_callback_auth_key()).encrypt(
-        nonce, value.encode("utf-8"), account_id.encode("utf-8")
+        nonce, value.encode("utf-8"), _callback_auth_context(account_id, callback_url)
     )
     return _CALLBACK_AUTH_PREFIX + base64.urlsafe_b64encode(nonce + sealed).decode("ascii")
 
 
-def decrypt_callback_auth(account_id: str, stored: str | None) -> str | None:
+def decrypt_callback_auth(account_id: str, stored: str | None, *, callback_url: str) -> str | None:
     """Return the callback Bearer value, or ``None`` when absent or unreadable."""
     if not stored or not stored.startswith(_CALLBACK_AUTH_PREFIX):
         return None
@@ -147,7 +151,7 @@ def decrypt_callback_auth(account_id: str, stored: str | None) -> str | None:
     try:
         raw = base64.urlsafe_b64decode(stored[len(_CALLBACK_AUTH_PREFIX) :])
         plain = AESGCM(_callback_auth_key()).decrypt(
-            raw[:12], raw[12:], account_id.encode("utf-8")
+            raw[:12], raw[12:], _callback_auth_context(account_id, callback_url)
         )
     except (InvalidTag, ValueError, RuntimeError):
         return None
@@ -170,6 +174,27 @@ def mint_agent_token() -> tuple[str, str, str]:
     return raw, digest, prefix
 
 
+def webhook_host(url: str, *, allow_http: bool = False) -> str | None:
+    """Read the hostname of a syntactically valid callback URL."""
+    if len(url) > 2048 or any(ord(char) <= 32 or ord(char) == 127 for char in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    schemes = ("https", "http") if allow_http else ("https",)
+    if (
+        parsed.scheme not in schemes
+        or parsed.username is not None
+        or parsed.fragment
+        or port == 0
+        or "\\" in url
+    ):
+        return None
+    return parsed.hostname
+
+
 def webhook_url_rejected(url: str) -> bool:
     """Whether *url* fails the agent-account webhook rule.
 
@@ -177,11 +202,8 @@ def webhook_url_rejected(url: str) -> bool:
     link-local, or other non-public address is rejected. A hostname that does
     not resolve is not an internal address yet, so creation allows it.
     """
-    if len(url) > 2048 or "\u0000" in url:
-        return True
-    parsed = urlsplit(url.strip())
-    host = parsed.hostname
-    if parsed.scheme != "https" or not host:
+    host = webhook_host(url)
+    if not host:
         return True
     from omnigent.util.ssrf import host_is_internal
 

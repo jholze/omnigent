@@ -89,8 +89,8 @@ CALLBACK_GUIDE: dict[str, Any] = {
         "Optional: callback_type (omnigent_signed or grokbot_routine), "
         "events (default: all).",
         "For grokbot_routine: the account owner stores the Bearer token separately "
-        "via PATCH /v1/agent-accounts/{id}/callback-auth (agent tokens cannot call "
-        "this route). Deliveries will fail with callback_auth_missing until set.",
+        "via PATCH /v1/agent-accounts/{id}/callback-auth with callback_url and callback_auth. "
+        "Only human owners or admins can set it. A changed URL needs a new authorization.",
         "The first omnigent_signed callback returns signing_secret once. Store it; "
         "rotate it with bot_push_rotate_secret.",
         "Verify every delivery: X-Omnigent-Signature is v1=HMAC_SHA256(secret, "
@@ -319,8 +319,15 @@ def verify_signature(
     current = time.time() if now is None else now
     if abs(current - stamp) > tolerance_seconds:
         return False
-    text = body.decode("utf-8") if isinstance(body, bytes) else body
-    offered = {part.strip() for part in signature_header.split(",") if part.strip()}
+    try:
+        text = body.decode("utf-8") if isinstance(body, bytes) else body
+    except UnicodeDecodeError:
+        return False
+    offered = {
+        candidate
+        for part in signature_header.split(",")
+        if len(candidate := part.strip()) == 67 and candidate.isascii()
+    }
     for secret in secrets:
         expected = sign_v1(secret, stamp, text)
         if any(hmac.compare_digest(expected, candidate) for candidate in offered):
@@ -531,17 +538,15 @@ def _localhost_allowed() -> bool:
 
 def callback_url_rejected(url: str) -> bool:
     """FR-065 check; ``http(s)://localhost`` passes only with the test flag."""
-    from omnigent.server.agent_account_tokens import webhook_url_rejected
+    from omnigent.server.agent_account_tokens import webhook_host, webhook_url_rejected
 
-    if _localhost_allowed():
-        host = urlsplit(url.strip()).hostname
-        if host in _LOCALHOST_NAMES:
-            return False
+    if _localhost_allowed() and webhook_host(url, allow_http=True) in _LOCALHOST_NAMES:
+        return False
     return webhook_url_rejected(url)
 
 
 @dataclass(frozen=True)
-class _Request:
+class CallbackRequest:
     url: str
     body: str
     headers: dict[str, str]
@@ -552,7 +557,12 @@ class _Request:
 Resolver = Callable[..., list[Any]]
 
 
-def pin_request(request: _Request, *, resolve: Resolver | None = None) -> _Request | str:
+def pin_request(
+    request: CallbackRequest,
+    *,
+    resolve: Resolver | None = None,
+    allow_localhost: bool | None = None,
+) -> CallbackRequest | str:
     """Resolve the callback host once, check every address, and connect to that IP.
 
     Closes the DNS-rebinding gap between the FR-065 check and the connect: the
@@ -563,20 +573,25 @@ def pin_request(request: _Request, *, resolve: Resolver | None = None) -> _Reque
     :returns: The pinned request, or an error code (``callback_unresolvable``,
         ``callback_rejected``).
     """
+    from omnigent.server.agent_account_tokens import webhook_host
     from omnigent.util.ssrf import host_is_internal
 
-    parsed = urlsplit(request.url)
-    host = parsed.hostname
+    if allow_localhost is None:
+        allow_localhost = _localhost_allowed()
+    host = webhook_host(request.url, allow_http=allow_localhost)
     if not host:
         return "callback_rejected"
-    if _localhost_allowed() and host in _LOCALHOST_NAMES:
+    if allow_localhost and host in _LOCALHOST_NAMES:
         return request
+    parsed = urlsplit(request.url)
+    if parsed.scheme != "https":
+        return "callback_rejected"
     try:
         ipaddress.ip_address(host)
     except ValueError:
         pass
     else:
-        return request
+        return "callback_rejected" if host_is_internal(host) else request
     resolver = resolve or socket.getaddrinfo
     try:
         infos = resolver(host, parsed.port or 443, proto=socket.IPPROTO_TCP)
@@ -590,7 +605,7 @@ def pin_request(request: _Request, *, resolve: Resolver | None = None) -> _Reque
     if parsed.port:
         netloc = f"{netloc}:{parsed.port}"
     host_header = parsed.netloc.rsplit("@", 1)[-1]
-    return _Request(
+    return CallbackRequest(
         url=urlunsplit(parsed._replace(netloc=netloc)),
         body=request.body,
         headers={**request.headers, "Host": host_header},
@@ -600,7 +615,7 @@ def pin_request(request: _Request, *, resolve: Resolver | None = None) -> _Reque
 
 def _signed_request(
     row: OutboxRow, envelope: Mapping[str, Any], url: str, secrets_list: list[str]
-) -> _Request:
+) -> CallbackRequest:
     body = json.dumps(
         {
             "event_id": row.event_id,
@@ -624,12 +639,12 @@ def _signed_request(
         "X-Omnigent-Timestamp": str(timestamp),
         "X-Omnigent-Signature": signature,
     }
-    return _Request(url=url, body=body, headers=headers)
+    return CallbackRequest(url=url, body=body, headers=headers)
 
 
 def _routine_request(
     row: OutboxRow, envelope: Mapping[str, Any], url: str, bearer: str
-) -> _Request:
+) -> CallbackRequest:
     data = envelope.get("data") or {}
     elicitation_id = data.get("elicitation_id") if isinstance(data, Mapping) else None
     message = envelope.get("message") or elicitation_id
@@ -650,10 +665,12 @@ def _routine_request(
         "Authorization": f"Bearer {bearer}",
         "X-Omnigent-Event-Id": row.event_id,
     }
-    return _Request(url=url, body=body, headers=headers)
+    return CallbackRequest(url=url, body=body, headers=headers)
 
 
-def _build_request(store: BotPushStore, row: OutboxRow, active: BotPushSettings) -> _Request | str:
+def _build_request(
+    store: BotPushStore, row: OutboxRow, active: BotPushSettings
+) -> CallbackRequest | str:
     """Build the HTTP request for *row*, or return an error code."""
     from omnigent.server.agent_account_tokens import decrypt_callback_auth
 
@@ -680,7 +697,9 @@ def _build_request(store: BotPushStore, row: OutboxRow, active: BotPushSettings)
     if callback_url_rejected(account.webhook_url):
         return "callback_rejected"
     if (account.callback_type or OMNIGENT_SIGNED) == GROKBOT_ROUTINE:
-        bearer = decrypt_callback_auth(account.account_id, account.callback_auth)
+        bearer = decrypt_callback_auth(
+            account.account_id, account.callback_auth, callback_url=account.webhook_url
+        )
         if not bearer:
             return "callback_auth_missing"
         return _routine_request(row, envelope, account.webhook_url, bearer)
@@ -708,42 +727,51 @@ async def deliver_row(
     """
     active = settings()
     limit = max_attempts if max_attempts is not None else active.max_attempts
-    built = await asyncio.to_thread(_build_request, store, row, active)
-    if isinstance(built, _Request):
-        built = await asyncio.to_thread(pin_request, built)
+    timeout = min(active.timeout_seconds, MAX_TIMEOUT_SECONDS)
     http_code: int | None = None
-    if isinstance(built, str):
-        error_code = built
-    else:
-        try:
-            response = await client.post(
-                built.url,
-                content=built.body,
-                headers=built.headers,
-                timeout=min(active.timeout_seconds, MAX_TIMEOUT_SECONDS),
-                extensions={"sni_hostname": built.sni_hostname} if built.sni_hostname else None,
-            )
-        except httpx.HTTPError as exc:
-            error_code = type(exc).__name__
-        else:
-            http_code = response.status_code
-            if 200 <= http_code < 300:
-                await asyncio.to_thread(
-                    store.mark_delivered, row.event_id, http_code=http_code, now_us=now_epoch_us()
-                )
-                _log_attempt(row, "delivered", http_code, None)
-                return DELIVERED, http_code
-            error_code = f"http_{http_code}"
+    try:
+        async with asyncio.timeout(timeout):
+            built = await asyncio.to_thread(_build_request, store, row, active)
+            if isinstance(built, CallbackRequest):
+                built = await asyncio.to_thread(pin_request, built)
+            if isinstance(built, str):
+                error_code = built
+            else:
+                async with client.stream(
+                    "POST",
+                    built.url,
+                    content=built.body,
+                    headers=built.headers,
+                    timeout=timeout,
+                    extensions={"sni_hostname": built.sni_hostname}
+                    if built.sni_hostname
+                    else None,
+                ) as response:
+                    http_code = response.status_code
+                error_code = f"http_{http_code}"
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL) as exc:
+        error_code = type(exc).__name__
+        http_code = None
+    if http_code is not None and 200 <= http_code < 300:
+        updated = await asyncio.to_thread(
+            store.mark_delivered, row, http_code=http_code, now_us=now_epoch_us()
+        )
+        status = DELIVERED if updated else "lease_lost"
+        _log_attempt(row, status, http_code, None)
+        return status, http_code
     dead = row.attempts >= limit
     next_at = now_epoch_us() + int(backoff_seconds(row.attempts, active) * 1_000_000)
-    await asyncio.to_thread(
+    updated = await asyncio.to_thread(
         store.mark_failed,
-        row.event_id,
+        row,
         http_code=http_code,
         error_code=error_code,
         next_attempt_at=next_at,
         dead_letter=dead,
     )
+    if not updated:
+        _log_attempt(row, "lease_lost", http_code, error_code)
+        return "lease_lost", http_code
     _log_attempt(row, "dead_letter" if dead else "retry", http_code, error_code)
     return (DEAD_LETTER if dead else "pending"), http_code
 
@@ -763,7 +791,7 @@ def _log_attempt(row: OutboxRow, outcome: str, http_code: int | None, error: str
 
 
 def _client() -> httpx.AsyncClient:
-    return httpx.AsyncClient(follow_redirects=False, transport=_transport)
+    return httpx.AsyncClient(follow_redirects=False, transport=_transport, trust_env=False)
 
 
 async def send_test_ping(account_id: str, *, location: str | None = None) -> dict[str, Any]:

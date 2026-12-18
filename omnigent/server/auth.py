@@ -808,6 +808,7 @@ class UnifiedAuthProvider(AuthProvider):
 
 
 _NOT_AN_AGENT_TOKEN = object()
+_AGENT_PRINCIPAL_KEY = "omnigent.resolved_agent_principal"
 
 
 def _bearer_token(request: HTTPConnection) -> str | None:
@@ -828,10 +829,23 @@ def _agent_account_principal(request: HTTPConnection) -> str | object | None:
     ``/v1/chat/*``. An in-process call marked on the ASGI scope (never via a
     header) authenticates on any path and returns the owner as the effective
     principal, narrowed by the account's project allow-list when it has one.
-    The actor, owner, and allow-list are re-read from the account row on every
-    call. A deactivated or deleted owner, or an unknown or revoked token,
-    is ``None`` (401).
+    Authentication and project checks share one snapshot per ASGI request.
+    A deactivated or deleted owner, or an unknown or revoked token, is
+    ``None`` (401).
     """
+    inprocess = request.scope.get("mcp_inprocess") is True
+    identity = request.scope.get(_AGENT_PRINCIPAL_KEY)
+    if isinstance(identity, tuple) and identity[0] == inprocess:
+        return identity[1]
+    principal = _resolve_agent_account_principal(request, inprocess)
+    if principal is not _NOT_AN_AGENT_TOKEN:
+        request.scope[_AGENT_PRINCIPAL_KEY] = (inprocess, principal)
+    return principal
+
+
+def _resolve_agent_account_principal(
+    request: HTTPConnection, inprocess: bool
+) -> str | object | None:
     from omnigent.server.agent_account_tokens import (
         agent_token_path_allowed,
         hash_agent_token,
@@ -841,7 +855,6 @@ def _agent_account_principal(request: HTTPConnection) -> str | object | None:
     token = _bearer_token(request)
     if token is None or not is_agent_token(token):
         return _NOT_AN_AGENT_TOKEN
-    inprocess = request.scope.get("mcp_inprocess") is True
     if not inprocess and not agent_token_path_allowed(request.url.path):
         return None
     app = request.scope.get("app")

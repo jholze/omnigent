@@ -253,11 +253,12 @@ async def test_ac_aap_026_callback_auth_is_encrypted_at_rest_and_never_returned_
     plaintext = "routine-bearer-value-xyz"
     bot = flow.world.make_bot("auth-bot", callback=False)
     await flow.start(bot)
+    url = HOOK.format(port=9305)
 
     # Submit without bearer — now allowed; callback_auth_stored is false until owner sets it.
     submitted = await flow.submit(
         bot,
-        callback_url=HOOK.format(port=9305),
+        callback_url=url,
         callback_type="grokbot_routine",
     )
     assert submitted.ok, submitted
@@ -267,7 +268,7 @@ async def test_ac_aap_026_callback_auth_is_encrypted_at_rest_and_never_returned_
     with caplog.at_level(logging.DEBUG):
         rest = await flow.world.client.patch(
             f"/v1/agent-accounts/{bot.account_id}/callback-auth",
-            json={"callback_auth": plaintext},
+            json={"callback_url": url, "callback_auth": plaintext},
             headers=headers_for(JENS),
         )
         assert rest.status_code == 200, rest.text
@@ -278,12 +279,21 @@ async def test_ac_aap_026_callback_auth_is_encrypted_at_rest_and_never_returned_
         guide = await flow.guide(bot)
 
     stored = _account_row(flow.world, bot).callback_auth
-    assert stored and stored.startswith("v1:") and plaintext not in stored
-    assert decrypt_callback_auth(bot.account_id, stored) == plaintext
-    assert decrypt_callback_auth("another-account", stored) is None
+    assert stored and stored.startswith("v2:") and plaintext not in stored
+    assert decrypt_callback_auth(bot.account_id, stored, callback_url=url) == plaintext
+    assert decrypt_callback_auth("another-account", stored, callback_url=url) is None
+    moved_url = HOOK.format(port=9306)
+    assert decrypt_callback_auth(bot.account_id, stored, callback_url=moved_url) is None
     everything = json.dumps([submitted.payload, rest.json(), status.payload, guide]) + caplog.text
     assert plaintext not in everything
     assert plaintext not in rest.text
+    moved = await flow.submit(bot, callback_url=moved_url, callback_type="grokbot_routine")
+    assert moved.ok
+    assert moved.payload["bot_push"]["callback_auth_stored"] is False
+    assert not flow.world.push_store.set_callback_auth(
+        bot.account_id, callback_url=url, callback_auth=stored
+    )
+    assert _account_row(flow.world, bot).callback_auth is None
 
 
 async def test_ac_aap_026_dry_run_preview_never_echoes_callback_auth(flow: Flow) -> None:

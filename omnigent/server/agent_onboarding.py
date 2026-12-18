@@ -147,6 +147,7 @@ class OnboardingService:
         account_ref: str | None,
         project_id: str,
         now_us: int | None = None,
+        persist_refresh: bool = True,
     ) -> dict[str, Any]:
         """Read one record, advancing clocks and the access checks."""
         account = self._target_account(caller, account_ref)
@@ -157,7 +158,7 @@ class OnboardingService:
         if record is None:
             return self._absent(caller, account, project_id, guide, now)
         changed = self._refresh(record, account, guide, now)
-        if changed:
+        if changed and persist_refresh:
             self._store.save(record)
         return self._view(caller, account, record, guide)
 
@@ -317,6 +318,7 @@ class OnboardingService:
         """
         from omnigent.server import bot_push
         from omnigent.server.agent_account_tokens import (
+            decrypt_callback_auth,
             derive_push_secret,
             encrypt_callback_auth,
         )
@@ -341,17 +343,26 @@ class OnboardingService:
         sealed = None
         if callback.auth:
             try:
-                sealed = encrypt_callback_auth(account.id, callback.auth)
+                sealed = encrypt_callback_auth(account.id, callback.auth, callback_url=url)
             except RuntimeError:
                 raise OnboardingError("unavailable", "callback_auth cannot be stored") from None
-        store.set_callback(
+        updated = store.set_callback(
             account.id,
             webhook_url=url,
             callback_type=callback_type,
             callback_auth=sealed,
             push_events=events,
         )
-        auth_stored = bool(sealed or current.callback_auth)
+        if not updated:
+            raise OnboardingError("not_found")
+        auth_stored = bool(
+            sealed
+            or (
+                current.webhook_url == url
+                and current.callback_type == callback_type
+                and decrypt_callback_auth(account.id, current.callback_auth, callback_url=url)
+            )
+        )
         view: dict[str, Any] = {
             "callback_changed": (current.webhook_url or "") != url
             or (current.callback_type or bot_push.OMNIGENT_SIGNED) != callback_type,
@@ -362,7 +373,7 @@ class OnboardingService:
         if callback_type == bot_push.GROKBOT_ROUTINE and not auth_stored:
             view["callback_auth_hint"] = (
                 "Deliveries will fail until the account owner stores a Bearer token "
-                "via PATCH /v1/agent-accounts/{id}/callback-auth."
+                "via PATCH /v1/agent-accounts/{id}/callback-auth with callback_url."
             )
         if callback_type == bot_push.OMNIGENT_SIGNED:
             version = store.issue_push_secret(account.id)
@@ -1067,7 +1078,7 @@ def _resolve_gate_projects(
     """
     if args.get("session_id") is not None:
         moved_to = None
-        if name == "manage_session" and args.get("action") == "update":
+        if name in {"manage_session", "manage_session_write"} and args.get("action") == "update":
             moved_to = _text(args.get("project_id"))
             if moved_to is not None and not _in_account_scope(account, moved_to):
                 return None
@@ -1254,6 +1265,8 @@ def list_onboarding_resources() -> list[dict[str, str]]:
 
 
 def _dispatch(request: Any, auth_provider: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    from omnigent.server.mcp_endpoint import read_only_requested
+
     service = _service(request)
     caller = _caller(request, auth_provider)
     project_id = _required_str(args, "project_id")
@@ -1266,6 +1279,7 @@ def _dispatch(request: Any, auth_provider: Any, name: str, args: dict[str, Any])
             account_ref=_optional_str(args.get("account")),
             project_id=project_id,
             now_us=now_us,
+            persist_refresh=not read_only_requested(request),
         )
     if name == "onboarding_start":
         return service.start(

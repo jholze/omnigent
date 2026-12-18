@@ -26,6 +26,8 @@ import httpx
 from omnigent.entities import LifecycleOutboxEvent
 from omnigent.runtime.telemetry import _REDACT_KEY_SUBSTRINGS
 from omnigent.server import manager_webhook_signing as signing
+from omnigent.server.agent_account_tokens import webhook_host
+from omnigent.server.bot_push import CallbackRequest, pin_request
 from omnigent.server.server_config import ManagerWebhookConfigError, manager_webhook_config
 from omnigent.stores.session_lifecycle_store import SessionLifecycleStore
 
@@ -102,8 +104,11 @@ def _redact_for_log(value: str) -> str:
     return value
 
 
-def _endpoint_host(endpoint: str) -> str:
-    return httpx.URL(endpoint).host
+def _batch_limits(timeout_seconds: float) -> tuple[int, int]:
+    budget = _LEASE_SECONDS * 0.8
+    limit = max(1, min(_CLAIM_BATCH_SIZE, int(budget // timeout_seconds)))
+    lease = max(_LEASE_SECONDS, int(timeout_seconds * 1.25) + 1)
+    return limit, lease
 
 
 def _log_attempt(
@@ -170,7 +175,7 @@ async def _deliver_one(
     raw_json_body = render_delivery_body(event)
     secret = signing.current_signing_key()
     started = time.monotonic()
-    host = _endpoint_host(endpoint)
+    host = webhook_host(endpoint, allow_http=True)
     if secret is None:
         await _fail(
             store,
@@ -205,46 +210,65 @@ async def _deliver_one(
     )
     for name, value in extra_headers.items():
         headers.setdefault(name, value)
+    error_code = None
+    http_status = None
     try:
-        response = await client.post(
-            endpoint,
-            content=raw_json_body,
-            headers=headers,
-            timeout=timeout_seconds,
-        )
-    except httpx.HTTPError as exc:
+        async with asyncio.timeout(timeout_seconds):
+            request = await asyncio.to_thread(
+                pin_request,
+                CallbackRequest(endpoint, raw_json_body, headers),
+                allow_localhost=True,
+            )
+            if isinstance(request, str):
+                error_code = request
+            else:
+                async with client.stream(
+                    "POST",
+                    request.url,
+                    content=request.body,
+                    headers=request.headers,
+                    timeout=timeout_seconds,
+                    extensions={"sni_hostname": request.sni_hostname}
+                    if request.sni_hostname
+                    else None,
+                ) as response:
+                    http_status = response.status_code
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
+        error_code = type(exc).__name__
+    if error_code is not None:
         latency_ms = (time.monotonic() - started) * 1000
         await _fail(
             store,
             event,
             max_attempts=max_attempts,
-            error_code=type(exc).__name__,
-            error_message=str(exc),
+            error_code=error_code,
+            error_message="Manager webhook request failed",
         )
         _log_attempt(
             event,
             outcome="transport_error",
             latency_ms=latency_ms,
             http_status=None,
-            error_code=type(exc).__name__,
+            error_code=error_code,
             endpoint_host=host,
         )
         return
     latency_ms = (time.monotonic() - started) * 1000
-    if 200 <= response.status_code < 300:
+    assert http_status is not None
+    if 200 <= http_status < 300:
         await asyncio.to_thread(
             store.mark_delivered,
             event.id,
             workspace_id=event.workspace_id,
             delivered_at=int(time.time()),
-            http_status=response.status_code,
+            http_status=http_status,
             lease_owner=event.lease_owner,
         )
         _log_attempt(
             event,
             outcome="delivered",
             latency_ms=latency_ms,
-            http_status=response.status_code,
+            http_status=http_status,
             error_code=None,
             endpoint_host=host,
         )
@@ -253,15 +277,15 @@ async def _deliver_one(
         store,
         event,
         max_attempts=max_attempts,
-        http_status=response.status_code,
+        http_status=http_status,
         error_code="http_error",
-        error_message=f"manager returned {response.status_code}",
+        error_message=f"manager returned {http_status}",
     )
     _log_attempt(
         event,
         outcome="rejected",
         latency_ms=latency_ms,
-        http_status=response.status_code,
+        http_status=http_status,
         error_code="http_error",
         endpoint_host=host,
     )
@@ -280,8 +304,8 @@ async def _run_once(
     """
     try:
         config = manager_webhook_config()
-    except ManagerWebhookConfigError:
-        _logger.warning("manager_webhook config invalid; dispatcher idling", exc_info=True)
+    except (ManagerWebhookConfigError, ValueError):
+        _logger.warning("manager_webhook config invalid; dispatcher idling")
         return -1
     if not config.enabled or config.endpoint is None:
         return -1
@@ -289,12 +313,13 @@ async def _run_once(
     reclaimed = await asyncio.to_thread(store.reclaim_expired_leases, now=now)
     if reclaimed:
         _logger.info("manager_webhook reclaimed %d expired lease(s)", reclaimed)
+    limit, lease = _batch_limits(config.timeout_seconds)
     claimed = await asyncio.to_thread(
         store.claim_batch,
-        limit=_CLAIM_BATCH_SIZE,
+        limit=limit,
         now=now,
         lease_owner=lease_owner,
-        lease_seconds=_LEASE_SECONDS,
+        lease_seconds=lease,
     )
     extra = dict(config.extra_headers)
     for event in claimed:
@@ -318,7 +343,7 @@ async def run_dispatcher(store: SessionLifecycleStore, *, lease_owner: str) -> N
     _wake_loop = loop
     _wake_event = asyncio.Event()
     try:
-        async with httpx.AsyncClient(follow_redirects=False) as client:
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
             while True:
                 try:
                     claimed_count = await _run_once(client, store, lease_owner=lease_owner)

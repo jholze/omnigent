@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlChatRead
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.routes.chat import _parse_cursor
 from tests.server.chat_testkit import (
     ANNA,
     JENS,
@@ -19,6 +22,13 @@ from tests.server.chat_testkit import (
 
 # Imported for the pytest fixture.
 _ = chat_client
+
+
+@pytest.mark.parametrize("timestamp", ["²", "9" * 20, str(2**63)])
+def test_invalid_cursor_timestamp_returns_a_client_error(timestamp: str) -> None:
+    with pytest.raises(OmnigentError) as error:
+        _parse_cursor(f"{timestamp}:message")
+    assert error.value.code == ErrorCode.INVALID_CURSOR
 
 
 def _cursor(db_uri: str, channel: str, principal: str) -> str | None:
@@ -47,23 +57,23 @@ async def test_ac_007a_read_cursor_moves_forward_to_m12(chat_client, db_uri: str
     m10 = (await post_message(chat_client, JENS, billing, "m10")).json()
     m11 = (await post_message(chat_client, JENS, billing, "m11")).json()
     m12 = (await post_message(chat_client, JENS, billing, "m12")).json()
-    assert (await _read(chat_client, billing, m10)).status_code == 204
+    assert (await _read(chat_client, billing, m10)).status_code == 200
 
     moved = await _read(chat_client, billing, m12)
-    assert moved.status_code == 204, moved.text
+    assert moved.status_code == 200, moved.text
     assert _cursor(db_uri, billing, ANNA) == m12["id"]
     assert m11["id"] != m12["id"]
 
 
-async def test_ac_007b_older_cursor_stays_and_answers_204(chat_client, db_uri: str) -> None:
+async def test_ac_007b_older_cursor_stays_and_answers_200(chat_client, db_uri: str) -> None:
     billing = await channel_id(chat_client, ANNA, "billing")
     await join(chat_client, JENS, billing)
     m11 = (await post_message(chat_client, JENS, billing, "m11")).json()
     m12 = (await post_message(chat_client, JENS, billing, "m12")).json()
-    assert (await _read(chat_client, billing, m12)).status_code == 204
+    assert (await _read(chat_client, billing, m12)).status_code == 200
 
     older = await _read(chat_client, billing, m11)
-    assert older.status_code == 204, older.text
+    assert older.status_code == 200, older.text
     assert older.json()["cursor"]["id"] == m12["id"]
     assert older.json()["advanced"] is False
     assert _cursor(db_uri, billing, ANNA) == m12["id"]
@@ -74,7 +84,7 @@ async def test_ac_007c_unknown_message_is_422_and_cursor_unchanged(
 ) -> None:
     billing = await channel_id(chat_client, ANNA, "billing")
     kept = (await post_message(chat_client, ANNA, billing, "kept")).json()
-    assert (await _read(chat_client, billing, kept)).status_code == 204
+    assert (await _read(chat_client, billing, kept)).status_code == 200
 
     missing = await chat_client.post(
         f"/v1/chat/channels/{billing}/read",
@@ -90,7 +100,7 @@ async def test_ac_008a_bootstrap_counts_other_authors_and_mentions(chat_client) 
     billing = await channel_id(chat_client, ANNA, "billing")
     await join(chat_client, JENS, billing)
     m10 = (await post_message(chat_client, JENS, billing, "m10")).json()
-    assert (await _read(chat_client, billing, m10)).status_code == 204
+    assert (await _read(chat_client, billing, m10)).status_code == 200
     mentioned = await post_message(chat_client, JENS, billing, f"<@user:{ANNA}> schau mal")
     assert mentioned.status_code == 201, mentioned.text
     own = await post_message(chat_client, ANNA, billing, "m12")
@@ -122,5 +132,5 @@ async def test_ac_009b_read_updated_goes_only_to_the_mover(chat_client, monkeypa
 
     monkeypatch.setattr("omnigent.server.routes.chat.publish_read_updated", spy)
     moved = await _read(chat_client, billing, message)
-    assert moved.status_code == 204
+    assert moved.status_code == 200
     assert recipients == [ANNA]
