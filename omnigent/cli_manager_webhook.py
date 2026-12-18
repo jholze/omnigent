@@ -44,7 +44,7 @@ def register_manager_webhook_commands(cli: click.Group) -> None:
         except (ManagerWebhookConfigError, ValueError):
             raise click.ClickException(
                 "Invalid manager webhook configuration. The endpoint must use HTTPS "
-                "unless loopback HTTP is enabled."
+                "unless http:// loopback is enabled."
             ) from None
         if not config.endpoint:
             raise click.ClickException(
@@ -64,7 +64,7 @@ def register_manager_webhook_commands(cli: click.Group) -> None:
             )
         except (ManagerWebhookConfigError, ValueError):
             raise click.ClickException(
-                "Invalid manager webhook endpoint. Use HTTPS unless loopback HTTP is enabled."
+                "Invalid manager webhook endpoint. Use HTTPS unless http:// loopback is enabled."
             ) from None
         event = LifecycleOutboxEvent(
             id=uuid.uuid4().hex,
