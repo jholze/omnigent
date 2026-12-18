@@ -108,6 +108,7 @@ def derive_push_secret(account_id: str, push_secret_version: int) -> str:
 
 
 _CALLBACK_AUTH_PREFIX = "v2:"
+_CALLBACK_AUTH_PREFIX_V1 = "v1:"
 
 
 def _callback_auth_key() -> bytes:
@@ -139,8 +140,15 @@ def encrypt_callback_auth(account_id: str, value: str, *, callback_url: str) -> 
 
 
 def decrypt_callback_auth(account_id: str, stored: str | None, *, callback_url: str) -> str | None:
-    """Return the callback Bearer value, or ``None`` when absent or unreadable."""
-    if not stored or not stored.startswith(_CALLBACK_AUTH_PREFIX):
+    """Return the callback Bearer value, or ``None`` when absent or unreadable.
+
+    Accepts both v2 records (AAD = account_id + NUL + callback_url) and legacy
+    v1 records written before PR #251 (AAD = account_id only).  New writes are
+    always v2.  A v1 record is scoped only to the account; callers enforce URL
+    binding by passing ``account.webhook_url`` and by clearing ``callback_auth``
+    whenever the webhook URL changes (see ``BotPushStore.set_callback``).
+    """
+    if not stored:
         return None
     try:
         from cryptography.exceptions import InvalidTag
@@ -148,11 +156,19 @@ def decrypt_callback_auth(account_id: str, stored: str | None, *, callback_url: 
     except ImportError:
         return None
 
+    if stored.startswith(_CALLBACK_AUTH_PREFIX):
+        aad = _callback_auth_context(account_id, callback_url)
+        payload = stored[len(_CALLBACK_AUTH_PREFIX) :]
+    elif stored.startswith(_CALLBACK_AUTH_PREFIX_V1):
+        # Legacy records were encrypted with AAD = account_id only.
+        aad = account_id.encode()
+        payload = stored[len(_CALLBACK_AUTH_PREFIX_V1) :]
+    else:
+        return None
+
     try:
-        raw = base64.urlsafe_b64decode(stored[len(_CALLBACK_AUTH_PREFIX) :])
-        plain = AESGCM(_callback_auth_key()).decrypt(
-            raw[:12], raw[12:], _callback_auth_context(account_id, callback_url)
-        )
+        raw = base64.urlsafe_b64decode(payload)
+        plain = AESGCM(_callback_auth_key()).decrypt(raw[:12], raw[12:], aad)
     except (InvalidTag, ValueError, RuntimeError):
         return None
     return plain.decode("utf-8")
