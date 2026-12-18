@@ -12,8 +12,6 @@ import httpx
 
 from omnigent.entities import LifecycleOutboxEvent
 from omnigent.server import manager_webhook_signing as signing
-from omnigent.server.bot_push import CallbackRequest, pin_request
-from omnigent.server.manager_webhook_dispatcher import render_delivery_body
 from omnigent.server.server_config import (
     ManagerWebhookConfigError,
     _validate_webhook_url,
@@ -37,6 +35,9 @@ def register_manager_webhook_commands(cli: click.Group) -> None:
     )
     def test_command(database_uri: str | None) -> None:
         """POST one signed ``manager_webhook.test`` event to the configured endpoint."""
+        from omnigent.server.bot_push import CallbackRequest, pin_request
+        from omnigent.server.manager_webhook_dispatcher import render_delivery_body
+
         del database_uri
         reset_manager_webhook_config_cache()
         try:
