@@ -103,3 +103,94 @@ async def test_create_audit_omits_token_and_webhook(chat_client, monkeypatch, db
     assert seen[-1]["outcome"] == "created"
     with Session(get_or_create_engine(db_uri)) as session:
         assert session.query(SqlChatAgentAccount).count() == 1
+
+
+# ---------------------------------------------------------------------------
+# Step 3: PATCH /v1/chat/agent-accounts/{id}/callback-auth
+# ---------------------------------------------------------------------------
+
+
+async def test_callback_auth_owner_stores_bearer(chat_client, monkeypatch) -> None:
+    """Account owner can store a bearer token; response never echoes the value."""
+    import os
+
+    monkeypatch.setenv("OMNIGENT_ENCRYPTION_KEY", os.urandom(32).hex())
+    created = await create_account(chat_client, JENS, "grok-jens")
+    account_id = created.json()["account"]["id"]
+    resp = await chat_client.patch(
+        f"/v1/chat/agent-accounts/{account_id}/callback-auth",
+        json={"callback_auth": "Bearer secret-token-xyz"},
+        headers=headers_for(JENS),
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["callback_auth_stored"] is True
+    assert body["account_id"] == account_id
+    # Value must never appear in the response
+    assert "secret-token-xyz" not in resp.text
+
+
+async def test_callback_auth_agent_token_gets_403(chat_client, monkeypatch) -> None:
+    """An agent-account token cannot call the callback-auth route, even for its own account."""
+    import os
+
+    monkeypatch.setenv("OMNIGENT_ENCRYPTION_KEY", os.urandom(32).hex())
+    created = await create_account(chat_client, JENS, "grok-jens")
+    account_id = created.json()["account"]["id"]
+    agent_token = created.json()["token"]
+    resp = await chat_client.patch(
+        f"/v1/chat/agent-accounts/{account_id}/callback-auth",
+        json={"callback_auth": "Bearer secret"},
+        headers=headers_for(None, agent_token),
+    )
+    assert resp.status_code == 403, resp.text
+
+
+async def test_callback_auth_stranger_gets_404(chat_client, monkeypatch) -> None:
+    """A non-owner human gets 404 (account not found from their perspective)."""
+    import os
+
+    monkeypatch.setenv("OMNIGENT_ENCRYPTION_KEY", os.urandom(32).hex())
+    created = await create_account(chat_client, JENS, "grok-jens")
+    account_id = created.json()["account"]["id"]
+    resp = await chat_client.patch(
+        f"/v1/chat/agent-accounts/{account_id}/callback-auth",
+        json={"callback_auth": "Bearer secret"},
+        headers=headers_for(ANNA),
+    )
+    assert resp.status_code == 404, resp.text
+
+
+async def test_callback_auth_empty_value_rejected(chat_client, monkeypatch) -> None:
+    """An empty or whitespace-only bearer token is rejected with 400."""
+    import os
+
+    monkeypatch.setenv("OMNIGENT_ENCRYPTION_KEY", os.urandom(32).hex())
+    created = await create_account(chat_client, JENS, "grok-jens")
+    account_id = created.json()["account"]["id"]
+    for empty in ("", "   "):
+        resp = await chat_client.patch(
+            f"/v1/chat/agent-accounts/{account_id}/callback-auth",
+            json={"callback_auth": empty},
+            headers=headers_for(JENS),
+        )
+        assert resp.status_code in (400, 422), (
+            f"expected 400/422 for {empty!r}, got {resp.status_code}"
+        )
+
+
+async def test_callback_auth_oversized_value_rejected(chat_client, monkeypatch) -> None:
+    """A bearer token over the max length is rejected."""
+    import os
+
+    monkeypatch.setenv("OMNIGENT_ENCRYPTION_KEY", os.urandom(32).hex())
+    created = await create_account(chat_client, JENS, "grok-jens")
+    account_id = created.json()["account"]["id"]
+    resp = await chat_client.patch(
+        f"/v1/chat/agent-accounts/{account_id}/callback-auth",
+        json={"callback_auth": "x" * 2049},
+        headers=headers_for(JENS),
+    )
+    assert resp.status_code in (400, 422), resp.text
+    # Error response must not echo the value
+    assert "x" * 100 not in resp.text

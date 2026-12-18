@@ -1315,6 +1315,20 @@
         "title": "BrowserActionRequestEvent",
         "type": "object"
       },
+      "CallbackAuthBody": {
+        "description": "`PATCH /v1/agent-accounts/{id}/callback-auth`.",
+        "properties": {
+          "callback_auth": {
+            "title": "Callback Auth",
+            "type": "string"
+          }
+        },
+        "required": [
+          "callback_auth"
+        ],
+        "title": "CallbackAuthBody",
+        "type": "object"
+      },
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
@@ -20249,6 +20263,61 @@
         ]
       }
     },
+    "/v1/agent-accounts/{account_id}/callback-auth": {
+      "patch": {
+        "description": "Store the grokbot_routine Bearer token for an account (owner/human only).\n\nThe token is encrypted before storage and is never returned or logged.",
+        "operationId": "set_callback_auth_v1_agent_accounts__account_id__callback_auth_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallbackAuthBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Callback Auth V1 Agent Accounts  Account Id  Callback Auth Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Callback Auth",
+        "tags": [
+          "agent_accounts"
+        ]
+      }
+    },
     "/v1/agent-accounts/{account_id}/deliveries": {
       "get": {
         "description": "Delivery log of one account: event, status, attempts, last code, next attempt.",
@@ -21166,6 +21235,61 @@
           }
         },
         "summary": "Update Agent Account Scope",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/v1/chat/agent-accounts/{account_id}/callback-auth": {
+      "patch": {
+        "description": "Store the grokbot_routine Bearer token for an account (owner/human only).\n\nThe token is encrypted before storage and is never returned or logged.",
+        "operationId": "set_callback_auth_v1_chat_agent_accounts__account_id__callback_auth_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "title": "Account Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CallbackAuthBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Callback Auth V1 Chat Agent Accounts  Account Id  Callback Auth Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Callback Auth",
         "tags": [
           "chat"
         ]

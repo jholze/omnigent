@@ -211,8 +211,14 @@ Pass the callback to `onboarding_submit_answers`:
 | --- | --- |
 | `callback_url` | `https` URL on a public host (FR-065). Also accepted as an answer. |
 | `callback_type` | `omnigent_signed` (default) or `grokbot_routine` |
-| `callback_auth` | Bearer value for `grokbot_routine`. Encrypted at rest, never returned or logged. |
 | `events` | Event subscriptions. Omitted means every event. |
+
+For `grokbot_routine`, the **Bearer token is set separately by the account owner** via
+`PATCH /v1/agent-accounts/{id}/callback-auth` (agent tokens cannot call this route).
+The token is encrypted at rest and is never returned or logged. Deliveries will return
+`callback_auth_missing` until the owner stores it. `callback_auth` is **no longer
+accepted via MCP** (`onboarding_submit_answers`); a call that includes it is refused
+with `invalid_arguments`.
 
 The first `omnigent_signed` callback returns `bot_push.signing_secret` once.
 Store it. `bot_push_rotate_secret` issues a new one, also shown once; the old

@@ -133,39 +133,35 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             {"project_id": {"type": "string", "description": "Only this project."}},
             [],
         ),
+        # --- session_files (split) ---
         _tool(
-            "session_files",
-            "Session files: list, get, content, or delete. Upload is multipart and is not a tool. "
-            "delete names the file in will_lose and needs confirm.",
+            "session_files_read",
+            "Session files: list, get, or fetch content. Upload is multipart and not a tool.",
             {
-                "action": _enum(("list", "get", "content", "delete"), "What to do."),
+                "action": _enum(("list", "get", "content"), "What to do."),
                 "session_id": _SESSION,
                 "file_id": {"type": "string"},
                 "limit": {"type": "integer"},
-                "confirm": _CONFIRM,
             },
             ["action", "session_id"],
         ),
         _tool(
-            "session_workspace",
-            "Environment files: list, read, search, changes, diff, write, edit, delete, or shell. "
-            "diff is mounted but omitted from openapi.json. "
-            "write, edit, delete, and shell need confirm. delete names the path in will_lose.",
+            "session_file_delete",
+            "Delete a session file. Names the file in will_lose. Needs confirm.",
             {
-                "action": _enum(
-                    (
-                        "list",
-                        "read",
-                        "search",
-                        "changes",
-                        "diff",
-                        "write",
-                        "edit",
-                        "delete",
-                        "shell",
-                    ),
-                    "What to do.",
-                ),
+                "session_id": _SESSION,
+                "file_id": {"type": "string"},
+                "confirm": _CONFIRM,
+            },
+            ["session_id", "file_id"],
+        ),
+        # --- session_workspace (split) ---
+        _tool(
+            "session_workspace_read",
+            "Workspace files: list, read, search, changes, or diff. "
+            "diff is mounted but omitted from openapi.json.",
+            {
+                "action": _enum(("list", "read", "search", "changes", "diff"), "What to do."),
                 "session_id": _SESSION,
                 "environment_id": _ENV,
                 "path": {
@@ -174,6 +170,22 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 },
                 "base": _enum(("workspace", "host"), "host lists an absolute path."),
                 "q": {"type": "string", "description": "Search substring."},
+            },
+            ["action", "session_id"],
+        ),
+        _tool(
+            "session_workspace_write",
+            "Write, edit, delete, or run a shell command in the workspace. "
+            "Needs confirm. shell is owner-only. delete names the path in will_lose.",
+            {
+                "action": _enum(("write", "edit", "delete", "shell"), "What to do."),
+                "session_id": _SESSION,
+                "environment_id": _ENV,
+                "path": {
+                    "type": "string",
+                    "description": "Workspace-relative path, or host path.",
+                },
+                "base": _enum(("workspace", "host"), "host lists an absolute path."),
                 "content": {"type": "string", "description": "Replacement file text for write."},
                 "old_text": {"type": "string"},
                 "new_text": {"type": "string"},
@@ -186,18 +198,27 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             },
             ["action", "session_id"],
         ),
+        # --- session_github (split) ---
         _tool(
-            "session_github",
-            "GitHub info, changes, diff, attach a pull request, or set account preferences. "
-            "diff is mounted but omitted from openapi.json. "
-            "attach_pr and preferences need confirm.",
+            "session_github_read",
+            "GitHub info, changes, or diff for the session workspace. "
+            "diff is mounted but omitted from openapi.json.",
             {
-                "action": _enum(
-                    ("info", "changes", "diff", "attach_pr", "preferences"), "What to do."
-                ),
+                "action": _enum(("info", "changes", "diff"), "What to do."),
                 "session_id": _SESSION,
                 "path": {"type": "string", "description": "File path for a per-file diff."},
                 "pr_url": {"type": "string"},
+            },
+            ["action", "session_id"],
+        ),
+        _tool(
+            "session_github_write",
+            "Attach a pull request or set GitHub account preferences for the session. "
+            "Needs confirm.",
+            {
+                "action": _enum(("attach_pr", "preferences"), "What to do."),
+                "session_id": _SESSION,
+                "pr_url": {"type": "string", "description": "PR URL for preferences."},
                 "url": {"type": "string", "description": "Pull request URL for attach_pr."},
                 "pr_action": _enum(
                     ("attach", "remove"),
@@ -209,16 +230,23 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             },
             ["action", "session_id"],
         ),
+        # --- manage_session (split) ---
         _tool(
-            "manage_session",
-            "Session lifecycle: update (rename, archive, labels, model_override, workspace, "
-            "host_id), fork, delete, children, agent, labels, reset_model. "
-            "update, fork, delete and reset_model need confirm; delete names what is removed.",
+            "manage_session_read",
+            "Session metadata reads: children, agent config, or labels.",
             {
-                "action": _enum(
-                    ("update", "fork", "delete", "children", "agent", "labels", "reset_model"),
-                    "What to do.",
-                ),
+                "action": _enum(("children", "agent", "labels"), "What to do."),
+                "session_id": _SESSION,
+                "limit": {"type": "integer", "description": "Page size for children."},
+            },
+            ["action", "session_id"],
+        ),
+        _tool(
+            "manage_session_write",
+            "Session writes: update (rename, archive, labels, model, workspace, host), "
+            "fork, delete, or reset_model. Needs confirm. delete names what is removed.",
+            {
+                "action": _enum(("update", "fork", "delete", "reset_model"), "What to do."),
                 "session_id": _SESSION,
                 "title": {"type": "string"},
                 "archived": {"type": "boolean"},
@@ -249,19 +277,26 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                     "type": "boolean",
                     "description": "Also remove a server-created worktree and branch.",
                 },
-                "limit": {"type": "integer", "description": "Page size for children."},
                 "confirm": _CONFIRM,
             },
             ["action", "session_id"],
         ),
+        # --- session_comments (split) ---
         _tool(
-            "session_comments",
-            "List, add, update, or delete review comments. "
-            "send marks the named comments addressed and returns formatted_message. "
-            "It does not post a turn; pass that text to send_message. "
-            "add, update, delete, and send need confirm. delete names the comment.",
+            "session_comments_list",
+            "List review comments on a session, optionally filtered by path.",
             {
-                "action": _enum(("list", "add", "update", "delete", "send"), "What to do."),
+                "session_id": _SESSION,
+                "path": {"type": "string"},
+            },
+            ["session_id"],
+        ),
+        _tool(
+            "session_comments_write",
+            "Add, update, delete, or send review comments. Needs confirm. "
+            "delete names the comment. send marks comments addressed.",
+            {
+                "action": _enum(("add", "update", "delete", "send"), "What to do."),
                 "session_id": _SESSION,
                 "comment_id": {"type": "string"},
                 "comment_ids": {"type": "array", "items": {"type": "string"}},
@@ -276,54 +311,76 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             },
             ["action", "session_id"],
         ),
+        # --- host_fs (split) ---
         _tool(
-            "host_fs",
-            "List a host directory, list git worktrees, or create a directory. "
-            "Needs a live host. mkdir needs confirm.",
+            "host_fs_read",
+            "List a host directory or its git worktrees. Needs a live host.",
             {
-                "action": _enum(("list", "worktrees", "mkdir"), "What to do."),
+                "action": _enum(("list", "worktrees"), "What to do."),
                 "host_id": {"type": "string", "description": "Host id from list_hosts."},
                 "path": {"type": "string"},
-                "confirm": _CONFIRM,
             },
             ["action", "host_id"],
         ),
         _tool(
-            "project",
-            "Get, create, update, delete, or reorder projects, or read /v1/usage. "
-            "list_projects is separate. delete does not delete member sessions; "
-            "the preview says they stay unfiled. Writes need confirm.",
+            "host_fs_mkdir",
+            "Create a directory on a live host. Needs confirm.",
             {
-                "action": _enum(
-                    ("get", "create", "update", "delete", "order", "usage"), "What to do."
-                ),
+                "host_id": {"type": "string", "description": "Host id from list_hosts."},
+                "path": {"type": "string"},
+                "confirm": _CONFIRM,
+            },
+            ["host_id", "path"],
+        ),
+        # --- project (split) ---
+        _tool(
+            "project_read",
+            "Get a project by id, read usage, or read the current project order.",
+            {
+                "action": _enum(("get", "usage", "order"), "What to do."),
+                "project_id": {"type": "string"},
+            },
+            ["action"],
+        ),
+        _tool(
+            "project_write",
+            "Create, update, delete, or reorder projects. Writes need confirm. "
+            "delete keeps sessions unfiled. order: null ordered_project_ids = alphabetical.",
+            {
+                "action": _enum(("create", "update", "delete", "order"), "What to do."),
                 "project_id": {"type": "string"},
                 "name": {"type": "string"},
                 "config": {"type": "object"},
                 "ordered_project_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": (
-                        "Manual order. null selects alphabetical. Omit to read the order."
-                    ),
+                    "description": "Manual order. null selects alphabetical.",
                 },
                 "confirm": _CONFIRM,
             },
             ["action"],
         ),
+        # --- policy (split) ---
         _tool(
-            "policy",
-            "Global or per-session policies: list, get, create, update, delete, evaluate, "
-            "registry. evaluate is per session and can rewrite content. Writes need confirm; "
-            "delete names the policy that stops applying.",
+            "policy_read",
+            "List, get, or read the policy registry. scope defaults to session.",
             {
-                "action": _enum(
-                    ("list", "get", "create", "update", "delete", "evaluate", "registry"),
-                    "What to do.",
-                ),
+                "action": _enum(("list", "get", "registry"), "What to do."),
                 "scope": _enum(
                     ("session", "global"), "Defaults to session. registry ignores this."
                 ),
+                "session_id": _SESSION,
+                "policy_id": {"type": "string"},
+            },
+            ["action"],
+        ),
+        _tool(
+            "policy_write",
+            "Create, update, delete, or evaluate policies. Writes need confirm. "
+            "evaluate can rewrite content. delete names the policy that stops applying.",
+            {
+                "action": _enum(("create", "update", "delete", "evaluate"), "What to do."),
+                "scope": _enum(("session", "global"), "Defaults to session."),
                 "session_id": _SESSION,
                 "policy_id": {"type": "string"},
                 "name": {"type": "string"},
@@ -339,12 +396,21 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             },
             ["action"],
         ),
+        # --- session_mcp (split) ---
         _tool(
-            "session_mcp",
-            "List, create, update, or delete MCP servers on the session agent. "
+            "session_mcp_list",
+            "List MCP servers on the session agent.",
+            {
+                "session_id": _SESSION,
+            },
+            ["session_id"],
+        ),
+        _tool(
+            "session_mcp_write",
+            "Create, update, or delete MCP servers on the session agent. "
             "Writes change the agent bundle and need confirm. delete names the server removed.",
             {
-                "action": _enum(("list", "create", "update", "delete"), "What to do."),
+                "action": _enum(("create", "update", "delete"), "What to do."),
                 "session_id": _SESSION,
                 "name": {"type": "string"},
                 "transport": _enum(("http", "stdio"), "http needs url. stdio needs command."),
@@ -379,12 +445,22 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             {"extension_id": {"type": "string"}},
             ["extension_id"],
         ),
+        # --- session_access (split) ---
         _tool(
-            "session_access",
-            "List grants, read the owner, grant access, or revoke it. "
-            "grant and revoke need confirm. revoke names the user who loses access.",
+            "session_access_read",
+            "List access grants or read the owner of a session.",
             {
-                "action": _enum(("list", "owner", "grant", "revoke"), "What to do."),
+                "action": _enum(("list", "owner"), "What to do."),
+                "session_id": _SESSION,
+            },
+            ["action", "session_id"],
+        ),
+        _tool(
+            "session_access_write",
+            "Grant or revoke session access. Needs confirm. "
+            "revoke names the user who loses access.",
+            {
+                "action": _enum(("grant", "revoke"), "What to do."),
                 "session_id": _SESSION,
                 "user_id": {"type": "string"},
                 "level": {"type": "integer", "description": "1 read, 2 edit, 3 manage."},
@@ -392,19 +468,24 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
             },
             ["action", "session_id"],
         ),
+        # --- sharing (split) ---
         _tool(
-            "sharing",
-            "Read sharing settings, or change them. set needs confirm. "
-            "A deployment-managed setting is refused by the route.",
+            "sharing_get",
+            "Read the server's current sharing settings.",
+            {},
+            [],
+        ),
+        _tool(
+            "sharing_set",
+            "Change sharing settings. A deployment-managed setting is refused. Needs confirm.",
             {
-                "action": _enum(("get", "set"), "What to do."),
                 "sharing_mode": {"type": "string"},
                 "public_sharing": {"type": "boolean"},
                 "public_sharing_max_level": {"type": "string"},
                 "default_public_sessions": {"type": "string"},
                 "confirm": _CONFIRM,
             },
-            ["action"],
+            [],
         ),
     ]
 
@@ -603,6 +684,30 @@ def _action(args: Mapping[str, Any], allowed: tuple[str, ...]) -> str:
     if action not in allowed:
         raise ToolFailure(f"action must be one of {', '.join(allowed)}")
     return str(action)
+
+
+def _fixed(action: str, handler: _Handler) -> _Handler:
+    """Wrap a multi-action handler so it always runs with a fixed action injected."""
+
+    async def _wrapper(api: _Api, args: dict[str, Any]) -> Any:
+        return await handler(api, {**args, "action": action})
+
+    return _wrapper
+
+
+def _restrict_actions(allowed: tuple[str, ...], handler: _Handler) -> _Handler:
+    """Reject actions outside the allowed set before the handler runs.
+
+    Enum values in the JSON Schema are advisory; this enforces the split
+    tool's declared action set at dispatch time so a read tool can never
+    reach a write route and vice versa.
+    """
+
+    async def _wrapper(api: _Api, args: dict[str, Any]) -> Any:
+        _action(args, allowed)
+        return await handler(api, args)
+
+    return _wrapper
 
 
 def _object(args: Mapping[str, Any], name: str) -> dict[str, Any]:
@@ -1680,6 +1785,41 @@ _HANDLERS: dict[str, _Handler] = {
     "bot_push_deliveries": _bot_push_deliveries,
     "bot_push_retry": _bot_push_retry,
     "bot_push_rotate_secret": _bot_push_rotate_secret,
+    # New split tool names — each enforces its own action set before dispatch.
+    "session_files_read": _restrict_actions(("list", "get", "content"), _session_files),
+    "session_file_delete": _fixed("delete", _session_files),
+    "session_workspace_read": _restrict_actions(
+        ("list", "read", "search", "changes", "diff"), _session_workspace
+    ),
+    "session_workspace_write": _restrict_actions(
+        ("write", "edit", "delete", "shell"), _session_workspace
+    ),
+    "session_github_read": _restrict_actions(("info", "changes", "diff"), _session_github),
+    "session_github_write": _restrict_actions(("attach_pr", "preferences"), _session_github),
+    "manage_session_read": _restrict_actions(("children", "agent", "labels"), _manage_session),
+    "manage_session_write": _restrict_actions(
+        ("update", "fork", "delete", "reset_model"), _manage_session
+    ),
+    "session_comments_list": _fixed("list", _session_comments),
+    "session_comments_write": _restrict_actions(
+        ("add", "update", "delete", "send"), _session_comments
+    ),
+    "host_fs_read": _restrict_actions(("list", "worktrees"), _host_fs),
+    "host_fs_mkdir": _fixed("mkdir", _host_fs),
+    "project_read": _restrict_actions(("get", "usage", "order"), _project),
+    "project_write": _restrict_actions(("create", "update", "delete", "order"), _project),
+    "policy_read": _restrict_actions(("list", "get", "registry"), _policy),
+    "policy_write": _restrict_actions(("create", "update", "delete", "evaluate"), _policy),
+    "session_mcp_list": _fixed("list", _session_mcp),
+    "session_mcp_write": _restrict_actions(("create", "update", "delete"), _session_mcp),
+    "list_skills": _list_skills,
+    "list_extensions": _list_extensions,
+    "get_extension": _get_extension,
+    "session_access_read": _restrict_actions(("list", "owner"), _session_access),
+    "session_access_write": _restrict_actions(("grant", "revoke"), _session_access),
+    "sharing_get": _fixed("get", _sharing),
+    "sharing_set": _fixed("set", _sharing),
+    # Backward-compat aliases (callable but not advertised)
     "session_files": _session_files,
     "session_workspace": _session_workspace,
     "session_github": _session_github,
@@ -1689,9 +1829,6 @@ _HANDLERS: dict[str, _Handler] = {
     "project": _project,
     "policy": _policy,
     "session_mcp": _session_mcp,
-    "list_skills": _list_skills,
-    "list_extensions": _list_extensions,
-    "get_extension": _get_extension,
     "session_access": _session_access,
     "sharing": _sharing,
     "automation_create": _automation_create,

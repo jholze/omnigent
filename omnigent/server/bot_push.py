@@ -86,8 +86,11 @@ CALLBACK_GUIDE: dict[str, Any] = {
     "doc": "docs/APPROVAL_POLICY.md#bot-push",
     "steps": [
         "Pass callback_url (https, public host) to onboarding_submit_answers. "
-        "Optional: callback_type (omnigent_signed or grokbot_routine), callback_auth "
-        "(Bearer value for grokbot_routine, stored encrypted), events (default: all).",
+        "Optional: callback_type (omnigent_signed or grokbot_routine), "
+        "events (default: all).",
+        "For grokbot_routine: the account owner stores the Bearer token separately "
+        "via PATCH /v1/agent-accounts/{id}/callback-auth (agent tokens cannot call "
+        "this route). Deliveries will fail with callback_auth_missing until set.",
         "The first omnigent_signed callback returns signing_secret once. Store it; "
         "rotate it with bot_push_rotate_secret.",
         "Verify every delivery: X-Omnigent-Signature is v1=HMAC_SHA256(secret, "

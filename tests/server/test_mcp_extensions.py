@@ -44,36 +44,39 @@ _WRITE_ARGS = {
     "answer_elicitation": {"elicitation_id": "elicit_dry", "action": "accept"},
     "bot_push_retry": {"event_id": "event_dry"},
     "bot_push_rotate_secret": {},
-    "session_files": {"action": "delete", "file_id": "file_dry"},
-    "session_workspace": {"action": "delete", "path": "notes.txt"},
-    "session_github": {"action": "attach_pr", "url": "https://github.com/example/repo/pull/1"},
-    "manage_session": {"action": "delete"},
-    "session_comments": {"action": "delete", "comment_id": "cmt_dry"},
-    "host_fs": {"action": "mkdir", "host_id": "host_dry", "path": "/tmp/oa-dry"},
-    "project": {"action": "delete", "project_id": "ab" * 16},
-    "policy": {"action": "delete", "scope": "session", "policy_id": "pol_dry"},
-    "session_mcp": {"action": "delete", "name": "remote"},
-    "session_access": {"action": "revoke", "user_id": "alice@example.com"},
-    "sharing": {"action": "set", "sharing_mode": "read_only"},
+    "session_file_delete": {"file_id": "file_dry"},
+    "session_workspace_write": {"action": "delete", "path": "notes.txt"},
+    "session_github_write": {
+        "action": "attach_pr",
+        "url": "https://github.com/example/repo/pull/1",
+    },
+    "manage_session_write": {"action": "delete"},
+    "session_comments_write": {"action": "delete", "comment_id": "cmt_dry"},
+    "host_fs_mkdir": {"host_id": "host_dry", "path": "/tmp/oa-dry"},
+    "project_write": {"action": "delete", "project_id": "ab" * 16},
+    "policy_write": {"action": "delete", "scope": "session", "policy_id": "pol_dry"},
+    "session_mcp_write": {"action": "delete", "name": "remote"},
+    "session_access_write": {"action": "revoke", "user_id": "alice@example.com"},
+    "sharing_set": {"sharing_mode": "read_only"},
 }
 
 _NO_SESSION = {
     "create_session",
-    "project",
-    "host_fs",
-    "sharing",
+    "project_write",
+    "host_fs_mkdir",
+    "sharing_set",
     "bot_push_retry",
     "bot_push_rotate_secret",
 }
 _LOSS = {
-    "session_files",
-    "session_workspace",
-    "manage_session",
-    "session_comments",
-    "project",
-    "policy",
-    "session_mcp",
-    "session_access",
+    "session_file_delete",
+    "session_workspace_write",
+    "manage_session_write",
+    "session_comments_write",
+    "project_write",
+    "policy_write",
+    "session_mcp_write",
+    "session_access_write",
 }
 
 
@@ -105,8 +108,8 @@ async def mcp_client(mcp_app: FastAPI, mock_llm: Any, tmp_path: Path) -> httpx.A
 
 
 def test_manage_session_schema_includes_workspace() -> None:
-    """tools/list offers an optional absolute workspace on manage_session update."""
-    tool = next(item for item in tool_definitions() if item["name"] == "manage_session")
+    """tools/list offers an optional absolute workspace on manage_session_write update."""
+    tool = next(item for item in tool_definitions() if item["name"] == "manage_session_write")
     workspace = tool["inputSchema"]["properties"]["workspace"]
     assert workspace["type"] == "string"
     assert "Absolute" in workspace["description"]
