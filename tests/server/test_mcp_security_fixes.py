@@ -349,7 +349,7 @@ async def test_httpx_exception_text_is_not_returned(
 
 
 def test_pr_action_is_declared_as_enum() -> None:
-    tool = next(item for item in tool_definitions() if item["name"] == "session_github")
+    tool = next(item for item in tool_definitions() if item["name"] == "session_github_write")
     pr_action = tool["inputSchema"]["properties"]["pr_action"]
     assert pr_action["enum"] == ["attach", "remove"]
 
