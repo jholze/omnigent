@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from bots.bot import BotError, Store
+from .bot import BotError, Store
 
 
 def _print(bot) -> int:
@@ -24,7 +24,7 @@ def _mutate(store: Store, bot_id: str, action) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="bots")
+    parser = argparse.ArgumentParser(prog="python -m experiments.session_bot")
     parser.add_argument("--root", default="bots/state")
     sub = parser.add_subparsers(dest="cmd", required=True)
 

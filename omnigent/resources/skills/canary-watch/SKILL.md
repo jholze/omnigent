@@ -27,7 +27,7 @@ Canary Watch monitors signals you care about. Configure thresholds based on your
 - **API Endpoints** — critical routes answer within [SLA threshold: 500ms, 1s, 2s?]
 - **Error Rate** — runner logs contain <[threshold: 1%, 5%, 10%?]> error entries per minute
 - **Static Assets** — JS, CSS, images return 2xx/3xx with correct content types
-- **SSE Streams** — `GET /api/stream` opens cleanly and delivers an initial keepalive frame
+- **SSE Streams** — `GET /v1/sessions/{session_id}/stream` opens for a readable canary session and delivers an event when the session is active
 - **Session Health** — Omnigent session-create + sanity round-trip finishes in [threshold: 2s, 5s?]
 - **Custom Metric** — your application's key performance indicator stays within bounds
 
@@ -103,7 +103,7 @@ Configure severity based on your deployment risk:
 /canary-watch http://localhost:6767 --capture-baseline
 # Records:
 # - GET /health → HTTP 200, 180ms
-# - GET /api/sessions → HTTP 200, 240ms
+# - GET /v1/sessions → HTTP 200, 240ms
 # - Zero errors in logs for 5 minutes
 # - 38 static assets, all 200/304
 # - sys_session_create + sys_session_message round-trip: 1200ms
@@ -151,34 +151,25 @@ Recommendation: Roll back and inspect the build pipeline.
 
 ## Integration with Omnigent
 
-**Using Omnigent's timer system for a sustained watch:**
+For a two-hour watch at five-minute intervals, record the target, baseline,
+and end time. Run the initial check, then call `sys_timer_set` with these arguments:
 
-```python
-# 2-hour watch with checks every 5 minutes = 24 iterations
-timer_id = sys_timer_set(
-    delay_seconds=300,
-    max_repetitions=24,
-    callback="run_canary_check",
-    context={"base_url": "http://localhost:6767", "baseline": baseline_snapshot},
-)
-
-# Each tick: probe service, diff against baseline, log. On breach: escalate.
-```
-
-**Persist a baseline for reuse across sessions:**
-
-```python
-baseline = {
-    "timestamp": now_iso(),
-    "base_url": "http://localhost:6767",
-    "health_status": 200,
-    "health_ms": 180,
-    "error_count_5m": 0,
-    "assets_ok": 38,
-    "session_roundtrip_ms": 1200,
+```json
+{
+  "seconds": 300,
+  "note": "Run the next canary check against the recorded baseline."
 }
-sys_space_revision_create("baselines", f"deploy-{date.today()}", baseline)
 ```
+
+On each timer notification, run the check and record the result. Schedule the
+next one-shot timer only while the watch is within its end time and no critical
+check has failed. Use `sys_timer_cancel` with the returned `timer_id` if the
+watch ends while a timer is pending.
+
+For reuse across sessions, save the baseline as a workspace artifact. If a
+published Space already has a collection for baselines, call `sys_space_records`
+with `op: create`, the `space_id`, the `collection` name, and the baseline as
+`value` matching that collection's schema.
 
 ## Escalation and Rollback Decisions
 

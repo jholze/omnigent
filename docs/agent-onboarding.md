@@ -53,6 +53,10 @@ After 3 consecutive `rework` decisions (`MAX_REWORK = 3`) the row is set to
 Write tools require `confirm: true` in the MCP call like all other MCP write
 tools.
 
+Use `onboarding_submit_answers` for callback URL, type and events. For a
+`grokbot_routine` callback, a human owner or admin sets its Bearer token
+before approving the account. See [callback setup](APPROVAL_POLICY.md#callback-setup-onboarding).
+
 ## Who may act as orchestrator
 
 An orchestrator is a human owner, or an agent whose handle is listed in either:

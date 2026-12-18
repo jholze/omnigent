@@ -115,8 +115,7 @@ Decision: one durable, server-side delivery path for every project member bot.
   `session.completed`, `session.failed`, `session.result_ready` (final assistant message of a
   top-level/orchestrator session contains a `RESULT` block). Recipients: all member bots of the
   session's project (3.3) with a callback configured.
-- Target types per account (set through MCP onboarding `callback_url` + `callback_type`, optional
-  `callback_auth`):
+- Target types per account (set through MCP onboarding `callback_url` and `callback_type`):
   - `omnigent_signed` (default): body = envelope as in docs/manager-webhook.md; headers
     `X-Omnigent-Event-Id` (idempotency key, stable per event × account), `X-Omnigent-Timestamp`,
     `X-Omnigent-Signature: v1=HMAC_SHA256(account_secret, timestamp + "." + body)`; receivers
@@ -125,7 +124,10 @@ Decision: one durable, server-side delivery path for every project member bot.
     `event_id`, `event_type`, `project_id`, `link`; `Authorization: Bearer <callback_auth>`.
     `ticket` = event kind (e.g. `approval`), `message` = elicitation id or short status, never
     model text. Makes notify-spec.sh optional.
-  - `callback_auth` is stored encrypted at rest with a server key, never returned, never logged.
+  - A human account owner or admin sets `callback_auth` through REST at
+    `PATCH /v1/agent-accounts/{id}/callback-auth`. The server encrypts it at rest
+    and omits the value from responses and logs. See
+    [callback setup](../../docs/APPROVAL_POLICY.md#callback-setup-onboarding).
 - Server-level extra target (optional, off unless env is set): `bot_push.targets` in server
   config with `type: grokbot_routine`, `url_env`, `key_env` (e.g. ROUTINE_WEBHOOK_URL/KEY), and a
   project filter — the old Rückkanal as a supported target without the shell script.
@@ -163,14 +165,16 @@ Decision: one durable, server-side delivery path for every project member bot.
 - AC-AAP-023 A replayed delivery outside the ±300 s window is rejected by the reference verifier; docs show receiver code.
 - AC-AAP-024 Redelivery of the same event × account keeps the same `X-Omnigent-Event-Id`; the mock receiver dedupes.
 - AC-AAP-025 `grokbot_routine` deliveries send `{session, ticket, message, event_id, event_type, project_id, link}` with Bearer auth; no model text.
-- AC-AAP-026 Onboarding accepts `callback_url`, `callback_type`, `callback_auth`; invalid URL rejected (FR-065); `callback_auth` encrypted at rest, never returned or logged.
+- AC-AAP-026 [CHANGED v0.47 2026-12-18: PR #248 moved the Bearer token to REST] MCP onboarding accepts `callback_url` and `callback_type` and rejects invalid URLs (FR-065). A human owner or admin sets `callback_auth` through the REST callback-auth route. MCP rejects that field. The token is encrypted at rest and omitted from responses and logs.
+  ~~Onboarding accepts `callback_url`, `callback_type`, `callback_auth`; invalid URL rejected (FR-065); `callback_auth` encrypted at rest, never returned or logged.~~
 - AC-AAP-027 `session.result_ready` fires once when a session's final assistant message contains a RESULT block.
 - AC-AAP-028 Server-level `bot_push.targets` (grokbot_routine via env) delivers for matching projects and is inert when the env is unset.
 - AC-AAP-029 Delivery log per account via MCP and REST shows status/attempts/last code, scoped to the account; owner/admin sees all.
 - AC-AAP-030 With push failing or unconfigured, the escalation is still visible via `approvals_pending` (pull fallback).
 - AC-AAP-031 Outbox survives a server restart: pending rows are delivered after restart, no duplicates delivered as new event ids.
 
-- AC-AAP-032 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] The MCP onboarding request accepts `callback_url` (validated as FR-065) and optional `events` subscriptions; omitted `events` means all events of 3.7. No other setup per bot or project is needed.
+- AC-AAP-032 [CHANGED v0.47 2026-12-18: PR #248 moved the Bearer token to REST] The MCP onboarding request accepts `callback_url` (validated as FR-065) and optional `events` subscriptions. Omission selects all events in section 3.7. For `grokbot_routine`, a human owner or admin also stores the Bearer token through REST.
+  ~~[NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] The MCP onboarding request accepts `callback_url` (validated as FR-065) and optional `events` subscriptions; omitted `events` means all events of 3.7. No other setup per bot or project is needed.~~
 - AC-AAP-033 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] On onboarding the server issues a per-account HMAC signing secret, returns it exactly once in the onboarding response, stores it only hashed/encrypted (or as ADR-0004 derivation input with `secret_version`), never logs or returns it again.
 - AC-AAP-034 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] MCP tool `bot_push_rotate_secret` rotates the secret (new value shown once, old one accepted only for a short overlap window); rotation is audited without the value.
 - AC-AAP-035 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] Project membership for escalations comes from the onboarding gate (`project_ids` + active onboarding); no separate registry.
@@ -239,3 +243,4 @@ Decision: one durable, server-side delivery path for every project member bot.
 | 0.44 | 2026-12-08 | 008 | Web shows a non-interactive pending_bot indicator ("Waiting for project bots" + count, tool name and rule id per item) from the snapshot's `pending_approvals`; no approve/deny affordance, clears on the next snapshot refresh or reload once a bot answers | Tester UX gap: escalated sessions looked idle | Spec |
 | 0.45 | 2026-12-08 | 005 | Protected-write matching keeps the original resolved path and ADDS linked views: data-volume paths gain `/X` plus firmlink root spellings (`…/Data/private/etc/hosts` → `/etc/hosts` and `/private/etc/hosts`); `/System/**` alone is judged on the mapped views only for data-volume paths; `/var/db/**` and `/var/root/**` added to the default protected globs (0.46: not all of `/var`). `…/Data/private/etc/hosts` stays `r3.protected_path` deny under the default policy and a `R2: allow` project override; `…/Data/home/dev/x.txt` stays non-R3 | Review 1 blocker: the 0.43 strip replaced the path, so a firmlink alias downgraded a protected system write to R2 and a project override could auto-approve it | Spec |
 | 0.46 | 2026-12-08 | 001, 002, 005 | The default protected globs name `/var/db/**` and `/var/root/**` instead of `/var/**`; writes under the macOS temp dir (`/private/var/folders/…`) keep their 0.42 classes (R1 inside roots, R2 outside) | `/var/**` from 0.45 made every write in a `$TMPDIR` workspace R3 deny (found by Spec in the tester gate) | Spec |
+| 0.47 | 2026-12-18 | 026, 032 | Move `callback_auth` from MCP onboarding to a human-only REST route | Reduce exposure of the callback Bearer token | PR #248 |

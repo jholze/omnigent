@@ -1998,18 +1998,19 @@ def test_framework_skills_gate_each_on_its_own_tool_group(
     assert names == expected
 
 
-def _claude_native_spec(**tool_groups: bool) -> AgentSpec:
-    """AgentSpec with harness=claude-native and given tool_groups overrides."""
+def _claude_native_spec(harness: str = "claude-native", **tool_groups: bool) -> AgentSpec:
+    """Build a Claude native spec with the given harness spelling and tool groups."""
     return AgentSpec(
         spec_version=1,
-        executor=ExecutorSpec(config={"harness": "claude-native"}),
+        executor=ExecutorSpec(config={"harness": harness}),
         tool_groups=ToolGroupsConfig(**tool_groups),
     )
 
 
-def test_ecc_skills_in_framework_skill_names_for_claude_native() -> None:
+@pytest.mark.parametrize("harness", ["claude-native", "native-claude"])
+def test_ecc_skills_in_framework_skill_names_for_claude_native(harness: str) -> None:
     """ECC advisory skills appear in framework_skill_names for claude-native agents."""
-    spec_cn = _claude_native_spec(memory=False, journal=False, spaces=False)
+    spec_cn = _claude_native_spec(harness, memory=False, journal=False, spaces=False)
     names_cn = set(framework_skill_names(spec_cn))
     names_no_spec = set(framework_skill_names(None))
     assert names_cn >= _ECC_ALWAYS_ON, (

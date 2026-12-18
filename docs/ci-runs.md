@@ -20,8 +20,8 @@ omnigent ci run --name <label> [options] -- <command> [args...]
 | `--server <url>` | no | Omnigent server URL (auto-detected when omitted) |
 
 ```bash
-omnigent ci run --name "unit tests" -- uv run pytest -n 8 tests/unit
-omnigent ci run --detach --name "Fork-CI · DB" -- just test-db
+omnigent ci run --name "spec tests" -- uv run pytest tests/spec
+omnigent ci run --detach --name "skill discovery" -- uv run pytest tests/spec/test_skill_sources.py
 ```
 
 ## Session auto-detection

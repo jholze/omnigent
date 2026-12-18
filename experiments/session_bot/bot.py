@@ -1,4 +1,4 @@
-"""Durable bot record and the transitions from bots/SPEC.md."""
+"""Durable bot record and the transitions from SPEC.md."""
 
 from __future__ import annotations
 

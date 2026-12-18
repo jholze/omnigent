@@ -136,13 +136,6 @@ includes `will_lose`, a sentence naming what that call removes.
 | `session_access_write` | `grant`, `revoke` on the same route. Needs confirm. Level is 1–3 |
 | `sharing_get` | `GET /v1/sharing`. Read-only |
 | `sharing_set` | `POST /v1/sharing`. Needs confirm. A deployment-managed setting is refused |
-
-**Hidden aliases (backward-compat):** The 11 old mixed-action names (`session_files`,
-`session_workspace`, `session_github`, `manage_session`, `session_comments`, `host_fs`,
-`project`, `policy`, `session_mcp`, `session_access`, `sharing`) are **not** advertised in
-`tools/list` but remain callable via `tools/call` for existing bots. Each alias is routed to
-its read or write split tool based on the `action` value. Callers should migrate to the new
-names; aliases may be removed in a future release.
 | `automation_create` | `POST /v1/scheduled-tasks`. `name`, `prompt`, `rrule`, `agent_id` or `agent_name`, plus optional `timezone`, `model` (sent as `model_override`), `reasoning_effort`, `permission_mode`, `mcp_services`, `max_cost_usd`, `workspace`, `host_id`, `execution_target`, `overlap_mode`, `max_retries`, `notifications`, `project_id`. Dry-run unless `confirm` is true |
 | `automation_list` | `GET /v1/scheduled-tasks`. Compact rows: `id`, `name`, `state`, `rrule`, `timezone`, `agent_id`, `project_id`, `next_run_at`, `last_run_at`, `last_run_status`, `viewer_role`. `kind` is `automation` (default) or `all`. `project_id` keeps one project (`""` keeps unfiled) and `name_contains` matches names ignoring case |
 | `automation_get` | `GET /v1/scheduled-tasks/{id}`, unchanged |
@@ -150,6 +143,19 @@ names; aliases may be removed in a future release.
 | `automation_delete` | `DELETE /v1/scheduled-tasks/{id}`. The preview's `will_lose` names the task and its run history; sessions its runs created stay. Dry-run unless `confirm` is true |
 | `automation_run_now` | `POST /v1/scheduled-tasks/{id}/run`, also for a paused task. Returns the 202 payload. Dry-run unless `confirm` is true |
 | `automation_runs_list` | `GET /v1/scheduled-tasks/{id}/runs`. `limit` 1–100 (default 20) and `after` (the previous page's `next_cursor`) |
+
+**Hidden aliases (backward-compat):** The 11 old mixed-action names (`session_files`,
+`session_workspace`, `session_github`, `manage_session`, `session_comments`, `host_fs`,
+`project`, `policy`, `session_mcp`, `session_access`, `sharing`) are **not** advertised in
+`tools/list` but remain callable via `tools/call` for existing bots. Each alias is routed to
+its read or write split tool based on the `action` value. Callers should migrate to the new
+names; aliases may be removed in a future release.
+
+Use `/mcp?read_only=true` to list and call only read tools. Legacy aliases
+are subject to the same restriction for the requested action. Use
+`toolsets` with a comma-separated selection of `core`, `workspace`,
+`admin`, `automations`, `onboarding`, `chat`, or `bot_push` to narrow the
+catalog and allowed calls further. These options preserve caller permissions.
 
 `confirm` must be the boolean `true`. Omitting it is a dry-run. A non-boolean
 value, including the string `"true"` and the number `1`, is refused with
@@ -182,7 +188,7 @@ HTML, or an httpx transport exception — is replaced with a generic line
 and retry, or read the session state.`); the raw text is logged
 server-side only.
 
-`session_github` `attach_pr` accepts `pr_action` `attach` (default) or
+`session_github_write` with action `attach_pr` accepts `pr_action` `attach` (default) or
 `remove` only — the actions the REST route accepts. Any other value is
 `invalid_arguments`, and the preview's `effect` describes the chosen
 action (attach vs remove).
@@ -327,10 +333,10 @@ Dry-run response (body includes `model_override` exactly as it would be sent):
 
 `model_override` and `git` can be combined freely in the same call.
 
-After the session is created, `manage_session` with action `update` and
+After the session is created, `manage_session_write` with action `update` and
 `model_override` changes the model. `reset_model` clears it back to the server
 default only when the session's current `model_override` still matches the
-`expected_model_override` you supply; see the `manage_session` reference below
+`expected_model_override` you supply; see the `manage_session_write` reference below
 for the full conditional-update semantics.
 
 ### Schema refresh after deploy
@@ -430,13 +436,13 @@ Two runtime tools added in the fork (available inside a session, not MCP):
 These were dropped or renamed after checking the routes and `openapi.json`:
 
 * There is no JSON session-file upload. `POST .../resources/files` is multipart.
-* Replacing a session agent is `PUT .../agent` with a `.tar.gz` bundle, not a JSON body. `manage_session` `agent` is the read. MCP servers on that agent are `session_mcp`.
+* Replacing a session agent is `PUT .../agent` with a `.tar.gz` bundle, not a JSON body. Use `manage_session_read` with action `agent` to read it. Use `session_mcp_list` and `session_mcp_write` to manage its MCP servers.
 * `comments/send` does not deliver text to the agent. It marks the comments addressed and returns `formatted_message`. Post that text with `send_message`.
-* Labels are read with `manage_session` `labels` (`GET .../labels`). Writing them is `manage_session` `update`, which merges `labels` through `PATCH /v1/sessions/{id}`. There is no labels write route.
-* `manage_session` `update` accepts optional `workspace` (absolute path on the session's host) and `host_id`. Both are sent as `PATCH /v1/sessions/{id}` and use that route's checks: the caller must own the session (an editor is refused), and the session must be idle and not archived.
-* `reset_model` is `POST .../model-override/reset`. It clears `expected_model_override` only while that selection is still current. To clear unconditionally, `update` with `model_override` set to `default`, `off`, or `reset`.
-* There is no global policy evaluate route. `policy` `evaluate` is per session. Global `create` accepts `type=python` and a handler from `policy` `registry`; a URL handler is rejected by the route.
-* `session_workspace` `diff` and `session_github` `diff` call routes that are mounted with `include_in_schema=false`. They are real, and they are absent from `openapi.json`.
+* Labels are read with `manage_session_read` with action `labels` (`GET .../labels`). Writing them is `manage_session_write` with action `update`, which merges `labels` through `PATCH /v1/sessions/{id}`. There is no labels write route.
+* `manage_session_write` with action `update` accepts optional `workspace` (absolute path on the session's host) and `host_id`. Both are sent as `PATCH /v1/sessions/{id}` and use that route's checks: the caller must own the session (an editor is refused), and the session must be idle and not archived.
+* `reset_model` is `POST .../model-override/reset`. It clears `expected_model_override` only while that selection is still current. To clear unconditionally, call `manage_session_write` with action `update` with `model_override` set to `default`, `off`, or `reset`.
+* There is no global policy evaluate route. `policy_write` with action `evaluate` is per session. Global `policy_write` with action `create` accepts `type=python` and a handler from `policy_read` with action `registry`; a URL handler is rejected by the route.
+* The `diff` actions of `session_workspace_read` and `session_github_read` call routes that are mounted with `include_in_schema=false`. They are real, and they are absent from `openapi.json`.
 * `files:copy` is a lineage copy into a child session, not a general file write, so it is not a tool.
 
 ### Protocol versions
@@ -449,7 +455,7 @@ The `MCP-Protocol-Version` header selects structured output for that request, be
 
 When `team_chat` is enabled, seven chat tools are added to the catalog the caller already sees. An agent-account token (`ogc_` plus 32 bytes of randomness, stored only as HMAC-SHA256 with `OMNIGENT_CHAT_AGENT_SECRET`) authenticates from outside the process only on `POST /mcp` and `/v1/chat/*`. Other paths are 401, including when the client sends `X-MCP-Inprocess` (FR-066, FR-101). Without the secret, creating an account is 503 `agent_accounts_unconfigured`.
 
-An agent account may call every tool its owner may call (FR-070, ADR-0010). `tools/list` returns the same names as the owner's user JWT: the existing session, file, host, policy, and sharing tools plus the seven `chat_*` tools when team chat is on. There is no separate agent-account allowlist. `tools/call` runs the same route checks as the owner. In-process `/v1` calls from a tool set `mcp_inprocess` on the ASGI scope only, authenticate as the owner, and record the actor as `agent:<uuid>`. That lookup runs on every call. A deleted or deactivated owner is 401 and the call does nothing (FR-102). A missing users row is inactive only in accounts and OIDC mode; header and single-user servers have no such row, so the token still authenticates. Humans still create, rotate, and revoke accounts.
+Agent accounts run through their owner’s route permissions and any account-specific restrictions. The catalog hides the human-only `onboarding_approve` and `bot_push_rotate_secret` tools from agent accounts. Project-scoped accounts can access resources in their own project and receive `403 out_of_scope` for owner-wide operations such as automations. Use `tools/list` with the account’s own token to see its catalog. In-process `/v1` calls from a tool set `mcp_inprocess` on the ASGI scope only, authenticate as the owner, and record the actor as `agent:<uuid>`. That lookup runs on every call. A deleted or deactivated owner is 401 and the call does nothing (FR-102). A missing users row is inactive only in accounts and OIDC mode; header and single-user servers have no such row, so the token still authenticates. Humans still create, rotate, and revoke accounts.
 
 The chat tools keep these titles and annotations (FR-093). `openWorldHint` is false on all seven. `title` is also `annotations.title`.
 

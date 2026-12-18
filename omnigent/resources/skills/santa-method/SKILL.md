@@ -143,27 +143,23 @@ Checkpoint: Alembic migration paired with schema change
 
 **Step 1:** Agent produces the PR diff as a deliverable.
 
-**Step 2:** Spawn two review sessions via `sys_session_create`:
-```python
-review_a = sys_session_create(
-    agent_id=LIGHTWEIGHT_REVIEWER,
-    messages=[
-        {
-            "role": "user",
-            "content": (
-                "Assess this PR diff against the following checkpoints. "
-                "Return your assessment as JSON.\n\n"
-                f"CHECKPOINTS:\n{checkpoint_list}\n\n"
-                f"DIFF:\n{pr_diff}"
-            ),
-        }
-    ],
-    model_override="claude-haiku-5-5",
-)
-review_b = sys_session_create(...)  # identical prompt, separate session
+**Step 2:** Call `sys_session_create` separately for each reviewer. Use the
+registered reviewer agent's ID and the same message in both calls. Give each
+child a distinct title. For example, the first call uses these arguments:
+
+```json
+{
+  "agent_id": "ag_reviewer_example",
+  "title": "Review A",
+  "message": "Assess the pinned PR diff against the supplied checkpoints. Return your assessment as JSON."
+}
 ```
 
-**Step 3:** Wait for both. Merge results.
+Replace the sample agent ID and include the actual pinned diff reference and
+checkpoint list in `message`. Use the default child placement. The second call
+uses a distinct title such as `Review B`.
+
+**Step 3:** Collect both results with `sys_read_inbox`, then combine the findings.
 
 **Step 4:** If any checkpoints fail → collect blocking items → open a repair session → push fixes → start a new review cycle.
 

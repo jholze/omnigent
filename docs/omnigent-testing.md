@@ -10,9 +10,9 @@ A run by `test_author` while writing is iteration. The gate is `tester`.
 
 | Layer | Where | When it is the gate | Automatic |
 |---|---|---|---|
-| Server unit | `tests/server/`, `tests/stores/`, `tests/db/` | Every ticket that touches the server | Yes. `pytest` on PR (`ci.yml`). |
-| Web component | `web/src/**/*.test.ts(x)` Vitest | Every ticket that touches the widget | Yes. `web-tests.yml` on `web/**`. |
-| Browser journey | `tests/e2e_ui/` Playwright Python | When the contract needs a real browser (two users, streams, presence, login) | Yes. `e2e-ui.yml` on every non-draft PR, 10 shards, mock LLM, no secrets. |
+| Server unit | `tests/server/`, `tests/stores/`, `tests/db/` | Every ticket that touches the server | Linux Fork CI on eligible PRs. |
+| Web component | `web/src/**/*.test.ts(x)` Vitest | Every ticket that touches the widget | macOS Fork CI on eligible sync PRs, nightly, or manual dispatch. |
+| Browser journey | `tests/e2e_ui/` Playwright Python | When the contract needs a real browser (two users, streams, presence, login) | macOS Fork CI on eligible sync PRs, nightly, or manual dispatch. |
 | Native / live LLM | `tests/e2e_live/`, parts of `tests/e2e/` | Never a ticket gate | Nightly only. Issue #2 tracks a red nightly. |
 
 Do not add a second Playwright tree under `web/e2e`. ProductOS uses
@@ -24,15 +24,16 @@ fork already has `tests/e2e_ui`.
 The issue `## Acceptance` section is the gate. Each line is one command
 plus one observable result. `tester` runs those lines and nothing else.
 
-Typical:
+Typical non-browser checks:
 
 ```bash
 OMNIGENT_SKIP_WEB_UI=true uv run pytest tests/server/test_<feature>.py -q
 cd web && pnpm exec vitest run src/<path>.test.tsx
-uv run --no-sync pytest tests/e2e_ui/<path> -q
 ```
 
-One-time for browser tests:
+When the user explicitly requests browser verification for the current task,
+follow [AGENTS.md](../AGENTS.md). Run the smallest relevant scenario with
+`uv run --no-sync pytest tests/e2e_ui/<path> -q`. One-time browser setup:
 
 ```bash
 uv sync --extra all --group test
