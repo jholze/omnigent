@@ -1,4 +1,4 @@
-"""Acceptance tests for bots/SPEC.md."""
+"""Acceptance tests for SPEC.md."""
 
 from __future__ import annotations
 
@@ -10,15 +10,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bots.bot import REA_ARGV, BotError, Store
+from .bot import REA_ARGV, BotError, Store
 
-ROOT = Path(__file__).resolve().parents[1]
-SESSION = "dfd76d2566ce40b3b0743a6346ee9cad"
+ROOT = Path(__file__).resolve().parents[2]
+SESSION = "0123456789abcdef0123456789abcdef"
 
 
 def _cli(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, "-m", "bots", "--root", str(root), *args],
+        [sys.executable, "-m", "experiments.session_bot", "--root", str(root), *args],
         cwd=ROOT,
         capture_output=True,
         text=True,

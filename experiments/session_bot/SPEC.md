@@ -62,7 +62,7 @@ Jeder andere Übergang endet mit Exit 2 und einer Zeile auf stderr. Ein gültige
 ## Abnahme
 
 ```bash
-python3 -m unittest bots.test_session_bot
+python3 -m unittest experiments.session_bot.test_session_bot
 ```
 
 Das Ergebnis ist `OK`. Die Tests prüfen die Übergänge, das Liegenbleiben über einen neuen Prozess, die Ablehnung eines fehlenden REA-Ziels und dass dabei kein Analysebefehl gestartet wird.

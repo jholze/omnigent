@@ -9,6 +9,8 @@ every upstream sync.
 
 ---
 
+See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositions and follow-up checks.
+
 ## Feature index
 
 ### Deployment and repo workflow

@@ -213,12 +213,13 @@ Pass the callback to `onboarding_submit_answers`:
 | `callback_type` | `omnigent_signed` (default) or `grokbot_routine` |
 | `events` | Event subscriptions. Omitted means every event. |
 
-For `grokbot_routine`, the **Bearer token is set separately by the account owner** via
-`PATCH /v1/agent-accounts/{id}/callback-auth` (agent tokens cannot call this route).
-The token is encrypted at rest and is never returned or logged. Deliveries will return
-`callback_auth_missing` until the owner stores it. `callback_auth` is **no longer
-accepted via MCP** (`onboarding_submit_answers`); a call that includes it is refused
-with `invalid_arguments`.
+For `grokbot_routine`, a human account owner or admin sets the Bearer token
+with `PATCH /v1/agent-accounts/{id}/callback-auth`. Send a JSON object with
+one string field, `callback_auth`. Set it before approving onboarding so the
+`bot_push.test` delivery can authenticate. The server encrypts the token and
+returns only the account ID and storage status. Delivery attempts report
+`callback_auth_missing` until it is set. MCP rejects `callback_auth` on
+`onboarding_submit_answers` with `invalid_arguments`.
 
 The first `omnigent_signed` callback returns `bot_push.signing_secret` once.
 Store it. `bot_push_rotate_secret` issues a new one, also shown once; the old
