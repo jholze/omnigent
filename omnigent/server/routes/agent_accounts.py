@@ -521,7 +521,15 @@ def register_bot_push_routes(
 
     _CALLBACK_AUTH_MAX_LENGTH = 2048
 
-    @router.patch(base_path + "/{account_id}/callback-auth")
+    @router.patch(
+        base_path + "/{account_id}/callback-auth",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": CallbackAuthBody.model_json_schema()}},
+            }
+        },
+    )
     async def set_callback_auth(request: Request, account_id: str) -> dict[str, object]:
         """Store the grokbot_routine Bearer token for an account (owner/human only).
 

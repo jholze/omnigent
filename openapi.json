@@ -1315,20 +1315,6 @@
         "title": "BrowserActionRequestEvent",
         "type": "object"
       },
-      "CallbackAuthBody": {
-        "description": "`PATCH /v1/agent-accounts/{id}/callback-auth`.",
-        "properties": {
-          "callback_auth": {
-            "title": "Callback Auth",
-            "type": "string"
-          }
-        },
-        "required": [
-          "callback_auth"
-        ],
-        "title": "CallbackAuthBody",
-        "type": "object"
-      },
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
@@ -20282,7 +20268,23 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CallbackAuthBody"
+                "description": "`PATCH /v1/agent-accounts/{id}/callback-auth`.",
+                "properties": {
+                  "callback_auth": {
+                    "title": "Callback Auth",
+                    "type": "string"
+                  },
+                  "callback_url": {
+                    "title": "Callback Url",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "callback_auth",
+                  "callback_url"
+                ],
+                "title": "CallbackAuthBody",
+                "type": "object"
               }
             }
           },
@@ -21259,7 +21261,23 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CallbackAuthBody"
+                "description": "`PATCH /v1/agent-accounts/{id}/callback-auth`.",
+                "properties": {
+                  "callback_auth": {
+                    "title": "Callback Auth",
+                    "type": "string"
+                  },
+                  "callback_url": {
+                    "title": "Callback Url",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "callback_auth",
+                  "callback_url"
+                ],
+                "title": "CallbackAuthBody",
+                "type": "object"
               }
             }
           },
@@ -21955,7 +21973,7 @@
     },
     "/v1/chat/channels/{channel_id}/read": {
       "post": {
-        "description": "Advance the caller's read cursor. Older cursors stay put (FR-007).\n\nUnknown ids and a `created_at` that does not match the message are\n422 and leave the cursor unchanged. A forward move notifies only the\ncaller (FR-009). The body is returned with status 204 so MCP can read\nthe cursor.",
+        "description": "Advance the caller's read cursor. Older cursors stay put (FR-007).\n\nUnknown ids and a `created_at` that does not match the message are\n422 and leave the cursor unchanged. A forward move notifies only the\ncaller (FR-009). The response contains the stored cursor.",
         "operationId": "mark_read_v1_chat_channels__channel_id__read_post",
         "parameters": [
           {
