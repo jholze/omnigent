@@ -130,10 +130,13 @@ def test_lease_reclaim_and_requeue(db_uri: str) -> None:
     row, _ = _record(store, session_id, key="turn:1:failed", event_type="session.failed", now=1)
     store.claim_batch(limit=5, now=1, lease_owner="host:1", lease_seconds=10)
     assert store.reclaim_expired_leases(now=5) == 0
-    assert store.reclaim_expired_leases(now=12) == 1
+    assert store.reclaim_expired_leases(now=11) == 1
     reclaimed = store.latest_delivery(session_id)
     assert reclaimed is not None
     assert reclaimed.status == "pending"
+    assert reclaimed.lease_owner is None
+    assert reclaimed.next_attempt_at == 11
+    assert store.reclaim_expired_leases(now=12) == 0
     store.claim_batch(limit=5, now=12, lease_owner="host:1", lease_seconds=10)
     store.mark_delivery_failed(
         row.id,  # type: ignore[attr-defined]

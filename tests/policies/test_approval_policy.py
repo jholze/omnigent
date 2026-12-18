@@ -46,6 +46,19 @@ def _bash(policy: ApprovalPolicy, root: Path, command: str):
     return _decide(policy, root, "Bash", {"command": command})
 
 
+def test_write_through_alias_of_lint_configuration(base_policy, workspace):
+    config = workspace / "ruff.toml"
+    config.touch()
+    (workspace / "settings.toml").symlink_to(config)
+    result = _decide(
+        base_policy,
+        workspace,
+        "Write",
+        {"file_path": "settings.toml", "content": "line-length = 100\n"},
+    )
+    assert (result.risk_class, result.rule_id) == (RiskClass.R2, "r2.lint_config_write")
+
+
 # ── AC-AAP-001 / 002: R0 and R1 inside the roots ─────────────────────
 
 

@@ -31,9 +31,9 @@ from omnigent.routing.learned import (
 )
 from omnigent.routing.outcome import (
     compute_quality,
-    labelled_outcomes_for_harness,
     record_ci_result_v2,
     record_review_result,
+    routing_outcome_counts,
 )
 from omnigent.routing.replay import replay_decisions
 from omnigent.runner.pr_actions import record_verdict_routing_outcome
@@ -210,9 +210,11 @@ class _StubConversationStore:
                 "cost_usd": row.cost_usd,
             }
 
-    def get_labelled_routing_outcomes(self, harness: str) -> list[dict]:
+    def get_routing_outcome_counts(
+        self, harness: str, models: list[str]
+    ) -> dict[str, tuple[int, int]]:
         with self._session("get_labelled") as sess:
-            return labelled_outcomes_for_harness(harness, sess)
+            return routing_outcome_counts(harness, models, sess)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -500,6 +502,9 @@ class TestAC3_CheapestModelQualityBar:
 
         client = LearnedRoutingClient(judge=judge, conversation_store=store)
         with workspace_scope(0):
+            assert store.get_routing_outcome_counts("claude-native", ["claude-haiku"]) == {
+                "claude-haiku": (5, 5)
+            }
             result = asyncio.run(
                 client.route("fix bug", {"claude-native": ["claude-haiku", "claude-sonnet"]})
             )
@@ -1054,6 +1059,34 @@ class TestB3_DenyProviders:
         assert client._filter_available(["gpt-4o"]) == ["gpt-4o"]
         monitor.settings.deny_providers.append("openai")
         assert client._filter_available(["gpt-4o"]) == []
+
+    async def test_health_is_rechecked_after_outcome_query(self) -> None:
+        monitor, provider_model_map = _make_monitor(
+            catalog={"primary": {"small"}, "reserve": {"large"}},
+            chains={"pool": [("primary", "small"), ("reserve", "large")]},
+        )
+        store = MagicMock()
+
+        def counts(harness, models):
+            assert harness == "claude-native"
+            assert models == ["small", "large"]
+            primary = monitor.target("tenant", "primary", "small")
+            assert primary is not None
+            monitor.registry.failure(primary, "attempt", "credit", 1.0)
+            return {"small": (5, 5), "large": (5, 5)}
+
+        store.get_routing_outcome_counts.side_effect = counts
+        judge = AsyncMock()
+        client = LearnedRoutingClient(
+            judge=judge,
+            conversation_store=store,
+            provider_monitor=monitor,
+            provider_model_map=provider_model_map,
+        )
+        result = await client.route("Review", {"claude-native": ["small", "large"]})
+        assert result is not None
+        assert result.model == "large"
+        judge.route.assert_not_awaited()
 
     def test_deny_filtering_through_parse_fallback(self) -> None:
         """Full production path: parse_fallback → ProviderMonitor → LearnedRoutingClient.

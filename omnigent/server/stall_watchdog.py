@@ -20,10 +20,11 @@ import os
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any
 
 from omnigent.runtime import pending_elicitations, pending_inputs, session_stream, stall_progress
-from omnigent.runtime.stall_progress import Decision, StallSettings
+from omnigent.runtime.stall_progress import Decision, StallSettings, evaluate
 from omnigent.server import session_outbox
 from omnigent.server.auth import env_var_is_truthy
 
@@ -274,7 +275,6 @@ def _refresh(session_id: str) -> None:
         status=_raw_status(session_id),
         elicitation_pending=pending_elicitations.count_for(session_id) > 0,
         pending_input_count=pending_count,
-        interrupt_clears_buffer=_harness_interrupt_clears_buffer(session_id),
     )
 
 
@@ -287,6 +287,15 @@ async def evaluate_session(
     moment = time.time() if now is None else now
     chosen = settings if settings is not None else load_settings()
     _refresh(session_id)
+    clock = stall_progress.get_clock(session_id)
+    if clock is not None and evaluate(clock, moment, chosen).interrupt:
+        clears_buffer = await asyncio.to_thread(_harness_interrupt_clears_buffer, session_id)
+        # A turn can finish or open an elicitation while the store is read.
+        _refresh(session_id)
+        if clears_buffer:
+            # Scope the check to this evaluation so a later harness change
+            # can be picked up when another interrupt is due.
+            chosen = replace(chosen, auto_interrupt=False)
     decision = stall_progress.advance(session_id, moment, chosen)
     await apply_effects(session_id, decision)
     return decision
@@ -299,9 +308,7 @@ async def tick(now: float | None = None) -> None:
     settings = load_settings()
     for session_id in stall_progress.session_ids():
         try:
-            _refresh(session_id)
-            decision = stall_progress.advance(session_id, moment, settings)
-            await apply_effects(session_id, decision)
+            await evaluate_session(session_id, moment, settings)
         except Exception:
             _logger.exception("stall watchdog failed for %s", session_id)
 

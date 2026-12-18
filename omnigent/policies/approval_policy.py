@@ -618,6 +618,8 @@ def _classify_path(
     if not path_inside_roots(resolved, roots):
         return Classification(RiskClass.R2, "r2.path_outside_roots")
     if write:
+        if is_lint_config_path(raw_path) or is_lint_config_path(resolved):
+            return Classification(RiskClass.R2, "r2.lint_config_write")
         return Classification(RiskClass.R1, "r1.workspace_write")
     return Classification(RiskClass.R0, "r0.workspace_read")
 
@@ -691,9 +693,8 @@ def classify(
         if write:
             for path in paths:
                 basename = path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-                if is_lint_config_path(path) or (
-                    basename.lower() == "pyproject.toml"
-                    and pyproject_edit_touches_lint_section(args)
+                if basename.lower() == "pyproject.toml" and pyproject_edit_touches_lint_section(
+                    args
                 ):
                     result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
         return result
@@ -1090,8 +1091,6 @@ def _classify_segment(
             result = riskier(result, Classification(RiskClass.R2, "r2.shell_unparseable"))
             continue
         result = riskier(result, _classify_path(policy, target, roots, write=kind == "write"))
-        if kind == "write" and is_lint_config_path(target):
-            result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
     privileged = any(
         token.rsplit("/", 1)[-1] in policy.privileged_commands for token in tokens[:3]
     )
@@ -1137,35 +1136,25 @@ def _classify_argv(
     if head == "rm":
         return _classify_rm(policy, argv[1:], roots)
     if head in policy.workspace_write_commands:
-        result = _paths_class(
+        return _paths_class(
             policy,
             argv[1:],
             roots,
             write=True,
             base=Classification(RiskClass.R1, "r1.workspace_write"),
         )
-        # cp / mv to a lint config file: flag for review.
-        if head in ("cp", "mv"):
-            operands = [arg for arg in argv[1:] if not arg.startswith("-")]
-            # For cp/mv the destination is the last operand.
-            if operands and is_lint_config_path(operands[-1]):
-                result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
-        return result
     if head in policy.read_commands:
         return _classify_read_command(policy, head, argv[1:], roots)
-    # ``tee`` writes its argv to files; flag lint config targets.
+    # ``tee`` writes its argv to files.
     if head == "tee":
         file_args = [arg for arg in argv[1:] if not arg.startswith("-")]
-        base = _paths_class(
+        return _paths_class(
             policy,
             file_args,
             roots,
             write=True,
             base=Classification(RiskClass.R1, "r1.workspace_write"),
         )
-        if any(is_lint_config_path(f) for f in file_args):
-            return riskier(base, Classification(RiskClass.R2, "r2.lint_config_write"))
-        return base
     return Classification(RiskClass.R2, "r2.unknown_command")
 
 

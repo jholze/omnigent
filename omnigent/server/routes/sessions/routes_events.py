@@ -1642,15 +1642,6 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
-        if body.subagent_wake_key:
-            # Runner and server both post this notice for one child turn.
-            # Hold the key across the forward so the second post is a no-op.
-            return await post_deduped_subagent_wake(
-                session_id,
-                body,
-                lambda stripped: _post_event_impl(request, session_id, stripped, in_flight),
-                conversation_store,
-            )
         # A report must not land on a replica that hands the session off before it is written.
         handoffs_at_request = handoff_count(session_id)
         start_fire_stage("owner_authorization", session_id=session_id)
@@ -1668,6 +1659,21 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.subagent_wake_key:
+            # A duplicate still needs the same authorization as a new event.
+            return await post_deduped_subagent_wake(
+                session_id,
+                body,
+                lambda stripped: _post_event_impl(
+                    request,
+                    session_id,
+                    stripped,
+                    in_flight,
+                    scope_checked=True,
+                    manager_alias=manager_alias,
+                ),
+                conversation_store,
+            )
         native_harness = (
             await asyncio.to_thread(
                 _native_pane_harness, conv, agent_store=agent_store, agent_cache=agent_cache

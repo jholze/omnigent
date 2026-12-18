@@ -17,8 +17,10 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy import case, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 if TYPE_CHECKING:
@@ -484,28 +486,26 @@ def finalize_session_outcome(
         return False
 
 
-def labelled_outcomes_for_harness(
+def routing_outcome_counts(
     harness: str,
+    models: Sequence[str],
     db_session: Any,
-) -> list[dict[str, Any]]:
-    """Return labelled (pass/fail) outcome records for *harness*.
-
-    Used by the learned router to build per-model pass-rate statistics.
-
-    :param harness: Harness id, e.g. ``"claude-native"``.
-    :param db_session: SQLAlchemy session.
-    :returns: List of dicts with ``model``, ``quality`` fields.
-    """
+) -> dict[str, tuple[int, int]]:
+    """Return pass and labelled totals per candidate model in this workspace."""
     from omnigent.db.db_models import SqlRoutingOutcome, current_workspace_id
 
-    workspace_id = current_workspace_id()
-    rows = (
-        db_session.query(SqlRoutingOutcome)
-        .filter(
-            SqlRoutingOutcome.workspace_id == workspace_id,
-            SqlRoutingOutcome.harness == harness,
-            SqlRoutingOutcome.quality.in_(["pass", "fail"]),
+    statement = (
+        select(
+            SqlRoutingOutcome.model,
+            func.count(case((SqlRoutingOutcome.quality == QUALITY_PASS, 1))),
+            func.count(),
         )
-        .all()
+        .where(
+            SqlRoutingOutcome.workspace_id == current_workspace_id(),
+            SqlRoutingOutcome.harness == harness,
+            SqlRoutingOutcome.model.in_(models),
+            SqlRoutingOutcome.quality.in_((QUALITY_PASS, QUALITY_FAIL)),
+        )
+        .group_by(SqlRoutingOutcome.model)
     )
-    return [{"model": r.model, "quality": r.quality} for r in rows]
+    return {model: (passed, total) for model, passed, total in db_session.execute(statement)}

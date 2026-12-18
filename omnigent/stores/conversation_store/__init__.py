@@ -3105,19 +3105,13 @@ class ConversationStore(ABC):
         """
         return False
 
-    def get_labelled_routing_outcomes(
+    def get_routing_outcome_counts(
         self,
         harness: str,  # noqa: ARG002
-    ) -> list[dict[str, Any]]:
-        """Return labelled (pass/fail) outcome records for *harness*.
-
-        Used by the learned router to build per-model statistics.
-        Default implementation returns empty list.
-
-        :param harness: Harness id, e.g. ``"claude-native"``.
-        :returns: List of dicts with ``model`` and ``quality`` fields.
-        """
-        return []
+        models: Sequence[str],  # noqa: ARG002
+    ) -> dict[str, tuple[int, int]]:
+        """Return a tuple of passed and labelled outcome counts per candidate model."""
+        return {}
 
     def get_routing_outcome_for_session(
         self,

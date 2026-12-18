@@ -3114,8 +3114,8 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
 
 # AC-2
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_acp_capacity_error_is_transient(enabled):
+@pytest.mark.parametrize("enabled, binding", [(False, False), (True, False), (False, True)])
+async def test_acp_capacity_error_is_transient(enabled, binding):
     from omnigent.server.model_availability import classify_failure
 
     executor = AcpExecutor(
@@ -3124,10 +3124,17 @@ async def test_acp_capacity_error_is_transient(enabled):
     executor._proc = Mock(returncode=None)
     executor._initialized = True
     executor._session_id = "acp-session"
+    if binding:
+        executor._fallback = Mock()
 
     async def send(message):
         executor._pending[message["id"]].set_result(
-            {"error": {"message": "429 resource-exhausted / model at capacity"}}
+            {
+                "error": {
+                    "message": "429 resource-exhausted / model at capacity",
+                    "data": {"retry_after": 15, "status_code": 429},
+                }
+            }
         )
 
     executor._send = send
@@ -3137,7 +3144,9 @@ async def test_acp_capacity_error_is_transient(enabled):
     ]
     error = events[-1]
     assert isinstance(error, ExecutorError) and error.retryable
-    assert error.code == ("transient_upstream_error" if enabled else None)
+    assert error.code == ("transient_upstream_error" if enabled or binding else None)
+    assert error.retry_after == (15 if enabled or binding else None)
+    assert error.status_code == (429 if enabled or binding else None)
     assert classify_failure(error.message) == "rate_limit"
 
 
@@ -3265,21 +3274,26 @@ async def test_acp_precheck_starts_on_the_next_chain_entry(monkeypatch):
     )
     calls = []
 
+    finished = []
+
     async def attempt(self, *args):
         calls.append(self._config.command)
-        yield TurnComplete(response="ok")
+        try:
+            yield TurnComplete(response="ok")
+        finally:
+            finished.append(self._config.command)
 
     monkeypatch.setattr(AcpExecutor, "_attempt", attempt)
     health = [{"provider": "primary", "model": "small", "reason": "credit", "open_for_s": 900}]
-    events = [
-        event
-        async for event in executor.run_turn(
-            [], [], "", ExecutorConfig(extra={"provider_health": health})
-        )
-    ]
+    turn = executor.run_turn([], [], "", ExecutorConfig(extra={"provider_health": health}))
+    try:
+        decision = await anext(turn)
+        assert isinstance(decision, FallbackDecision)
+        assert decision.item["skipped_before_request"] and decision.item["reason"] == "credit"
+    finally:
+        await turn.aclose()
     assert calls == ["alternate"]
-    (decision,) = [event.item for event in events if isinstance(event, FallbackDecision)]
-    assert decision["skipped_before_request"] and decision["reason"] == "credit"
+    assert finished == ["alternate"]
     # The server reset the row: the next turn starts on the primary again.
     [_ async for _ in executor.run_turn([], [], "", ExecutorConfig(extra={"provider_health": []}))]
     assert calls == ["alternate", "first"]

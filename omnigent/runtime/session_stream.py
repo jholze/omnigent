@@ -421,7 +421,7 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
         for subscriber in subs:
             if _schedule_delivery(conversation_id, subscriber, live_event):
                 scheduled += 1
-    for conv_id, recovered in stall_progress.drain_pending_publishes():
+    for conv_id, recovered in stall_progress.drain_pending_publishes(conversation_id):
         publish(conv_id, recovered)
     return scheduled
 

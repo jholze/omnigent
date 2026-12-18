@@ -253,23 +253,34 @@ async def test_ac2_linked_worktree_is_bound_to_its_branch(
     assert session["workspace"] == f"{_LINKED}/src"
 
 
-async def test_ac2_detached_worktree_is_left_alone(
-    app: FastAPI, client: httpx.AsyncClient, fake_host: RegisterHost
+@pytest.mark.parametrize("detached_workspace", [_REPO, _LINKED])
+async def test_detached_worktree_is_left_alone(
+    app: FastAPI, client: httpx.AsyncClient, fake_host: RegisterHost, detached_workspace: str
 ) -> None:
     _enable(app)
     host = fake_host(
         worktrees=[
-            {"path": _REPO, "branch": "main", "is_main": True, "detached": False},
-            {"path": _LINKED, "branch": None, "is_main": False, "detached": True},
+            {
+                "path": _REPO,
+                "branch": None if detached_workspace == _REPO else "main",
+                "is_main": True,
+                "detached": detached_workspace == _REPO,
+            },
+            {
+                "path": _LINKED,
+                "branch": None if detached_workspace == _LINKED else "feat/x",
+                "is_main": False,
+                "detached": detached_workspace == _LINKED,
+            },
         ]
     )
     agent = await create_test_agent(client, name="wt-default-detached")
 
-    session = await _create(client, agent["id"], workspace=_LINKED)
+    session = await _create(client, agent["id"], workspace=detached_workspace)
 
     assert host.creates == []
     assert session["git_branch"] is None
-    assert session["workspace"] == _LINKED
+    assert session["workspace"] == detached_workspace
 
 
 async def test_ac1_non_git_workspace_starts_as_before(

@@ -54,7 +54,7 @@ import os
 import secrets
 import shlex
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
@@ -1896,11 +1896,14 @@ class AcpExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
         # AC-1, AC-9
         if not self._config.fallback_enabled or not self._config.fallback_plan:
-            async for event in self._attempt(messages, tools, system_prompt, config):
-                yield event
+            async with contextlib.aclosing(
+                self._attempt(messages, tools, system_prompt, config)
+            ) as events:
+                async for event in events:
+                    yield event
             return
         from omnigent.fallback import AcpPlan
         from omnigent.inner.provider_fallback import TurnFallback
@@ -1953,13 +1956,17 @@ class AcpExecutor(Executor):
                 worker._reset_session_state()
             previous_index = index
             self._active_worker = worker
-            async for event in worker._attempt(messages, tools, system_prompt, turn_config):
-                yield event
+            async with contextlib.aclosing(
+                worker._attempt(messages, tools, system_prompt, turn_config)
+            ) as events:
+                async for event in events:
+                    yield event
 
         # FR-005
         self._fallback.sync_turn(config.extra if config else None)
-        async for event in self._fallback.run(attempt):
-            yield event
+        async with contextlib.aclosing(self._fallback.run(attempt)) as events:
+            async for event in events:
+                yield event
 
     async def _attempt(
         self,
@@ -1967,7 +1974,7 @@ class AcpExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
         """Run one turn of the agent loop via ACP.
 
         Sends ``session/prompt`` and yields streaming events (text, reasoning,
@@ -2124,7 +2131,7 @@ class AcpExecutor(Executor):
                         self._reset_session_state()
                     # AC-2
                     failure = ExecutorError(message=error_msg, retryable=True)
-                    if self._config.fallback_enabled:
+                    if self._config.fallback_enabled or self._fallback is not None:
                         from omnigent.llms.errors import is_capacity_rejection
                         from omnigent.util.http_retry import parse_retry_after
 
@@ -2218,6 +2225,7 @@ class AcpExecutor(Executor):
         if self._alternate:
             await self._alternate.close()
             self._alternate = None
+        self._active_worker = self
         if self._cancel_grace_deadline is not None and self._active_prompt_request_id is not None:
             response = self._pending.get(self._active_prompt_request_id)
             remaining = self._cancel_grace_deadline - asyncio.get_running_loop().time()

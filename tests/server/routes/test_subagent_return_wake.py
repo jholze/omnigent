@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -125,7 +126,9 @@ async def test_rest_child_return_wakes_idle_parent(wake_route: _WakeRoute) -> No
     assert len(wake_route.forwarded) == 1
 
 
-async def test_tool_registered_child_wakes_parent_once(wake_route: _WakeRoute) -> None:
+async def test_tool_registered_child_wakes_parent_once(
+    wake_route: _WakeRoute, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The runner wake and the returned-event wake share one dedupe key."""
     parent = wake_route.store.create_conversation(title="parent")
     child = wake_route.store.create_conversation(
@@ -166,6 +169,12 @@ async def test_tool_registered_child_wakes_parent_once(wake_route: _WakeRoute) -
     assert response.status_code == 202
     assert len(wake_route.forwarded) == 1
     assert _user_messages(wake_route.store, parent.id) == [notice]
+    authorize = AsyncMock(wraps=routes_events._require_access_and_level)
+    monkeypatch.setattr(routes_events, "_require_access_and_level", authorize)
+    duplicate = await runner_wake()
+    assert duplicate.json()["deduplicated"] is True
+    authorize.assert_awaited_once()
+    assert len(wake_route.forwarded) == 1
 
 
 async def test_codex_parent_is_not_woken(wake_route: _WakeRoute) -> None:
