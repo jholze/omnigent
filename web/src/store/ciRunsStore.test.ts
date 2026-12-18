@@ -27,16 +27,32 @@ describe("ciRunsStore", () => {
     ]);
   });
 
-  it("finds a run by id first, else the latest with the name", () => {
-    const byConversation = {
-      c1: [ciRun({ runId: "a", startedAt: 1 }), ciRun({ runId: "b", startedAt: 5 })],
-    };
-    expect(findCiRun(byConversation, { runId: "a", name: "unit", startedAfter: null })?.runId).toBe(
-      "a",
+  it("keeps new live runs while clearing runs absent before reconnection", () => {
+    const { upsert, seed } = useCiRunsStore.getState();
+    upsert("c1", ciRun({ runId: "old" }));
+    const before = useCiRunsStore.getState().byConversation.c1;
+    upsert("c1", ciRun({ runId: "new" }));
+    seed("c1", [], before);
+    expect(useCiRunsStore.getState().byConversation.c1.map((run) => run.runId)).toEqual(["new"]);
+    seed("c1", []);
+    expect(useCiRunsStore.getState().byConversation.c1).toBeUndefined();
+  });
+
+  it("bounds retained runs and sessions", () => {
+    const { upsert } = useCiRunsStore.getState();
+    for (let index = 0; index < 9; index++) upsert("c1", ciRun({ runId: `run_${index}` }));
+    expect(useCiRunsStore.getState().byConversation.c1.map((run) => run.runId)).toEqual(
+      Array.from({ length: 8 }, (_, index) => `run_${index + 1}`),
     );
-    expect(
-      findCiRun(byConversation, { runId: null, name: "unit", startedAfter: null })?.runId,
-    ).toBe("b");
-    expect(findCiRun(byConversation, { runId: "zz", name: "unit", startedAfter: null })).toBeNull();
+    for (let index = 2; index <= 129; index++) upsert(`c${index}`, ciRun());
+    expect(Object.keys(useCiRunsStore.getState().byConversation)).toHaveLength(128);
+    expect(useCiRunsStore.getState().byConversation.c1).toBeUndefined();
+  });
+
+  it("finds a run by id first, else the latest with the name", () => {
+    const runs = [ciRun({ runId: "a", startedAt: 1 }), ciRun({ runId: "b", startedAt: 5 })];
+    expect(findCiRun(runs, { runId: "a", name: "unit" })?.runId).toBe("a");
+    expect(findCiRun(runs, { runId: null, name: "unit" })?.runId).toBe("b");
+    expect(findCiRun(runs, { runId: "missing", name: "unit" })).toBeNull();
   });
 });

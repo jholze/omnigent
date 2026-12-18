@@ -412,3 +412,47 @@ def test_issue_templates_require_acs_and_a_changelog(name: str) -> None:
     )
     assert "ui-mobile" in fields
     assert "needs-triage" in template["labels"]
+
+
+def test_fork_ci_limits_repository_and_checkout_credentials() -> None:
+    for job in _workflow("fork-ci.yml")["jobs"].values():
+        assert job["if"].startswith("${{ github.repository == 'jholze/omnigent' && ")
+        for step in job["steps"]:
+            if step.get("uses", "").startswith("actions/checkout@"):
+                assert step["with"]["persist-credentials"] is False
+
+
+@pytest.mark.parametrize("name", ["fork-labels.yml", "fork-release-drafter.yml"])
+def test_manual_fork_write_workflows_require_main(name: str) -> None:
+    for job in _workflow(name)["jobs"].values():
+        assert "&& github.ref == 'refs/heads/main'" in job["if"]
+
+
+def test_fork_e2e_diagnostics_only_reads_logs_from_its_suite(tmp_path: Path) -> None:
+    diagnostics = _load("fork_e2e_diagnostics", GITHUB / "scripts/fork_e2e_diagnostics.py")
+    suite = tmp_path / "suite"
+    suite.mkdir()
+    other = tmp_path / "server.log"
+    other.write_text("another suite")
+    (suite / "server.log").symlink_to(other)
+    (suite / "runner.log").write_text("earlier output\n" * 1000 + "current suite\n")
+    tail = diagnostics.log_tails(suite)
+    assert "current suite" in tail
+    assert "another suite" not in tail
+    assert tail.count("earlier output") == 79
+
+
+def test_fork_e2e_diagnostics_uses_the_pytest_temp_root() -> None:
+    steps = _workflow("fork-ci.yml")["jobs"]["e2e-ui"]["steps"]
+    run = next(step["run"] for step in steps if "-p fork_e2e_diagnostics" in step.get("run", ""))
+    assert "export CI_E2E_TEMP_ROOT" in run
+    assert '--basetemp="${CI_E2E_TEMP_ROOT}/p"' in run
+
+
+def test_deploy_restart_requires_a_new_healthy_local_process() -> None:
+    script = (ROOT / "scripts/fork/deploy-local.sh").read_text()
+    restart = script.split("restart_local_mode() {", 1)[1].split("\n}\n", 1)[0]
+    assert restart.count("! alive_old && curl -fsS") == 2
+    assert 'if [ "${ok}" != 1 ]; then\n' in restart.split("ok=1; break", 1)[-1]
+    assert "return 1" in restart
+    assert 'if ! "${restart}"; then' in script

@@ -31,7 +31,9 @@ FORK="jholze/omnigent"
 UPSTREAM_URL="https://github.com/omnigent-ai/omnigent.git"
 while [ $# -gt 0 ]; do
   case "$1" in
-    --repo) REPO="$2"; shift 2 ;;
+    --repo)
+      [ "$#" -ge 2 ] || { echo "--repo requires a path" >&2; exit 1; }
+      REPO="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -124,8 +126,6 @@ webhook_notify() {
 # Any other failure (exit 1, including set -e aborts) prints an ERROR line and
 # notifies, so a broken job does not fail only into the log.
 wt=""
-pushed=0
-branch=""
 finished=0
 on_exit() {
   local rc=$?
@@ -133,9 +133,6 @@ on_exit() {
   if [ -n "${wt}" ]; then
     cd "${REPO}" || true
     git worktree remove --force "${wt}" >/dev/null 2>&1 || true
-    git worktree prune
-    # The local branch is only a scratch ref unless it reached origin.
-    if [ "${pushed}" = 0 ] && [ -n "${branch}" ]; then git branch -D "${branch}" >/dev/null 2>&1 || true; fi
   fi
   if [ "${rc}" != 0 ] && [ "${finished}" = 0 ]; then
     msg="ERROR: upstream sync failed (exit ${rc}) in ${REPO}; see the job log."
@@ -161,8 +158,8 @@ if ! git remote get-url upstream >/dev/null 2>&1; then
 fi
 git remote set-url --push upstream DISABLED_no_push_to_upstream
 
-open_prs="$(gh pr list -R "${FORK}" --state open --limit 100 \
-  --json number,headRefName,createdAt,mergeable,statusCheckRollup,url)"
+open_prs="$(gh pr list -R "${FORK}" --base main --state open --limit 100 \
+  --json number,headRefName,isCrossRepository,createdAt,mergeable,statusCheckRollup,url)"
 # Prints "<state>\t<summary>\t<pr json>" for the oldest open sync PR, or nothing.
 open_pr="$(printf '%s' "${open_prs}" | python3 "${SCRIPT_DIR}/sync_pr_health.py" --stale-days "${STALE_DAYS}")"
 if [ -n "${open_pr}" ]; then
@@ -172,13 +169,15 @@ if [ -n "${open_pr}" ]; then
   if [ "${pr_state}" = "blocked" ]; then
     msg="WARNING: upstream sync is blocked: ${pr_summary}. No new sync PR is opened until it is merged or closed."
     echo "${msg}"
-    write_status blocked "${msg}" "${pr_json}"
+    if [ "${DRY_RUN}" = 0 ]; then write_status blocked "${msg}" "${pr_json}"; fi
     notify "${msg}"
     finished=1
     exit 4
   fi
   echo "open sync PR exists: ${pr_summary}; finish it first"
-  write_status open_pr "open sync PR exists: ${pr_summary}" "${pr_json}"
+  if [ "${DRY_RUN}" = 0 ]; then
+    write_status open_pr "open sync PR exists: ${pr_summary}" "${pr_json}"
+  fi
   finished=1
   exit 3
 fi
@@ -187,7 +186,9 @@ git fetch -q origin main
 git fetch -q upstream main
 if git merge-base --is-ancestor upstream/main origin/main; then
   echo "fork main already contains upstream/main ($(git rev-parse --short upstream/main))"
-  write_status current "fork main already contains upstream/main"
+  if [ "${DRY_RUN}" = 0 ]; then
+    write_status current "fork main already contains upstream/main"
+  fi
   finished=1
   exit 0
 fi
@@ -196,10 +197,14 @@ branch="sync/upstream-$(date +%Y%m%d)"
 up_sha="$(git rev-parse --short upstream/main)"
 fork_sha="$(git rev-parse --short origin/main)"
 wt="$(mktemp -d /tmp/upstream-sync.XXXXXX)"
-git worktree add -q -B "${branch}" "${wt}" origin/main
+git worktree add -q --detach "${wt}" origin/main
 cd "${wt}"
 if ! git merge --no-ff --no-edit -m "Merge upstream omnigent-ai/omnigent@${up_sha} into main" upstream/main >/dev/null 2>&1; then
   conflicts="$(git diff --name-only --diff-filter=U)"
+  if [ -z "${conflicts}" ]; then
+    echo "ERROR: upstream merge failed before producing conflicts" >&2
+    exit 1
+  fi
   n_conflicts="$(printf '%s\n' "${conflicts}" | grep -c . || true)"
   git merge --abort || true
   {
@@ -244,7 +249,6 @@ if [ "${DRY_RUN}" = 1 ]; then
   exit 0
 fi
 git push -q origin "HEAD:refs/heads/${branch}"
-pushed=1
 pr_url="$(gh pr create -R "${FORK}" --base main --head "${branch}" \
   --title "Upstream-Sync: omnigent-ai/omnigent@${up_sha}" \
   --body "Merges ${behind} upstream commits (omnigent-ai/omnigent main @ ${up_sha}) into the fork. Opened by scripts/fork/upstream-sync.sh. Alembic heads: ${heads}. Merge only after Omnigent review and green Fork CI (see docs/fork-workflow.md).")"

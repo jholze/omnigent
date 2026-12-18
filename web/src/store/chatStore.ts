@@ -45,7 +45,7 @@
 import { getCachedServerInfo } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
-import { useCiRunsStore } from "./ciRunsStore";
+import { NO_CI_RUNS, useCiRunsStore } from "./ciRunsStore";
 import type {
   AnyBlock,
   ElicitationBlock,
@@ -6037,6 +6037,7 @@ async function bindStream(
   }
   const stateBeforeFetch = get();
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
+  const ciRunsBeforeFetch = useCiRunsStore.getState().byConversation[id] ?? NO_CI_RUNS;
   try {
     // One larger page, so opening a session is a single round trip that then
     // stays still — rather than a small page followed by background growth
@@ -6046,7 +6047,7 @@ async function bindStream(
       withDeadline: (read, attempt) => withReadTimeout(read, snapshotLoadDeadlineMs(attempt)),
     });
     if (isConversationDisposed(id)) return;
-    useCiRunsStore.getState().seed(id, session.ciRuns ?? []);
+    useCiRunsStore.getState().seed(id, session.ciRuns ?? [], ciRunsBeforeFetch);
     const items = page.items;
     const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
     snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
@@ -6539,7 +6540,6 @@ function reconnectStatusPatch(
   patch.backgroundTaskCount = session.backgroundTaskCount ?? 0;
   patch.backgroundTasks = session.backgroundTasks ?? [];
   patch.backgroundAgents = snapshotBackgroundAgents(session);
-  useCiRunsStore.getState().seed(session.id, session.ciRuns ?? []);
   if (session.contextWindow != null) patch.contextWindow = session.contextWindow;
   if (session.lastTotalTokens != null) patch.tokensUsed = session.lastTotalTokens;
   if (session.costHidden) {
@@ -6783,6 +6783,7 @@ async function reconcileActiveSessionStatus(
     for (const pendingId of consumedPendingIds) recovery.revealedPendingIds.add(pendingId);
     return;
   }
+  useCiRunsStore.getState().seed(id, session.ciRuns ?? []);
   set((s) => {
     const patch = reconnectStatusPatch(
       session,
@@ -7196,6 +7197,7 @@ async function reconcileOnReconnect(
   if (queryClient === null) return "skipped";
   const stateBeforeFetch = get();
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
+  const ciRunsBeforeFetch = useCiRunsStore.getState().byConversation[id] ?? NO_CI_RUNS;
   const turnEdgesBeforeFetch = streamTurnEdgeRevisions.get(id) ?? 0;
   // Captured before any await: the ids rendered BEFORE the gap. The overlap
   // check below must not be satisfied by items the reconnected pump appends
@@ -7231,6 +7233,7 @@ async function reconcileOnReconnect(
     return "failed";
   }
   if (stale()) return "skipped";
+  useCiRunsStore.getState().seed(id, session.ciRuns ?? [], ciRunsBeforeFetch);
   // A live turn edge or send latch change during these reads owns the turn lifecycle.
   const statusPatchFor = (s: ChatState): Partial<ChatState> =>
     settleStatus

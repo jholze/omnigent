@@ -27,7 +27,7 @@ class CiRun(BaseModel):
     :param eta_seconds: Estimated seconds left, from progress and elapsed time.
     """
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     run_id: str
     name: str = Field(min_length=1, max_length=120)
@@ -50,7 +50,7 @@ class CiRun(BaseModel):
     @field_validator("run_id")
     @classmethod
     def _check_run_id(cls, value: str) -> str:
-        if not _RUN_ID_PATTERN.match(value):
+        if not _RUN_ID_PATTERN.fullmatch(value):
             raise ValueError("run_id must be 1-64 letters, digits, '_' or '-'")
         return value
 

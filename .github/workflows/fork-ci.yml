@@ -55,11 +55,13 @@ concurrency:
 jobs:
   python-lint:
     name: Python lint (ruff, pyrefly)
-    if: ${{ (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
+    if: ${{ github.repository == 'jholze/omnigent' && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - name: Use the Mac toolchain on PATH
         run: |
           {
@@ -86,11 +88,13 @@ jobs:
 
   pytest:
     name: Pytest (SQLite)
-    if: ${{ (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
+    if: ${{ github.repository == 'jholze/omnigent' && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - name: Use the Mac toolchain on PATH
         # Node is required by the local relay tests that used to be the misc shard.
         run: |
@@ -128,7 +132,8 @@ jobs:
           # each CLI test then gets its own config home; do not export
           # OMNIGENT_CONFIG_HOME or OMNIGENT_DATA_DIR (conftest owns those).
           if [ -z "${UV_CACHE_DIR:-}" ]; then
-            export UV_CACHE_DIR="$(uv cache dir)"
+            UV_CACHE_DIR="$(uv cache dir)"
+            export UV_CACHE_DIR
           fi
           export HOME="${RUNNER_TEMP}/omnigent-home"
           data_dir="${RUNNER_TEMP}/omnigent-data"
@@ -194,11 +199,13 @@ jobs:
 
   web:
     name: Web (lint, typecheck, vitest, build)
-    if: ${{ (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
+    if: ${{ github.repository == 'jholze/omnigent' && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - name: Use Node and pnpm on PATH
         run: |
           {
@@ -241,7 +248,7 @@ jobs:
     # Mac at the same time. !cancelled() still runs this job when pytest fails.
     name: E2E UI (Playwright, non-blocking)
     needs: [pytest]
-    if: ${{ !cancelled() && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
+    if: ${{ github.repository == 'jholze/omnigent' && !cancelled() && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     continue-on-error: true
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
     timeout-minutes: 180
@@ -253,6 +260,8 @@ jobs:
       TMPDIR: /private/tmp
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
       - name: Use the Mac toolchain on PATH
         run: |
           {
@@ -294,49 +303,10 @@ jobs:
           # pytest 9 holds tracebacks for the session summary. The job
           # timeout cancels the suite before that summary, so write each
           # failure as soon as the call phase ends.
-          cat > "${RUNNER_TEMP}/e2e_tb.py" << 'PY'
-          from pathlib import Path
-
-          def _log_tails() -> str:
-              found: dict[str, Path] = {}
-              for root in ("/private/tmp", "/tmp"):
-                  base = Path(root)
-                  if not base.is_dir():
-                      continue
-                  for child in base.glob("pytest-of-*"):
-                      for path in child.rglob("*.log"):
-                          if path.name not in {"server.log", "runner.log", "mock_llm.log"}:
-                              continue
-                          prev = found.get(path.name)
-                          try:
-                              mtime = path.stat().st_mtime
-                          except OSError:
-                              continue
-                          if prev is None or mtime > prev.stat().st_mtime:
-                              found[path.name] = path
-              chunks: list[str] = []
-              for name, path in sorted(found.items()):
-                  try:
-                      tail = path.read_text(errors="replace").splitlines()[-80:]
-                  except OSError as exc:
-                      tail = [str(exc)]
-                  chunks.append(f"\n----- tail {path} -----\n" + "\n".join(tail))
-              return "\n".join(chunks)
-
-          def pytest_runtest_logreport(report):
-              if report.when != "call" or report.outcome not in {"failed", "rerun"}:
-                  return
-              text = str(getattr(report, "longrepr", "") or "")
-              if not text:
-                  return
-              extra = _log_tails() if report.outcome == "failed" else ""
-              block = f"\n===== {report.outcome} {report.nodeid} =====\n{text}\n{extra}\n"
-              print(block, flush=True)
-              path = Path("artifacts/e2e-failures.txt")
-              path.parent.mkdir(parents=True, exist_ok=True)
-              with path.open("a", encoding="utf-8") as handle:
-                  handle.write(block)
-          PY
+          # Isolate test logs from other jobs on the shared runner.
+          CI_E2E_TEMP_ROOT="$(mktemp -d /private/tmp/oe.XXXXXX)"
+          export CI_E2E_TEMP_ROOT
+          trap 'rm -rf -- "$CI_E2E_TEMP_ROOT"' EXIT
           # The Mac user's ~/.omnigent/config.yaml selects a local provider.
           # This suite expects the mock at OPENAI_BASE_URL, which is what
           # upstream CI does when that file is absent.
@@ -385,10 +355,10 @@ jobs:
           # Stop after a few failures. Each one waits out a timeout and a
           # rerun, and the serial suite otherwise hits the job limit
           # before pytest writes the summary.
-          PYTHONPATH="${RUNNER_TEMP}${PYTHONPATH:+:$PYTHONPATH}" \
+          PYTHONPATH="${GITHUB_WORKSPACE}/.github/scripts${PYTHONPATH:+:$PYTHONPATH}" \
             uv run pytest tests/e2e_ui \
             -v --tb=short -r a \
-            -p e2e_tb \
+            -p fork_e2e_diagnostics --basetemp="${CI_E2E_TEMP_ROOT}/p" \
             --maxfail=4 \
             --reruns=1 --reruns-delay=5 --rerun-show-tracebacks \
             --ui-skip-build \

@@ -50,7 +50,8 @@ def _pr(**overrides: Any) -> dict[str, Any]:
 
 def test_no_sync_pr_is_not_classified() -> None:
     other = _pr(headRefName="feat/x")
-    assert _health().classify([other], now=NOW, stale_days=7) is None
+    cross_repo = _pr(isCrossRepository=True)
+    assert _health().classify([other, cross_repo], now=NOW, stale_days=7) is None
 
 
 def test_fresh_green_sync_pr_is_open() -> None:
@@ -283,7 +284,7 @@ def test_merge_conflict_prints_error_block_writes_status_and_notifies(tmp_path: 
     assert "1 files" in status["message"]
     [call] = _notifications(env)
     assert "merge conflicts" in call[-2]
-    # The scratch branch and worktree are cleaned up.
+    # A conflict leaves no local sync branch.
     branches = subprocess.run(
         ["git", "-C", str(repo), "branch", "--list", "sync/*"],
         capture_output=True,
@@ -293,9 +294,14 @@ def test_merge_conflict_prints_error_block_writes_status_and_notifies(tmp_path: 
     assert branches.strip() == ""
 
 
-def test_merge_conflict_dry_run_reports_without_notifying(tmp_path: Path) -> None:
+def test_merge_conflict_dry_run_leaves_existing_branch_untouched(tmp_path: Path) -> None:
     _, env = _fake_env(tmp_path, [])
     repo, _, _ = _conflicting_remotes(tmp_path)
+    fake_date = Path(env["HOME"]) / ".local/bin/date"
+    fake_date.write_text("#!/bin/sh\nprintf '%s\\n' 20261218\n")
+    fake_date.chmod(0o700)
+    branch = "sync/upstream-20261218"
+    _git(repo, "branch", branch, "HEAD")
     proc = subprocess.run(
         ["bash", str(SCRIPT), "--repo", str(repo), "--dry-run"],
         env=env,
@@ -308,9 +314,10 @@ def test_merge_conflict_dry_run_reports_without_notifying(tmp_path: Path) -> Non
     assert "notify: dry-run, no notification sent" in proc.stdout
     assert _notifications(env) == []
     assert not Path(env["UPSTREAM_SYNC_STATUS_FILE"]).exists()
+    _git(repo, "rev-parse", "--verify", branch)
 
 
-def test_blocked_sync_pr_dry_run_does_not_notify(tmp_path: Path) -> None:
+def test_blocked_sync_pr_dry_run_leaves_status_untouched(tmp_path: Path) -> None:
     created = (dt.datetime.now(dt.UTC) - dt.timedelta(days=18)).strftime("%Y-%m-%dT%H:%M:%SZ")
     repo, env = _fake_env(tmp_path, [_pr(createdAt=created)])
     proc = subprocess.run(
@@ -323,6 +330,7 @@ def test_blocked_sync_pr_dry_run_does_not_notify(tmp_path: Path) -> None:
     assert proc.returncode == 4, proc.stderr
     assert "notify: dry-run, no notification sent" in proc.stdout
     assert _notifications(env) == []
+    assert not Path(env["UPSTREAM_SYNC_STATUS_FILE"]).exists()
 
 
 def test_other_error_exits_1_and_notifies(tmp_path: Path) -> None:
