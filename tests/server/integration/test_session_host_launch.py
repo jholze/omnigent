@@ -640,6 +640,57 @@ async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harnes
 
 
 @pytest.mark.parametrize(
+    "harness,marks_seed",
+    [("claude-native", True), ("codex-native", True), ("claude-sdk", False)],
+)
+async def test_inline_launch_marks_a_native_seed_unsent(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    harness: str,
+    marks_seed: bool,
+) -> None:
+    """A native seed stored before the runner exists is marked for its first connect.
+
+    A native runner replays no history, so without the mark the seed never
+    becomes a turn; SDK runners resume it from history and stay unmarked.
+    """
+    from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
+
+    comm = await _connect_host(app)
+    agent = await create_test_agent(
+        client,
+        name=f"seeded-{harness}",
+        executor={"type": "omnigent", "config": {"harness": harness}},
+    )
+
+    responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _WORKSPACE,
+            "initial_items": [
+                {
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                }
+            ],
+        },
+    )
+    await responder
+
+    assert resp.status_code == 201, resp.text
+    store = SqlAlchemyConversationStore(db_uri)
+    [seed] = store.list_items(resp.json()["id"], order="asc").data
+    assert seed.response_id == "seed"
+    conv = store.get_conversation(resp.json()["id"])
+    assert conv is not None
+    assert conv.labels.get(UNSENT_SEED_LABEL_KEY) == (seed.id if marks_seed else None)
+
+
+@pytest.mark.parametrize(
     "spec_harness,harness_override,terminal_view",
     [
         ("claude-sdk", "pi-native", True),

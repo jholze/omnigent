@@ -3139,6 +3139,62 @@ async def test_on_runner_connect_defers_idle_tree_initialization_until_demand(
 
 
 @pytest.mark.asyncio
+async def test_on_runner_connect_sends_an_unsent_seed_of_an_idle_session(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A restarted runner still starts the turn for a seed that never ran."""
+    from omnigent.entities import Conversation
+    from omnigent.runner.routing import RoutedRunner
+    from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
+
+    app, captured = _build_minimal_app(db_uri, tmp_path, monkeypatch)
+    runner_id = "runner_unsent_seed_test"
+    seeded_id, idle_id = _bind_sessions(db_uri, runner_id, count=2)
+    store = SqlAlchemyConversationStore(db_uri)
+    for session_id in (seeded_id, idle_id):
+        # The idle shutdown left both sessions idle.
+        store.set_session_live_status(session_id, "idle")
+    store.set_labels(seeded_id, {UNSENT_SEED_LABEL_KEY: "a" * 32})
+    connection = _attach_live_connection(app, monkeypatch, runner_id)
+    monkeypatch.setattr(
+        app.state.tunnel_registry, "get", lambda rid: connection if rid == runner_id else None
+    )
+    routed = RoutedRunner(runner_id=runner_id, client=object())  # type: ignore[arg-type]
+    app.state.runner_router.client_for_session_resources = lambda *_a, **_k: routed  # type: ignore[assignment]
+    initialized: list[str] = []
+    delivered: list[str] = []
+
+    async def _initialize(conv: Conversation, *_a: object, **_k: object) -> httpx.Response:
+        initialized.append(conv.id)
+        return httpx.Response(
+            201,
+            json={"session_init_protocol_version": 2, "terminal_ready": True},
+            request=httpx.Request("POST", "http://runner/v1/sessions"),
+        )
+
+    async def _deliver(conv: Conversation, *_a: object, **_k: object) -> bool:
+        if UNSENT_SEED_LABEL_KEY in conv.labels:
+            delivered.append(conv.id)
+        return False
+
+    async def _noop_async(*_a: object, **_k: object) -> None:
+        return None
+
+    monkeypatch.setattr(app.state.runner_session_initializer, "initialize", _initialize)
+    monkeypatch.setattr(orchestration, "deliver_unsent_seed", _deliver)
+    monkeypatch.setattr(sessions_routes, "_ensure_runner_relay_ready", _noop_async)
+
+    await captured["callback"](runner_id, connection)  # type: ignore[operator]
+
+    assert initialized == [seeded_id]
+    assert delivered == [seeded_id]
+
+
+@pytest.mark.asyncio
 async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
     db_uri: str,
     tmp_path: Path,
