@@ -4525,7 +4525,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta_session.execute(
                     select(SqlSessionPermission.conversation_id).where(
                         SqlSessionPermission.workspace_id == current_workspace_id(),
-                        SqlSessionPermission.user_id == user_id,
+                        _matches_principals(SqlSessionPermission.user_id, user_id),
                         SqlSessionPermission.conversation_id.in_(sorted(conversation_hexes)),
                     )
                 )
@@ -6699,7 +6699,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 select(SqlSessionPermission.conversation_id).where(
                     SqlSessionPermission.workspace_id == current_workspace_id(),
                     SqlSessionPermission.conversation_id == cursor_id,
-                    SqlSessionPermission.user_id == viewer,
+                    _matches_principals(SqlSessionPermission.user_id, viewer),
                 )
             ).first()
         if granted is None:
