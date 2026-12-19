@@ -2057,6 +2057,8 @@ def test_framework_skill_cleanup_includes_all_shipped_framework_skills() -> None
         "save-workflow",
         "import-memory",
         "space",
+        "orchestrator",
+        "setup-project",
         *sorted(_ECC_ALWAYS_ON),
     ]
 
