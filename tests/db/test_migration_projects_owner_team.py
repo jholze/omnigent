@@ -184,6 +184,14 @@ def test_upgrade_retries_after_a_failed_or_lost_stamp(
     assert _project_fields(engine) == ("Platform", "alice", 1)
 
 
+def _owner_team_branch_revision(database: sa.Engine) -> str:
+    """Current revision on this migration's branch (other merged branches stay at their heads)."""
+    current = _get_current_db_revision(database)
+    revisions = (current,) if isinstance(current, str) else tuple(current)
+    (branch,) = [revision for revision in revisions if revision in {_PREVIOUS, _REVISION}]
+    return branch
+
+
 def test_downgrade_retries_after_a_failed_or_lost_stamp(
     engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -197,12 +205,12 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", _fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    assert _owner_team_branch_revision(engine) == _REVISION
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _owner_team_branch_revision(engine) == _PREVIOUS
     _lose_stamp(engine, _REVISION, _PREVIOUS)
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _PREVIOUS
+    assert _owner_team_branch_revision(engine) == _PREVIOUS
     assert _columns(engine).count("owner_team") == 1
     assert _owner_teams(engine) == ["platform"]
     assert _project_fields(engine) == ("Platform", "alice", 1)

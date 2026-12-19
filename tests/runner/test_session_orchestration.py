@@ -687,6 +687,8 @@ async def test_rate_limited_create_waits_out_the_limit(placement, persistent, mo
     def respond(request):
         if request.url.path == "/v1/info":
             return httpx.Response(200, json={"sibling_sessions": True})
+        if request.method == "GET":  # the child's parent-binding lookup
+            return httpx.Response(200, json={})
         creates.append(request)
         if persistent or len(creates) == 1:
             return httpx.Response(429, headers={"Retry-After": "2"})
