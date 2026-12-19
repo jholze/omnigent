@@ -644,9 +644,7 @@ engine that rows examined stay near rows returned on a deep page.
       .limit(page_size)
   )
   if cursor is not None:
-      stmt = stmt.where(
-          keyset_after(dialect_name, (SqlItem.created_at, SqlItem.id), cursor)
-      )
+      stmt = stmt.where(keyset_after(dialect_name, (SqlItem.created_at, SqlItem.id), cursor))
   ```
 
 - **Small bounded set.** For a set the code caps at `N` (at most 10,000) that
