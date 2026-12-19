@@ -229,6 +229,9 @@ jobs:
       - name: Lint (oxlint)
         run: pnpm --filter web run lint
       - name: Typecheck (tsc -b)
+        env:
+          # The merged web tree needs more than Node's default ~4 GB heap.
+          NODE_OPTIONS: --max-old-space-size=8192
         run: pnpm --filter web run type-check
       - name: Unit tests (vitest run)
         env:

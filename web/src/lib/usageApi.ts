@@ -108,6 +108,8 @@ export async function resetProviderHealth({ provider, model }: ProviderHealth): 
   const params = new URLSearchParams({ provider, model });
   const response = await authenticatedFetch(`/v1/model-availability/reset?${params}`, {
     method: "POST",
+    retryRateLimited: true,
+    replaces: `provider-health:${provider}/${model}:reset`,
   });
   if (!response.ok || (await response.json()) !== true) throw new Error("Reset failed");
 }

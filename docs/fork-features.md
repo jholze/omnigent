@@ -9,7 +9,7 @@ every upstream sync.
 
 ---
 
-See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositions and follow-up checks.
+See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositions and follow-up checks. Last reconciled against upstream `6421b934fa` on 2026-12-19; every feature below is KEEP or ADAPT, with no RETIRE, except the items listed in the audit.
 
 ## Feature index
 
