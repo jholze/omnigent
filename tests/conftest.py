@@ -470,6 +470,28 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _restore_tracer_provider() -> Generator[None, None, None]:
+    """Put the global OpenTelemetry tracer provider back after each test.
+
+    A test that installs its own provider through the private attribute would
+    otherwise make every later server in this process open a span per request,
+    and the JSON frames it encodes would gain a ``traceparent``.
+    """
+    try:
+        from opentelemetry import trace as otel_trace
+    except ImportError:
+        yield
+        return
+    provider = getattr(otel_trace, "_TRACER_PROVIDER", None)
+    set_once = getattr(otel_trace, "_TRACER_PROVIDER_SET_ONCE", None)
+    was_done = getattr(set_once, "_done", False)
+    yield
+    otel_trace._TRACER_PROVIDER = provider  # type: ignore[attr-defined]
+    if set_once is not None:
+        set_once._done = was_done
+
+
+@pytest.fixture(autouse=True)
 def _reset_manager_webhook_state() -> Generator[None, None, None]:
     """Drop process-global manager-webhook state between tests.
 
