@@ -125,7 +125,7 @@ _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", def
 # Always pass --json (bare gh pr view opens a pager); body, comments,
 # reviews, labels, and the merge fields feed the Summary and Comments tabs.
 _PR_VIEW_FIELDS = (
-    "number,title,state,url,isDraft,author,baseRefName,headRefName,statusCheckRollup,body,comments"
+    "number,title,state,url,isDraft,author,baseRefName,headRefName,headRefOid,statusCheckRollup,body,comments"
     ",reviews,reviewRequests,latestReviews,labels,mergeStateStatus,autoMergeRequest"
 )
 _PR_REVIEW_FIELDS = frozenset({"reviewRequests", "latestReviews"})
@@ -750,12 +750,15 @@ def _summarize_checks(rollup: Any) -> dict[str, Any]:
     """
     counts = {"passing": 0, "failing": 0, "pending": 0, "cancelled": 0, "skipped": 0}
     runs: list[dict[str, Any]] = []
+    optional_failures = 0
     if isinstance(rollup, list):
         for check in rollup:
             if not isinstance(check, dict):
                 continue
             bucket = _classify_check(check)
             counts[bucket] += 1
+            if bucket == "failing" and check.get("isRequired") is False:
+                optional_failures += 1
             if len(runs) < _MAX_CHECK_RUNS:
                 # CheckRun → name (falling back to the workflow); StatusContext
                 # → context. Link is detailsUrl (CheckRun) or targetUrl (status).
@@ -769,6 +772,7 @@ def _summarize_checks(rollup: Any) -> dict[str, Any]:
                 )
     return {
         **counts,
+        **({"optional_failing": optional_failures} if optional_failures else {}),
         "total": sum(counts.values()),
         "runs": runs,
     }
@@ -1510,6 +1514,7 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
             "author": author.get("login") if isinstance(author, dict) else None,
             "base_ref": data.get("baseRefName"),
             "head_ref": data.get("headRefName"),
+            "head_sha": data.get("headRefOid"),
             **_checks_fields(data),
             # An empty body is null so the Summary tab shows its empty state.
             "body": body if isinstance(body, str) and body.strip() else None,
@@ -1706,7 +1711,7 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     data = _pr_json(
         root,
         reference,
-        _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
+        _PR_VIEW_FIELDS + ",baseRefOid,headRepository,headRepositoryOwner",
     )
     if data is None:
         return info

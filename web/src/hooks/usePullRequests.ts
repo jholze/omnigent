@@ -84,6 +84,7 @@ export interface PullRequestCheckRun {
 }
 
 export interface PullRequestChecks {
+  optional_failing?: number;
   passing: number;
   failing: number;
   pending: number;

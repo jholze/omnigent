@@ -8,8 +8,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 CI_RUN_EVENT_TYPE = "ci_run"
-CiRunStatus = Literal["running", "passed", "failed", "error", "cancelled"]
-FINAL_STATUSES: frozenset[str] = frozenset({"passed", "failed", "error", "cancelled"})
+CiRunStatus = Literal["running", "passed", "failed", "error", "cancelled", "no_tests", "stalled"]
+FINAL_STATUSES: frozenset[str] = frozenset(
+    {"passed", "failed", "error", "cancelled", "no_tests", "stalled"}
+)
 _RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 

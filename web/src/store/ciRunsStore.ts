@@ -1,7 +1,9 @@
+import { useEffect } from "react";
 import { create } from "zustand";
 import type { CiRun } from "@/lib/ciRuns";
 
-const MAX_RUNS_PER_SESSION = 8;
+const STALE_SECONDS = 120;
+const MAX_RUNS_PER_SESSION = 16;
 const MAX_SESSIONS = 128;
 export const NO_CI_RUNS: readonly CiRun[] = [];
 
@@ -16,12 +18,22 @@ interface CiRunsState {
 
 /** Keep a run that already ended, or a newer report, over a late one. */
 function keepExisting(existing: CiRun, incoming: CiRun): boolean {
-  return existing.status !== "running" || incoming.updatedAt < existing.updatedAt;
+  return (
+    (existing.status !== "running" && existing.status !== "stalled") ||
+    incoming.updatedAt < existing.updatedAt
+  );
 }
 
 function storeRuns(state: CiRunsState, conversationId: string, runs: readonly CiRun[]) {
   const { [conversationId]: _previous, ...byConversation } = state.byConversation;
-  if (runs.length > 0) byConversation[conversationId] = runs.slice(-MAX_RUNS_PER_SESSION);
+  let excess = runs.length - MAX_RUNS_PER_SESSION;
+  if (runs.length > 0) {
+    byConversation[conversationId] = runs.filter((run) => {
+      if (run.status === "running" || excess <= 0) return true;
+      excess -= 1;
+      return false;
+    });
+  }
   const ids = Object.keys(byConversation);
   if (ids.length <= MAX_SESSIONS) return { byConversation };
   const { [ids[0]]: _oldest, ...retained } = byConversation;
@@ -63,9 +75,33 @@ export const useCiRunsStore = create<CiRunsState>((set) => ({
 
 /** A session's runs, oldest first. */
 export function useConversationCiRuns(conversationId: string | null | undefined): readonly CiRun[] {
-  return useCiRunsStore((state) =>
+  const runs = useCiRunsStore((state) =>
     conversationId ? (state.byConversation[conversationId] ?? NO_CI_RUNS) : NO_CI_RUNS,
   );
+  // A lost wrapper cannot send a final SSE event to an already open tab.
+  useEffect(() => {
+    if (!conversationId) return;
+    const active = runs.filter((run) => run.status === "running");
+    if (!active.length) return;
+    const deadline = Math.min(...active.map((run) => run.updatedAt)) + STALE_SECONDS;
+    const timer = window.setTimeout(
+      () => {
+        for (const run of active) {
+          if (Date.now() / 1000 - run.updatedAt >= STALE_SECONDS) {
+            useCiRunsStore.getState().upsert(conversationId, {
+              ...run,
+              status: "stalled",
+              finishedAt: run.updatedAt,
+              etaSeconds: null,
+            });
+          }
+        }
+      },
+      Math.max(0, Math.ceil(deadline * 1000) - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [conversationId, runs]);
+  return runs;
 }
 
 /** The run a shell row started: by id when known, else the latest with its name. */

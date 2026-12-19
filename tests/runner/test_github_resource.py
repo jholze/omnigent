@@ -327,6 +327,7 @@ def test_github_info_pr_via_pr_view(repo: Path, monkeypatch: pytest.MonkeyPatch)
         "author": {"login": "alice"},
         "baseRefName": "main",
         "headRefName": "alice/feature",
+        "headRefOid": "abc1234567",
         "statusCheckRollup": [],
     }
     calls: list[tuple[str, ...]] = []
@@ -350,6 +351,7 @@ def test_github_info_pr_via_pr_view(repo: Path, monkeypatch: pytest.MonkeyPatch)
     info = github_info(str(repo))
     assert info["pr"]["number"] == 42
     assert info["pr"]["head_ref"] == "alice/feature"
+    assert info["pr"]["head_sha"] == "abc1234567"
     assert info["pr"]["is_draft"] is True
     assert info["base_ref"] == "main"
     assert info["pr"]["checks_supported"] is True
@@ -3034,3 +3036,15 @@ def test_a_conversation_comments_number_comes_only_from_a_bounded_anchor(
 @pytest.mark.parametrize("url", [None, 5, "https://github.com/o/r/pull/8"])
 def test_a_conversation_comment_without_an_anchor_has_no_number(url: object) -> None:
     assert github_resource._issue_comment_number(url) is None
+
+
+def test_only_explicitly_optional_failures_are_nonblocking() -> None:
+    result = _summarize_checks(
+        [
+            {"state": "FAILURE", "isRequired": False},
+            {"state": "ERROR", "isRequired": True},
+            {"state": "FAILURE"},
+            {"state": "SUCCESS", "isRequired": False},
+        ]
+    )
+    assert (result["total"], result["failing"], result["optional_failing"]) == (4, 3, 1)

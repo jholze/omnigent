@@ -13,6 +13,7 @@ import { CiRunCard } from "./CiRunCard";
 export interface CiChipPullRequest {
   number: number;
   repository: string;
+  head_sha?: string | null;
   checks?: PullRequestChecks;
 }
 
@@ -35,19 +36,26 @@ const CHIP_TINT: Record<CiChipSummary["state"], string> = {
 function PullRequestChecksRow({ pr }: { pr: CiChipPullRequest }) {
   const checks = pr.checks;
   if (!checks) return null;
-  const state = checks.failing > 0 ? "failed" : checks.pending > 0 ? "running" : "passed";
+  const optional = checks.optional_failing ?? 0;
+  const failing = checks.failing - optional;
+  const state = failing > 0 ? "failed" : checks.pending > 0 ? "running" : "passed";
   const detail = [
-    checks.failing > 0 ? `${checks.failing} failing` : null,
+    failing > 0 ? `${failing} failing` : null,
+    optional > 0 ? `${optional} non-blocking failed` : null,
     checks.pending > 0 ? `${checks.pending} pending` : null,
   ]
     .filter(Boolean)
     .join(" · ");
   return (
-    <li data-testid="ci-pr-checks" className="flex min-w-0 items-center gap-2 py-1.5 text-sm">
+    <li
+      data-testid="ci-pr-checks"
+      className="flex min-w-0 flex-wrap items-center gap-2 py-1.5 text-sm"
+    >
       <GitPullRequestIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
-      <span className="min-w-0 flex-1 truncate">
+      <span className="min-w-20 flex-1 truncate">
         {pr.repository} #{pr.number}
       </span>
+      {pr.head_sha && <code className="text-xs">{pr.head_sha.slice(0, 7)}</code>}
       <span className={cn("flex shrink-0 items-center gap-1.5 text-xs", CHIP_TINT[state])}>
         <CiRing
           value={state === "running" ? null : 100}
@@ -62,7 +70,7 @@ function PullRequestChecksRow({ pr }: { pr: CiChipPullRequest }) {
 
 /**
  * Composer status for the session's test runs and its PR checks:
- * `CI 42% · 0 failed`, green when everything passed, red on any failure.
+ * `CI 42%`, green when everything passed, red on any failure.
  * Opens a popover with every run. Renders nothing when there is nothing to show.
  */
 export const CiStatusChip = memo(function CiStatusChip({
@@ -94,7 +102,8 @@ export const CiStatusChip = memo(function CiStatusChip({
   if (summary === null || runs.length === 0) return null;
   const newestFirst = [...runs].reverse();
   // Red as soon as anything failed, even while runs continue.
-  const tone = summary.failures > 0 ? "destructive" : CHIP_TONE[summary.state];
+  const hasFailures = summary.failures > 0 || summary.failingChecks > 0;
+  const tone = hasFailures ? "destructive" : CHIP_TONE[summary.state];
 
   return (
     <>
@@ -112,7 +121,7 @@ export const CiStatusChip = memo(function CiStatusChip({
             aria-label={`${summary.label}. Show test runs`}
             className={cn(
               "shrink-0 gap-1.5 px-1.5 font-normal tabular-nums md:px-2",
-              CHIP_TINT[summary.failures > 0 ? "failed" : summary.state],
+              CHIP_TINT[hasFailures ? "failed" : summary.state],
               className,
             )}
           >
@@ -122,7 +131,16 @@ export const CiStatusChip = memo(function CiStatusChip({
               spinning={summary.state === "running"}
             />
             {compact ? (
-              summary.failures > 0 && <span className="font-medium">{summary.failures}</span>
+              hasFailures && (
+                <span className="font-medium">
+                  {[
+                    summary.failures || null,
+                    summary.failingChecks ? `${summary.failingChecks} GH` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+              )
             ) : (
               <span key={summary.state} className="ci-roll-in whitespace-nowrap">
                 {summary.label}

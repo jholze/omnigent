@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import OrderedDict
+from time import time
 from typing import Any
 
 from cachetools import LRUCache
@@ -19,7 +20,8 @@ from omnigent.ci_runs.model import CiRun
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
-MAX_RUNS_PER_SESSION = 8
+MAX_RUNS_PER_SESSION = 16
+STALE_SECONDS = 120
 MAX_CACHED_SESSIONS = 2048
 _cache: WorkspaceScopedCache[str, OrderedDict[str, CiRun]] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=MAX_CACHED_SESSIONS)
@@ -46,6 +48,21 @@ def parse_ci_run(data: object) -> CiRun:
         raise InvalidCiRun(f"ci_run data.{field}: {first['msg']}") from exc
 
 
+def _expire_and_trim(runs: OrderedDict[str, CiRun]) -> None:
+    now = time()
+    for key, run in runs.items():
+        if not run.is_final and now - run.updated_at >= STALE_SECONDS:
+            runs[key] = run.model_copy(
+                update={"status": "stalled", "finished_at": run.updated_at, "eta_seconds": None}
+            )
+
+    excess = len(runs) - MAX_RUNS_PER_SESSION
+    if excess > 0:
+        completed = [key for key, run in runs.items() if run.is_final]
+        for key in completed[:excess]:
+            del runs[key]
+
+
 def store_ci_run(session_id: str, run: CiRun) -> tuple[CiRun, bool]:
     """Keep *run* as the session's latest state for it.
 
@@ -60,11 +77,14 @@ def store_ci_run(session_id: str, run: CiRun) -> tuple[CiRun, bool]:
             runs = OrderedDict()
             _cache[session_id] = runs
         previous = runs.get(run.run_id)
-        if previous is not None and (previous.is_final or run.updated_at < previous.updated_at):
+        if previous is not None and (
+            (previous.is_final and previous.status != "stalled")
+            or run.updated_at < previous.updated_at
+        ):
             return previous, False
         runs[run.run_id] = run
-        while len(runs) > MAX_RUNS_PER_SESSION:
-            runs.popitem(last=False)
+        if len(runs) > MAX_RUNS_PER_SESSION:
+            _expire_and_trim(runs)
         return run, run.is_final
 
 
@@ -72,7 +92,10 @@ def ci_runs_for(session_id: str) -> list[CiRun]:
     """The session's runs, oldest first."""
     with _lock:
         runs = _cache.get(session_id)
-        return list(runs.values()) if runs else []
+        if not runs:
+            return []
+        _expire_and_trim(runs)
+        return list(runs.values())
 
 
 def forget_session(session_id: str) -> None:
