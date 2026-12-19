@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -78,6 +79,16 @@ class OwnerWakeContext:
     headers: Headers = field(default_factory=Headers)
 
 
+def _weak_callable(target: Any) -> Callable[[], Any]:
+    """Return a callable that yields *target* while it is alive, else ``None``."""
+    if target is None:
+        return lambda: None
+    try:
+        return weakref.WeakMethod(target) if hasattr(target, "__self__") else weakref.ref(target)
+    except TypeError:
+        return lambda: target
+
+
 def install_return_wake_delivery(delivery: Delivery) -> Callable[[], None]:
     """Install the events-route closure that actually posts a parent wake.
 
@@ -88,14 +99,16 @@ def install_return_wake_delivery(delivery: Delivery) -> Callable[[], None]:
     :returns: Callable that restores the prior delivery.
     """
     global _delivery, _delivery_uninstall
-    previous = _delivery
-    previous_uninstall = _delivery_uninstall
+    # Weak, so a server that never uninstalls (tests, embedders) does not chain
+    # every earlier server's closures, and the apps they capture, behind this one.
+    previous = _weak_callable(_delivery)
+    previous_uninstall = _weak_callable(_delivery_uninstall)
 
     def uninstall() -> None:
         global _delivery, _delivery_uninstall
         if _delivery is delivery:
-            _delivery = previous
-            _delivery_uninstall = previous_uninstall
+            _delivery = previous()
+            _delivery_uninstall = previous_uninstall()
 
     _delivery = delivery
     _delivery_uninstall = uninstall
