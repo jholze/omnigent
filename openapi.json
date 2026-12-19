@@ -58,179 +58,6 @@
         "title": "AddCommentRequest",
         "type": "object"
       },
-      "AgentAccountBody": {
-        "description": "`POST /v1/agent-accounts`.",
-        "properties": {
-          "display_name": {
-            "title": "Display Name",
-            "type": "string"
-          },
-          "handle": {
-            "title": "Handle",
-            "type": "string"
-          },
-          "project_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Project Ids"
-          },
-          "webhook_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Webhook Url"
-          }
-        },
-        "required": [
-          "display_name",
-          "handle"
-        ],
-        "title": "AgentAccountBody",
-        "type": "object"
-      },
-      "AgentAccountCreatedResponse": {
-        "description": "`POST /v1/agent-accounts`. Token and webhook secret are shown once.",
-        "properties": {
-          "account": {
-            "$ref": "#/components/schemas/AgentAccountResponse"
-          },
-          "token": {
-            "title": "Token",
-            "type": "string"
-          },
-          "webhook_secret": {
-            "title": "Webhook Secret",
-            "type": "string"
-          }
-        },
-        "required": [
-          "account",
-          "token",
-          "webhook_secret"
-        ],
-        "title": "AgentAccountCreatedResponse",
-        "type": "object"
-      },
-      "AgentAccountResponse": {
-        "description": "An agent account. The raw token is not repeated on this object.",
-        "properties": {
-          "display_name": {
-            "title": "Display Name",
-            "type": "string"
-          },
-          "handle": {
-            "title": "Handle",
-            "type": "string"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "owner_id": {
-            "title": "Owner Id",
-            "type": "string"
-          },
-          "principal_id": {
-            "title": "Principal Id",
-            "type": "string"
-          },
-          "project_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Project Ids"
-          },
-          "secret_version": {
-            "format": "int64",
-            "title": "Secret Version",
-            "type": "integer"
-          },
-          "token_prefix": {
-            "title": "Token Prefix",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "principal_id",
-          "owner_id",
-          "display_name",
-          "handle",
-          "token_prefix",
-          "secret_version"
-        ],
-        "title": "AgentAccountResponse",
-        "type": "object"
-      },
-      "AgentAccountRotatedResponse": {
-        "description": "`POST /v1/agent-accounts/{id}/rotate`. The previous token is dead.",
-        "properties": {
-          "account": {
-            "$ref": "#/components/schemas/AgentAccountResponse"
-          },
-          "token": {
-            "title": "Token",
-            "type": "string"
-          },
-          "webhook_secret": {
-            "title": "Webhook Secret",
-            "type": "string"
-          }
-        },
-        "required": [
-          "account",
-          "token",
-          "webhook_secret"
-        ],
-        "title": "AgentAccountRotatedResponse",
-        "type": "object"
-      },
-      "AgentAccountScopeBody": {
-        "description": "`PATCH /v1/agent-accounts/{id}`.\n\n`project_ids` is required. A list scopes the account; an explicit\n`null` removes the scope; an empty list is 400.",
-        "properties": {
-          "project_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Project Ids"
-          }
-        },
-        "required": [
-          "project_ids"
-        ],
-        "title": "AgentAccountScopeBody",
-        "type": "object"
-      },
       "AgentConfigObject": {
         "description": "Owner-only configuration read and PATCH result.",
         "properties": {
@@ -858,30 +685,6 @@
         "title": "AgentObject",
         "type": "object"
       },
-      "AuthorResponse": {
-        "description": "Author of an unread item. `kind` includes `system` (FR-095).",
-        "properties": {
-          "display": {
-            "title": "Display",
-            "type": "string"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "kind": {
-            "title": "Kind",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "kind",
-          "display"
-        ],
-        "title": "AuthorResponse",
-        "type": "object"
-      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -1139,49 +942,6 @@
         "title": "Body_upload_session_github_attachment_v1_sessions__session_id__resources_github_attachments_post",
         "type": "object"
       },
-      "BootstrapResponse": {
-        "description": "`GET /v1/chat/bootstrap`.",
-        "properties": {
-          "changes_cursor": {
-            "title": "Changes Cursor",
-            "type": "string"
-          },
-          "channels": {
-            "items": {
-              "$ref": "#/components/schemas/ChannelResponse"
-            },
-            "title": "Channels",
-            "type": "array"
-          },
-          "directory": {
-            "items": {
-              "$ref": "#/components/schemas/DirectoryEntry"
-            },
-            "title": "Directory",
-            "type": "array"
-          },
-          "dms": {
-            "items": {
-              "$ref": "#/components/schemas/ChannelResponse"
-            },
-            "title": "Dms",
-            "type": "array"
-          },
-          "me": {
-            "title": "Me",
-            "type": "string"
-          }
-        },
-        "required": [
-          "me",
-          "channels",
-          "dms",
-          "directory",
-          "changes_cursor"
-        ],
-        "title": "BootstrapResponse",
-        "type": "object"
-      },
       "BrandingInfo": {
         "properties": {
           "app_name": {
@@ -1347,208 +1107,6 @@
           "response"
         ],
         "title": "CancelledEvent",
-        "type": "object"
-      },
-      "ChangeItem": {
-        "description": "One entry in the change feed.",
-        "properties": {
-          "channel_id": {
-            "title": "Channel Id",
-            "type": "string"
-          },
-          "created_at": {
-            "format": "int64",
-            "title": "Created At",
-            "type": "integer"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "kind": {
-            "title": "Kind",
-            "type": "string"
-          },
-          "thread_root_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Thread Root Id"
-          }
-        },
-        "required": [
-          "kind",
-          "id",
-          "channel_id",
-          "thread_root_id",
-          "created_at"
-        ],
-        "title": "ChangeItem",
-        "type": "object"
-      },
-      "ChangesResponse": {
-        "description": "`GET /v1/chat/changes`.",
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/ChangeItem"
-            },
-            "title": "Items",
-            "type": "array"
-          },
-          "next": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next"
-          },
-          "reset": {
-            "title": "Reset",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "items",
-          "next",
-          "reset"
-        ],
-        "title": "ChangesResponse",
-        "type": "object"
-      },
-      "ChannelCreateBody": {
-        "description": "`POST /v1/chat/channels`.",
-        "properties": {
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "project_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Project Name"
-          },
-          "topic": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Topic"
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "title": "ChannelCreateBody",
-        "type": "object"
-      },
-      "ChannelResponse": {
-        "description": "Wire shape of a channel, DM, or session-chat container.",
-        "properties": {
-          "created_at": {
-            "format": "int64",
-            "title": "Created At",
-            "type": "integer"
-          },
-          "created_by": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Created By"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "kind": {
-            "title": "Kind",
-            "type": "string"
-          },
-          "mention_count": {
-            "default": 0,
-            "format": "int64",
-            "title": "Mention Count",
-            "type": "integer"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "project_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Project Name"
-          },
-          "topic": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Topic"
-          },
-          "unread_count": {
-            "default": 0,
-            "format": "int64",
-            "title": "Unread Count",
-            "type": "integer"
-          },
-          "visibility": {
-            "title": "Visibility",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "kind",
-          "name",
-          "topic",
-          "project_name",
-          "visibility",
-          "created_by",
-          "created_at"
-        ],
-        "title": "ChannelResponse",
         "type": "object"
       },
       "ChartBlock": {
@@ -1958,188 +1516,79 @@
         "title": "ChildSessionSummary",
         "type": "object"
       },
-      "CiRun": {
-        "description": "Latest known state of one test run in a session.",
+      "ChromeBrowserCopySignInsRequest": {
+        "description": "Optional body for copying sign-ins.",
         "properties": {
-          "command": {
+          "domains": {
             "anyOf": [
               {
-                "maxLength": 500,
-                "type": "string"
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Command"
-          },
-          "errors": {
-            "default": 0,
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Errors",
-            "type": "integer"
-          },
-          "eta_seconds": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Estimated seconds left, from progress and elapsed time.",
-            "title": "Eta Seconds"
-          },
-          "exit_code": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Exit Code"
-          },
-          "failed": {
-            "default": 0,
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Failed",
-            "type": "integer"
-          },
-          "finished_at": {
-            "anyOf": [
-              {
-                "format": "double",
-                "minimum": 0.0,
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Finished At"
-          },
-          "first_failure": {
-            "anyOf": [
-              {
-                "maxLength": 500,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Id of the first failing test, e.g. `\"tests/a.py::test_b\"`.",
-            "title": "First Failure"
-          },
-          "log_path": {
-            "anyOf": [
-              {
-                "maxLength": 1024,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Absolute path of the full log on the session's host.",
-            "title": "Log Path"
-          },
-          "name": {
-            "description": "Label the agent gave the run, e.g. `\"Fork-CI \u00b7 unit\"`.",
-            "maxLength": 120,
-            "minLength": 1,
-            "title": "Name",
-            "type": "string"
-          },
-          "passed": {
-            "default": 0,
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Passed",
-            "type": "integer"
-          },
-          "percent": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "maximum": 100.0,
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Progress 0-100 from the runner's own counter, when known.",
-            "title": "Percent"
-          },
-          "run_id": {
-            "description": "Stable id the reporter picks, e.g. `\"ci_1a2b3c\"`.",
-            "title": "Run Id",
-            "type": "string"
-          },
-          "skipped": {
-            "default": 0,
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Skipped",
-            "type": "integer"
-          },
-          "started_at": {
-            "format": "double",
-            "minimum": 0.0,
-            "title": "Started At",
-            "type": "number"
-          },
-          "status": {
-            "description": "`running` until the command exits, then its outcome.",
-            "enum": [
-              "running",
-              "passed",
-              "failed",
-              "error",
-              "cancelled"
-            ],
-            "title": "Status",
-            "type": "string"
-          },
-          "total": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Tests collected, when known.",
-            "title": "Total"
-          },
-          "updated_at": {
-            "format": "double",
-            "minimum": 0.0,
-            "title": "Updated At",
-            "type": "number"
+            "title": "Domains"
+          }
+        },
+        "title": "ChromeBrowserCopySignInsRequest",
+        "type": "object"
+      },
+      "ChromeBrowserHostChromeSaveRequest": {
+        "description": "Body for turning a host's own Chrome on or off.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
           }
         },
         "required": [
-          "run_id",
-          "name",
-          "status",
-          "started_at",
-          "updated_at"
+          "enabled"
         ],
-        "title": "CiRun",
+        "title": "ChromeBrowserHostChromeSaveRequest",
+        "type": "object"
+      },
+      "ChromeBrowserProfileSetupSaveRequest": {
+        "description": "Body for saving a host's own profile setup setting.",
+        "properties": {
+          "profile_setup": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile Setup"
+          }
+        },
+        "required": [
+          "profile_setup"
+        ],
+        "title": "ChromeBrowserProfileSetupSaveRequest",
+        "type": "object"
+      },
+      "ChromeBrowserSetupStartRequest": {
+        "description": "Optional body for starting setup.",
+        "properties": {
+          "start_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Url"
+          }
+        },
+        "title": "ChromeBrowserSetupStartRequest",
         "type": "object"
       },
       "ClearCodexGoalResponse": {
@@ -3435,6 +2884,14 @@
             ],
             "title": "Permission Mode"
           },
+          "policies": {
+            "items": {
+              "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+            },
+            "maxItems": 16,
+            "title": "Policies",
+            "type": "array"
+          },
           "project_id": {
             "anyOf": [
               {
@@ -3469,8 +2926,15 @@
             "title": "Reasoning Effort"
           },
           "rrule": {
-            "title": "Rrule",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rrule"
           },
           "session_id": {
             "anyOf": [
@@ -3517,6 +2981,18 @@
             "default": "UTC",
             "title": "Timezone"
           },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
+          },
           "workflow_details": {
             "anyOf": [
               {
@@ -3555,7 +3031,6 @@
         },
         "required": [
           "name",
-          "rrule",
           "agent_id"
         ],
         "title": "CreateScheduledTaskRequest",
@@ -3685,47 +3160,6 @@
         "title": "DailyCost",
         "type": "object"
       },
-      "DirectoryEntry": {
-        "description": "One mentionable principal in the bootstrap directory.",
-        "properties": {
-          "display_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Display Name"
-          },
-          "handle": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Handle"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "kind": {
-            "title": "Kind",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "kind"
-        ],
-        "title": "DirectoryEntry",
-        "type": "object"
-      },
       "DiskStatus": {
         "properties": {
           "checked_at": {
@@ -3791,23 +3225,6 @@
           "level"
         ],
         "title": "DiskVolumeStatus",
-        "type": "object"
-      },
-      "DmCreateBody": {
-        "description": "`POST /v1/chat/dms` \u2014 the other participants, excluding the caller.",
-        "properties": {
-          "principals": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Principals",
-            "type": "array"
-          }
-        },
-        "required": [
-          "principals"
-        ],
-        "title": "DmCreateBody",
         "type": "object"
       },
       "ElicitationRequestEvent": {
@@ -4843,25 +4260,6 @@
         "title": "FilesystemAttachmentsInfo",
         "type": "object"
       },
-      "ForwardResponse": {
-        "description": "`POST /v1/chat/messages/{id}/forward`: the reply's stored forward state.",
-        "properties": {
-          "forward_state": {
-            "title": "Forward State",
-            "type": "string"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "forward_state"
-        ],
-        "title": "ForwardResponse",
-        "type": "object"
-      },
       "FunctionCallData": {
         "description": "Data for a function_call item.\n\n**Parameters**\n\n- `agent` \u2014 Agent name. Serialized as `\"model\"` in JSON.",
         "properties": {
@@ -5241,8 +4639,24 @@
         "type": "object"
       },
       "ImportFailureRef": {
-        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint.",
+        "description": "One session that could not be imported, with a user-facing reason.\n\n`external_session_id` / `source` name the source session when known (a\nhost that reports only a count leaves them `None`); `reason` explains the\nfailure so the UI can show it instead of an anonymous \"N failed\". Also the\nshape of each `{\"event\": \"failed\", ...}` line on the stream endpoint, and of\neach skipped session (`{\"event\": \"skipped\", ...}`, code `session_empty`): one\nthat wasn't imported because it has no history.",
         "properties": {
+          "code": {
+            "default": "session_unreadable",
+            "title": "Code",
+            "type": "string"
+          },
+          "error_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Id"
+          },
           "external_session_id": {
             "anyOf": [
               {
@@ -5254,9 +4668,25 @@
             ],
             "title": "External Session Id"
           },
+          "read_failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read Failure"
+          },
           "reason": {
             "title": "Reason",
             "type": "string"
+          },
+          "retryable": {
+            "default": false,
+            "title": "Retryable",
+            "type": "boolean"
           },
           "source": {
             "anyOf": [
@@ -5768,7 +5198,7 @@
             "title": "Scope"
           },
           "status": {
-            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, or `\"disabled\"`; other harness values pass through.",
+            "description": "`\"connected\"`, `\"failed\"`, `\"needs-auth\"`, `\"pending\"`, `\"disabled\"`, or `\"enabled\"` (on, connection unknown); other harness values pass through.",
             "title": "Status",
             "type": "string"
           }
@@ -5867,6 +5297,19 @@
               "$ref": "#/components/schemas/ImportedSessionRef"
             },
             "title": "Sessions",
+            "type": "array"
+          },
+          "skipped": {
+            "default": 0,
+            "format": "int64",
+            "title": "Skipped",
+            "type": "integer"
+          },
+          "skipped_sessions": {
+            "items": {
+              "$ref": "#/components/schemas/ImportFailureRef"
+            },
+            "title": "Skipped Sessions",
             "type": "array"
           }
         },
@@ -5994,7 +5437,7 @@
         "type": "object"
       },
       "MCPServerSummary": {
-        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded.",
+        "description": "Safe subset of an MCP server's configuration for API exposure.\n\nHeader values are redacted (`\"[REDACTED]\"`) so callers can see\nwhich headers are configured without leaking the actual secrets.\n`env` is still fully excluded. Build it with `mcp_server_summary`,\nwhich also reduces `url` to its origin and empties `args` for callers\nwho can't edit the agent.",
         "properties": {
           "args": {
             "description": "Command-line arguments for `transport=\"stdio\"` servers, e.g. `[\"mcp-server-github\"]`. Empty list when unset.",
@@ -6064,6 +5507,21 @@
           "transport"
         ],
         "title": "MCPServerSummary",
+        "type": "object"
+      },
+      "ManagedMemorySettings": {
+        "additionalProperties": false,
+        "description": "The caller's workspace-wide choice, independent of service availability.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "ManagedMemorySettings",
         "type": "object"
       },
       "MarkAllReadRequest": {
@@ -6445,55 +5903,114 @@
         "title": "McpToolsResponse",
         "type": "object"
       },
-      "MemberResponse": {
-        "description": "One channel member, including the principal id bots mention.",
+      "MemoryBatchDeleteByIdRequest": {
+        "additionalProperties": false,
         "properties": {
-          "display": {
-            "title": "Display",
-            "type": "string"
-          },
-          "joined_at": {
-            "format": "int64",
-            "title": "Joined At",
-            "type": "integer"
-          },
-          "kind": {
-            "title": "Kind",
-            "type": "string"
-          },
-          "principal_id": {
-            "title": "Principal Id",
-            "type": "string"
-          },
-          "principal_type": {
-            "title": "Principal Type",
-            "type": "string"
-          },
-          "role": {
-            "title": "Role",
-            "type": "string"
-          },
-          "status": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Status"
+          "entry_ids": {
+            "items": {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Entry Ids",
+            "type": "array"
           }
         },
         "required": [
-          "principal_id",
-          "principal_type",
-          "role",
-          "joined_at",
-          "kind",
-          "display"
+          "entry_ids"
         ],
-        "title": "MemberResponse",
+        "title": "MemoryBatchDeleteByIdRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteByIdResult": {
+        "properties": {
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteByIdResult",
+        "type": "object"
+      },
+      "MemoryBatchDeleteRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "paths": {
+            "items": {
+              "maxLength": 512,
+              "type": "string"
+            },
+            "maxItems": 100,
+            "minItems": 1,
+            "title": "Paths",
+            "type": "array"
+          }
+        },
+        "required": [
+          "paths"
+        ],
+        "title": "MemoryBatchDeleteRequest",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResponse": {
+        "properties": {
+          "results": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResult"
+                },
+                {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteByIdResult"
+                }
+              ]
+            },
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "MemoryBatchDeleteResponse",
+        "type": "object"
+      },
+      "MemoryBatchDeleteResult": {
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "deleted",
+              "missing",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "status"
+        ],
+        "title": "MemoryBatchDeleteResult",
         "type": "object"
       },
       "MemoryDeleteResponse": {
@@ -6515,7 +6032,7 @@
         "properties": {
           "entries": {
             "items": {
-              "$ref": "#/components/schemas/MemoryEntryResponse"
+              "$ref": "#/components/schemas/SelectableMemoryEntry"
             },
             "title": "Entries",
             "type": "array"
@@ -6585,7 +6102,7 @@
         "description": "One ranked search result.",
         "properties": {
           "entry": {
-            "$ref": "#/components/schemas/MemoryEntryResponse"
+            "$ref": "#/components/schemas/SelectableMemoryEntry"
           },
           "score": {
             "format": "double",
@@ -6802,157 +6319,6 @@
           "content"
         ],
         "title": "MessageData",
-        "type": "object"
-      },
-      "MessagePageResponse": {
-        "description": "`GET /v1/chat/channels/{id}/messages`.",
-        "properties": {
-          "has_more": {
-            "title": "Has More",
-            "type": "boolean"
-          },
-          "has_older": {
-            "title": "Has Older",
-            "type": "boolean"
-          },
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/MessageResponse"
-            },
-            "title": "Items",
-            "type": "array"
-          },
-          "next_after": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next After"
-          },
-          "next_before": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next Before"
-          }
-        },
-        "required": [
-          "items",
-          "has_older",
-          "has_more",
-          "next_after",
-          "next_before"
-        ],
-        "title": "MessagePageResponse",
-        "type": "object"
-      },
-      "MessagePostBody": {
-        "description": "`POST /v1/chat/channels/{id}/messages`.\n\nExtra fields are ignored, so a client-supplied `created_by` cannot\noverride the server-set author.",
-        "properties": {
-          "body": {
-            "title": "Body",
-            "type": "string"
-          },
-          "client_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Client Id"
-          },
-          "thread_root_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Thread Root Id"
-          }
-        },
-        "required": [
-          "body"
-        ],
-        "title": "MessagePostBody",
-        "type": "object"
-      },
-      "MessageResponse": {
-        "description": "Wire shape of one stored message.",
-        "properties": {
-          "author_id": {
-            "title": "Author Id",
-            "type": "string"
-          },
-          "author_kind": {
-            "title": "Author Kind",
-            "type": "string"
-          },
-          "body": {
-            "title": "Body",
-            "type": "string"
-          },
-          "channel_id": {
-            "title": "Channel Id",
-            "type": "string"
-          },
-          "client_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Client Id"
-          },
-          "created_at": {
-            "format": "int64",
-            "title": "Created At",
-            "type": "integer"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "thread_root_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Thread Root Id"
-          }
-        },
-        "required": [
-          "id",
-          "channel_id",
-          "thread_root_id",
-          "author_id",
-          "author_kind",
-          "created_at",
-          "body",
-          "client_id"
-        ],
-        "title": "MessageResponse",
         "type": "object"
       },
       "ModelUsage": {
@@ -8025,6 +7391,18 @@
             "default": null,
             "title": "Agent Id"
           },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
+          },
           "cost_control_mode_override": {
             "anyOf": [
               {
@@ -8440,58 +7818,6 @@
           "response"
         ],
         "title": "QueuedEvent",
-        "type": "object"
-      },
-      "ReadBody": {
-        "description": "`POST /v1/chat/channels/{id}/read`.\n\n`id` is the message id. `message_id` is accepted as the same field.\n`created_at` must match that message when it is sent.",
-        "properties": {
-          "created_at": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Created At"
-          },
-          "id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Id"
-          },
-          "message_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Message Id"
-          },
-          "thread_root_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Thread Root Id"
-          }
-        },
-        "title": "ReadBody",
         "type": "object"
       },
       "ReadStatePutRequest": {
@@ -9069,29 +8395,6 @@
             "description": "Model the spawning agent asked for and the router overrode, e.g. `\"databricks-gpt-5-5\"` \u2014 an LLM-supplied `args.model` on a child session, or a native spawn's own `requested_model`. `None` when nothing was asked for, or when the router's pick names the same arm as the ask.",
             "title": "Attempted Override"
           },
-          "chain_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Chain Id"
-          },
-          "cost_at_decision_usd": {
-            "anyOf": [
-              {
-                "format": "double",
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cost At Decision Usd"
-          },
           "decision_id": {
             "anyOf": [
               {
@@ -9103,17 +8406,6 @@
             ],
             "description": "Router decision identifier, e.g. `\"3f1c\u2026\"`. Correlates the transcript item with the routing telemetry event and the child-sessions API row. `None` for decisions made before decision ids existed.",
             "title": "Decision Id"
-          },
-          "from_target": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "From Target"
           },
           "harness": {
             "anyOf": [
@@ -9149,17 +8441,6 @@
             "description": "The router-vocabulary pick before resolution to a servable catalog id, e.g. `\"gpt-5-6-sol\"`. `None` when the pick needed no resolution.",
             "title": "Raw Model"
           },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
           "router_source": {
             "anyOf": [
               {
@@ -9184,28 +8465,6 @@
             "title": "Scope",
             "type": "string"
           },
-          "skipped_before_request": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Skipped Before Request"
-          },
-          "source": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source"
-          },
           "task_description": {
             "anyOf": [
               {
@@ -9217,17 +8476,6 @@
             ],
             "description": "Human label of the task/spawn this decision governed, e.g. `\"Research auth flows\"` \u2014 what ties a fan-out's decision to its sub-agent when every spawn shares one `agent` type. `None` when the spawn carried none, and on rows written before the field existed.",
             "title": "Task Description"
-          },
-          "would_switch_to": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Would Switch To"
           }
         },
         "required": [
@@ -9520,6 +8768,42 @@
         "title": "ScheduledTaskPermissionObject",
         "type": "object"
       },
+      "ScheduledTaskPolicyInput": {
+        "additionalProperties": false,
+        "description": "One policy a task gives the sessions its runs start.",
+        "properties": {
+          "factory_params": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Factory Params"
+          },
+          "handler": {
+            "maxLength": 512,
+            "pattern": "^[a-zA-Z_]\\w*(\\.[a-zA-Z_]\\w*)+$",
+            "title": "Handler",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "handler"
+        ],
+        "title": "ScheduledTaskPolicyInput",
+        "type": "object"
+      },
       "ScheduledTaskRunStats": {
         "description": "A scheduled task's runs per day over a range of days ending today.",
         "properties": {
@@ -9588,6 +8872,59 @@
           "in_progress"
         ],
         "title": "ScheduledTaskRunStatsDay",
+        "type": "object"
+      },
+      "SelectableMemoryEntry": {
+        "properties": {
+          "content": {
+            "title": "Content",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "entry_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entry Id"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "content",
+          "description",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "SelectableMemoryEntry",
         "type": "object"
       },
       "SendCommentsRequest": {
@@ -9705,9 +9042,19 @@
             "title": "Factory Available",
             "type": "boolean"
           },
+          "factory_project_permission_modes": {
+            "default": true,
+            "title": "Factory Project Permission Modes",
+            "type": "boolean"
+          },
           "factory_project_runtime_validation": {
             "default": true,
             "title": "Factory Project Runtime Validation",
+            "type": "boolean"
+          },
+          "factory_project_updates": {
+            "default": false,
+            "title": "Factory Project Updates",
             "type": "boolean"
           },
           "factory_ticket_cleanup": {
@@ -9776,6 +9123,11 @@
           "memory": {
             "default": false,
             "title": "Memory",
+            "type": "boolean"
+          },
+          "memory_search": {
+            "default": false,
+            "title": "Memory Search",
             "type": "boolean"
           },
           "move_to_managed_sandbox": {
@@ -9905,6 +9257,11 @@
             "title": "Scheduled Task Overlap Modes",
             "type": "array"
           },
+          "scheduled_task_policies": {
+            "default": false,
+            "title": "Scheduled Task Policies",
+            "type": "boolean"
+          },
           "scheduled_task_projects": {
             "default": false,
             "title": "Scheduled Task Projects",
@@ -9928,6 +9285,11 @@
           "scheduled_task_session_modes": {
             "default": true,
             "title": "Scheduled Task Session Modes",
+            "type": "boolean"
+          },
+          "scheduled_task_session_triggers": {
+            "default": false,
+            "title": "Scheduled Task Session Triggers",
             "type": "boolean"
           },
           "scheduled_task_shared_with_me": {
@@ -10132,6 +9494,11 @@
             "title": "Single User",
             "type": "boolean"
           },
+          "smart_routing_automatic_approval": {
+            "default": true,
+            "title": "Smart Routing Automatic Approval",
+            "type": "boolean"
+          },
           "smart_routing_enabled": {
             "title": "Smart Routing Enabled",
             "type": "boolean"
@@ -10147,6 +9514,11 @@
           "space_drafts": {
             "default": false,
             "title": "Space Drafts",
+            "type": "boolean"
+          },
+          "space_routing_key": {
+            "default": false,
+            "title": "Space Routing Key",
             "type": "boolean"
           },
           "space_shared_list": {
@@ -10257,7 +9629,6 @@
             "session.btw_sidechat": "#/components/schemas/SessionBtwSidechatEvent",
             "session.changed_files.invalidated": "#/components/schemas/SessionChangedFilesInvalidatedEvent",
             "session.child_session.updated": "#/components/schemas/SessionChildSessionUpdatedEvent",
-            "session.ci_run": "#/components/schemas/SessionCiRunEvent",
             "session.codex_approval_mode": "#/components/schemas/SessionCodexApprovalModeEvent",
             "session.collaboration_mode": "#/components/schemas/SessionCollaborationModeEvent",
             "session.created": "#/components/schemas/SessionCreatedEvent",
@@ -10271,11 +9642,9 @@
             "session.permission_mode": "#/components/schemas/SessionPermissionModeEvent",
             "session.presence": "#/components/schemas/SessionPresenceEvent",
             "session.reasoning_effort": "#/components/schemas/SessionReasoningEffortEvent",
-            "session.recovered": "#/components/schemas/SessionRecoveredEvent",
             "session.resource.created": "#/components/schemas/SessionResourceCreatedEvent",
             "session.resource.deleted": "#/components/schemas/SessionResourceDeletedEvent",
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
-            "session.stalled": "#/components/schemas/SessionStalledEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
             "session.terminal.activity": "#/components/schemas/SessionTerminalActivityEvent",
@@ -10335,9 +9704,6 @@
             "$ref": "#/components/schemas/SessionMcpStartupEvent"
           },
           {
-            "$ref": "#/components/schemas/SessionCiRunEvent"
-          },
-          {
             "$ref": "#/components/schemas/SessionModelOptionsEvent"
           },
           {
@@ -10357,12 +9723,6 @@
           },
           {
             "$ref": "#/components/schemas/SessionPresenceEvent"
-          },
-          {
-            "$ref": "#/components/schemas/SessionStalledEvent"
-          },
-          {
-            "$ref": "#/components/schemas/SessionRecoveredEvent"
           },
           {
             "$ref": "#/components/schemas/SessionResourceCreatedEvent"
@@ -10714,46 +10074,6 @@
           "child"
         ],
         "title": "SessionChildSessionUpdatedEvent",
-        "type": "object"
-      },
-      "SessionCiRunEvent": {
-        "description": "One test run's latest state, as `omnigent ci run` reported it.",
-        "properties": {
-          "conversation_id": {
-            "description": "Session identifier, e.g. `\"conv_abc123\"`.",
-            "title": "Conversation Id",
-            "type": "string"
-          },
-          "run": {
-            "$ref": "#/components/schemas/CiRun",
-            "description": "The run's state, replacing any earlier state with its `run_id`. Category: **transient** (SSE + snapshot cache). Not persisted; a client seeds from the session snapshot's `ci_runs` field."
-          },
-          "sequence_number": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Sequence Number"
-          },
-          "type": {
-            "const": "session.ci_run",
-            "description": "Always `\"session.ci_run\"`.",
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "conversation_id",
-          "run"
-        ],
-        "title": "SessionCiRunEvent",
         "type": "object"
       },
       "SessionCodexApprovalModeEvent": {
@@ -11282,6 +10602,18 @@
           "agent_id": {
             "title": "Agent Id",
             "type": "string"
+          },
+          "automatic_approval": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Automatic Approval"
           },
           "cost_control_mode_override": {
             "anyOf": [
@@ -11844,19 +11176,6 @@
             "description": "Optional per-event LLM model override used when this event starts a fresh agent turn. Distinct from the session's bound agent; it substitutes for the agent spec's `llm.model` for that turn.",
             "title": "Model Override"
           },
-          "subagent_wake_key": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Dedupe id for a parent wake notice. Set by the runner and by the server's returned-event wake so a tool-registered child produces one notice. Stripped before the message is persisted.",
-            "title": "Subagent Wake Key"
-          },
           "tools": {
             "anyOf": [
               {
@@ -12330,7 +11649,7 @@
         "type": "object"
       },
       "SessionHeartbeatEvent": {
-        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's\n`request.is_disconnected()` check both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
+        "description": "Idle-stream keepalive on `GET /v1/sessions/{id}/stream`.\n\nEmitted by the session-stream route on a fixed cadence whenever\nthe underlying publish queue has been quiet (no turn in flight,\nno resource events). Distinct from `HeartbeatEvent`\n(`response.heartbeat`), which is per-turn and is driven by\nthe runtime workflow while a response is producing output.\n\nWhy this exists: the session stream stays open across many turns\nand through idle periods (waiting for the user to type). Without\na periodic emit, intermediate proxies, OS-level sockets, and the\nclient's SSE read-timeout can leave a half-open stream\nundetected for minutes after a network event (laptop sleep,\nWi-Fi handoff). The heartbeat puts a regular byte on the wire\nso the client's read-timeout and the server's disconnect\ndetection both fire promptly.\n\nConsumers MAY ignore the payload entirely (the bytes crossing\nthe wire are sufficient). The optional `server_time` mirrors\n`HeartbeatEvent` for symmetry and debugging.",
         "properties": {
           "sequence_number": {
             "anyOf": [
@@ -13317,11 +12636,6 @@
             "description": "Whether the requesting user owns this session and has granted access to another user (the public link alone doesn't count). `None` when the requester isn't the owner or permissions are disabled, so the grant list never leaks to non-owners.",
             "title": "Shared With Others"
           },
-          "stalled": {
-            "default": false,
-            "title": "Stalled",
-            "type": "boolean"
-          },
           "status": {
             "description": "Derived session lifecycle status.",
             "enum": [
@@ -13364,6 +12678,19 @@
             "description": "The *requesting user's* \"last seen\" wall-clock baseline in seconds for this session, or `None` when they have never seen it. Per-viewer (built from the server's in-memory per-user read-state, written by `PUT /v1/sessions/{id}/read-state`); the unread dot shows when `updated_at > viewer_last_seen` and the session is finished. In-memory only \u2014 resets on a server restart.",
             "title": "Viewer Last Seen"
           },
+          "viewer_read_state_revision": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Epoch-microsecond revision of the *requesting user's* latest read-state write for this session, or `None`. Increases with every write on the serving replica; in-memory only.",
+            "title": "Viewer Read State Revision"
+          },
           "viewer_unread": {
             "default": false,
             "description": "Whether the *requesting user* explicitly marked this session unread. Per-viewer; lifts the active-row dot suppression on the client. `False` by default.",
@@ -13396,6 +12723,12 @@
       "SessionLiveMCPServers": {
         "description": "The MCP connections a session's running harness reports.",
         "properties": {
+          "can_toggle": {
+            "default": false,
+            "description": "`True` when the harness can enable and disable servers in place.",
+            "title": "Can Toggle",
+            "type": "boolean"
+          },
           "detail": {
             "anyOf": [
               {
@@ -13411,6 +12744,12 @@
           "live": {
             "description": "`True` when the harness answered; `servers` is then current.",
             "title": "Live",
+            "type": "boolean"
+          },
+          "partial": {
+            "default": false,
+            "description": "`True` when `servers` lists only some servers, e.g. claude-native's disabled ones and those it has already seen enabled; an omitted server is then enabled with no known connection state, not unloaded.",
+            "title": "Partial",
             "type": "boolean"
           },
           "reason": {
@@ -14399,41 +13738,6 @@
         "title": "SessionReasoningItem",
         "type": "object"
       },
-      "SessionRecoveredEvent": {
-        "description": "A stalled session emitted progress again.\n\nEmitted once. The stall label is cleared with this event.",
-        "properties": {
-          "conversation_id": {
-            "description": "The session that resumed progress.",
-            "title": "Conversation Id",
-            "type": "string"
-          },
-          "sequence_number": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Sequence Number"
-          },
-          "type": {
-            "const": "session.recovered",
-            "description": "Always `\"session.recovered\"`.",
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "conversation_id"
-        ],
-        "title": "SessionRecoveredEvent",
-        "type": "object"
-      },
       "SessionRepositoryBranch": {
         "description": "Current branch and remote availability for one managed repository.\n\n`pushed` is true when the branch exists at the original clone URL,\nfalse when confirmed absent, and null when availability is unknown.\nIt does not indicate whether local commits or working-tree changes are pushed.",
         "properties": {
@@ -14841,12 +14145,23 @@
             "description": "Per-shell detail for the running tally above, so a reload can restore each shell's description/command. `None` when none are tracked (or when an older runner reported only the count).",
             "title": "Background Tasks"
           },
-          "ci_runs": {
-            "items": {
-              "$ref": "#/components/schemas/CiRun"
-            },
-            "title": "Ci Runs",
-            "type": "array"
+          "background_work_running": {
+            "default": false,
+            "description": "Whether work outlives the session's turn, as the session list reports it.",
+            "title": "Background Work Running",
+            "type": "boolean"
+          },
+          "blocked_on": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why a `running` session's agent is parked on a terminal prompt, e.g. `\"permission prompt\"`, as the session list reports it. `None` when it isn't parked.",
+            "title": "Blocked On"
           },
           "context_window": {
             "anyOf": [
@@ -14889,6 +14204,13 @@
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
             "title": "Created At",
+            "type": "integer"
+          },
+          "dropped_pending_inputs": {
+            "default": 0,
+            "description": "Waiting messages the in-memory index dropped past its per-session cap, as counted by the replica that served the read. `0` when none were dropped.",
+            "format": "int64",
+            "title": "Dropped Pending Inputs",
             "type": "integer"
           },
           "external_session_id": {
@@ -14967,7 +14289,7 @@
                 "type": "null"
               }
             ],
-            "description": "Whether the session's host tunnel is live (status online and fresh within the host liveness TTL). `None` when the session has no `host_id` (CLI/local). Used only to choose what the open view shows when `runner_online` is `False` \u2014 host alive \u21d2 \"send a message to wake the runner\"; host dead \u21d2 \"reconnect / fork\". Never participates in the reachability decision.",
+            "description": "Whether the session's host tunnel is live (status online and fresh within the host liveness TTL). `None` when the session has no `host_id` (CLI/local). Used to choose what the open view shows when `runner_online` is `False` \u2014 host alive \u21d2 \"send a message to wake the runner\"; host dead \u21d2 \"reconnect / fork\". The web client also uses it to time releasing sends held for an offline host. Never participates in the reachability decision.",
             "title": "Host Online"
           },
           "host_resumable": {
@@ -15115,15 +14437,6 @@
             "description": "For sub-agent sessions, the parent conversation's id, e.g. `\"conv_parent987\"`. `None` for top-level sessions. Lets clients identify a session as a child and link back to its parent without an extra round-trip \u2014 the same conversation row exposes this via `parent_conversation_id` internally.",
             "title": "Parent Session Id"
           },
-          "pending_approvals": {
-            "description": "Tool calls the approval policy escalated to project member bots (state `pending_bot`); no owner card is shown for them. Sourced from this server process's waiting escalations.",
-            "items": {
-              "additionalProperties": true,
-              "type": "object"
-            },
-            "title": "Pending Approvals",
-            "type": "array"
-          },
           "pending_elicitations": {
             "description": "Outstanding approval prompts on this session at the moment the snapshot was built \u2014 the original `response.elicitation_request` event dicts. Lets the UI render the ApprovalCard on cold load, since the live SSE stream has no replay and a prompt emitted before the user opened the chat would otherwise vanish. Empty list when no prompts are outstanding. Sourced from the Omnigent server's in-memory `omnigent.runtime.pending_elicitations` index.",
             "items": {
@@ -15247,18 +14560,6 @@
             ],
             "description": "Managed-sandbox launch progress while the session's background sandbox launch is in flight or has failed \u2014 see `SandboxStatus`. `None` for sessions without a managed launch and once the launch succeeds. Sourced from the Omnigent server's in-memory `_session_sandbox_status_cache` at snapshot build time, so a client opening the session mid-launch sees the current stage."
           },
-          "seconds_since_last_event": {
-            "anyOf": [
-              {
-                "format": "double",
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Seconds Since Last Event"
-          },
           "share_workspace_files": {
             "default": false,
             "description": "Whether the owner opted into letting view-level collaborators browse the workspace (Files/Changes/GitHub surfaces). `False` by default \u2014 read grants share the conversation only. The web share dialog reads this to render the toggle, and the rail reads it to decide whether to mount the file surfaces for a view-only viewer.",
@@ -15290,11 +14591,6 @@
           "side_chat_settings_supported": {
             "default": false,
             "title": "Side Chat Settings Supported",
-            "type": "boolean"
-          },
-          "stalled": {
-            "default": false,
-            "title": "Stalled",
             "type": "boolean"
           },
           "status": {
@@ -15586,29 +14882,6 @@
             ],
             "title": "Attempted Override"
           },
-          "chain_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Chain Id"
-          },
-          "cost_at_decision_usd": {
-            "anyOf": [
-              {
-                "format": "double",
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cost At Decision Usd"
-          },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
             "format": "int64",
@@ -15637,17 +14910,6 @@
               }
             ],
             "title": "Decision Id"
-          },
-          "from_target": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "From Target"
           },
           "harness": {
             "anyOf": [
@@ -15684,17 +14946,6 @@
             ],
             "title": "Raw Model"
           },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
           "response_id": {
             "description": "ID of the task/response that produced this item.",
             "title": "Response Id",
@@ -15722,28 +14973,6 @@
             "title": "Scope",
             "type": "string"
           },
-          "skipped_before_request": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Skipped Before Request"
-          },
-          "source": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source"
-          },
           "status": {
             "description": "Item status, e.g. `\"completed\"`.",
             "title": "Status",
@@ -15764,17 +14993,6 @@
             "const": "routing_decision",
             "title": "Type",
             "type": "string"
-          },
-          "would_switch_to": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Would Switch To"
           }
         },
         "required": [
@@ -15976,55 +15194,6 @@
         "title": "SessionSlashCommandItem",
         "type": "object"
       },
-      "SessionStalledEvent": {
-        "description": "A running turn has gone quiet past the stall threshold.\n\nEmitted once when the stall watchdog marks the session. The next\nprogress event emits `SessionRecoveredEvent`.",
-        "properties": {
-          "conversation_id": {
-            "description": "The stalled session, e.g. `\"conv_abc123\"`.",
-            "title": "Conversation Id",
-            "type": "string"
-          },
-          "seconds_since_last_event": {
-            "anyOf": [
-              {
-                "format": "double",
-                "type": "number"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "description": "Silence that tripped the mark, when known.",
-            "title": "Seconds Since Last Event"
-          },
-          "sequence_number": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Sequence Number"
-          },
-          "type": {
-            "const": "session.stalled",
-            "description": "Always `\"session.stalled\"`.",
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "conversation_id"
-        ],
-        "title": "SessionStalledEvent",
-        "type": "object"
-      },
       "SessionStartupInput": {
         "description": "A first user input the server accepts durably before provisioning a host.",
         "properties": {
@@ -16056,18 +15225,6 @@
             ],
             "default": null,
             "title": "Model Override"
-          },
-          "subagent_wake_key": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Subagent Wake Key"
           },
           "tools": {
             "anyOf": [
@@ -16251,10 +15408,11 @@
           },
           "reason": {
             "default": "clear",
-            "description": "Why the session was superseded: `\"clear\"` (a `/clear`) or `\"rewind\"` (a `/rewind` onto a truncated fork).",
+            "description": "Why the session was superseded: `\"clear\"` (a `/clear`), `\"rewind\"` (a `/rewind` onto a truncated fork), or `\"role_restart\"` (a teammate replacement keeping its history).",
             "enum": [
               "clear",
-              "rewind"
+              "rewind",
+              "role_restart"
             ],
             "title": "Reason",
             "type": "string"
@@ -16887,6 +16045,29 @@
         "title": "SetDefaultTimezoneRequest",
         "type": "object"
       },
+      "SetLiveMCPServerEnabledRequest": {
+        "additionalProperties": false,
+        "description": "Body for enabling or disabling one MCP server in a session's running harness.",
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "enabled"
+        ],
+        "title": "SetLiveMCPServerEnabledRequest",
+        "type": "object"
+      },
       "SetProactiveAgentPrompt": {
         "additionalProperties": false,
         "description": "Body of a prompt change; `null` restores the bundled prompt.",
@@ -17010,6 +16191,17 @@
             "default": "project",
             "title": "Object",
             "type": "string"
+          },
+          "owner_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner Id"
           },
           "permission_level": {
             "format": "int64",
@@ -17970,90 +17162,6 @@
         "title": "UiOpenFileEvent",
         "type": "object"
       },
-      "UnreadItemResponse": {
-        "description": "One unread mention or DM message for an agent account (FR-088).",
-        "properties": {
-          "author": {
-            "$ref": "#/components/schemas/AuthorResponse"
-          },
-          "body": {
-            "title": "Body",
-            "type": "string"
-          },
-          "channel_id": {
-            "title": "Channel Id",
-            "type": "string"
-          },
-          "content_trust": {
-            "default": "untrusted",
-            "title": "Content Trust",
-            "type": "string"
-          },
-          "created_at": {
-            "format": "int64",
-            "title": "Created At",
-            "type": "integer"
-          },
-          "message_id": {
-            "title": "Message Id",
-            "type": "string"
-          },
-          "reason": {
-            "title": "Reason",
-            "type": "string"
-          },
-          "thread_root_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Thread Root Id"
-          }
-        },
-        "required": [
-          "channel_id",
-          "thread_root_id",
-          "message_id",
-          "author",
-          "body",
-          "created_at",
-          "reason"
-        ],
-        "title": "UnreadItemResponse",
-        "type": "object"
-      },
-      "UnreadResponse": {
-        "description": "`GET /v1/chat/unread`.",
-        "properties": {
-          "items": {
-            "items": {
-              "$ref": "#/components/schemas/UnreadItemResponse"
-            },
-            "title": "Items",
-            "type": "array"
-          },
-          "next_cursor": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Next Cursor"
-          }
-        },
-        "required": [
-          "items"
-        ],
-        "title": "UnreadResponse",
-        "type": "object"
-      },
       "UpdateCodexGoalStatusRequest": {
         "additionalProperties": false,
         "description": "Request body for `PATCH /v1/sessions/{id}/codex_goal/status`.\n\nCodex app-server represents pause/resume as `thread/goal/set` status\nupdates. Omnigent exposes the two user-driven transitions explicitly:\n`\"paused\"` pauses an active goal, and `\"active\"` resumes a paused,\nblocked, or usage-limited goal.",
@@ -18406,6 +17514,21 @@
             ],
             "title": "Permission Mode"
           },
+          "policies": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ScheduledTaskPolicyInput"
+                },
+                "maxItems": 16,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policies"
+          },
           "project_id": {
             "anyOf": [
               {
@@ -18498,6 +17621,18 @@
               }
             ],
             "title": "Timezone"
+          },
+          "trigger_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trigger Config"
           },
           "workflow_details": {
             "anyOf": [
@@ -18663,19 +17798,6 @@
             ],
             "title": "Family Pinned"
           },
-          "host_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Host that should launch the session's runner, e.g. a 32-char hex id. The caller must own the host. Omitting the field leaves the host unchanged. An explicit JSON `null` is rejected with 422 and does not unbind. Owner-only. A host requires a workspace, either already stored or in this request, and the host must be connected to this replica.",
-            "title": "Host Id"
-          },
           "labels": {
             "anyOf": [
               {
@@ -18819,22 +17941,186 @@
             ],
             "description": "New title, e.g. `\"debugging auth flow\"`. `None` leaves unchanged.",
             "title": "Title"
-          },
-          "workspace": {
+          }
+        },
+        "title": "UpdateSessionRequest",
+        "type": "object"
+      },
+      "UpdateTriggerSubscriptionRequest": {
+        "additionalProperties": false,
+        "description": "Body for `PATCH /v1/scheduled-tasks/{id}/trigger-subscription`.\n\nUpdates only the filter and mute conditions of an `omnigent` event\ntrigger. Prompt, permission mode, execution target, schedule, state, and\n`include_own_sessions` cannot be changed through this endpoint.",
+        "properties": {
+          "agent_ids": {
             "anyOf": [
               {
-                "maxLength": 2048,
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Ids"
+          },
+          "created_by_session_id": {
+            "anyOf": [
+              {
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Absolute workspace path on the session's host, e.g. `\"/Users/corey/projects/myapp\"` or `\"C:/Users/corey/projects\"`. Rebinds an idle session: the metadata column, the composer-context label, and (with `host_id`) the host binding are updated, and a stale `runner_id` is cleared so the next message launches on the new path. Omitting the field leaves the path unchanged. An explicit JSON `null` is rejected with 422. A relative path is 422. A path the host rejects (missing, not a directory, outside the agent's `os_env.cwd`) is 400. Owner-only, including an administrator who is not the session owner; the host must still belong to the caller.",
-            "title": "Workspace"
+            "title": "Created By Session Id"
+          },
+          "events": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "session.created",
+                    "session.renamed",
+                    "session.archived",
+                    "session.unarchived",
+                    "turn.completed",
+                    "turn.failed",
+                    "input.requested",
+                    "input.resolved",
+                    "comment.created",
+                    "ticket.created",
+                    "ticket.updated",
+                    "ticket.ask",
+                    "ticket.comment"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Events"
+          },
+          "labels": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "maxProperties": 16,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Labels"
+          },
+          "mute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mute Session Ids"
+          },
+          "muted_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Muted Session Ids"
+          },
+          "project_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Ids"
+          },
+          "session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 128,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Ids"
+          },
+          "title_contains": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title Contains"
+          },
+          "unmute_session_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unmute Session Ids"
           }
         },
-        "title": "UpdateSessionRequest",
+        "title": "UpdateTriggerSubscriptionRequest",
         "type": "object"
       },
       "UpdateWorkflowRequest": {
@@ -19140,31 +18426,6 @@
             "default": "usage_report",
             "title": "Object",
             "type": "string"
-          },
-          "provider_health": {
-            "items": {
-              "additionalProperties": {
-                "anyOf": [
-                  {
-                    "type": "string"
-                  },
-                  {
-                    "format": "int64",
-                    "type": "integer"
-                  },
-                  {
-                    "format": "double",
-                    "type": "number"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              },
-              "type": "object"
-            },
-            "title": "Provider Health",
-            "type": "array"
           },
           "sessions": {
             "description": "Per-session detail, newest activity first.",
@@ -19935,7 +19196,7 @@
   "paths": {
     "/.well-known/omnigent.json": {
       "get": {
-        "description": "Version manifest for NON-BROWSER clients \u2014 chiefly the desktop shell.\n\nThe desktop shell ships and updates on its own cadence, so any\ninstalled build can meet any server version. The shell is the side\nthat must adapt (the user may not update it for months), and to adapt\nit first has to know what it is talking to. This endpoint is that\nanswer, fetched BEFORE the SPA loads \u2014 unlike `/v1/info`, which the\nSPA reads after boot and which is therefore useless to the shell when\ndeciding how to open a window in the first place.\n\nContract, in the order a client should apply it:\n\n1. `manifest_version` (int) versions this ENVELOPE. Clients gate on\n   `>=`, never `==`, so a newer server keeps working with an older\n   shell. See `WELL_KNOWN_MANIFEST_VERSION` for when it bumps \u2014\n   adding a field never does.\n2. `server_version` (str) is the installed omnigent package version,\n   the same value as `/api/version` and `/v1/info.server_version`.\n   Informational: for display and bug reports, NOT for gating. Gate on\n   the fields below, which state capability directly rather than making\n   every client hardcode \"which release added X\".\n3. `min_desktop_version` (str | null) is the oldest desktop build this\n   server still supports. Null means no floor \u2014 the overwhelmingly\n   common case, and what every shipped shell must treat as \"fine\".\n   A server sets it only to signal a genuinely breaking change.\n4. Everything else is additive detail an older client may ignore\n   wholesale. `ui` describes where server-driven chrome lives, so a\n   shell can place its own window furniture without guessing from the\n   version number: `server_picker` is `\"sidebar\"` on builds that\n   dock the picker at the sidebar's bottom (it was `\"titlebar\"`,\n   centered in the macOS title-bar strip, before this).\n5. `auth` tells a native client how this server signs users in,\n   before it loads anything. `mode` is `\"oidc\"`, `\"accounts\"`,\n   `\"header\"`, `\"custom\"` (an embedding app's own provider), or\n   `\"none\"`. `\"oidc\"` also promises the native loopback sign-in\n   (`/auth/login` native parameters + `POST /auth/native-token`).\n   Accounts mode with Continue with Google configured reports\n   `\"oidc\"` too, so the desktop app uses that handoff against the\n   accounts session cookie. `/v1/info` stays `accounts` and the\n   browser login page is unchanged. `session_cookie` names the\n   session cookie for `oidc` and `accounts` and is `null`\n   otherwise. `native_redirect_uris` lists the private-use-scheme\n   redirects (the iOS and Android apps'\n   `ai.omnigent.ios:/oauth/callback` and\n   `ai.omnigent.android:/oauth/callback`) the native sign-in accepts\n   besides loopback, sorted, whenever `mode` is `\"oidc\"`;\n   `null` otherwise. Each app gates on its own URI being listed,\n   because servers that don't accept it answer that redirect with\n   400. A missing `auth` (older servers) means \"sign in as before\".\n6. `server_name` (str | null) is the operator's display name for\n   this deployment (`branding.server_name`), for clients that list\n   several servers. Self-asserted by the server, so clients show it\n   for display only and keep the host in any trust decision. Null\n   when unset; it never falls back to `branding.app_name`.\n\nUnknown fields MUST be ignored, and a missing manifest (404 \u2014 every\nserver older than this route) MUST be treated as the pre-manifest\nbaseline, not an error: the shell falls back to its current behavior.\nThat is what makes an old shell + new server and a new shell + old\nserver both work.\n\nAuthentication: intentionally UNAUTHED, like `/v1/info`. A client\nmust be able to read this before it holds a session cookie \u2014 the whole\npoint is to consult it before loading the app. It exposes only the\nversion already public via `/api/version`, coarse UI-shape\nstrings, and the sign-in mode and cookie name any visitor already\nlearns from `/v1/info` and the login redirect, so there is\nnothing here to leak.\n\nServed under `/.well-known/` (RFC 8615) so it sits at a fixed,\nguessable path that never collides with an SPA client route.\n\n**Returns:** The manifest described above.",
+        "description": "Version manifest for NON-BROWSER clients \u2014 chiefly the desktop shell.\n\nThe desktop shell ships and updates on its own cadence, so any\ninstalled build can meet any server version. The shell is the side\nthat must adapt (the user may not update it for months), and to adapt\nit first has to know what it is talking to. This endpoint is that\nanswer, fetched BEFORE the SPA loads \u2014 unlike `/v1/info`, which the\nSPA reads after boot and which is therefore useless to the shell when\ndeciding how to open a window in the first place.\n\nContract, in the order a client should apply it:\n\n1. `manifest_version` (int) versions this ENVELOPE. Clients gate on\n   `>=`, never `==`, so a newer server keeps working with an older\n   shell. See `WELL_KNOWN_MANIFEST_VERSION` for when it bumps \u2014\n   adding a field never does.\n2. `server_version` (str) is the installed omnigent package version,\n   the same value as `/api/version` and `/v1/info.server_version`.\n   Informational: for display and bug reports, NOT for gating. Gate on\n   the fields below, which state capability directly rather than making\n   every client hardcode \"which release added X\".\n3. `min_desktop_version` (str | null) is the oldest desktop build this\n   server still supports. Null means no floor \u2014 the overwhelmingly\n   common case, and what every shipped shell must treat as \"fine\".\n   A server sets it only to signal a genuinely breaking change.\n4. Everything else is additive detail an older client may ignore\n   wholesale. `ui` describes where server-driven chrome lives, so a\n   shell can place its own window furniture without guessing from the\n   version number: `server_picker` is `\"sidebar\"` on builds that\n   dock the picker at the sidebar's bottom (it was `\"titlebar\"`,\n   centered in the macOS title-bar strip, before this).\n5. `auth` tells a native client how this server signs users in,\n   before it loads anything. `mode` is `\"oidc\"`, `\"accounts\"`,\n   `\"header\"`, `\"custom\"` (an embedding app's own provider), or\n   `\"none\"`. `\"oidc\"` also promises the native loopback sign-in\n   (`/auth/login` native parameters + `POST /auth/native-token`).\n   `session_cookie` names the session cookie for `oidc` and\n   `accounts` and is `null` otherwise. `native_redirect_uris`\n   lists the private-use-scheme redirects (the iOS and Android apps'\n   `ai.omnigent.ios:/oauth/callback` and\n   `ai.omnigent.android:/oauth/callback`) the native sign-in accepts\n   besides loopback, sorted, for `oidc`; `null` otherwise. Each\n   app gates on its own URI being listed, because servers that don't\n   accept it answer that redirect with 400. A missing\n   `auth` (older servers) means \"sign in as before\".\n6. `server_name` (str | null) is the operator's display name for\n   this deployment (`branding.server_name`), for clients that list\n   several servers. Self-asserted by the server, so clients show it\n   for display only and keep the host in any trust decision. Null\n   when unset; it never falls back to `branding.app_name`.\n\nUnknown fields MUST be ignored, and a missing manifest (404 \u2014 every\nserver older than this route) MUST be treated as the pre-manifest\nbaseline, not an error: the shell falls back to its current behavior.\nThat is what makes an old shell + new server and a new shell + old\nserver both work.\n\nAuthentication: intentionally UNAUTHED, like `/v1/info`. A client\nmust be able to read this before it holds a session cookie \u2014 the whole\npoint is to consult it before loading the app. It exposes only the\nversion already public via `/api/version`, coarse UI-shape\nstrings, and the sign-in mode and cookie name any visitor already\nlearns from `/v1/info` and the login redirect, so there is\nnothing here to leak.\n\nServed under `/.well-known/` (RFC 8615) so it sits at a fixed,\nguessable path that never collides with an SPA client route.\n\n**Returns:** The manifest described above.",
         "operationId": "well_known_manifest__well_known_omnigent_json_get",
         "responses": {
           "200": {
@@ -20047,509 +19308,6 @@
         "summary": "Health",
         "tags": [
           "system"
-        ]
-      }
-    },
-    "/v1/agent-accounts": {
-      "get": {
-        "description": "List active agent accounts owned by the caller.",
-        "operationId": "list_agent_accounts_v1_agent_accounts_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/AgentAccountResponse"
-                  },
-                  "title": "Response List Agent Accounts V1 Agent Accounts Get",
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "List Agent Accounts",
-        "tags": [
-          "agent_accounts"
-        ]
-      },
-      "post": {
-        "description": "Mint an agent account. The raw `ogc_` token is returned once.",
-        "operationId": "create_agent_account_v1_agent_accounts_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentAccountBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentAccountCreatedResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Agent Account",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/deliveries": {
-      "get": {
-        "description": "Deliveries of every account the caller may see.",
-        "operationId": "list_all_deliveries_v1_agent_accounts_deliveries_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response List All Deliveries V1 Agent Accounts Deliveries Get",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "List All Deliveries",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/{account_id}": {
-      "delete": {
-        "description": "Revoke the account (FR-064). A non-owner receives 404.",
-        "operationId": "delete_agent_account_v1_agent_accounts__account_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Agent Account",
-        "tags": [
-          "agent_accounts"
-        ]
-      },
-      "patch": {
-        "description": "Replace the project allow-list (FR-111). Every refusal leaves it unchanged.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
-        "operationId": "update_agent_account_scope_v1_agent_accounts__account_id__patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentAccountScopeBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentAccountResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Update Agent Account Scope",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/{account_id}/callback-auth": {
-      "patch": {
-        "description": "Store the grokbot_routine Bearer token for an account (owner/human only).\n\nThe token is encrypted before storage and is never returned or logged.",
-        "operationId": "set_callback_auth_v1_agent_accounts__account_id__callback_auth_patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "description": "`PATCH /v1/agent-accounts/{id}/callback-auth`.",
-                "properties": {
-                  "callback_auth": {
-                    "title": "Callback Auth",
-                    "type": "string"
-                  },
-                  "callback_url": {
-                    "title": "Callback Url",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "callback_auth",
-                  "callback_url"
-                ],
-                "title": "CallbackAuthBody",
-                "type": "object"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Set Callback Auth V1 Agent Accounts  Account Id  Callback Auth Patch",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Set Callback Auth",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/{account_id}/deliveries": {
-      "get": {
-        "description": "Delivery log of one account: event, status, attempts, last code, next attempt.",
-        "operationId": "list_account_deliveries_v1_agent_accounts__account_id__deliveries_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response List Account Deliveries V1 Agent Accounts  Account Id  Deliveries Get",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "List Account Deliveries",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/{account_id}/deliveries/{event_id}/retry": {
-      "post": {
-        "description": "Move a dead-lettered delivery back to pending.",
-        "operationId": "retry_delivery_v1_agent_accounts__account_id__deliveries__event_id__retry_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "event_id",
-            "required": true,
-            "schema": {
-              "title": "Event Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Retry Delivery V1 Agent Accounts  Account Id  Deliveries  Event Id  Retry Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Retry Delivery",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/{account_id}/push-secret/rotate": {
-      "post": {
-        "description": "Issue a new signing secret, shown once; the old one signs during the overlap.",
-        "operationId": "rotate_push_secret_v1_agent_accounts__account_id__push_secret_rotate_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Rotate Push Secret V1 Agent Accounts  Account Id  Push Secret Rotate Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Rotate Push Secret",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/{account_id}/revoke": {
-      "post": {
-        "description": "Revoke the account. Its current token returns 401.",
-        "operationId": "revoke_agent_account_v1_agent_accounts__account_id__revoke_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Revoke Agent Account",
-        "tags": [
-          "agent_accounts"
-        ]
-      }
-    },
-    "/v1/agent-accounts/{account_id}/rotate": {
-      "post": {
-        "description": "Rotate the token. The previous `ogc_` value returns 401.",
-        "operationId": "rotate_agent_account_v1_agent_accounts__account_id__rotate_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentAccountRotatedResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Rotate Agent Account",
-        "tags": [
-          "agent_accounts"
         ]
       }
     },
@@ -21043,1092 +19801,6 @@
         "summary": "Branding Logo"
       }
     },
-    "/v1/chat/agent-accounts": {
-      "get": {
-        "description": "List active agent accounts owned by the caller.",
-        "operationId": "list_agent_accounts_v1_chat_agent_accounts_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/AgentAccountResponse"
-                  },
-                  "title": "Response List Agent Accounts V1 Chat Agent Accounts Get",
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "List Agent Accounts",
-        "tags": [
-          "chat"
-        ]
-      },
-      "post": {
-        "description": "Mint an agent account. The raw `ogc_` token is returned once.",
-        "operationId": "create_agent_account_v1_chat_agent_accounts_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentAccountBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentAccountCreatedResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Agent Account",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/deliveries": {
-      "get": {
-        "description": "Deliveries of every account the caller may see.",
-        "operationId": "list_all_deliveries_v1_chat_agent_accounts_deliveries_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response List All Deliveries V1 Chat Agent Accounts Deliveries Get",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "List All Deliveries",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/{account_id}": {
-      "delete": {
-        "description": "Revoke the account (FR-064). A non-owner receives 404.",
-        "operationId": "delete_agent_account_v1_chat_agent_accounts__account_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Agent Account",
-        "tags": [
-          "chat"
-        ]
-      },
-      "patch": {
-        "description": "Replace the project allow-list (FR-111). Every refusal leaves it unchanged.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
-        "operationId": "update_agent_account_scope_v1_chat_agent_accounts__account_id__patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/AgentAccountScopeBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentAccountResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Update Agent Account Scope",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/{account_id}/callback-auth": {
-      "patch": {
-        "description": "Store the grokbot_routine Bearer token for an account (owner/human only).\n\nThe token is encrypted before storage and is never returned or logged.",
-        "operationId": "set_callback_auth_v1_chat_agent_accounts__account_id__callback_auth_patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "description": "`PATCH /v1/agent-accounts/{id}/callback-auth`.",
-                "properties": {
-                  "callback_auth": {
-                    "title": "Callback Auth",
-                    "type": "string"
-                  },
-                  "callback_url": {
-                    "title": "Callback Url",
-                    "type": "string"
-                  }
-                },
-                "required": [
-                  "callback_auth",
-                  "callback_url"
-                ],
-                "title": "CallbackAuthBody",
-                "type": "object"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Set Callback Auth V1 Chat Agent Accounts  Account Id  Callback Auth Patch",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Set Callback Auth",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/{account_id}/deliveries": {
-      "get": {
-        "description": "Delivery log of one account: event, status, attempts, last code, next attempt.",
-        "operationId": "list_account_deliveries_v1_chat_agent_accounts__account_id__deliveries_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 100,
-              "title": "Limit",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response List Account Deliveries V1 Chat Agent Accounts  Account Id  Deliveries Get",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "List Account Deliveries",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/{account_id}/deliveries/{event_id}/retry": {
-      "post": {
-        "description": "Move a dead-lettered delivery back to pending.",
-        "operationId": "retry_delivery_v1_chat_agent_accounts__account_id__deliveries__event_id__retry_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "path",
-            "name": "event_id",
-            "required": true,
-            "schema": {
-              "title": "Event Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Retry Delivery V1 Chat Agent Accounts  Account Id  Deliveries  Event Id  Retry Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Retry Delivery",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/{account_id}/push-secret/rotate": {
-      "post": {
-        "description": "Issue a new signing secret, shown once; the old one signs during the overlap.",
-        "operationId": "rotate_push_secret_v1_chat_agent_accounts__account_id__push_secret_rotate_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "title": "Response Rotate Push Secret V1 Chat Agent Accounts  Account Id  Push Secret Rotate Post",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Rotate Push Secret",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/{account_id}/revoke": {
-      "post": {
-        "description": "Revoke the account. Its current token returns 401.",
-        "operationId": "revoke_agent_account_v1_chat_agent_accounts__account_id__revoke_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Revoke Agent Account",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/agent-accounts/{account_id}/rotate": {
-      "post": {
-        "description": "Rotate the token. The previous `ogc_` value returns 401.",
-        "operationId": "rotate_agent_account_v1_chat_agent_accounts__account_id__rotate_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "account_id",
-            "required": true,
-            "schema": {
-              "title": "Account Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentAccountRotatedResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Rotate Agent Account",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/bootstrap": {
-      "get": {
-        "description": "Ensure `general` exists, add the human caller, and return the sidebar.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 when the flag is off.",
-        "operationId": "bootstrap_v1_chat_bootstrap_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BootstrapResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Bootstrap",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/changes": {
-      "get": {
-        "description": "Return message ids created after `after` for backfill.",
-        "operationId": "changes_v1_chat_changes_get",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "after",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "After"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ChangesResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Changes",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/channels": {
-      "get": {
-        "description": "Joined channels the caller may see, with unread counts (FR-008, FR-066).",
-        "operationId": "list_channels_v1_chat_channels_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/ChannelResponse"
-                  },
-                  "title": "Response List Channels V1 Chat Channels Get",
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "List Channels",
-        "tags": [
-          "chat"
-        ]
-      },
-      "post": {
-        "description": "Create a public channel and make the caller a member (FR-005).\n\nAn agent account also adds its owner, and may create a channel only\nbecause its owner may.",
-        "operationId": "create_channel_v1_chat_channels_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ChannelCreateBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ChannelResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Channel",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/channels/{channel_id}/join": {
-      "post": {
-        "description": "Add the caller to a public channel (FR-006).",
-        "operationId": "join_channel_v1_chat_channels__channel_id__join_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "channel_id",
-            "required": true,
-            "schema": {
-              "title": "Channel Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Join Channel",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/channels/{channel_id}/leave": {
-      "post": {
-        "description": "Remove the caller from a public channel; leaving `general` is 409.",
-        "operationId": "leave_channel_v1_chat_channels__channel_id__leave_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "channel_id",
-            "required": true,
-            "schema": {
-              "title": "Channel Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "204": {
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Leave Channel",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/channels/{channel_id}/members": {
-      "get": {
-        "description": "List members and their principal ids.",
-        "operationId": "list_members_v1_chat_channels__channel_id__members_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "channel_id",
-            "required": true,
-            "schema": {
-              "title": "Channel Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/MemberResponse"
-                  },
-                  "title": "Response List Members V1 Chat Channels  Channel Id  Members Get",
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "List Members",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/channels/{channel_id}/messages": {
-      "get": {
-        "description": "Return one ascending page of messages (FR-019).\n\n`tail` selects the newest `limit` messages; otherwise `before`\nor `after` (mutually exclusive) select a cursor-bound page.",
-        "operationId": "list_messages_v1_chat_channels__channel_id__messages_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "channel_id",
-            "required": true,
-            "schema": {
-              "title": "Channel Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "tail",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "boolean"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Tail"
-            }
-          },
-          {
-            "in": "query",
-            "name": "before",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Before"
-            }
-          },
-          {
-            "in": "query",
-            "name": "after",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "After"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "thread_root_id",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Thread Root Id"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MessagePageResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "List Messages",
-        "tags": [
-          "chat"
-        ]
-      },
-      "post": {
-        "description": "Store one message and announce it to members (FR-013..FR-016).",
-        "operationId": "post_message_v1_chat_channels__channel_id__messages_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "channel_id",
-            "required": true,
-            "schema": {
-              "title": "Channel Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/MessagePostBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/MessageResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Post Message",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/channels/{channel_id}/read": {
-      "post": {
-        "description": "Advance the caller's read cursor. Older cursors stay put (FR-007).\n\nUnknown ids and a `created_at` that does not match the message are\n422 and leave the cursor unchanged. A forward move notifies only the\ncaller (FR-009). The response contains the stored cursor.",
-        "operationId": "mark_read_v1_chat_channels__channel_id__read_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "channel_id",
-            "required": true,
-            "schema": {
-              "title": "Channel Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ReadBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {}
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Mark Read",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/dms": {
-      "post": {
-        "description": "Return or create the DM for the caller plus 1\u20138 others (FR-021, FR-022).",
-        "operationId": "open_dm_v1_chat_dms_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DmCreateBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ChannelResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Open Dm",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/messages/{message_id}/forward": {
-      "post": {
-        "description": "Retry a failed forward of one thread reply, at most once (FR-054).",
-        "operationId": "retry_message_forward_v1_chat_messages__message_id__forward_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "message_id",
-            "required": true,
-            "schema": {
-              "title": "Message Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ForwardResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Retry Message Forward",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
-    "/v1/chat/unread": {
-      "get": {
-        "description": "Return an agent account's unread mentions and DM messages (FR-088).\n\nHumans receive 403 and use bootstrap counts instead.",
-        "operationId": "unread_v1_chat_unread_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnreadResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Unread",
-        "tags": [
-          "chat"
-        ]
-      }
-    },
     "/v1/extensions": {
       "get": {
         "description": "List extensions installed and enabled when the server started.\n\nV1 treats operator installation as enablement. Installing, removing, or\nupgrading a package requires a server restart to refresh this snapshot.",
@@ -22404,6 +20076,186 @@
         "summary": "Get Host",
         "tags": [
           "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/chrome_browser/host_chrome": {
+      "get": {
+        "description": "Whether the host runs its own Chrome for the Chrome browser tab, and why.",
+        "operationId": "get_host_chrome_browser_host_chrome_v1_hosts__host_id__chrome_browser_host_chrome_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Chrome Browser Host Chrome",
+        "tags": [
+          "chrome-browser"
+        ]
+      },
+      "put": {
+        "description": "Start or stop the host's own Chrome now and save it in the host's config.yaml.",
+        "operationId": "save_host_chrome_browser_host_chrome_v1_hosts__host_id__chrome_browser_host_chrome_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChromeBrowserHostChromeSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Host Chrome Browser Host Chrome",
+        "tags": [
+          "chrome-browser"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/chrome_browser/profile_setup": {
+      "get": {
+        "description": "The host's saved profile setup setting, and the server's, which wins when set.",
+        "operationId": "get_host_chrome_browser_profile_setup_v1_hosts__host_id__chrome_browser_profile_setup_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host Chrome Browser Profile Setup",
+        "tags": [
+          "chrome-browser"
+        ]
+      },
+      "put": {
+        "description": "Save the host's own profile setup setting, for sessions started afterwards.",
+        "operationId": "save_host_chrome_browser_profile_setup_v1_hosts__host_id__chrome_browser_profile_setup_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChromeBrowserProfileSetupSaveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Host Chrome Browser Profile Setup",
+        "tags": [
+          "chrome-browser"
         ]
       }
     },
@@ -23844,7 +21696,7 @@
     },
     "/v1/imports/local/stream": {
       "post": {
-        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its frame lands, so the caller lists sessions as they arrive rather\nthan waiting out the whole batch. Each session that could not be imported\nemits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\"}` line (after the successes), and a terminal\n`{\"event\": \"done\", ...}` carries the tally plus the full `failures`\nlist. A mid-stream host read failure emits `{\"event\": \"error\", ...}`\nbefore `done` (the sessions read so far are already committed and a\nretry is idempotent). Request validation still fails ahead of the stream\nwith the usual HTTP error.",
+        "description": "Stream local transcripts from a chosen host.\n\nSame import as the buffered `POST /v1/imports/local`, but responds with\nNDJSON: one `{\"event\": \"session\", ...}` line per newly imported session\nas its save finishes (several may save at once, so not in the host's\norder), so the caller lists sessions as they arrive rather than waiting out\nthe whole batch. While `import_progress` is on, `{\"event\": \"progress\", \"done\", \"total\"}` lines report how far the host has got. Each session that\ncould not be imported emits one `{\"event\": \"failed\", \"external_session_id\", \"source\", \"reason\", \"code\", \"retryable\"}` line (after the successes), and a\nterminal `{\"event\": \"done\", ...}` carries the tally plus the full\n`failures` list. A mid-stream failure emits `{\"event\": \"error\", \"error_id\", \"message\", \"code\", \"retryable\"}` before `done` (the\nsessions read so far are already committed and a retry is idempotent). A\nstream that reaches its time limit ends this way with `code`\n`time_limit_reached`, and `done` carries `\"complete\": false`.\nRequest validation still fails ahead of the stream with the usual HTTP\nerror.",
         "operationId": "import_local_sessions_stream_v1_imports_local_stream_post",
         "requestBody": {
           "content": {
@@ -24253,7 +22105,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 512,
+                  "maxLength": 8192,
                   "type": "string"
                 },
                 {
@@ -24299,6 +22151,55 @@
           }
         },
         "summary": "List Entries",
+        "tags": [
+          "memory"
+        ]
+      }
+    },
+    "/v1/memory/entries:batchDelete": {
+      "post": {
+        "operationId": "batch_delete_entries_v1_memory_entries_batchDelete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/MemoryBatchDeleteByIdRequest"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryBatchDeleteResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Batch Delete Entries",
         "tags": [
           "memory"
         ]
@@ -24465,58 +22366,6 @@
         "summary": "Search Entries",
         "tags": [
           "memory"
-        ]
-      }
-    },
-    "/v1/model-availability/reset": {
-      "post": {
-        "operationId": "reset_health_v1_model_availability_reset_post",
-        "parameters": [
-          {
-            "in": "query",
-            "name": "provider",
-            "required": true,
-            "schema": {
-              "title": "Provider",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "model",
-            "required": true,
-            "schema": {
-              "title": "Model",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Reset Health V1 Model Availability Reset Post",
-                  "type": "boolean"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Reset Health",
-        "tags": [
-          "usage"
         ]
       }
     },
@@ -25595,7 +23444,7 @@
     },
     "/v1/scheduled-tasks": {
       "get": {
-        "description": "List the caller's scheduled tasks.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
+        "description": "List the caller's scheduled tasks, oldest first.\n\nLists automations unless *kind* is `all`, so the reminders and timers agents\nset for their own sessions stay off the Automations page. The kind filter runs\nin the query, so listing automations never reads an agent's timers. There is no\nreminders-only view; a selective view needs an indexed, paginated query first.\n\nWith *limit* or *after*, returns one page (default 50) and its `next_cursor`;\na page can be short, or empty while `next_cursor` is set. Without either it\nreturns every task, read in bounded batches, and `next_cursor` is `null`.\n\nLazy-on-read stale backstop: before returning, force-fail any of this\nowner's runs still `running` past the 6h max age (`incomplete`), so\na future Tasks-list \"last-run status\" badge never shows a stale orphan\nas `running`. Pure age check \u2014 one indexed, owner-scoped query for the\nowner's running runs, then a conditional `update_run`; NO per-run\nconversation I/O. Young in-flight runs are untouched, and completion of\na normal run is handled event-driven (the `_publish_status` hook), not\nhere.",
         "operationId": "list_scheduled_tasks_v1_scheduled_tasks_get",
         "parameters": [
           {
@@ -25611,6 +23460,43 @@
               "title": "Kind",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "description": "Cursor: a previous page's next_cursor",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Cursor: a previous page's next_cursor",
+              "title": "After"
+            }
           }
         ],
         "responses": {
@@ -25618,13 +23504,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "additionalProperties": {
-                    "items": {
-                      "additionalProperties": true,
-                      "type": "object"
-                    },
-                    "type": "array"
-                  },
+                  "additionalProperties": true,
                   "title": "Response List Scheduled Tasks V1 Scheduled Tasks Get",
                   "type": "object"
                 }
@@ -25739,7 +23619,7 @@
     },
     "/v1/scheduled-tasks/inbox": {
       "get": {
-        "description": "Latest sessionless failures; session-linked failures use the session Inbox.",
+        "description": "Latest sessionless failures; a session-linked failure shows on its session instead.",
         "operationId": "list_automation_inbox_v1_scheduled_tasks_inbox_get",
         "parameters": [
           {
@@ -25802,7 +23682,7 @@
     },
     "/v1/scheduled-tasks/shared": {
       "get": {
-        "description": "List one page of the automations other users shared with the caller.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
+        "description": "List one page of the automations other users shared with the caller.\n\nWith project_id, list the project's owner-filed automations using live project\nread access. Each page examines at most limit physical owner rows, including\ndeleted and unrelated rows; empty pages can have a continuation.\n\nA grant to the caller or to any of their groups counts, and each automation is\nlisted once, ordered by ID. Deleted automations, reminders and the caller's own\nautomations are left out, so a page can be short, or empty while\n`next_cursor` is set. Each item has the list's shape with `viewer_role`\n`\"viewer\"` and the owner's `owner_display_name`. Empty on a server that\ncannot share automations and for the local user. Unlike the owner's list, this\ndoesn't fail stale running runs, so it reads one run per automation.\n\n**Returns:** `{\"scheduled_tasks\": [...], \"next_cursor\": str|null}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent's request; 422 for a malformed cursor.",
         "operationId": "list_shared_scheduled_tasks_v1_scheduled_tasks_shared_get",
         "parameters": [
           {
@@ -25819,6 +23699,23 @@
             }
           },
           {
+            "in": "query",
+            "name": "project_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project Id"
+            }
+          },
+          {
             "description": "Cursor: a previous page's next_cursor",
             "in": "query",
             "name": "after",
@@ -25826,7 +23723,7 @@
             "schema": {
               "anyOf": [
                 {
-                  "maxLength": 64,
+                  "maxLength": 256,
                   "type": "string"
                 },
                 {
@@ -26583,6 +24480,61 @@
         ]
       }
     },
+    "/v1/scheduled-tasks/{scheduled_task_id}/trigger-subscription": {
+      "patch": {
+        "description": "Update only the filter/mute conditions of an `omnigent` event trigger.\n\nWhen called from an agent session, the server requires a verified calling\nsession and allows edits only to an `omnigent` trigger that continues\nthat exact session. Safety events (`UNMUTABLE_EVENTS`) can never be\nsuppressed by per-session muting.",
+        "operationId": "update_trigger_subscription_v1_scheduled_tasks__scheduled_task_id__trigger_subscription_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "scheduled_task_id",
+            "required": true,
+            "schema": {
+              "title": "Scheduled Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTriggerSubscriptionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Trigger Subscription V1 Scheduled Tasks  Scheduled Task Id  Trigger Subscription Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Trigger Subscription",
+        "tags": [
+          "scheduled_tasks"
+        ]
+      }
+    },
     "/v1/sessions": {
       "get": {
         "description": "List sessions with cursor-based pagination.\n\nSessions are conversations with a non-`None` `agent_id`\n\u2014 i.e. those created via `POST /v1/sessions`.\nConversations without an agent binding are excluded.\n\n**Returns:** A `PaginatedList` of `SessionListItem`.",
@@ -27221,7 +25173,7 @@
         ]
       },
       "patch": {
-        "description": "Update a session's mutable fields. When `runner_id` is\nprovided, this is the mutable affinity primitive for the Alpha\nrunner-state pivot: create-bind, resume-bind, and recover-bind\nall send the currently registered runner id, and the server\natomically replaces `conversations.runner_id` with that\nvalue using last-write-wins semantics. Title, labels, and\nreasoning-effort updates remain supported for existing\nsessions clients.\n\n**Parameters**\n\n- `body` \u2014 The validated `UpdateSessionRequest`.\n\n**Returns:** The updated `SessionResponse` snapshot, with `items` always empty \u2014 PATCH callers use only scalar fields, and transcripts are served by `GET /sessions/{id}/items`.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 if the runner is not registered, or a workspace fails the session-create checks (missing, not a directory, outside the agent boundary); 404 if no session or host exists; 409 if a workspace or host change targets a running session, a running session that shares its runner, an archived session, or an offline host. A foreign host is 403. An explicit JSON null for `workspace` or `host_id` is 422.",
+        "description": "Update a session's mutable fields. When `runner_id` is\nprovided, this is the mutable affinity primitive for the Alpha\nrunner-state pivot: create-bind, resume-bind, and recover-bind\nall send the currently registered runner id, and the server\natomically replaces `conversations.runner_id` with that\nvalue using last-write-wins semantics. Title, labels, and\nreasoning-effort updates remain supported for existing\nsessions clients.\n\n**Parameters**\n\n- `body` \u2014 The validated `UpdateSessionRequest`.\n\n**Returns:** The updated `SessionResponse` snapshot, with `items` always empty \u2014 PATCH callers use only scalar fields, and transcripts are served by `GET /sessions/{id}/items`.\n\n**Raises**\n\n- `OmnigentError` \u2014 400 if the runner is not registered; 404 if no session exists.",
         "operationId": "update_session_v1_sessions__session_id__patch",
         "parameters": [
           {
@@ -28952,7 +26904,7 @@
     },
     "/v1/sessions/{session_id}/labels": {
       "get": {
-        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
+        "description": "Return only the labels for a session.\n\nNative runner bridge setup needs labels during harness spawn,\nbut the full session snapshot also loads history, skills,\nrunner status, and agent metadata. This endpoint keeps that\nspawn-time dependency to one authorized conversation read.\n\n**Returns:** The session id and labels.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists; `INVALID_INPUT` for more than `_MAX_LABEL_KEYS` keys.",
         "operationId": "get_session_labels_v1_sessions__session_id__labels_get",
         "parameters": [
           {
@@ -28963,6 +26915,26 @@
             "schema": {
               "title": "Session Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Exact label keys to read, e.g. `[\"omnigent.browser_agent_tools\"]`; only those are read and returned. Omitted, every label is.",
+            "in": "query",
+            "name": "key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Key"
             }
           }
         ],
@@ -29032,6 +27004,59 @@
           }
         },
         "summary": "Get Live Mcp Servers",
+        "tags": [
+          "session_mcp_servers"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/live-mcp-servers/enabled": {
+      "post": {
+        "description": "Enable or disable one MCP server in the session's running harness.\n\nclaude-native runs Claude Code's own `/mcp enable|disable`, which saves\nthe choice for the session's project folder.",
+        "operationId": "set_live_mcp_server_enabled_v1_sessions__session_id__live_mcp_servers_enabled_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetLiveMCPServerEnabledRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionLiveMCPServers"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Live Mcp Server Enabled",
         "tags": [
           "session_mcp_servers"
         ]
@@ -29857,7 +27882,7 @@
     },
     "/v1/sessions/{session_id}/read-state": {
       "put": {
-        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. Returns `204` \u2014 the client already has the\noptimistic state and re-reads the authoritative value on the next\n`GET /v1/sessions` poll.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** An empty `204 No Content` response.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
+        "description": "Set the calling user's read-state for one session.\n\nRequires `LEVEL_READ` on the session in multi-user mode \u2014 you can\nonly track read-state for sessions you can see. Stores the values\nverbatim (the client enforces the baseline's monotonicity and the\nunread semantics); the server does not interpret them against\nsession status. The client already has the optimistic state; the\nrevision response header lets it ignore list values older than this write.\n\n**Parameters**\n\n- `body` \u2014 The validated `ReadStatePutRequest`.\n\n**Returns:** An empty 204 response with the write's revision in a CORS-exposed header.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 if the caller lacks read access.",
         "operationId": "put_read_state_v1_sessions__session_id__read_state_put",
         "parameters": [
           {
@@ -29883,7 +27908,16 @@
         },
         "responses": {
           "204": {
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-Omnigent-Read-State-Revision": {
+                "description": "Revision of this write, also reported as viewer_read_state_revision in session lists.",
+                "schema": {
+                  "format": "int64",
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {
@@ -29958,6 +27992,282 @@
           }
         },
         "summary": "List Session Resources",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins": {
+      "get": {
+        "description": "What a copy would use: the everyday Chrome profile and the setting's domains.\n\nAnswers `refused` with a `reason` when a copy can't run on this host.",
+        "operationId": "preview_chrome_browser_copy_sign_ins_v1_sessions__session_id__resources_chrome_browser_copy_sign_ins_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Chrome Browser Copy Sign Ins",
+        "tags": [
+          "session_resources"
+        ]
+      },
+      "post": {
+        "description": "Copy the owner's cookies for the listed sites from their Chrome into the host's.\n\nAnswers `copied`, `domains_without_cookies`, `domains_rejected` and\n`skipped`. The host's Chrome keeps running.",
+        "operationId": "copy_chrome_browser_sign_ins_v1_sessions__session_id__resources_chrome_browser_copy_sign_ins_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChromeBrowserCopySignInsRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Copy Chrome Browser Sign Ins",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/reset": {
+      "post": {
+        "description": "Delete the host's Chrome profile and relaunch it signed out.",
+        "operationId": "reset_chrome_browser_v1_sessions__session_id__resources_chrome_browser_reset_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reset Chrome Browser",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/setup": {
+      "get": {
+        "description": "The host's setup state: `running`, `idle` or `failed`, read from the host.\n\n`sign_in_available` is true when the host can open a sign-in window at a\nstart page the owner chooses.",
+        "operationId": "get_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Chrome Browser Setup",
+        "tags": [
+          "session_resources"
+        ]
+      },
+      "post": {
+        "description": "Open the sign-in window on the session's host; joins one already running.",
+        "operationId": "start_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChromeBrowserSetupStartRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Chrome Browser Setup",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/chrome_browser/setup/cancel": {
+      "post": {
+        "description": "Close the sign-in window of the host's running setup and relaunch Chrome as it was.",
+        "operationId": "cancel_chrome_browser_setup_v1_sessions__session_id__resources_chrome_browser_setup_cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Chrome Browser Setup",
         "tags": [
           "session_resources"
         ]
@@ -33240,6 +31550,66 @@
         ]
       }
     },
+    "/v1/settings/managed-memory": {
+      "get": {
+        "operationId": "get_managed_memory_v1_settings_managed_memory_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Managed Memory",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "save_managed_memory_v1_settings_managed_memory_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManagedMemorySettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagedMemorySettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Managed Memory",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
     "/v1/settings/session-title-instructions": {
       "get": {
         "description": "Read the caller's own title instructions.",
@@ -33938,7 +32308,7 @@
         ]
       },
       "get": {
-        "description": "One space with the caller's `permissions`.",
+        "description": "One space with the caller's `permissions`, and its `routing_key` when the\nowner cache is on.",
         "operationId": "get_space_v1_spaces__app_id__get",
         "parameters": [
           {
