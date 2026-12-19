@@ -1768,8 +1768,8 @@ def test_resolve_cache_index_keeps_other_viewers_after_lru_eviction(
         session_id: bucket.keys
         for session_id, bucket in store._resolve_cache_keys_by_session.items()
     } == {
-        target: {(target, "bob", None)},
-        other: {(other, "alice", None)},
+        target: {(target, 0, "bob", None, ("bob",))},
+        other: {(other, 0, "alice", None, ("alice",))},
     }
     _assert_resolve_cache_index(store)
     store.revoke(RESERVED_USER_PUBLIC, target)
@@ -1797,7 +1797,12 @@ def test_session_cache_index_tracks_replaced_entries_and_account_generations(
     assert {
         session_id: bucket.keys
         for session_id, bucket in store._resolve_cache_keys_by_session.items()
-    } == {conv_id: {(conv_id, "alice", "first"), (conv_id, "alice", "second")}}
+    } == {
+        conv_id: {
+            (conv_id, 0, "alice", "first", ("alice",)),
+            (conv_id, 0, "alice", "second", ("alice",)),
+        }
+    }
     _assert_resolve_cache_index(store)
     assert len(store._resolve_cache) == 2
 
