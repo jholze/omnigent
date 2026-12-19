@@ -64,13 +64,17 @@ jobs:
           # server-rest (13.8k tests) outgrew the hosted runner: every run since
           # late November ended with "runner received a shutdown signal" at 78-82%
           # of the shard (see the header). Run it as two halves on separate
-          # runners; the shared matrix file stays as upstream has it.
+          # runners, keeping upstream's own ignore list so files its
+          # server-rest-core group already runs are not run twice. The shared
+          # matrix file stays as upstream has it.
           groups="$(jq -c '
             [.[] | select(.extra == null and .markexpr == null)]
             | [.[] | if .group == "server-rest" then
-                (. + {group: "server-rest-routes", paths: "tests/server/routes tests/onboarding"}),
-                (. + {group: "server-rest-core",
-                      paths: "tests/server --ignore=tests/server/integration --ignore=tests/server/routes"})
+                (.paths | sub("^tests/server --ignore=tests/server/integration tests/onboarding"; "")) as $ignores
+                | (. + {group: "server-rest-routes",
+                        paths: ("tests/server/routes tests/onboarding" + $ignores)}),
+                  (. + {group: "server-rest-base",
+                        paths: ("tests/server --ignore=tests/server/integration --ignore=tests/server/routes" + $ignores)})
               else . end]
           ' .github/scripts/ci/python-matrix.json)"
           test "$(jq length <<<"$groups")" -gt 0
