@@ -147,6 +147,8 @@ describe("LinkToolbarButton", () => {
     await user.clear(urlField());
     await user.type(urlField(), "docs/plan.md{Enter}");
     expect(ed.getMarkdown()).toBe("Open [the plan](docs/plan.md) first.");
+    // Let the closing popover finish returning focus before reopening it.
+    await flushFocusReturn();
 
     await user.click(screen.getByRole("button", { name: "Edit link" }));
     await user.click(screen.getByRole("button", { name: "Remove link" }));
