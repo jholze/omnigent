@@ -179,6 +179,9 @@ _DARWIN_UNSUPPORTED_TESTS: dict[str, str] = {
     ),
     "tests/server/integration/test_accounts_auth_e2e.py::"
     "test_concurrent_setup_claims_only_one_admin": ("a 2 s thread handshake is checked on Linux"),
+    "tests/inner/test_copy_on_write.py::test_isolated_keeper_ignores_pythonpath": (
+        "the copy-on-write keeper needs Linux extended attributes"
+    ),
     "tests/runner/test_tool_dispatch_watch.py::"
     "test_watch_cleans_up_descendants_on_normal_exit_and_cancel": (
         "descendant cleanup timing is checked on Linux"
