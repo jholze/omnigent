@@ -301,7 +301,8 @@ def test_scoped_drops_are_charged_and_past_a_bound_the_whole_space_goes(
     # retain, measured, is within what they are charged; the 1,025th drops the whole space, and
     # so does a drop past the space's share or, once no entry is left to evict, the total.
     _write(scope, "data/cards/one.json", {"title": "Ship"})
-    cache = _cache(max_bytes=2_000_000, per_space_bytes=2_000_000)
+    # Memory tracing and garbage collection can take longer than the entry's lifetime.
+    cache = _cache(max_bytes=2_000_000, per_space_bytes=2_000_000, clock=FakeClock())
     files = cache.files(scope, SPACE, SHARED)
     files.read_json("data/cards/one.json")
     entry_bytes = cache.cached_bytes()
