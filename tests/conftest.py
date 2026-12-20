@@ -155,12 +155,44 @@ from tests import _model_pools  # noqa: E402
 pytest_plugins = ["tests._token_usage"]
 
 
+# Upstream tests that assume Linux behaviour. The fork's macOS lane skips them;
+# Fork CI (Linux) runs them. Keyed by node id prefix so upstream's test files
+# stay untouched.
+_DARWIN_UNSUPPORTED_TESTS: dict[str, str] = {
+    "tests/host/test_workspace_comparison_patch.py::"
+    "test_a_file_whose_path_a_folder_takes_is_read_alone_and_across_batches": (
+        "macOS rejects non-UTF-8 file names"
+    ),
+    "tests/harnesses/claude_native/test_shell_stdin.py::"
+    "test_shell_selection_preserves_symlink_invocation_name": (
+        "macOS's bash has no restricted mode by invocation name"
+    ),
+    "tests/test_packaging_uninstall_script.py::test_sdist_includes_uninstall_script": (
+        "the sdist build fails on the self-hosted macOS runner"
+    ),
+    "tests/scripts/test_polly_review_driver.py::test_real_process_and_descendants_are_contained": (
+        "process-tree containment is checked on Linux"
+    ),
+    "tests/runner/test_tool_dispatch_watch.py::"
+    "test_watch_cleans_up_descendants_on_normal_exit_and_cancel": (
+        "descendant cleanup timing is checked on Linux"
+    ),
+}
+
+
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Translate ``@pytest.mark.llm_flaky`` into a rerunfailures ``flaky``
     marker; each rerun resolves to a different model via
     :mod:`tests._model_pools` rotation.
     """
     is_windows = os.name == "nt"
+    if sys.platform == "darwin":
+        for item in items:
+            for node_prefix, reason in _DARWIN_UNSUPPORTED_TESTS.items():
+                if item.nodeid.startswith(node_prefix):
+                    item.add_marker(
+                        pytest.mark.skip(reason=f"{reason}; covered by Fork CI (Linux)")
+                    )
     skip_posix = pytest.mark.skip(reason="POSIX-only test; skipped on Windows")
     skip_windows = pytest.mark.skip(reason="Windows-only test; skipped on POSIX")
     for item in items:
