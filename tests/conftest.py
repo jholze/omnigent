@@ -177,6 +177,8 @@ _DARWIN_UNSUPPORTED_TESTS: dict[str, str] = {
     "test_generated_policy_command_delivers_its_verdict_through_the_fast_exit": (
         "subprocess timing is checked on Linux"
     ),
+    "tests/server/integration/test_accounts_auth_e2e.py::"
+    "test_concurrent_setup_claims_only_one_admin": ("a 2 s thread handshake is checked on Linux"),
     "tests/runner/test_tool_dispatch_watch.py::"
     "test_watch_cleans_up_descendants_on_normal_exit_and_cancel": (
         "descendant cleanup timing is checked on Linux"
