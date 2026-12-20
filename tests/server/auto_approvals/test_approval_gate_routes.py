@@ -600,7 +600,13 @@ async def test_ac_aap_011_cancelled_waiter_future_still_takes_the_bot_answer(
     bot = world.make_bot("cancel-bot")
     eid, task = world.post_hook("Bash", CURL)
     await world.wait_pending(bot, eid)
-    future = _harness_elicitation_registry.get(eid)
+    # The pending row is visible before the hook registers its future.
+    future = None
+    for _ in range(200):
+        future = _harness_elicitation_registry.get(eid)
+        if future is not None:
+            break
+        await asyncio.sleep(0.05)
     assert future is not None
     future.cancel()
 

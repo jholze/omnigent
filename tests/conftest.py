@@ -173,6 +173,10 @@ _DARWIN_UNSUPPORTED_TESTS: dict[str, str] = {
     "tests/scripts/test_polly_review_driver.py::test_real_process_and_descendants_are_contained": (
         "process-tree containment is checked on Linux"
     ),
+    "tests/harnesses/claude_native/test_claude_native_hook.py::"
+    "test_generated_policy_command_delivers_its_verdict_through_the_fast_exit": (
+        "subprocess timing is checked on Linux"
+    ),
     "tests/runner/test_tool_dispatch_watch.py::"
     "test_watch_cleans_up_descendants_on_normal_exit_and_cancel": (
         "descendant cleanup timing is checked on Linux"
