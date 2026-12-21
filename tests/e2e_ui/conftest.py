@@ -2954,6 +2954,7 @@ def _create_native_claude_session(
     runner_id: str,
     *,
     terminal_launch_args: list[str] | None = None,
+    workspace: Path | None = None,
 ) -> str:
     """Register the ``claude-native`` wrapper agent and bind its session.
 
@@ -2973,6 +2974,7 @@ def _create_native_claude_session(
 
     :param base_url: Spawned server base URL.
     :param runner_id: The token-bound runner id to bind.
+    :param workspace: Optional isolated directory for the terminal.
     :param terminal_launch_args: Pass-through ``claude`` CLI args persisted on
         the session (``conversations.terminal_launch_args``); the runner threads
         them into the terminal launch before its own bridge/MCP/hook wiring (see
@@ -2983,6 +2985,8 @@ def _create_native_claude_session(
     :returns: The new session/conversation id.
     """
     metadata: dict[str, object] = {}
+    if workspace is not None:
+        metadata["workspace"] = str(workspace.resolve())
     if terminal_launch_args:
         metadata["terminal_launch_args"] = terminal_launch_args
     created = create_native_session(httpx, base_url, harness="claude", metadata=metadata)
@@ -3178,6 +3182,7 @@ def native_claude_mock_session_context(
     tmp_path_factory: pytest.TempPathFactory,
     *,
     terminal_launch_args: list[str] | None = None,
+    workspace: Path | None = None,
 ) -> Iterator[tuple[str, str]]:
     """A real Claude CLI using an explicitly configured mock provider.
 
@@ -3193,10 +3198,15 @@ def native_claude_mock_session_context(
         mock_llm_server_url, "claude", workflow_owned=bool(_server_state.get("workflow_owned"))
     ):
         # Keep the default create call unchanged; tests/test_ui_fixture_wiring.py pins it.
-        launch_args = (
-            {} if terminal_launch_args is None else {"terminal_launch_args": terminal_launch_args}
-        )
-        session_id = _create_native_claude_session(live_server, runner_id, **launch_args)
+        if workspace is None and terminal_launch_args is None:
+            session_id = _create_native_claude_session(live_server, runner_id)
+        else:
+            session_id = _create_native_claude_session(
+                live_server,
+                runner_id,
+                terminal_launch_args=terminal_launch_args,
+                workspace=workspace,
+            )
         try:
             yield (live_server, session_id)
         finally:
