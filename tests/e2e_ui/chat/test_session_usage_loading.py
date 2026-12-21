@@ -86,6 +86,9 @@ def test_session_opens_before_subtree_usage(
 ) -> None:
     """The composer works while usage waits, and unknown cost never becomes zero."""
     base_url, session_id = seeded_session
+    # The child can trigger a deferred subtree broadcast after navigation. Keep
+    # this scenario on HTTP alone so live usage cannot satisfy the pending read.
+    _install_heartbeat_only_stream(page, session_id)
     _publish_usage(base_url, session_id, 1.0, "parent-model")
     child = httpx.post(
         f"{base_url}/v1/sessions/{session_id}/events",
