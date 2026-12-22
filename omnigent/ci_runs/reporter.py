@@ -28,6 +28,7 @@ EVENTS_ENV = "OMNIGENT_CI_EVENTS"
 REPORT_INTERVAL_SECONDS = 2.0
 HEARTBEAT_SECONDS = 12.0
 _POLL_SECONDS = 0.25
+_MAX_LINES_PER_POLL = 512
 # Exit codes of a run stopped by a signal: shells report 128+N, Popen -N.
 _CANCEL_EXIT_CODES = frozenset({129, 130, 143, -1, -2, -15})
 
@@ -232,29 +233,31 @@ def run_and_report(
         reader.start()
         pending_event = ""
         finished = False
-        while not interrupted and (not finished or process.poll() is None):
-            try:
-                line = lines.get(timeout=_POLL_SECONDS)
-            except queue.Empty:
-                line = ""
-            while line is not None and not interrupted:
-                if line:
-                    log.write(line)
-                    if echo is not None:
-                        echo.write(line)
-                    tracker.progress.feed_line(line)
+        while not interrupted:
+            # Always check plugin events and heartbeats, even under continuous output.
+            for index in range(_MAX_LINES_PER_POLL):
+                if interrupted:
+                    break
                 try:
-                    line = lines.get_nowait()
+                    line = lines.get(timeout=_POLL_SECONDS if index == 0 else 0)
                 except queue.Empty:
                     break
-            else:
-                finished = True
+                if line is None:
+                    finished = True
+                    break
+                log.write(line)
+                if echo is not None:
+                    echo.write(line)
+                tracker.progress.feed_line(line)
+            exited = finished and process.poll() is not None
             pending_event += events.read()
             *complete, pending_event = pending_event.split("\n")
             for raw in complete:
                 tracker.progress.feed_plugin_event(raw)
             log.flush()
             report(tracker.snapshot())
+            if exited:
+                break
         return 128 + interrupted if interrupted else process.wait()
 
     exit_code = 1

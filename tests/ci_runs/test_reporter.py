@@ -266,3 +266,21 @@ def test_command_scrubbed_before_truncation(tmp_path: Path) -> None:
     )
     command = tracker.snapshot().command
     assert command and "example value" not in command and "'test file.py'" in command
+
+
+def test_heartbeat_during_continuous_output(tmp_path: Path) -> None:
+    from io import StringIO
+
+    output = StringIO()
+    posted: Posted = []
+    command = _script(tmp_path, 'print("log\\n" * 2048 + "1 failed in 0.1s")')
+    _, run = run_and_report(
+        name="verbose",
+        command=command,
+        post=_poster(posted),
+        log_path=tmp_path / "run.log",
+        echo=output,
+        clock=lambda: output.tell() / 100,
+    )
+    assert any(data["status"] == "running" and data["failed"] == 0 for _, data in posted[1:])
+    assert run.status == "failed" and output.getvalue().count("log\n") == 2048
