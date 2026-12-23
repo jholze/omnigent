@@ -1035,6 +1035,60 @@ def _looks_like_path(token: str) -> bool:
     return "/" in token or token.startswith((".", "~")) or token in ("..", ".")
 
 
+def _read_operands(
+    head: str, args: list[str], roots: Sequence[str]
+) -> tuple[list[str], list[str]]:
+    files: list[str] = []
+    expressions: list[str] = []
+    needs_expression = head in {"grep", "rg", "sed", "jq"}
+    options = True
+    remaining = iter(args)
+    for arg in remaining:
+        if options and arg == "--":
+            options = False
+            continue
+        if options and arg.startswith("-") and arg != "-":
+            if head == "test" and arg in {"-k", "-m"}:
+                value = next(remaining, "")
+                if _looks_like_path(value):
+                    files.append(value)
+            elif head in {"grep", "rg", "sed", "jq"}:
+                name, separator, value = arg.partition("=")
+                short = re.match(r"^-[Enrsuz]*([ef])(.*)$", arg)
+                if short:
+                    name = "-" + short[1]
+                    value = short[2]
+                    separator = value
+                if name in {
+                    "-f",
+                    "--file",
+                    "--from-file",
+                    "-e",
+                    "--regexp",
+                    "--expression",
+                } and not (head == "jq" and name == "-e"):
+                    value = value if separator else next(remaining, "")
+                    if name in {"-f", "--file", "--from-file"}:
+                        files.append(value)
+                    else:
+                        expressions.append(value)
+                    needs_expression = False
+            continue
+        if needs_expression:
+            expressions.append(arg)
+            needs_expression = False
+        elif _looks_like_path(arg) or not options:
+            files.append(arg)
+        elif head == "git":
+            if any(os.path.exists(os.path.join(root, arg)) for root in roots):
+                files.append(arg)
+        elif head not in {"echo", "printf", "basename", "dirname", "which"}:
+            files.append(arg)
+    if head in {"grep", "rg"}:
+        files.extend(value for value in expressions if _looks_like_path(value))
+    return files, expressions
+
+
 def _paths_class(
     policy: ApprovalPolicy,
     tokens: Iterable[str],
@@ -1144,7 +1198,11 @@ def _classify_argv(
         return _classify_gh(policy, argv[1:])
     if _starts_with(words, policy.test_commands):
         return _paths_class(
-            policy, argv[1:], roots, write=False, base=Classification(RiskClass.R1, "r1.test")
+            policy,
+            _read_operands("test", argv[1:], roots)[0],
+            roots,
+            write=False,
+            base=Classification(RiskClass.R1, "r1.test"),
         )
     if _starts_with(words, policy.install_commands):
         return Classification(RiskClass.R2, "r2.package_install")
@@ -1218,9 +1276,10 @@ def _classify_read_command(
         for arg in args
     ):
         return Classification(RiskClass.R2, "r2.find_action")
+    files, _expressions = _read_operands(head, args, roots)
     if head == "sed":
         in_place = any(re.match(r"^(-[Enrsuz]*i|--in-place)", arg) for arg in args)
-        result = _paths_class(policy, args, roots, write=in_place, base=base)
+        result = _paths_class(policy, files, roots, write=in_place, base=base)
         if in_place:
             result = riskier(result, Classification(RiskClass.R2, "r2.sed_in_place"))
         for arg in args:
@@ -1238,7 +1297,7 @@ def _classify_read_command(
         head == "rg" and any(arg.split("=")[0] == "--pre" for arg in args)
     ):
         base = riskier(base, Classification(RiskClass.R2, "r2.external_program"))
-    return _paths_class(policy, args, roots, write=False, base=base)
+    return _paths_class(policy, files, roots, write=False, base=base)
 
 
 def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) -> Classification:
@@ -1436,7 +1495,12 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
         result = _write_options(policy, rest, roots, result, "--output")
         if "--ext-diff" in rest:
             result = riskier(result, Classification(RiskClass.R2, "r2.external_program"))
-        return riskier(result, _paths_class(policy, rest, roots, write=False, base=result))
+        return riskier(
+            result,
+            _paths_class(
+                policy, _read_operands("git", rest, roots)[0], roots, write=False, base=result
+            ),
+        )
     if sub in policy.git_local_write_subcommands:
         # -n is --no-verify only for commit; for push -n is --dry-run.
         if sub == "commit" and any(re.match(r"^-[^-mFCctuS]*n", arg) for arg in rest):

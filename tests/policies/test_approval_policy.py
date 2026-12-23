@@ -984,3 +984,43 @@ def test_command_side_effects(base_policy, workspace, command):
 )
 def test_protected_option_targets(base_policy, workspace, command):
     assert _bash(base_policy, workspace, command).risk_class is RiskClass.R3
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg tokens src",
+        "grep access_token src/app.py",
+        "grep -rn credentials src",
+        "rg -e refresh_token src",
+        "echo credentials",
+        "git log --grep access_token",
+        "git diff feature_token",
+        "jq .tokens a.json",
+    ],
+)
+def test_non_file_arguments(base_policy, workspace, command):
+    assert _bash(base_policy, workspace, command).risk_class is RiskClass.R0
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat -- id_rsa",
+        "diff a id_rsa",
+        "sort tokens",
+        "grep -e x credentials.json",
+        "rg x -- id_rsa",
+        "rg -f id_rsa src",
+        "git diff -- id_rsa",
+        "git show HEAD:.env",
+        "git diff id_rsa",
+    ],
+)
+def test_secret_operands(base_policy, workspace, command):
+    (workspace / "id_rsa").touch()
+    assert _bash(base_policy, workspace, command).risk_class is RiskClass.R3
+
+
+def test_pytest_filter(base_policy, workspace):
+    assert _bash(base_policy, workspace, "pytest -k access_token tests").risk_class is RiskClass.R1
