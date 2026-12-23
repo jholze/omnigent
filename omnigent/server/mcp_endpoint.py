@@ -48,6 +48,7 @@ from omnigent.server.mcp_tool_meta import (
     SPLIT_TOOL_ACTIONS,
     alias_canonical,
     annotate_tools,
+    catalog_order,
     is_read_only,
     parse_toolsets,
     toolset_of,
@@ -108,12 +109,23 @@ class _RpcFailure(Exception):
         self.rpc_code = code
 
 
+class _UnknownTool(_RpcFailure):
+    """``tools/call`` named a tool this server does not have."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(-32602, f"Unknown tool: {name}")
+
+
 _MCP_ON = frozenset({"1", "true", "yes", "on"})
 _MCP_OFF = frozenset({"0", "false", "no", "off"})
-# Versions this server can speak. An unknown client version gets the latest,
-# not an echo of the request (MCP lifecycle negotiation).
-_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
-_LATEST_PROTOCOL = _PROTOCOL_VERSIONS[-1]
+# Versions negotiated by an ``initialize`` handshake. An unknown client version
+# gets the latest of these, not an echo of the request.
+_HANDSHAKE_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
+_LATEST_HANDSHAKE_PROTOCOL = _HANDSHAKE_PROTOCOLS[-1]
+# The stateless revision: each request names its version, ``initialize`` is optional.
+_STATELESS_PROTOCOL = "2026-07-28"
+_PROTOCOL_VERSIONS = (*_HANDSHAKE_PROTOCOLS, _STATELESS_PROTOCOL)
+_META_PROTOCOL_KEY = "io.modelcontextprotocol/protocolVersion"
 
 
 def _mcp_bool(raw: str) -> bool | None:
@@ -579,7 +591,11 @@ def create_mcp_router(auth_provider: AuthProvider | None) -> APIRouter:
         require_user(request, auth_provider)
         if request.method != "POST":
             return Response(status_code=405, headers={"Allow": "POST"})
-        return await _handle_post(request, auth_provider)
+        response = await _handle_post(request, auth_provider)
+        # initialize already names the version it negotiated.
+        if request_protocol_version(request) == _STATELESS_PROTOCOL:
+            response.headers.setdefault("MCP-Protocol-Version", _STATELESS_PROTOCOL)
+        return response
 
     return router
 
@@ -602,6 +618,9 @@ async def _handle_post(request: Request, auth_provider: AuthProvider | None) -> 
         params = {}
     if not isinstance(params, dict):
         return _rpc_error(message.get("id"), -32602, "Invalid params", status=400)
+    meta = params.get("_meta")
+    if isinstance(meta, dict) and meta.get(_META_PROTOCOL_KEY) == _STATELESS_PROTOCOL:
+        request.state.mcp_stateless_protocol = True
     method = message["method"]
     if not has_id and method.startswith("notifications/"):
         return Response(status_code=202)
@@ -647,7 +666,11 @@ async def _dispatch(
     params: dict[str, Any],
 ) -> Any:
     if method == "initialize":
-        result = _initialize_result(params, _visible_tools(request, auth_provider))
+        result = _initialize_result(
+            params,
+            _visible_tools(request, auth_provider),
+            stateless=request_protocol_version(request) == _STATELESS_PROTOCOL,
+        )
         if _onboarding_enabled(request):
             result["capabilities"]["resources"] = {"listChanged": False}
         return result
@@ -707,12 +730,14 @@ def _instructions(tools: list[dict[str, Any]]) -> str:
     return " ".join(parts)
 
 
-def _initialize_result(params: Mapping[str, Any], tools: list[dict[str, Any]]) -> dict[str, Any]:
+def _initialize_result(
+    params: Mapping[str, Any], tools: list[dict[str, Any]], *, stateless: bool = False
+) -> dict[str, Any]:
     requested = params.get("protocolVersion")
     if isinstance(requested, str) and requested in _PROTOCOL_VERSIONS:
         version = requested
     else:
-        version = _LATEST_PROTOCOL
+        version = _STATELESS_PROTOCOL if stateless else _LATEST_HANDSHAKE_PROTOCOL
     return {
         "protocolVersion": version,
         "capabilities": {"tools": {"listChanged": False}},
@@ -724,9 +749,12 @@ def _initialize_result(params: Mapping[str, Any], tools: list[dict[str, Any]]) -
 def request_protocol_version(request: Request) -> str:
     """Protocol version this request should be handled as.
 
-    A missing ``MCP-Protocol-Version`` header is ``2025-03-26``. An invalid
-    header is rejected before this helper runs.
+    A request whose ``params._meta`` names the stateless revision uses it.
+    Otherwise the ``MCP-Protocol-Version`` header decides, and a missing header
+    is ``2025-03-26``. An invalid header is rejected before this helper runs.
     """
+    if getattr(request.state, "mcp_stateless_protocol", False):
+        return _STATELESS_PROTOCOL
     raw = request.headers.get("mcp-protocol-version")
     if raw is None or raw == "":
         return "2025-03-26"
@@ -836,7 +864,8 @@ def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list
 
     Owners see every enabled tool. An agent account sees the same names minus
     those it can never call. ``?toolsets=`` and ``?read_only=true`` narrow the
-    list. ``outputSchema`` is omitted below protocol 2025-06-18.
+    list. ``outputSchema`` is omitted below protocol 2025-06-18. The order is
+    stable, so clients can cache the list and reuse prompt prefixes.
     """
     from omnigent.server.mcp_chat import chat_tool_definitions
 
@@ -859,7 +888,10 @@ def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list
         ]
     if _caller_is_agent(request, auth_provider):
         tools = [tool for tool in tools if tool["name"] not in AGENT_HIDDEN_TOOLS]
-    return [tool for tool in tools if scope.allows(tool["name"])]
+    return sorted(
+        (tool for tool in tools if scope.allows(tool["name"])),
+        key=lambda tool: catalog_order(tool["name"]),
+    )
 
 
 async def _guard_agent_call(
@@ -1075,8 +1107,8 @@ def validate_tool_arguments(
     core, extension, chat, automation, and onboarding tools alike (the
     pattern ``_automation_args`` introduced). ``confirm`` and ``wait`` drive
     writes, so a non-boolean value (the string ``"true"``, the number 1) is
-    refused instead of being silently treated as false. An unknown tool name
-    is left to ``_call_tool`` so it keeps its own error.
+    refused instead of being silently treated as false. ``_perform_call``
+    refuses an unknown tool name before this runs.
 
     :param name: Called tool name.
     :param args: Caller-supplied arguments object.
@@ -1165,9 +1197,13 @@ async def _perform_call(
         try:
             from omnigent.server.agent_onboarding import reject_blocked_write
 
+            # Checked before the scope, so ?toolsets= and ?read_only= do not
+            # report a tool that does not exist as merely filtered out.
+            dispatchable = _dispatchable(name)
+            if not dispatchable and name not in _declared_tool_properties():
+                raise _UnknownTool(name)
             # Fail closed: a name _call_tool can dispatch (e.g. a patched-in
             # handler) but no catalog declares must not skip validation.
-            # Truly unknown names fall through and keep their Unknown tool error.
             scope = _request_scope(request)
             # Resolve backward-compat alias to the canonical split tool for scope checks.
             action = args.get("action")
@@ -1180,9 +1216,12 @@ async def _perform_call(
                         f"{name} is not in the selected toolsets", code="toolset_not_enabled"
                     )
                 raise ToolFailure(f"{name} is disabled in read-only mode", code="read_only_mode")
-            validate_tool_arguments(name, args, dispatchable=_dispatchable(name))
+            validate_tool_arguments(name, args, dispatchable=dispatchable)
             reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)
+        except _UnknownTool:
+            outcome, error_code = "error", "unknown_tool"
+            raise
         except ToolFailure as exc:
             code = exc.code or ("validation_error" if name in CHAT_TOOL_NAMES else None)
             outcome, error_code = "error", code
@@ -1829,7 +1868,7 @@ async def _call_tool(
     extended = await call_extension(api, name, args)
     if extended is not NOT_AN_EXTENSION:
         return extended
-    raise ToolFailure(f"Unknown tool: {name}")
+    raise _UnknownTool(name)
 
 
 def _require_present_str(value: Any, name: str) -> str:

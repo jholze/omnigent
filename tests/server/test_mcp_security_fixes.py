@@ -54,6 +54,14 @@ def _error(response: httpx.Response) -> tuple[str | None, str]:
     return code, str(result["content"][0]["text"])
 
 
+def _assert_unknown_tool(response: httpx.Response, name: str) -> None:
+    """The call is a JSON-RPC -32602 error, not a tool result."""
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["error"] == {"code": -32602, "message": f"Unknown tool: {name}"}
+    assert "result" not in payload
+
+
 # ── AC-MSF-001: central argument validation ──────────────────────────────────
 
 
@@ -136,10 +144,8 @@ async def test_string_wait_is_refused(
 
 
 async def test_unknown_tool_keeps_its_error(mcp_client: httpx.AsyncClient) -> None:
-    """An unknown tool name is not invalid_arguments; it keeps Unknown tool."""
-    code, text = _error(await _call(mcp_client, "no_such_tool", {"x": 1}))
-    assert code != "invalid_arguments"
-    assert text == "Unknown tool: no_such_tool"
+    """An unknown tool name is a protocol error, not invalid_arguments."""
+    _assert_unknown_tool(await _call(mcp_client, "no_such_tool", {"x": 1}), "no_such_tool")
 
 
 async def test_invalid_arguments_is_audited(
@@ -159,6 +165,10 @@ async def test_invalid_arguments_is_audited(
     assert attrs["action"] == "mcp.tools_call"
     assert attrs["outcome"] == "error"
     assert attrs["error_code"] == "invalid_arguments"
+    await _call(mcp_client, "no_such_tool", {})
+    assert seen[-1]["tool"] == "no_such_tool"
+    assert seen[-1]["outcome"] == "error"
+    assert seen[-1]["error_code"] == "unknown_tool"
 
 
 # ── AC-MSF-002: failed watched turn is an error result ───────────────────────
@@ -482,7 +492,7 @@ async def test_dispatchable_but_undeclared_tool_fails_closed(
     """A handler patched in without a declared schema is refused, not skipped.
 
     validate_tool_arguments must fail closed for any name _call_tool can
-    dispatch (review-1 minor 3); truly unknown names keep Unknown tool.
+    dispatch (review-1 minor 3); truly unknown names are -32602.
     """
     from omnigent.server import mcp_extensions
 
@@ -499,6 +509,4 @@ async def test_dispatchable_but_undeclared_tool_fails_closed(
     assert calls == []
 
     # A name no registry dispatches keeps its own error.
-    code, text = _error(await _call(mcp_client, "x_not_registered", {}))
-    assert code != "invalid_arguments"
-    assert text == "Unknown tool: x_not_registered"
+    _assert_unknown_tool(await _call(mcp_client, "x_not_registered", {}), "x_not_registered")

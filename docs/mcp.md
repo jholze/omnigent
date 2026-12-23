@@ -170,7 +170,9 @@ not declare is refused with the tool error `invalid_arguments`
 call or write. This applies to every tool — core, grouped, chat,
 automation, and onboarding. `confirm` and `wait` must be JSON booleans
 when present; `wait: "true"` is refused, not treated as false. An unknown
-tool name keeps its `Unknown tool` error. A handler the server can dispatch
+tool name is not a tool result: it is the JSON-RPC error `-32602`
+(`Unknown tool: <name>`), also under `?toolsets=` and `?read_only=true`, and
+the audit row records `error_code=unknown_tool`. A handler the server can dispatch
 but no catalog declares fails closed with `invalid_arguments` rather than
 skipping validation. The audit row records `error_code=invalid_arguments`.
 
@@ -447,9 +449,20 @@ These were dropped or renamed after checking the routes and `openapi.json`:
 
 ### Protocol versions
 
-`POST /mcp` accepts `initialize` `protocolVersion` `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25` (FR-097). Any other version, including `2026-07-28`, is answered as `2025-11-25` and is not a JSON-RPC error. A JSON-RPC batch (an array) is rejected with `-32600` (A-28). Unknown methods, including `server/discover` and `foo/bar`, return `-32601` (FR-099).
+`POST /mcp` accepts `initialize` `protocolVersion` `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25`, and `2026-07-28` (FR-097). Any other version is answered as `2025-11-25`, the latest revision that uses the handshake, and is not a JSON-RPC error. A JSON-RPC batch (an array) is rejected with `-32600` (A-28). Unknown methods, including `server/discover` and `foo/bar`, return `-32601` (FR-099).
 
-The `MCP-Protocol-Version` header selects structured output for that request, because the endpoint is stateless. A missing header is treated as `2025-03-26` (no `outputSchema`, no `structuredContent`). An unsupported header is HTTP 400 and the call is not executed (FR-098). `outputSchema` and `structuredContent` are sent only for `2025-06-18` and newer (FR-094).
+Both protocol eras work on the same URL:
+
+* **`2026-07-28` (stateless):** `initialize` is optional. A request selects this version with the header `MCP-Protocol-Version: 2026-07-28` or with `params._meta["io.modelcontextprotocol/protocolVersion"]` set to `2026-07-28`; either one is enough. Structured output is on, and the response, including a JSON-RPC error, carries `MCP-Protocol-Version: 2026-07-28`.
+* **`2024-11-05` to `2025-11-25` (handshake):** unchanged. Only the `initialize` response carries the header, and other `_meta` version values are ignored.
+
+This covers version selection, not every `2026-07-28` addition: `server/discover`, `subscriptions/listen`, `resultType`, `ttlMs`/`cacheScope`, and `HeaderMismatch` checks are not implemented.
+
+`tools/call` with a name that does not exist returns the JSON-RPC error `{"code": -32602, "message": "Unknown tool: <name>"}`, not a result with `isError: true`. This applies to every protocol version. The old mixed-action names stay callable, and a known tool whose feature is off keeps its own tool error (such as `automations_disabled`).
+
+`tools/list` has a stable order: by toolset (`core`, `workspace`, `admin`, `automations`, `onboarding`, `chat`, `bot_push`), then by tool name. The same caller, flags, and query get the same list every time, and `?toolsets=` or `?read_only=true` removes tools without reordering the rest.
+
+The `MCP-Protocol-Version` header selects structured output for that request, because the endpoint is stateless. A missing header, without the stateless `_meta` version, is treated as `2025-03-26` (no `outputSchema`, no `structuredContent`). An unsupported header is HTTP 400 and the call is not executed (FR-098). `outputSchema` and `structuredContent` are sent only for `2025-06-18` and newer (FR-094).
 
 ### Agent accounts and team chat
 
