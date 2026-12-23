@@ -81,6 +81,8 @@ def test_ac_aap_001_read_tools_inside_roots_are_allowed_r0(base_policy, workspac
     "command",
     [
         "cat src/app.py",
+        "grep token src/app.py",
+        "rg password src",
         "git status",
         "git log --oneline",
         "rg x src",
@@ -919,3 +921,11 @@ def test_ac_aap_005_macos_temp_dir_is_not_protected(
     """AC-AAP-005 (0.46): only system state under /var is R3, not the macOS temp dir."""
     decision = decide(base_policy, "Write", {"file_path": file_path, "content": "x"}, roots)
     assert decision.rule_id == expected
+
+
+@pytest.mark.parametrize(
+    "command", ["cat credentials.json", "cat id_rsa", "head server.key", "grep x credentials.json"]
+)
+def test_bare_secret_reads(base_policy, workspace, command):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, "r3.secret_file")

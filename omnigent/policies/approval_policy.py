@@ -1045,10 +1045,11 @@ def _paths_class(
 ) -> Classification:
     result = base
     for token in tokens:
-        if token.startswith("-") or not _looks_like_path(token):
-            if write and not token.startswith("-"):
-                # A bare relative name is a file in the working directory.
-                result = riskier(result, _classify_path(policy, token, roots, write=True))
+        if token.startswith("-"):
+            continue
+        if not write and not _looks_like_path(token):
+            if _is_secret(policy, resolve_path(token, roots)):
+                result = riskier(result, Classification(RiskClass.R3, "r3.secret_file"))
             continue
         result = riskier(result, _classify_path(policy, token, roots, write=write))
     return result
