@@ -1236,6 +1236,54 @@ def _classify_argv(
     return Classification(RiskClass.R2, "r2.unknown_command")
 
 
+def _long_option(arg: str, option: str) -> bool:
+    name = arg.partition("=")[0]
+    return len(name) > 2 and option.startswith(name) and name.startswith("--")
+
+
+def _sed_action(script: str) -> str | None:
+    """Return a write target, an empty string for other risks, or None for reads."""
+    position = 0
+    while position < len(script):
+        address = re.compile(
+            r"(?:[;\s{}]*)(?:(?:\d+|\$|/(?:\\.|[^/\\])*/)[ \t]*,?[ \t]*){0,2}!?[ \t]*"
+        )
+        prefix = address.match(script, position)
+        if not prefix or prefix.end() == len(script):
+            return None
+        position = prefix.end()
+        command = script[position]
+        position += 1
+        if command in "sy":
+            if position == len(script):
+                return ""
+            delimiter = script[position]
+            position += 1
+            for _ in range(2):
+                while position < len(script) and script[position] != delimiter:
+                    position += 2 if script[position] == "\\" else 1
+                if position >= len(script):
+                    return ""
+                position += 1
+            if command == "s":
+                while position < len(script) and script[position] in "gIpMi0123456789 \t":
+                    position += 1
+                if position < len(script) and script[position] in "we":
+                    command = script[position]
+                    position += 1
+        elif command not in "wWpdqPnNDhHgGxl=":
+            return ""
+        if command in "wW":
+            return script[position:].partition("\n")[0].strip()
+        if command == "e":
+            return ""
+        while position < len(script) and script[position] in " \t":
+            position += 1
+        if position < len(script) and script[position] not in ";\n}":
+            return ""
+    return None
+
+
 def _write_options(
     policy: ApprovalPolicy,
     args: list[str],
@@ -1244,19 +1292,22 @@ def _write_options(
     option: str,
     short: str = "",
 ) -> Classification:
+    stops = "tkST" if short == "o" else ""
     for index, arg in enumerate(args):
         if arg == "--":
             break
-        if arg == option or (short and arg == "-" + short):
+        if (_long_option(arg, option) and "=" not in arg) or (short and arg == "-" + short):
             target = args[index + 1] if index + 1 < len(args) else ""
-        elif arg.startswith(option + "="):
+        elif _long_option(arg, option):
             target = arg.partition("=")[2]
-        elif short and (match := re.match(rf"^-[^-{short}]*{short}(.*)$", arg)):
+        elif short and (match := re.match(rf"^-[^-{short}{stops}]*{short}(.*)$", arg)):
             target = match[1] or (args[index + 1] if index + 1 < len(args) else "")
         else:
             continue
         base = riskier(base, Classification(RiskClass.R2, "r2.write_option"))
         if target:
+            if option == "--target-directory":
+                target = os.path.join(target, "destination")
             base = riskier(base, _classify_path(policy, target, roots, write=True))
     return base
 
@@ -1276,25 +1327,27 @@ def _classify_read_command(
         for arg in args
     ):
         return Classification(RiskClass.R2, "r2.find_action")
-    files, _expressions = _read_operands(head, args, roots)
+    files, expressions = _read_operands(head, args, roots)
     if head == "sed":
-        in_place = any(re.match(r"^(-[Enrsuz]*i|--in-place)", arg) for arg in args)
+        in_place = any(
+            re.match(r"^-[Enrsuz]*i", arg) or _long_option(arg, "--in-place") for arg in args
+        )
         result = _paths_class(policy, files, roots, write=in_place, base=base)
         if in_place:
             result = riskier(result, Classification(RiskClass.R2, "r2.sed_in_place"))
-        for arg in args:
-            # Conservatively include addressed commands and custom substitution delimiters.
-            if re.search(
-                r"(?:^|[^a-zA-Z]|^-[Enrsuz]*e|^--expression=)[wWe]|^(-[Enrsuz]*f|--file)", arg
-            ) or ("s" in arg and re.search(r"[gIpMi0-9][we]", arg)):
+        if any(re.match(r"^-[Enrsuz]*f", arg) or _long_option(arg, "--file") for arg in args):
+            result = riskier(result, Classification(RiskClass.R2, "r2.sed_action"))
+        for script in expressions:
+            target = _sed_action(script)
+            if target is not None:
                 result = riskier(result, Classification(RiskClass.R2, "r2.sed_action"))
-                for target in re.finditer(r"[wW]\s*([^\s;]+)", arg):
-                    result = riskier(result, _classify_path(policy, target[1], roots, write=True))
+                if target:
+                    result = riskier(result, _classify_path(policy, target, roots, write=True))
         return result
     if head == "sort":
         base = _write_options(policy, args, roots, base, "--output", "o")
-    if (head == "sort" and any(arg.split("=")[0] == "--compress-program" for arg in args)) or (
-        head == "rg" and any(arg.split("=")[0] == "--pre" for arg in args)
+    if (head == "sort" and any(_long_option(arg, "--compress-program") for arg in args)) or (
+        head == "rg" and any(_long_option(arg, "--pre") for arg in args)
     ):
         base = riskier(base, Classification(RiskClass.R2, "r2.external_program"))
     return _paths_class(policy, files, roots, write=False, base=base)
@@ -1493,7 +1546,7 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
         return riskier(result, Classification(RiskClass.R1, "r1.git_local_write"))
     if sub in policy.git_read_subcommands:
         result = _write_options(policy, rest, roots, result, "--output")
-        if "--ext-diff" in rest:
+        if any(_long_option(arg, "--ext-diff") for arg in rest):
             result = riskier(result, Classification(RiskClass.R2, "r2.external_program"))
         return riskier(
             result,
