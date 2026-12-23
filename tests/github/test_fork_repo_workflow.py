@@ -456,3 +456,30 @@ def test_deploy_restart_requires_a_new_healthy_local_process() -> None:
     assert 'if [ "${ok}" != 1 ]; then\n' in restart.split("ok=1; break", 1)[-1]
     assert "return 1" in restart
     assert 'if ! "${restart}"; then' in script
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"), [("0.27.0.dev0", "0.26.0"), ("0.26.2", "0.26.2"), (None, "0.25.0")]
+)
+def test_release_base_from_package_or_sync(monkeypatch, capsys, version, expected):
+    def fake_gh(*args):
+        if args[0] == "release":
+            return "[]"
+        if "contents/omnigent/version.py" in args[1]:
+            assert args[1].endswith("?ref=abc1234")
+            return f'VERSION = "{version}"' if version else ""
+        assert version is None
+        return "Upstream-Sync: v0.25.0"
+
+    monkeypatch.setattr(fork_version, "gh", fake_gh)
+    fork_version.main(["--repo", "example/project", "--ref", "abc1234"])
+    assert capsys.readouterr().out.strip() == f"v{expected}-fork.1"
+    if version:
+        line = f"omnigent {version} (abc1234)"
+        assert fork_version.parse_installed_version(line) == (expected, "abc1234")
+
+
+@pytest.mark.parametrize("version", ["1.0.0.dev1", "0.27.1.dev2"])
+def test_reject_ambiguous_dev_base(version):
+    with pytest.raises(ValueError, match="development version"):
+        fork_version.parse_installed_version(f"omnigent {version} (abc1234)")
