@@ -1756,7 +1756,13 @@ def _classify_git_push(policy: ApprovalPolicy, args: list[str]) -> Classificatio
 
 
 def _classify_gh(policy: ApprovalPolicy, args: list[str]) -> Classification:
-    words = [arg for arg in args if not arg.startswith("-")]
+    words = []
+    remaining = iter(args)
+    for arg in remaining:
+        if arg in {"-R", "--repo", "--hostname"}:
+            next(remaining, None)
+        elif not arg.startswith("-"):
+            words.append(arg)
     if any(pattern.search(" ".join(["gh", *words[:2]])) for pattern in policy.deploy_patterns):
         return Classification(RiskClass.R3, "r3.deploy")
     if words[:2] == ["pr", "merge"]:

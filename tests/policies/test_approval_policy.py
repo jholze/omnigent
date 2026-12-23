@@ -1088,3 +1088,18 @@ def test_pytest_filter(base_policy, workspace):
 )
 def test_protected_command_context(base_policy, workspace, command, risk):
     assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+@pytest.mark.parametrize(
+    ("command", "rule_id"),
+    [
+        ("gh -R o/r workflow run deploy.yml", "r3.deploy"),
+        ("gh workflow -R o/r run x.yml", "r3.deploy"),
+        ("gh --repo o/r workflow run x.yml", "r3.deploy"),
+        ("gh --hostname example.com workflow run x.yml", "r3.deploy"),
+        ("gh -R o/r pr merge 1", "r3.gh_pr_merge"),
+    ],
+)
+def test_gh_global_options(base_policy, workspace, command, rule_id):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, rule_id)
