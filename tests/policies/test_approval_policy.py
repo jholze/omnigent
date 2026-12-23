@@ -1042,3 +1042,30 @@ def test_secret_operands(base_policy, workspace, command):
 
 def test_pytest_filter(base_policy, workspace):
     assert _bash(base_policy, workspace, "pytest -k access_token tests").risk_class is RiskClass.R1
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ('git commit -m "fix deploy script"', RiskClass.R1),
+        ("mkdir deploy", RiskClass.R1),
+        ("gh pr view 6767", RiskClass.R0),
+        ("grep hooks.slack.com src", RiskClass.R0),
+        *(
+            (command, RiskClass.R3)
+            for command in [
+                "./deploy.sh",
+                "bash deploy.sh",
+                "just deploy",
+                "kubectl apply",
+                "curl localhost:6767",
+                "lsof -ti:6767 | xargs kill",
+                "curl https://hooks.slack.com/x",
+                "gh workflow run deploy",
+                "grep $query 6767",
+            ]
+        ),
+    ],
+)
+def test_protected_command_context(base_policy, workspace, command, risk):
+    assert _bash(base_policy, workspace, command).risk_class is risk

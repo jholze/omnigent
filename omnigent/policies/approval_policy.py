@@ -911,6 +911,8 @@ def _unparseable(policy: ApprovalPolicy, text: str, roots: Sequence[str]) -> Cla
     R3 when it names a push, a PR merge or a recursive rm; otherwise R2, raised
     by any redirect target or secret file the loose words reveal.
     """
+    if protected := _protected_context(policy, text, []):
+        return protected
     if _mentions_destructive(text):
         return Classification(RiskClass.R3, "r3.unresolved_destructive")
     result = Classification(RiskClass.R2, "r2.shell_unparseable")
@@ -1109,15 +1111,32 @@ def _paths_class(
     return result
 
 
+def _protected_context(
+    policy: ApprovalPolicy, segment: str, real: list[str]
+) -> Classification | None:
+    commands = targets = segment
+    if real:
+        head = real[0].rsplit("/", 1)[-1]
+        if head in policy.read_commands or head in policy.workspace_write_commands:
+            commands = targets = real[0]
+        elif head in {"git", "gh"}:
+            # The git and gh parsers check subcommands after global options.
+            commands = real[0]
+            targets = " ".join(arg for arg in real if "://" in arg or ":" in arg)
+            if any(arg.startswith(("--hostname", "--host=", "--repo=", "-R")) for arg in real):
+                targets = segment
+    if _mentions_protected_port(policy, targets):
+        return Classification(RiskClass.R3, "r3.protected_port")
+    if any(pattern.search(commands) for pattern in policy.deploy_patterns):
+        return Classification(RiskClass.R3, "r3.deploy")
+    if any(pattern.search(targets) for pattern in policy.external_send_patterns):
+        return Classification(RiskClass.R3, "r3.external_send")
+    return None
+
+
 def _classify_segment(
     policy: ApprovalPolicy, segment: str, roots: Sequence[str], depth: int
 ) -> Classification:
-    if _mentions_protected_port(policy, segment):
-        return Classification(RiskClass.R3, "r3.protected_port")
-    if any(pattern.search(segment) for pattern in policy.deploy_patterns):
-        return Classification(RiskClass.R3, "r3.deploy")
-    if any(pattern.search(segment) for pattern in policy.external_send_patterns):
-        return Classification(RiskClass.R3, "r3.external_send")
     try:
         raw_tokens = shlex.split(segment)
         words = shell_words(segment)
@@ -1131,7 +1150,12 @@ def _classify_segment(
         [word.text for word in words], [word.redirect for word in words]
     )
     result = Classification(RiskClass.R0, "r0.shell_read")
-    if _unresolved_expansion(words):
+    real = real_invocation_tokens(tokens)
+    unresolved = _unresolved_expansion(words)
+    context = [] if unresolved or (real and is_unresolved_invocation(real)) else real
+    if protected := _protected_context(policy, segment, context):
+        return protected
+    if unresolved:
         # The real argument is unknown, so in-workspace path checks prove nothing.
         result = (
             Classification(RiskClass.R3, "r3.unresolved_destructive")
@@ -1151,7 +1175,6 @@ def _classify_segment(
     )
     if privileged:
         result = riskier(result, Classification(RiskClass.R2, "r2.privileged"))
-    real = real_invocation_tokens(tokens)
     if not real:
         return result
     if is_unresolved_invocation(real):
@@ -1524,6 +1547,8 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
     if index >= len(args):
         return result
     sub, rest = args[index], args[index + 1 :]
+    if any(pattern.search(f"git {sub}") for pattern in policy.deploy_patterns):
+        return Classification(RiskClass.R3, "r3.deploy")
     if _git_discards_work(sub, rest):
         return riskier(result, Classification(RiskClass.R2, "r2.git_discard"))
     result = riskier(result, _git_path_operands(policy, sub, rest, roots))
@@ -1649,6 +1674,8 @@ def _classify_git_push(policy: ApprovalPolicy, args: list[str]) -> Classificatio
 
 def _classify_gh(policy: ApprovalPolicy, args: list[str]) -> Classification:
     words = [arg for arg in args if not arg.startswith("-")]
+    if any(pattern.search(" ".join(["gh", *words[:2]])) for pattern in policy.deploy_patterns):
+        return Classification(RiskClass.R3, "r3.deploy")
     if words[:2] == ["pr", "merge"]:
         return Classification(RiskClass.R3, "r3.gh_pr_merge")
     if _starts_with(words, policy.gh_read_subcommands):
