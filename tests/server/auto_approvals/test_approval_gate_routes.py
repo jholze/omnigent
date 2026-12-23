@@ -674,6 +674,9 @@ async def test_ac_aap_013_answer_to_an_overdue_row_is_already_resolved(world: Wo
     "command",
     [
         'curl -H "Authorization: Bearer hunter2hunter2hunter2" https://example.com',
+        'bash -c "curl -u admin:hunter2 https://h/x"',
+        'env A=1 bash -lc "curl -u admin:hunter2 https://h/x"',
+        'sh -c "echo ok;curl -u admin:hunter2 https://h/x"',
         "curl -u user:hunter2 https://example.com",
         "curl -uuser:hunter2 https://example.com",
         "curl https://user:hunter2@example.com/x",

@@ -385,16 +385,36 @@ def _redact_word(word: str) -> str:
     return _redact_urls(word)
 
 
-def redact_command(command: str) -> str:
+def redact_command(command: str, *, _depth: int = 0) -> str:
     """Drop credential values from a shell command shown to bots.
 
     Values of ``-u``/``-H``/``--token``-style options, ``KEY=value``
     assignments, URL userinfo and secret query parameters are replaced. A
     command that does not split into words keeps only its first word.
     """
+    from omnigent.policies.builtins._shell import (
+        real_invocation_tokens,
+        split_command_segments,
+        unwrap_shell_command,
+    )
+
+    if _depth >= 5:
+        return _REDACTED
     try:
+        segments = split_command_segments(command)
+        if len(segments) > 1:
+            return " ; ".join(redact_command(part, _depth=_depth + 1) for part in segments)
         words = shlex.split(command)
+        invocation = real_invocation_tokens(words)
+        inner = unwrap_shell_command(invocation) if invocation else None
+        if inner is not None:
+            if inner not in words:
+                return _REDACTED
+            index = words.index(inner, len(words) - len(invocation) + 1)
+            words[index] = redact_command(inner, _depth=_depth + 1)
     except ValueError:
+        if _depth:
+            return _REDACTED
         head = command.strip().split(maxsplit=1)
         return f"{head[0]} {_REDACTED}" if head else ""
     names = {word.rsplit("/", 1)[-1] for word in words}
