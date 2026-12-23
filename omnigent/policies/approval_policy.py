@@ -1069,7 +1069,7 @@ _READ_VALUES = {
         "--replace",
     },
     "jq": {"-L", "--indent", "--arg", "--argjson", "--slurpfile", "--rawfile", "--argfile"},
-    "sed": set(),
+    "sed": {"-l", "--line-length"},
 }
 _FIND_PATTERNS = {
     "-name",
@@ -1125,16 +1125,16 @@ def _read_operands(
                     elif head == "jq" and name in {"--slurpfile", "--rawfile", "--argfile"}:
                         files.append(next(remaining, ""))
                     continue
-                if name in {
-                    "-f",
-                    "--file",
-                    "--from-file",
-                    "-e",
-                    "--regexp",
-                    "--expression",
-                } and not (head == "jq" and name == "-e"):
+                file_option = name == "-f" or _long_option(
+                    name, "--from-file" if head == "jq" else "--file"
+                )
+                expression_option = head != "jq" and (
+                    name == "-e"
+                    or _long_option(name, "--expression" if head == "sed" else "--regexp")
+                )
+                if file_option or expression_option:
                     value = value if separator else next(remaining, "")
-                    if name in {"-f", "--file", "--from-file"}:
+                    if file_option:
                         files.append(value)
                     else:
                         expressions.append(value)
@@ -1417,12 +1417,31 @@ def _classify_read_command(
     files, expressions = _read_operands(head, args, roots)
     if head == "sed":
         in_place = any(
-            re.match(r"^-[Enrsuz]*i", arg) or _long_option(arg, "--in-place") for arg in args
+            re.match(r"^-[Enrsuz]*[iI]", arg) or _long_option(arg, "--in-place") for arg in args
         )
         result = _paths_class(policy, files, roots, write=in_place, base=base)
         if in_place:
             result = riskier(result, Classification(RiskClass.R2, "r2.sed_in_place"))
-        if any(re.match(r"^-[Enrsuz]*f", arg) or _long_option(arg, "--file") for arg in args):
+        # Script files and unrecognized options require review.
+        if any(
+            arg.startswith("-")
+            and arg
+            not in {
+                "--",
+                "--quiet",
+                "--silent",
+                "--regexp-extended",
+                "--separate",
+                "--null-data",
+                "--posix",
+                "--sandbox",
+                "--debug",
+            }
+            and not re.fullmatch(r"-[Enrsuz]*(?:[el].*)?", arg)
+            and not _long_option(arg, "--expression")
+            and arg.partition("=")[0] != "--line-length"
+            for arg in args
+        ):
             result = riskier(result, Classification(RiskClass.R2, "r2.sed_action"))
         for script in expressions:
             target = _sed_action(script)
