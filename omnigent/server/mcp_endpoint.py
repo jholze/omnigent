@@ -1376,7 +1376,7 @@ class _Api:
             and quota_path == "/v1/sessions"
             and isinstance(account_id, str)
         ):
-            _reject_bot_session_quota(self._app, account_id)
+            await asyncio.to_thread(_reject_bot_session_quota, self._app, account_id)
         response = await self._transport_request(
             method, path, headers=headers, content=content, timeout=timeout
         )
@@ -1812,7 +1812,7 @@ async def _call_tool(
         if args.get("confirm") is True:
             account_id = request.scope.get("mcp_account_id")
             if isinstance(account_id, str):
-                _reject_bot_session_quota(request.app, account_id)
+                await asyncio.to_thread(_reject_bot_session_quota, request.app, account_id)
         body = await _build_create_body(api, args)
         parent_session_id = body.get("parent_session_id")
         if isinstance(parent_session_id, str):

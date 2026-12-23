@@ -343,6 +343,8 @@ of upstream, see [docs/fork-features.md](docs/fork-features.md).
 
 ## Local orchestration (jholze fork)
 
+The fork ships React 19.3.1 as specified in `pnpm-workspace.yaml`.
+
 Fork-only section; keep it when syncing from upstream.
 
 Leads follow agents/lead/config.yaml (R1–R4). Spawn helpers only via

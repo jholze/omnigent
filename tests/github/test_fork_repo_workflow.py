@@ -483,3 +483,8 @@ def test_release_base_from_package_or_sync(monkeypatch, capsys, version, expecte
 def test_reject_ambiguous_dev_base(version):
     with pytest.raises(ValueError, match="development version"):
         fork_version.parse_installed_version(f"omnigent {version} (abc1234)")
+
+
+def test_wheel_cache_uses_version_independent_lookup():
+    script = (ROOT / "scripts/fork/deploy-local.sh").read_text()
+    assert 'elif ! first_omnigent_wheel "${wheels}"' in script

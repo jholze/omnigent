@@ -2260,3 +2260,24 @@ async def test_create_session_rejects_a_model_the_harness_catalog_does_not_list(
         ),
     )
     assert _tool_text(accepted)["session"]["id"] not in before
+
+
+@pytest.mark.parametrize("direct", [True, False])
+async def test_bot_quota_runs_off_event_loop(monkeypatch, direct):
+    import threading
+
+    from omnigent.server import mcp_endpoint
+
+    loop_thread = threading.get_ident()
+
+    def reject(app, account_id):
+        assert threading.get_ident() != loop_thread
+        raise ToolFailure("quota")
+
+    monkeypatch.setattr(mcp_endpoint, "_reject_bot_session_quota", reject)
+    request = Request({"type": "http", "headers": [], "app": FastAPI(), "mcp_account_id": "bot"})
+    with pytest.raises(ToolFailure, match="quota"):
+        if direct:
+            await mcp_endpoint._Api(request, None).call("POST", "/v1/sessions")
+        else:
+            await mcp_endpoint._call_tool(request, None, "create_session", {"confirm": True})
