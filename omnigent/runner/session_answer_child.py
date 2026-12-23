@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.uuid import normalize_uuid
 
 _ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -52,7 +53,7 @@ async def execute_answer_child_tool(
     if action is None:
         return json.dumps({"error": "action must be accept or decline"})
     try:
-        info = await client.get(f"/v1/sessions/{child}", timeout=30)
+        info = await wait_out_rate_limits(lambda: client.get(f"/v1/sessions/{child}", timeout=30))
     except httpx.HTTPError:
         return json.dumps({"error": "Could not read the child session; nothing was answered"})
     if info.status_code != 200:

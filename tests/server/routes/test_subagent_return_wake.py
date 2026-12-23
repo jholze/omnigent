@@ -254,3 +254,32 @@ async def test_return_wake_uses_parent_owner(
     messages = [item for item in page.data if item.type == "message"]
     assert len(messages) == 1
     assert messages[0].created_by == "owner@example.com"
+
+
+def test_installing_a_second_delivery_does_not_keep_the_first_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server that never uninstalls must not chain every earlier delivery."""
+    import gc
+    import weakref
+
+    from omnigent.server import subagent_wake
+
+    monkeypatch.setattr(subagent_wake, "_delivery", None)
+    monkeypatch.setattr(subagent_wake, "_delivery_uninstall", None)
+
+    async def first(*_args: Any) -> dict[str, Any]:
+        return {}
+
+    async def second(*_args: Any) -> dict[str, Any]:
+        return {}
+
+    first_ref = weakref.ref(first)
+    subagent_wake.install_return_wake_delivery(first)
+    subagent_wake.install_return_wake_delivery(second)
+    del first
+    gc.collect()
+
+    assert first_ref() is None
+    subagent_wake.uninstall_return_wake_delivery()
+    assert subagent_wake._delivery is None

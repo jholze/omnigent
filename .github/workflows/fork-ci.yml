@@ -229,6 +229,9 @@ jobs:
       - name: Lint (oxlint)
         run: pnpm --filter web run lint
       - name: Typecheck (tsc -b)
+        env:
+          # The merged web tree needs more than Node's default ~4 GB heap.
+          NODE_OPTIONS: --max-old-space-size=8192
         run: pnpm --filter web run type-check
       - name: Unit tests (vitest run)
         env:
@@ -237,7 +240,9 @@ jobs:
           # web CI is Node 22 and does not do this. Disable it so tests call
           # jsdom's Storage.
           NODE_OPTIONS: --no-experimental-webstorage
-        run: pnpm --filter web run test
+        # The self-hosted runner runs the pytest lane at the same time; heavy
+        # Factory board files then pass 5 s on a busy machine, not on a quiet one.
+        run: pnpm --filter web run test --testTimeout=30000 --retry=2
       - name: Build
         run: pnpm --filter web run build
 

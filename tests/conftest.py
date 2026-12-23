@@ -150,10 +150,43 @@ os.environ.setdefault("OMNIGENT_AUTH_PROVIDER", "header")
 os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 
 from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine  # noqa: E402
-from omnigent.runtime.filesystem_registry import GitFilesystemRegistry  # noqa: E402
 from tests import _model_pools  # noqa: E402
 
 pytest_plugins = ["tests._token_usage"]
+
+
+# Upstream tests that assume Linux behaviour. The fork's macOS lane skips them;
+# Fork CI (Linux) runs them. Keyed by node id prefix so upstream's test files
+# stay untouched.
+_DARWIN_UNSUPPORTED_TESTS: dict[str, str] = {
+    "tests/host/test_workspace_comparison_patch.py::"
+    "test_a_file_whose_path_a_folder_takes_is_read_alone_and_across_batches": (
+        "macOS rejects non-UTF-8 file names"
+    ),
+    "tests/harnesses/claude_native/test_shell_stdin.py::"
+    "test_shell_selection_preserves_symlink_invocation_name": (
+        "macOS's bash has no restricted mode by invocation name"
+    ),
+    "tests/test_packaging_uninstall_script.py::test_sdist_includes_uninstall_script": (
+        "the sdist build fails on the self-hosted macOS runner"
+    ),
+    "tests/scripts/test_polly_review_driver.py::test_real_process_and_descendants_are_contained": (
+        "process-tree containment is checked on Linux"
+    ),
+    "tests/harnesses/claude_native/test_claude_native_hook.py::"
+    "test_generated_policy_command_delivers_its_verdict_through_the_fast_exit": (
+        "subprocess timing is checked on Linux"
+    ),
+    "tests/server/integration/test_accounts_auth_e2e.py::"
+    "test_concurrent_setup_claims_only_one_admin": ("a 2 s thread handshake is checked on Linux"),
+    "tests/inner/test_copy_on_write.py::test_isolated_keeper_ignores_pythonpath": (
+        "the copy-on-write keeper needs Linux extended attributes"
+    ),
+    "tests/runner/test_tool_dispatch_watch.py::"
+    "test_watch_cleans_up_descendants_on_normal_exit_and_cancel": (
+        "descendant cleanup timing is checked on Linux"
+    ),
+}
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -162,6 +195,13 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     :mod:`tests._model_pools` rotation.
     """
     is_windows = os.name == "nt"
+    if sys.platform == "darwin":
+        for item in items:
+            for node_prefix, reason in _DARWIN_UNSUPPORTED_TESTS.items():
+                if item.nodeid.startswith(node_prefix):
+                    item.add_marker(
+                        pytest.mark.skip(reason=f"{reason}; covered by Fork CI (Linux)")
+                    )
     skip_posix = pytest.mark.skip(reason="POSIX-only test; skipped on Windows")
     skip_windows = pytest.mark.skip(reason="Windows-only test; skipped on POSIX")
     for item in items:
@@ -471,6 +511,28 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _restore_tracer_provider() -> Generator[None, None, None]:
+    """Put the global OpenTelemetry tracer provider back after each test.
+
+    A test that installs its own provider through the private attribute would
+    otherwise make every later server in this process open a span per request,
+    and the JSON frames it encodes would gain a ``traceparent``.
+    """
+    try:
+        from opentelemetry import trace as otel_trace
+    except ImportError:
+        yield
+        return
+    provider = getattr(otel_trace, "_TRACER_PROVIDER", None)
+    set_once = getattr(otel_trace, "_TRACER_PROVIDER_SET_ONCE", None)
+    was_done = getattr(set_once, "_done", False)
+    yield
+    otel_trace._TRACER_PROVIDER = provider  # type: ignore[attr-defined]
+    if set_once is not None:
+        set_once._done = was_done
+
+
+@pytest.fixture(autouse=True)
 def _reset_manager_webhook_state() -> Generator[None, None, None]:
     """Drop process-global manager-webhook state between tests.
 
@@ -496,6 +558,16 @@ def _reset_manager_webhook_state() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def _forget_host_process_refusals() -> Generator[None, None, None]:
+    """Start and end each test without a recorded host process-limit refusal."""
+    from omnigent.inner import terminal
+
+    terminal._process_start_refused_at = None
+    yield
+    terminal._process_start_refused_at = None
+
+
+@pytest.fixture(autouse=True)
 def _forget_cached_gh_accounts() -> Generator[None, None, None]:
     """Start and end each test without the PR panel's cached ``gh`` accounts and sign-ins."""
     _forget_gh_accounts_if_loaded()
@@ -508,6 +580,9 @@ def _forget_gh_accounts_if_loaded() -> None:
     github_resource = sys.modules.get("omnigent.runner.github_resource")
     if github_resource is not None:
         github_resource._forget_gh_accounts()
+    pr_resource = sys.modules.get("omnigent.runner.pr_resource")
+    if pr_resource is not None:
+        pr_resource.forget_read_budget()
 
 
 @pytest.fixture(autouse=True)
@@ -525,6 +600,18 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_serving_feature_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start each test outside a server, whose flags would be stamped on runner messages.
+
+    A server app records where it reads its flags process-wide, so one built by an
+    earlier test would otherwise stamp the messages a later test builds.
+    """
+    from omnigent.server import feature_flags
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+
+
+@pytest.fixture(autouse=True)
 def _forget_space_grants() -> Generator[None, None, None]:
     """Forget the in-memory space grants after each test that used them.
 
@@ -537,9 +624,12 @@ def _forget_space_grants() -> Generator[None, None, None]:
         grant_store.reset_space_grants()
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def restore_recursion_limit() -> Generator[None, None, None]:
-    """Undo CEL's process-wide recursion-limit change for tests that opt in."""
+    """Restore the recursion limit after every test, so CEL's process-wide raise cannot leak.
+
+    It runs for every test; tests that request it by name get this same fixture once.
+    """
     limit = sys.getrecursionlimit()
     yield
     sys.setrecursionlimit(limit)
@@ -808,42 +898,6 @@ def _isolate_pi_host_mcp_servers(
     if "pi_host_mcp_servers" in request.fixturenames:
         return
     monkeypatch.setattr("omnigent.inner.pi_mcp._host_mcp_servers", list)
-
-
-@pytest.fixture()
-def untracked_cache_start() -> None:
-    """Opt back in to the real :meth:`GitFilesystemRegistry.start`.
-
-    Request this alongside the tests that exercise the optimization
-    worker itself; :func:`_stub_untracked_cache_start` then leaves the
-    method alone.
-
-    :returns: None.
-    """
-
-
-@pytest.fixture(autouse=True)
-def _stub_untracked_cache_start(
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Keep the git untracked-cache worker out of unrelated tests.
-
-    :meth:`GitFilesystemRegistry.start` spawns a daemon thread that shells
-    out to git. It lands at an unpredictable moment, so a test that swaps
-    the process-global ``subprocess.run`` can record the worker's argv as
-    one of its own calls and fail on an assertion about a wholly unrelated
-    command. Stubbing the method by default removes the race for every
-    such test; the worker's own tests request ``untracked_cache_start``.
-
-    :param request: Pytest request, inspected for the opt-in fixture.
-    :param monkeypatch: Pytest monkeypatch fixture; restores the method
-        at teardown.
-    :returns: None.
-    """
-    if "untracked_cache_start" in request.fixturenames:
-        return
-    monkeypatch.setattr(GitFilesystemRegistry, "start", lambda self: None)
 
 
 @pytest.fixture(autouse=True)

@@ -16,7 +16,7 @@ from omnigent.db.utils import _build_alembic_config, clear_engine_cache
 
 _HEAD = "dx1a2b3c4d5e"
 # The routing-outcomes migration extends the v0.25.0 sync and is the current head.
-_ALEMBIC_HEAD = "zb1c2d3e4f5a"
+_ALEMBIC_HEAD = "us5e6f7a8b9c"
 _PARENT = "td1a2b3c4d5e"
 _TABLE = "session_chat_messages"
 

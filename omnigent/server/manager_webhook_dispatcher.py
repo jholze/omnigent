@@ -341,7 +341,10 @@ async def run_dispatcher(store: SessionLifecycleStore, *, lease_owner: str) -> N
     global _wake_event, _wake_loop
     loop = asyncio.get_running_loop()
     _wake_loop = loop
-    _wake_event = asyncio.Event()
+    # Wait on this task's own event: another server in the same process may
+    # replace the module global from a different loop.
+    own_event = asyncio.Event()
+    _wake_event = own_event
     try:
         async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
             while True:
@@ -352,7 +355,7 @@ async def run_dispatcher(store: SessionLifecycleStore, *, lease_owner: str) -> N
                     claimed_count = 0
                 if claimed_count > 0:
                     continue
-                event = _wake_event
+                event = own_event
                 # Disabled (or invalid) config must not poll SQLite. A slow
                 # wait still notices a later enable without a process restart.
                 timeout = _DISABLED_POLL_SECONDS if claimed_count < 0 else _IDLE_POLL_SECONDS

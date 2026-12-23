@@ -233,7 +233,7 @@ def test_transcript_lands_at_the_caret(
 
     The reported flow: paste a block of context, click above it, dictate the
     instructions that should lead. Drives the real caret through the browser
-    (click + Ctrl+Home) rather than calling the hook, so it also covers the
+    (click + move to start) rather than calling the hook, so it also covers the
     composer's ``onFocus`` wiring and the caret surviving the mic button
     taking focus on click.
     """
@@ -248,7 +248,8 @@ def test_transcript_lands_at_the_caret(
         # Paste a block of context, then put the caret at the very top.
         composer.fill("PASTED CONTEXT")
         composer.click()
-        page.keyboard.press("Control+Home")
+        page.keyboard.press("Meta+ArrowUp" if sys.platform == "darwin" else "Control+Home")
+        expect(composer).to_have_js_property("selectionStart", 0)
 
         mic = page.get_by_role("button", name="Voice dictation")
         mic.click()
@@ -270,7 +271,8 @@ def test_transcript_lands_at_the_caret(
         # the onTranscript branch instead of onInterim(""). That path is
         # covered in web/src/hooks/useDictationInsert.test.tsx.)
         composer.click()
-        page.keyboard.press("Control+Home")
+        page.keyboard.press("Meta+ArrowUp" if sys.platform == "darwin" else "Control+Home")
+        expect(composer).to_have_js_property("selectionStart", 0)
         mic.click()
         expect(mic).to_have_attribute("aria-pressed", "true")
         expect(composer).to_have_value(
