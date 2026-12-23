@@ -64,6 +64,11 @@ def _write(policy: ApprovalPolicy, workspace: Path, file_path: str, content: str
 @pytest.mark.parametrize(
     "command",
     [
+        "git commit -nm w",
+        "git commit -anm w",
+        "git commit --no-ver -m w",
+        "git --config-env=core.hooksPath=X commit -m w",
+        "git --config-env core.hooksPath=X commit -m w",
         "git commit --no-verify -m 'wip'",
         "git push --no-verify origin main",
         "git merge --no-verify feature",
@@ -470,3 +475,13 @@ def test_real_policy_lint_config_escalates(policy, workspace):
     assert decision.outcome == "escalate"
     assert decision.risk_class is RiskClass.R2
     assert decision.rule_id == "r2.lint_config_write"
+
+
+@pytest.mark.parametrize("args", ["-mn", "-am x"])
+def test_commit_message_bundle(policy, workspace, args):
+    assert _bash(policy, workspace, f"git commit {args}").risk_class is RiskClass.R1
+
+
+@pytest.mark.parametrize("path", [".git/config", ".git/hooks/pre-commit"])
+def test_git_hook_files_protected(policy, workspace, path):
+    assert _write(policy, workspace, path).risk_class is RiskClass.R3

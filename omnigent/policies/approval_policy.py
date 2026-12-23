@@ -1279,7 +1279,9 @@ def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) 
     return result
 
 
-_GIT_GLOBAL_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
+_GIT_GLOBAL_VALUE_OPTIONS = frozenset(
+    {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace"}
+)
 
 # ---------------------------------------------------------------------------
 # Git hook-bypass guard helpers (ECC-inspired)
@@ -1395,7 +1397,7 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
             if not equals:
                 index += 1
                 value = args[index] if index < len(args) else ""
-            if name == "-c":
+            if name in ("-c", "--config-env"):
                 # Specifically flag core.hooksPath overrides as hook bypass (R3);
                 # other -c overrides remain R2.
                 if _is_hookspath_config_key(value):
@@ -1417,6 +1419,10 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
         return result
     if sub == "config" and _git_config_has_hookspath_write(rest):
         return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
+    if sub in _GIT_NO_VERIFY_SUBCOMMANDS and any(
+        arg.startswith("--no-v") and "--no-verify".startswith(arg) for arg in rest
+    ):
+        return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
     if sub == "push":
         return riskier(result, _classify_git_push(policy, rest))
     if sub == "merge" and any(arg in policy.protected_branches for arg in rest):
@@ -1433,7 +1439,7 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
         return riskier(result, _paths_class(policy, rest, roots, write=False, base=result))
     if sub in policy.git_local_write_subcommands:
         # -n is --no-verify only for commit; for push -n is --dry-run.
-        if "--no-verify" in rest or ("-n" in rest and sub == "commit"):
+        if sub == "commit" and any(re.match(r"^-[^-mFCctuS]*n", arg) for arg in rest):
             return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
         local = Classification(RiskClass.R1, "r1.git_local_write")
         if sub == "worktree":
@@ -1444,10 +1450,6 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
             elif rest[:1] not in (["list"], ["prune"]):
                 local = Classification(RiskClass.R2, "r2.git_worktree")
         return riskier(result, local)
-    # Check --no-verify on subcommands not in git_local_write_subcommands
-    # (merge, rebase, cherry-pick, am) before the r2.git_other fallback.
-    if sub in _GIT_NO_VERIFY_SUBCOMMANDS and "--no-verify" in rest:
-        return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
     return riskier(result, Classification(RiskClass.R2, "r2.git_other"))
 
 
