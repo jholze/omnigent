@@ -81,6 +81,10 @@ def test_ac_aap_001_read_tools_inside_roots_are_allowed_r0(base_policy, workspac
     "command",
     [
         "cat src/app.py",
+        "git diff --stat",
+        "sed -n 1,5p src/app.py",
+        "rg -n foo src",
+        "sort src/app.py",
         "grep token src/app.py",
         "rg password src",
         "git status",
@@ -929,3 +933,54 @@ def test_ac_aap_005_macos_temp_dir_is_not_protected(
 def test_bare_secret_reads(base_policy, workspace, command):
     decision = _bash(base_policy, workspace, command)
     assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, "r3.secret_file")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git log -1 --output=/Users/me/.zshrc",
+        "git diff --ext-diff",
+        "rg --pre ./x.sh foo",
+        "rg --pre=./x foo",
+        "sort --compress-program=./x a",
+        "sort --compress-program ./x a",
+        "sed -Ei s/a/b/ f",
+        "sed 'w /tmp/x' f",
+        "sed '1W x' f",
+        "sed 'e date' f",
+        "sed 's/a/b/gw x' f",
+        "sed 's#a#b#e' f",
+        *[
+            f"{name}=./x git diff"
+            for name in (
+                "GIT_EXTERNAL_DIFF",
+                "GIT_PAGER",
+                "PAGER",
+                "GIT_SSH_COMMAND",
+                "GIT_SSH",
+                "PATH",
+                "LD_PRELOAD",
+                "DYLD_INSERT_LIBRARIES",
+            )
+        ],
+        "GIT_PAGER=./x git log",
+        "cp --target-directory=/etc a",
+    ],
+)
+def test_command_side_effects(base_policy, workspace, command):
+    assert _bash(base_policy, workspace, command).risk_class in (RiskClass.R2, RiskClass.R3)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git log --output /etc/x",
+        "sort --output=/etc/x a",
+        "cp --target-directory=/etc/x a",
+        "mv -t /etc/x a",
+        "ln -t/etc/x a",
+        "sed 's/a/b/w /etc/x' f",
+    ],
+)
+def test_protected_option_targets(base_policy, workspace, command):
+    assert _bash(base_policy, workspace, command).risk_class is RiskClass.R3

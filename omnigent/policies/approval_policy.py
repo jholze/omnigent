@@ -1104,6 +1104,22 @@ def _classify_segment(
         if _mentions_destructive(segment):
             return riskier(result, Classification(RiskClass.R3, "r3.unresolved_destructive"))
         return riskier(result, Classification(RiskClass.R2, "r2.shell_unresolved"))
+    if any(
+        token.partition("=")[0]
+        in {
+            "GIT_EXTERNAL_DIFF",
+            "GIT_PAGER",
+            "PAGER",
+            "GIT_SSH_COMMAND",
+            "GIT_SSH",
+            "PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+        }
+        and "=" in token
+        for token in tokens[: len(tokens) - len(real)]
+    ):
+        result = riskier(result, Classification(RiskClass.R2, "r2.command_environment"))
     inner = unwrap_shell_command(real)
     if inner is not None:
         return riskier(result, classify_command(policy, inner, roots, depth=depth + 1))
@@ -1137,12 +1153,15 @@ def _classify_argv(
     if head == "rm":
         return _classify_rm(policy, argv[1:], roots)
     if head in policy.workspace_write_commands:
+        base = Classification(RiskClass.R1, "r1.workspace_write")
+        if head in {"cp", "mv", "ln"}:
+            base = _write_options(policy, argv[1:], roots, base, "--target-directory", "t")
         return _paths_class(
             policy,
             argv[1:],
             roots,
             write=True,
-            base=Classification(RiskClass.R1, "r1.workspace_write"),
+            base=base,
         )
     if head in policy.read_commands:
         return _classify_read_command(policy, head, argv[1:], roots)
@@ -1157,6 +1176,31 @@ def _classify_argv(
             base=Classification(RiskClass.R1, "r1.workspace_write"),
         )
     return Classification(RiskClass.R2, "r2.unknown_command")
+
+
+def _write_options(
+    policy: ApprovalPolicy,
+    args: list[str],
+    roots: Sequence[str],
+    base: Classification,
+    option: str,
+    short: str = "",
+) -> Classification:
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        if arg == option or (short and arg == "-" + short):
+            target = args[index + 1] if index + 1 < len(args) else ""
+        elif arg.startswith(option + "="):
+            target = arg.partition("=")[2]
+        elif short and (match := re.match(rf"^-[^-{short}]*{short}(.*)$", arg)):
+            target = match[1] or (args[index + 1] if index + 1 < len(args) else "")
+        else:
+            continue
+        base = riskier(base, Classification(RiskClass.R2, "r2.write_option"))
+        if target:
+            base = riskier(base, _classify_path(policy, target, roots, write=True))
+    return base
 
 
 def _classify_read_command(
@@ -1174,20 +1218,26 @@ def _classify_read_command(
         for arg in args
     ):
         return Classification(RiskClass.R2, "r2.find_action")
-    if head == "sed" and any(arg == "-i" or arg.startswith(("-i", "--in-place")) for arg in args):
-        operands = [arg for arg in args if not arg.startswith("-")][1:]
-        result = _paths_class(
-            policy,
-            operands,
-            roots,
-            write=True,
-            base=Classification(RiskClass.R1, "r1.workspace_write"),
-        )
-        if any(is_lint_config_path(op) for op in operands):
-            result = riskier(result, Classification(RiskClass.R2, "r2.lint_config_write"))
+    if head == "sed":
+        in_place = any(re.match(r"^(-[Enrsuz]*i|--in-place)", arg) for arg in args)
+        result = _paths_class(policy, args, roots, write=in_place, base=base)
+        if in_place:
+            result = riskier(result, Classification(RiskClass.R2, "r2.sed_in_place"))
+        for arg in args:
+            # Conservatively include addressed commands and custom substitution delimiters.
+            if re.search(
+                r"(?:^|[^a-zA-Z]|^-[Enrsuz]*e|^--expression=)[wWe]|^(-[Enrsuz]*f|--file)", arg
+            ) or ("s" in arg and re.search(r"[gIpMi0-9][we]", arg)):
+                result = riskier(result, Classification(RiskClass.R2, "r2.sed_action"))
+                for target in re.finditer(r"[wW]\s*([^\s;]+)", arg):
+                    result = riskier(result, _classify_path(policy, target[1], roots, write=True))
         return result
-    if head == "sort" and any(arg == "-o" or arg.startswith(("-o", "--output")) for arg in args):
-        return Classification(RiskClass.R2, "r2.unknown_command")
+    if head == "sort":
+        base = _write_options(policy, args, roots, base, "--output", "o")
+    if (head == "sort" and any(arg.split("=")[0] == "--compress-program" for arg in args)) or (
+        head == "rg" and any(arg.split("=")[0] == "--pre" for arg in args)
+    ):
+        base = riskier(base, Classification(RiskClass.R2, "r2.external_program"))
     return _paths_class(policy, args, roots, write=False, base=base)
 
 
@@ -1377,6 +1427,9 @@ def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str])
             return result
         return riskier(result, Classification(RiskClass.R1, "r1.git_local_write"))
     if sub in policy.git_read_subcommands:
+        result = _write_options(policy, rest, roots, result, "--output")
+        if "--ext-diff" in rest:
+            result = riskier(result, Classification(RiskClass.R2, "r2.external_program"))
         return riskier(result, _paths_class(policy, rest, roots, write=False, base=result))
     if sub in policy.git_local_write_subcommands:
         # -n is --no-verify only for commit; for push -n is --dry-run.
