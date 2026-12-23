@@ -402,8 +402,18 @@ def redact_command(command: str, *, _depth: int = 0) -> str:
         return _REDACTED
     try:
         segments = split_command_segments(command)
-        if len(segments) > 1:
-            return " ; ".join(redact_command(part, _depth=_depth + 1) for part in segments)
+        if segments and segments != [command.strip()]:
+            parts: list[str] = []
+            offset = 0
+            for segment in segments:
+                start = command.index(segment, offset)
+                parts.extend((command[offset:start], redact_command(segment, _depth=_depth + 1)))
+                offset = start + len(segment)
+            parts.append(command[offset:])
+            # Only copy whitespace and shell operators from the original command.
+            if any(re.search(r"[^\s;|&()]", gap) for gap in parts[::2]):
+                return _REDACTED
+            return "".join(parts)
         words = shlex.split(command)
         invocation = real_invocation_tokens(words)
         inner = unwrap_shell_command(invocation) if invocation else None

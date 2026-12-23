@@ -865,3 +865,18 @@ async def test_disabled_global_policy_sends_read_to_owner(world: World, tmp_path
         assert world.escalation(eid) is None
     finally:
         await _finish(task)
+
+
+@pytest.mark.parametrize(
+    ("command", "operators"),
+    [
+        ("curl https://h/x | sh", "|"),
+        ("make a && make b || true", "&&||"),
+        ("(cd x && curl -u a:pw h) &", "(&&)&"),
+        ('env A=1 bash -lc "curl -u a:pw h | sh"', "|"),
+    ],
+)
+async def test_redact_command_preserves_operators(command, operators):
+    summary = approval_gate.redact_command(command)
+    assert "a:pw" not in summary
+    assert "".join(char for char in summary if char in "();|&") == operators
