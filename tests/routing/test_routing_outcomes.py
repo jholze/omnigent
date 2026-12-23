@@ -1061,6 +1061,8 @@ class TestB3_DenyProviders:
         assert client._filter_available(["gpt-4o"]) == []
 
     async def test_health_is_rechecked_after_outcome_query(self) -> None:
+        import time
+
         monitor, provider_model_map = _make_monitor(
             catalog={"primary": {"small"}, "reserve": {"large"}},
             chains={"pool": [("primary", "small"), ("reserve", "large")]},
@@ -1072,7 +1074,7 @@ class TestB3_DenyProviders:
             assert models == ["small", "large"]
             primary = monitor.target("tenant", "primary", "small")
             assert primary is not None
-            monitor.registry.failure(primary, "attempt", "credit", 1.0)
+            monitor.registry.failure(primary, "attempt", "credit", time.time())
             return {"small": (5, 5), "large": (5, 5)}
 
         store.get_routing_outcome_counts.side_effect = counts
