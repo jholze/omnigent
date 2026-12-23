@@ -97,6 +97,7 @@ async def test_ac_aap_005_project_override_cannot_loosen_r3(world: World) -> Non
     """AC-AAP-005: a workspace policy file with an allow rule still gets R3 denied."""
     (world.workspace / ".omnigent").mkdir()
     (world.workspace / ".omnigent" / "approval-policy.yaml").write_text(
+        "settings: {enabled: false}\n"
         "rules:\n  - id: allow-force\n    tool: Bash\n"
         "    match: {command: '^git push'}\n    action: allow\n"
     )
@@ -852,3 +853,15 @@ async def test_ac_aap_011_superseded_waiter_gets_cancel_not_the_new_calls_verdic
     assert verdicts == {CURL["command"]: "cancel", other["command"]: "accept"}
     assert (_behavior(first_response), _behavior(second_response)) == ("deny", "allow")
     assert [(r.outcome, r.decided_by) for r in world.audit(eid)][-1] == ("accept", bot.decider)
+
+
+async def test_disabled_global_policy_sends_read_to_owner(world: World, tmp_path, monkeypatch):
+    path = tmp_path / "global-policy.yaml"
+    path.write_text(default_policy_text().replace("enabled: true", "enabled: false"))
+    policy_settings(monkeypatch, policy_file=str(path))
+    eid, task = world.post_hook("Read", {"file_path": "README.md"})
+    try:
+        await _wait_owner_card(world, eid)
+        assert world.escalation(eid) is None
+    finally:
+        await _finish(task)

@@ -827,7 +827,7 @@ async def _gate(
     if evaluated is None:
         return NOT_GATED
     policy, decision, project_id = evaluated
-    if policy.is_passthrough(tool_name):
+    if not policy.enabled or policy.is_passthrough(tool_name):
         return NOT_GATED
     context = _DecisionContext(
         session_id=session_id, project_id=project_id, tool_name=tool_name, decision=decision

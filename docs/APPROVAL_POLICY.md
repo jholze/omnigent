@@ -99,6 +99,9 @@ approval_policy:
   policy_file: /srv/omnigent/approval-policy.yaml  # only this file may change R3
 ```
 
+Setting `settings.enabled` to `false` in the global policy file also routes every
+card to the session owner. Project overrides cannot disable the gate.
+
 A project may override `classes` (R0–R2), `rules`, and
 `settings.escalation_timeout_seconds`. The first file that exists wins:
 
