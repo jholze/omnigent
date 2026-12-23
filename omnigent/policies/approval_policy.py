@@ -1037,6 +1037,54 @@ def _looks_like_path(token: str) -> bool:
     return "/" in token or token.startswith((".", "~")) or token in ("..", ".")
 
 
+_SEARCH_VALUES = {
+    "-A",
+    "-B",
+    "-C",
+    "-m",
+    "--after-context",
+    "--before-context",
+    "--context",
+    "--max-count",
+}
+_READ_VALUES = {
+    "grep": _SEARCH_VALUES
+    | {"-D", "-d", "--devices", "--directories", "--include", "--exclude", "--exclude-dir"},
+    "rg": _SEARCH_VALUES
+    | {
+        "-t",
+        "-T",
+        "-g",
+        "-j",
+        "-M",
+        "-E",
+        "-r",
+        "--type",
+        "--type-not",
+        "--glob",
+        "--iglob",
+        "--threads",
+        "--max-columns",
+        "--encoding",
+        "--replace",
+    },
+    "jq": {"-L", "--indent", "--arg", "--argjson", "--slurpfile", "--rawfile", "--argfile"},
+    "sed": set(),
+}
+_FIND_PATTERNS = {
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-regex",
+    "-iregex",
+    "-lname",
+    "-ilname",
+    "-wholename",
+    "-iwholename",
+}
+
+
 def _read_operands(
     head: str, args: list[str], roots: Sequence[str]
 ) -> tuple[list[str], list[str]]:
@@ -1054,13 +1102,29 @@ def _read_operands(
                 value = next(remaining, "")
                 if _looks_like_path(value):
                     files.append(value)
-            elif head in {"grep", "rg", "sed", "jq"}:
+            elif head == "find" and arg in _FIND_PATTERNS:
+                next(remaining, None)
+            elif head in _READ_VALUES:
                 name, separator, value = arg.partition("=")
-                short = re.match(r"^-[Enrsuz]*([ef])(.*)$", arg)
-                if short:
-                    name = "-" + short[1]
-                    value = short[2]
-                    separator = value
+                if not arg.startswith("--"):
+                    for index, letter in enumerate(arg[1:], 1):
+                        name = "-" + letter
+                        if (
+                            name in _READ_VALUES[head]
+                            or letter == "f"
+                            or (letter == "e" and head != "jq")
+                        ):
+                            value = arg[index + 1 :]
+                            separator = value
+                            break
+                if name in _READ_VALUES[head]:
+                    if not separator:
+                        next(remaining, None)
+                    if head == "jq" and name in {"--arg", "--argjson"}:
+                        next(remaining, None)
+                    elif head == "jq" and name in {"--slurpfile", "--rawfile", "--argfile"}:
+                        files.append(next(remaining, ""))
+                    continue
                 if name in {
                     "-f",
                     "--file",
