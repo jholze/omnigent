@@ -1280,3 +1280,30 @@ class TestAC1_ProductionServerPath:
         assert outcome is not None
         assert outcome["review_result"] == "passed"
         assert outcome["quality"] == "pass"
+
+
+async def test_applied_decision_cost_survives_preview(session_maker, monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions import helpers
+
+    session_id = _make_conv_id()
+    store = MagicMock()
+    store.get_conversation.return_value.session_usage = {"total_cost_usd": 1.25}
+    monkeypatch.setattr(helpers.session_stream, "publish", MagicMock())
+    with workspace_scope(0):
+        decision_id = await helpers._emit_server_routing_decision(
+            session_id, store, "small", {}, harness="claude-native"
+        )
+        applied = store.append.call_args.args[1][0]
+        preview = SimpleNamespace(
+            data={"decision_id": _make_decision_id(), "applied": False, "model": "large"}
+        )
+        outcomes = _StubConversationStore(session_maker)
+        monkeypatch.setattr(outcomes, "list_items", lambda *args, **kwargs: [preview, applied])
+        assert record_verdict_routing_outcome(
+            session_id, "APPROVE", conversation_store=outcomes, current_cost_usd=1.75
+        )
+        outcome = outcomes.get_routing_outcome_for_session(session_id)
+        assert outcome["decision_id"] == decision_id
+        assert outcome["cost_usd"] == 0.5

@@ -3569,7 +3569,10 @@ def register_resources_routes(
                 viewer=PullRequestViewer.OWNER if session_owner else PullRequestViewer.VIEWER,
                 read_only_code_hosts=read_only_patterns,
                 on_review_verdict=lambda event: record_verdict_routing_outcome(
-                    session_id, event, conversation_store=conversation_store
+                    session_id,
+                    event,
+                    conversation_store=conversation_store,
+                    current_cost_usd=(conv.session_usage or {}).get("total_cost_usd"),
                 ),
             ),
             # Only GetCapabilities lists methods, and it needs the browse gate.
