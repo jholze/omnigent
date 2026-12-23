@@ -1218,6 +1218,17 @@ async def _perform_call(
         # (e.g. manage_session reports a cleared runner_id as null).
         keep_nulls = name in _KEEP_NULL_TOOLS or name in AUTOMATION_TOOL_NAMES
         return _tool_result(_compact_json(data, strip_none=not keep_nulls), is_error=failed_turn)
+    except BaseException as exc:
+        outcome = "error"
+        if isinstance(exc, asyncio.CancelledError):
+            error_code = "cancelled"
+        elif isinstance(exc, _RpcFailure):
+            error_code = "rpc_error"
+        elif isinstance(exc, OmnigentError):
+            error_code = "omnigent_error"
+        else:
+            error_code = "internal_error"
+        raise
     finally:
         if isinstance(name, str) and name:
             account_id = request.scope.get("mcp_account_id") if agent else None
