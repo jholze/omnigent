@@ -291,6 +291,7 @@ async def test_ac_aap_025_grokbot_routine_payload_has_the_fixed_shape_and_no_mod
     eid, task = world.post_hook("Bash", {**CURL, "description": HOSTILE})
     try:
         await world.wait_pending(bot, eid)
+        await world.wait_queued(bot, eid)
         await world.deliver()
     finally:
         task.cancel()

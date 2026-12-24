@@ -165,6 +165,7 @@ async def test_ac_aap_039_full_onboarding_flow_through_pushed_escalation_and_ans
 
     eid, task = world.post_hook("Bash", CURL)
     row = await world.wait_pending(bot, eid)
+    await world.wait_queued(bot, eid)
     await world.deliver()
     answered = await world.resolve(bot, eid, "accept")
     hook_response = await asyncio.wait_for(task, 20)
@@ -186,6 +187,7 @@ async def test_ac_aap_036_active_bot_sees_pushes_and_answers_within_its_project(
     bot, _submitted, _approved = await flow.onboard("fresh-bot", 9302)
     eid, task = world.post_hook("Bash", CURL)
     await world.wait_pending(bot, eid)
+    await world.wait_queued(bot, eid)
     await world.deliver()
     answered = await world.resolve(bot, eid, "decline")
     await task
