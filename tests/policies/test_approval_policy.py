@@ -1469,8 +1469,19 @@ def test_push_to_a_protected_branch_by_short_ref(base_policy, workspace, refspec
         ("bash <(echo a); " * 1000, RiskClass.R2),
         ("echo " + "{" * 15_000, RiskClass.R0),
         ("find . " + "-exec find . " * 1000, RiskClass.R2),
+        ("time " + "-o time " * 1000 + "ls", RiskClass.R2),
+        ("env " + "-u env " * 4000 + "ls", RiskClass.R0),
     ],
-    ids=["pipes", "scripts", "protected-pipes", "substitutions", "braces", "find-exec"],
+    ids=[
+        "pipes",
+        "scripts",
+        "protected-pipes",
+        "substitutions",
+        "braces",
+        "find-exec",
+        "time-options",
+        "env-options",
+    ],
 )
 def test_long_commands_are_classified_in_bounded_time(base_policy, workspace, command, risk):
     """CPU time, so a busy machine does not fail the test; quadratic scans took 8 s and more."""

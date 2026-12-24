@@ -658,12 +658,17 @@ def wrapper_arguments(tokens: list[str], wrapper: str) -> list[str]:
     :returns: Its own arguments, e.g. ``["-o", "out"]``; empty without the wrapper.
     """
     found: list[str] = []
-    for index, token in enumerate(tokens):
-        if token.rsplit("/", 1)[-1] == wrapper:
+    index = 0
+    while index < len(tokens):
+        is_wrapper = tokens[index].rsplit("/", 1)[-1] == wrapper
+        index += 1
+        if is_wrapper:
             end, _captured = _skip_flag_wrapper_args(
-                tokens, index + 1, value_flags=_FLAG_WRAPPERS[wrapper], has_duration=False
+                tokens, index, value_flags=_FLAG_WRAPPERS[wrapper], has_duration=False
             )
-            found += tokens[index + 1 : end]
+            found += tokens[index:end]
+            # An option value may itself be named like the wrapper (``time -o time``).
+            index = end
     return found
 
 
