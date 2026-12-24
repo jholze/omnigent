@@ -1648,6 +1648,22 @@ _FILLER = " word" * 4_000
         (f"echo{_FILLER}; cat '.env'", RiskClass.R3, "r3.secret_file"),
         (f"echo{_FILLER} >.git/hooks/pre-commit", RiskClass.R3, "r3.protected_path"),
         (f"cp{_FILLER} .omnigent/approval-policy.yaml", RiskClass.R3, "r3.protected_path"),
+        (f"git commit --no-verify -m 'x{_FILLER}'", RiskClass.R3, "r3.git_hook_bypass"),
+        (f"git commit -n -m 'x{_FILLER}'", RiskClass.R3, "r3.git_hook_bypass"),
+        (f"git commit -m 'x{_FILLER}' --no-verify", RiskClass.R3, "r3.git_hook_bypass"),
+        (
+            f"git -c core.hooksPath=/dev/null commit -m 'x{_FILLER}'",
+            RiskClass.R3,
+            "r3.git_hook_bypass",
+        ),
+        (f"mail -s hi a@example.com 'x{_FILLER}'", RiskClass.R3, "r3.external_send"),
+        (f"sendmail a@example.com 'x{_FILLER}'", RiskClass.R3, "r3.external_send"),
+        (f"echo{_FILLER} | slack chat send", RiskClass.R3, "r3.external_send"),
+        (f"cat <<'EOF' > n.md\n{_FILLER}\nEOF\ncat .env", RiskClass.R3, "r3.secret_file"),
+        (f"git commit -m 'a << b\n{_FILLER}'; cat .env", RiskClass.R3, "r3.secret_file"),
+        (f"echo{_FILLER}\ncat .env", RiskClass.R3, "r3.secret_file"),
+        (f"bash -c 'cat .env; echo{_FILLER}'", RiskClass.R3, "r3.secret_file"),
+        (f"git commit -m 'Do not cat .env{_FILLER}'", RiskClass.R2, "r2.command_too_long"),
     ],
 )
 def test_too_long_commands_need_approval(base_policy, workspace, command, risk, rule_id):
