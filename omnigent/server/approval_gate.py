@@ -369,28 +369,53 @@ def _redact_urls(text: str) -> str:
     return _URL_SECRET_QUERY_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}", text)
 
 
-def _redact_word(word: str) -> str:
+# Text that is not valid shell is hidden only when it looks like it holds a credential.
+_CREDENTIAL_TEXT_RE = re.compile(
+    rf"(?i)\b(?:{'|'.join(sorted(_CREDENTIAL_CLIENTS))})\b|\bbearer\s"
+    rf"|(?:{_SECRET_WORD_RE.pattern.removeprefix('(?i)')})[\w-]*[\"']?\s*[=:]"
+    rf"|\s--?[\w-]*(?:{_SECRET_WORD_RE.pattern.removeprefix('(?i)')})"
+)
+
+
+def _redact_text(text: str, depth: int) -> str:
+    """Redact an argument that may itself be a command (``ssh host "curl -u a:b h"``)."""
+    from omnigent.policies.builtins._shell import split_command_segments
+
+    if not re.search(r"\s", text):
+        return _redact_urls(text)
+    try:
+        for segment in split_command_segments(text):
+            shlex.split(segment)
+    except ValueError:
+        return _REDACTED if _CREDENTIAL_TEXT_RE.search(text) else _redact_urls(text)
+    redacted = redact_command(text, _depth=depth + 1)
+    # Prose such as a commit message keeps its own quoting.
+    return redacted if _REDACTED in redacted else text
+
+
+def _redact_word(word: str, depth: int) -> str:
     header = _SECRET_HEADER_RE.match(word)
     if header is not None:
         return f"{header.group(1)}{_REDACTED}"
-    option, equals, _value = word.partition("=")
+    option, equals, value = word.partition("=")
     if equals and option.startswith("-"):
         if option in _SECRET_VALUE_OPTIONS or _SECRET_WORD_RE.search(option):
             return f"{option}={_REDACTED}"
-        return _redact_urls(word)
+        return f"{option}={_redact_text(value, depth)}"
     assignment = _ASSIGNMENT_RE.match(word)
     if assignment is not None:
         # Environment assignments (``KEY=value``) often carry credentials.
         return f"{assignment.group(1)}={_REDACTED}"
-    return _redact_urls(word)
+    return _redact_text(word, depth)
 
 
 def redact_command(command: str, *, _depth: int = 0) -> str:
     """Drop credential values from a shell command shown to bots.
 
     Values of ``-u``/``-H``/``--token``-style options, ``KEY=value``
-    assignments, URL userinfo and secret query parameters are replaced. A
-    command that does not split into words keeps only its first word.
+    assignments, URL userinfo and secret query parameters are replaced, also in
+    arguments that are commands themselves (``ssh host "..."``). A command that
+    does not split into words keeps only its first word.
     """
     from omnigent.policies.builtins._shell import (
         real_invocation_tokens,
@@ -451,7 +476,7 @@ def redact_command(command: str, *, _depth: int = 0) -> str:
             redacted.append(word)
             hide_next = True
             continue
-        redacted.append(_redact_word(word))
+        redacted.append(_redact_word(word, _depth))
     return shlex.join(redacted)
 
 

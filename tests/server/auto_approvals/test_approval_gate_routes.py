@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -680,6 +681,15 @@ async def test_ac_aap_013_answer_to_an_overdue_row_is_already_resolved(world: Wo
         'bash -c "curl -u admin:hunter2 https://h/x"',
         'env A=1 bash -lc "curl -u admin:hunter2 https://h/x"',
         'sh -c "echo ok;curl -u admin:hunter2 https://h/x"',
+        'ssh host "curl -u admin:hunter2 https://h/x"',
+        "ssh host 'echo ok; mysql -phunter2 app'",
+        "ssh host 'bash -c \"curl -u admin:hunter2 h\"'",
+        "xargs -I{} sh -c 'curl -u admin:hunter2 {}'",
+        "docker run --rm img sh -c 'curl -u admin:hunter2 h'",
+        "find . -exec sh -c 'curl -u admin:hunter2 h' ;",
+        "tool --command='curl -u admin:hunter2 h'",
+        "ssh host 'curl -u admin:hunter2 h # it\\'s'",
+        "ssh host 'curl -u admin:hunter2 https://user:x@h'",
         "curl -u user:hunter2 https://example.com",
         "curl -uuser:hunter2 https://example.com",
         "curl https://user:hunter2@example.com/x",
@@ -711,6 +721,19 @@ async def test_ac_aap_009_args_summary_redacts_url_userinfo_and_keeps_plain_comm
     assert git["command"] == "git push -u origin feature"
     port = approval_gate.args_summary({"command": "psql -p 5432 appdb"})
     assert port["command"] == "psql -p 5432 appdb"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m 'fix: keep the user'\"'\"'s token count'",
+        "git commit -m 'fix: a; b (c) && d'",
+        "ssh host 'ls -la /srv && df -h'",
+    ],
+)
+async def test_args_summary_keeps_text_without_credentials(command: str) -> None:
+    summary = approval_gate.args_summary({"command": command})
+    assert shlex.split(summary["command"]) == shlex.split(command)
 
 
 # ── AC-AAP-008 / 011: a reused elicitation id is bound to its call ───
