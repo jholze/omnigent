@@ -172,7 +172,7 @@ def remove_project_from_agent_scopes(session: Session, project_id: str) -> None:
         row.project_ids = encode_project_ids([item for item in current if item != project_id])
 
 
-def _owner_has_projects(session: Session, owner_id: str, project_ids: Collection[str]) -> bool:
+def owner_has_projects(session: Session, owner_id: str, project_ids: Collection[str]) -> bool:
     """Whether every id in *project_ids* is a project *owner_id* owns."""
     from omnigent.server.auth import RESERVED_USER_LOCAL
 
@@ -757,7 +757,7 @@ class SqlAlchemyChatStore(ChatStore):
             )
             if active is not None and int(active) >= agent_account_limit():
                 return AccountWriteResult(AccountStatus.LIMIT)
-            if project_ids is not None and not _owner_has_projects(session, owner_id, project_ids):
+            if project_ids is not None and not owner_has_projects(session, owner_id, project_ids):
                 return AccountWriteResult(AccountStatus.PROJECT_NOT_FOUND)
             row = SqlChatAgentAccount(
                 id=account_id,
@@ -845,7 +845,7 @@ class SqlAlchemyChatStore(ChatStore):
                 return AccountWriteResult(AccountStatus.NOT_FOUND)
             if row.revoked_at is not None:
                 return AccountWriteResult(AccountStatus.REVOKED_ACCOUNT)
-            if project_ids is not None and not _owner_has_projects(session, owner_id, project_ids):
+            if project_ids is not None and not owner_has_projects(session, owner_id, project_ids):
                 return AccountWriteResult(AccountStatus.PROJECT_NOT_FOUND)
             row.project_ids = encode_project_ids(project_ids)
             session.flush()

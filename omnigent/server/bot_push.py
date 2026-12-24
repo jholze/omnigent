@@ -1,7 +1,8 @@
 """Server-side session -> bot push (ADR-0012 3.7).
 
 :func:`publish` writes one ``chat_agent_outbox`` row per event x project member
-bot with a callback (and per matching server-level target). The dispatcher
+bot with a callback, per unscoped bot of the project owner with a usable
+callback, and per matching server-level target. The dispatcher
 task leases due rows and POSTs them; failures back off exponentially with
 jitter and dead-letter after the last attempt. Pull (``approvals_pending``,
 ``pending_elicitations``) stays the fallback.
@@ -411,7 +412,8 @@ def publish(
     """Write one outbox row per member bot with a callback and per server target.
 
     Sync; run it off the event loop. Scoped bots outside *project_id* get
-    nothing. Unscoped accounts with a usable callback are included.
+    nothing. Unscoped accounts with a usable callback are included when their
+    owner owns the project.
 
     :param message: Short status for ``grokbot_routine`` (an id, never model text).
     :returns: The inserted event ids.

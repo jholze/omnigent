@@ -28,6 +28,7 @@ from omnigent.server.bot_push import BotPushSettings
 from omnigent.stores.approval_store import ApprovalStore
 from omnigent.stores.bot_push_store import BotPushStore
 from omnigent.stores.onboarding_store import OnboardingRecord, OnboardingStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.auto_approvals.testkit import (
     Bot,
     World,
@@ -736,13 +737,7 @@ async def test_ac_aap_031_claimed_batch_finishes_inside_the_lease(timeout_second
 
 
 def _drop_project_scope(world: World, bot: Bot) -> None:
-    with Session(get_or_create_engine(world.db_uri)) as session:
-        session.execute(
-            update(SqlChatAgentAccount)
-            .where(SqlChatAgentAccount.id == bot.account_id)
-            .values(project_ids=None)
-        )
-        session.commit()
+    _set_account_columns(world, bot, project_ids=None)
 
 
 def _set_account_columns(world: World, bot: Bot, **values: Any) -> None:
@@ -841,10 +836,11 @@ async def test_unscoped_grokbot_routine_receives_pushes_with_no_scoped_members(
     assert request.headers["authorization"] == "Bearer routine-token"
 
 
-async def test_unscoped_omnigent_signed_receives_signed_pushes_for_any_project(
-    world: World,
+@pytest.mark.parametrize("callback_type", [bot_push.OMNIGENT_SIGNED, None])
+async def test_unscoped_omnigent_signed_receives_signed_pushes_for_each_owned_project(
+    world: World, callback_type: str | None
 ) -> None:
-    """An unscoped signed callback is pushed, with a valid signature, for every project."""
+    """Signed pushes cover every project of the owner; a NULL type counts as signed."""
     bot = _unscoped_callback(
         world,
         "unscoped-signed",
@@ -853,7 +849,9 @@ async def test_unscoped_omnigent_signed_receives_signed_pushes_for_any_project(
         callback_auth=None,
         issue_secret=True,
     )
+    _set_account_columns(world, bot, callback_type=callback_type)
     other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(world.db_uri).create(other, "second-project", JENS)
     projects = (world.project_id, other)
 
     inserted = [
@@ -923,6 +921,44 @@ async def test_unscoped_account_without_a_usable_callback_gets_no_outbox_row(
     assert world.deliveries(bot) == []
     members = ApprovalStore(world.db_uri).project_members(world.project_id, include_unscoped=True)
     assert bot.account_id not in {member.account_id for member in members}
+
+
+async def test_unscoped_account_never_receives_another_owners_project(world: World) -> None:
+    """An unscoped bot has its owner's rights, so foreign projects stay private."""
+    bot = _unscoped_callback(
+        world,
+        "unscoped-foreign",
+        port=9413,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        issue_secret=True,
+    )
+    _set_account_columns(world, bot, owner_id=ANNA)
+    own_project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(world.db_uri).create(own_project, "annas-project", ANNA)
+
+    assert _publish(world, "approval.requested", "foreign") == []
+    assert _publish(world, "session.completed", "unknown", project_id=uuid.uuid4().hex) == []
+    assert len(_publish(world, "session.completed", "own", project_id=own_project)) == 1
+
+
+async def test_revoked_unscoped_account_gets_no_push(world: World) -> None:
+    """Revocation stops new rows and a row that was already queued."""
+    bot = _unscoped_callback(
+        world,
+        "unscoped-revoked",
+        port=9414,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        issue_secret=True,
+    )
+    assert len(_publish(world, "session.completed", "before-revoke")) == 1
+    _set_account_columns(world, bot, revoked_at=now_epoch_us())
+
+    assert _publish(world, "session.completed", "after-revoke") == []
+    await world.deliver()
+    assert world.receivers.requests[9414] == []
+    assert [row.last_error_code for row in world.deliveries(bot)] == ["account_revoked"]
 
 
 async def test_unscoped_accounts_honor_push_events_and_onboarding_blocks(world: World) -> None:

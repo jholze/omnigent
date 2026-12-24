@@ -5,8 +5,8 @@ Backs ADR-0012. ``claim`` is an atomic compare-and-set on
 Membership follows the onboarding gate: an agent account is a member of
 project P when it is not revoked, P is in its ``project_ids``, and its
 onboarding row for P is ``active`` or absent. Bot push may also include a
-non-revoked unscoped account (``project_ids`` NULL) that has a usable
-callback. The approval gate does not.
+non-revoked unscoped account (``project_ids`` NULL) with a usable callback
+when its owner owns P. The approval gate does not.
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
-from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids
+from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids, owner_has_projects
 
 PENDING_BOT = "pending_bot"
 TIMEOUT = "timeout"
@@ -343,8 +343,9 @@ class ApprovalStore:
         """Return every member bot of *project_id*, oldest account first.
 
         With *include_unscoped*, also return non-revoked accounts whose
-        ``project_ids`` is NULL when they have a usable callback. The default
-        leaves those accounts out.
+        ``project_ids`` is NULL when they have a usable callback and their
+        owner owns *project_id*: an unscoped account has its owner's rights,
+        not server-wide ones. The default leaves those accounts out.
         """
         with self._session("list_project_member_bots") as session:
             statement = select(SqlChatAgentAccount).where(
@@ -359,7 +360,8 @@ class ApprovalStore:
             candidates = [
                 row
                 for row in accounts
-                if _is_member_row(row, project_id, include_unscoped=include_unscoped)
+                if project_id in (decode_project_ids(row.project_ids) or ())
+                or (include_unscoped and _is_unscoped_recipient(session, row, project_id))
             ]
             if not candidates:
                 return []
@@ -414,16 +416,17 @@ def _unscoped_callback_usable(row: SqlChatAgentAccount) -> bool:
         return False
     if row.callback_type == "grokbot_routine":
         return bool(row.callback_auth)
-    if row.callback_type == "omnigent_signed":
-        return row.push_secret_version is not None
-    return False
+    # Delivery treats a NULL type as ``omnigent_signed``.
+    return row.push_secret_version is not None
 
 
-def _is_member_row(row: SqlChatAgentAccount, project_id: str, *, include_unscoped: bool) -> bool:
-    """Scoped membership, plus a usable unscoped callback when requested."""
-    if project_id in (decode_project_ids(row.project_ids) or ()):
-        return True
-    return include_unscoped and row.project_ids is None and _unscoped_callback_usable(row)
+def _is_unscoped_recipient(session: Session, row: SqlChatAgentAccount, project_id: str) -> bool:
+    """True for an unscoped account with a usable callback whose owner owns *project_id*."""
+    return (
+        row.project_ids is None
+        and _unscoped_callback_usable(row)
+        and owner_has_projects(session, row.owner_id, (project_id,))
+    )
 
 
 def _blocked_accounts(session: Session, project_id: str, account_ids: list[str]) -> set[str]:
