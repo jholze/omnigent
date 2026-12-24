@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.policies import approval_policy
 from omnigent.policies.approval_policy import (
     ApprovalPolicy,
     ApprovalPolicyError,
@@ -1493,8 +1494,12 @@ def test_push_to_a_protected_branch_by_short_ref(base_policy, workspace, refspec
         "sed-open-classes",
     ],
 )
-def test_long_commands_are_classified_in_bounded_time(base_policy, workspace, command, risk):
+def test_long_commands_are_classified_in_bounded_time(
+    base_policy, workspace, monkeypatch, command, risk
+):
     """CPU time, so a busy machine does not fail the test; quadratic scans took 8 s and more."""
+    # The parser itself must stay linear, also beyond the length limit.
+    monkeypatch.setattr(approval_policy, "MAX_COMMAND_CHARS", 1_000_000)
     started = time.thread_time()
     decision = _bash(base_policy, workspace, command)
     assert time.thread_time() - started < 4
@@ -1624,3 +1629,50 @@ def test_env_options_before_a_split_string_count(base_policy, workspace, split, 
 )
 def test_env_split_string_command_is_still_classified(base_policy, workspace, command, risk):
     assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+# ── Commands that are too long to parse ──────────────────────────────
+
+_FILLER = " word" * 4_000
+
+
+@pytest.mark.parametrize(
+    ("command", "risk", "rule_id"),
+    [
+        (f"echo{_FILLER}", RiskClass.R2, "r2.command_too_long"),
+        (f"git commit -m 'Explain{_FILLER}'", RiskClass.R2, "r2.command_too_long"),
+        (f"cat > notes.md <<'EOF'\ntokens{_FILLER}\nEOF", RiskClass.R2, "r2.command_too_long"),
+        (f"echo{_FILLER}; git push --force", RiskClass.R3, "r3.unresolved_destructive"),
+        (f"rm -rf x; echo{_FILLER}", RiskClass.R3, "r3.unresolved_destructive"),
+        (f"echo{_FILLER}; curl localhost:6767", RiskClass.R3, "r3.protected_port"),
+        (f"echo{_FILLER}; cat '.env'", RiskClass.R3, "r3.secret_file"),
+        (f"echo{_FILLER} >.git/hooks/pre-commit", RiskClass.R3, "r3.protected_path"),
+        (f"cp{_FILLER} .omnigent/approval-policy.yaml", RiskClass.R3, "r3.protected_path"),
+    ],
+)
+def test_too_long_commands_need_approval(base_policy, workspace, command, risk, rule_id):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (risk, rule_id)
+
+
+def test_length_limit_is_exact(base_policy, workspace):
+    command = "echo " + "a" * (approval_policy.MAX_COMMAND_CHARS - 5)
+    assert _bash(base_policy, workspace, command).risk_class is RiskClass.R0
+    assert _bash(base_policy, workspace, command + "a").rule_id == "r2.command_too_long"
+
+
+def test_forbidden_text_is_found_at_every_window_position(base_policy, workspace):
+    for offset in range(16_384, 16_384 + 4_096, 97):
+        command = "echo " + "a" * offset + "; git push --force; echo " + "b" * 5_000
+        assert _bash(base_policy, workspace, command).risk_class is RiskClass.R3, offset
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["git ", "ls [", "[", "a/", "$'", "rm x", "gh pr ", "<", "deploy", "https://a", "$X git "],
+)
+def test_too_long_commands_take_bounded_time(base_policy, workspace, text):
+    started = time.thread_time()
+    risk = _bash(base_policy, workspace, text * (200_000 // len(text))).risk_class
+    assert time.thread_time() - started < 4
+    assert risk in (RiskClass.R2, RiskClass.R3)

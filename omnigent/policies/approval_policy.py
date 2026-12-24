@@ -65,6 +65,13 @@ _EXPANSION_FOLLOWERS = frozenset("_{(@*#?$!-")
 _GLOB_CHARS = frozenset("*?[")
 # Destructive commands spotted in raw text, for segments whose words cannot be
 # trusted (expansions, substitutions, unparseable syntax).
+# A longer command is not parsed: it needs approval, so it cannot tie up the server.
+MAX_COMMAND_CHARS = 16_384
+_LONG_COMMAND_WINDOW_CHARS = 2_048
+_LONG_COMMAND_OVERLAP_CHARS = 512
+# No system opens a longer path.
+_MAX_PATH_CHARS = 4_096
+
 _DESTRUCTIVE_TEXT_PATTERNS = (
     re.compile(r"(?<![\w.-])git\b(?![^;&|\n]*\bstash\b)[^;&|\n]*?\bpush\b"),
     re.compile(r"(?<![\w.-])gh\b[^;&|\n]*?\bpr\s+merge\b"),
@@ -690,6 +697,8 @@ def classify(
             command = shlex.join(command)
         if not isinstance(command, str) or not command.strip():
             return Classification(RiskClass.R2, "r2.shell_unparseable")
+        if len(command) > MAX_COMMAND_CHARS:
+            return _classify_long_command(policy, command, roots)
         return classify_command(policy, command, roots)
     if tool_name in policy.network_tools:
         url = args.get("url")
@@ -1065,6 +1074,32 @@ def _glob_may_hit_protected(words: Iterable[ShellWord]) -> bool:
                     return True
             inside = inside or part in guarded
     return False
+
+
+def _classify_long_command(
+    policy: ApprovalPolicy, command: str, roots: Sequence[str]
+) -> Classification:
+    """R2 for a command that is too long to parse, or R3 when its text shows why.
+
+    Every word counts as a path it could write, except in here-document bodies. The
+    text patterns run on overlapping windows, which keeps the time linear.
+    """
+    step = _LONG_COMMAND_WINDOW_CHARS - _LONG_COMMAND_OVERLAP_CHARS
+    for start in range(0, len(command), step):
+        window = command[start : start + _LONG_COMMAND_WINDOW_CHARS]
+        if protected := _protected_context(policy, window):
+            return protected
+        if _mentions_destructive(window):
+            return Classification(RiskClass.R3, "r3.unresolved_destructive")
+    text = command.replace("\\\n", "")
+    if re.search(r"<<(?!<)", text):
+        text = text.split("\n", 1)[0]
+    for word in dict.fromkeys(re.split(r"[\s;&|()<>'\"`=]+", text)):
+        if 0 < len(word) <= _MAX_PATH_CHARS and not word.startswith("-"):
+            path_class = _classify_path(policy, word, roots, write=True)
+            if path_class.risk_class is RiskClass.R3:
+                return path_class
+    return Classification(RiskClass.R2, "r2.command_too_long")
 
 
 def classify_command(

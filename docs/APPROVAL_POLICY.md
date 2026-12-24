@@ -105,6 +105,10 @@ are often harmless:
 
 - Here-documents and here-strings, e.g. a commit message passed with
   `git commit -F - <<EOF`, are unparseable shell.
+- Commands longer than 16,384 characters are not parsed (`r2.command_too_long`), and
+  bots see only their first word. A push, PR merge, recursive `rm`, protected port,
+  deploy, external send or a protected or secret path in the text is still R3, even
+  when the text only mentions it.
 - Any `$` expansion, including `$?`, `$$`, `$1` and `$PWD`, even in an argument
   that is not a path.
 - Commands run through wrappers the parser does not model, such as `xargs`,

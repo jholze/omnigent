@@ -921,8 +921,10 @@ async def test_redact_command_preserves_operators(command, operators):
     ],
     ids=["query", "host", "words", "nested", "oversized", "header", "nested-header"],
 )
-async def test_redacting_a_long_command_is_bounded(command):
+async def test_redacting_a_long_command_is_bounded(command, monkeypatch):
     """32 KB and more; measured in CPU time so a busy machine does not fail the test."""
+    # The redaction itself must stay linear, also beyond the length limit.
+    monkeypatch.setattr(approval_gate, "MAX_COMMAND_CHARS", 65_536)
     started = time.thread_time()
     summary = approval_gate.args_summary({"command": command})
     assert time.thread_time() - started < 4
@@ -1008,8 +1010,9 @@ _LONG_HEADER_WORD = "x-" + "key" * 21_000
     ],
     ids=["direct", "quoted", "ssh", "bash", "nested-twice"],
 )
-async def test_redacting_a_long_header_word_keeps_the_event_loop_free(command):
+async def test_redacting_a_long_header_word_keeps_the_event_loop_free(command, monkeypatch):
     """A regex holds the GIL, so a slow one would stop the loop even from a thread."""
+    monkeypatch.setattr(approval_gate, "MAX_COMMAND_CHARS", 65_536)
     worker = asyncio.create_task(
         asyncio.to_thread(approval_gate.args_summary, {"command": command})
     )
@@ -1041,3 +1044,9 @@ async def test_header_words_hide_only_credentials(word, expected):
     nested = approval_gate.redact_command(f"ssh h {shlex.quote(f'http h {shlex.quote(word)}')}")
     assert ("hunter2" in word) == ("[redacted]" in nested)
     assert "hunter2" not in nested
+
+
+async def test_a_command_over_the_length_limit_shows_only_its_name():
+    command = "curl h " + "a" * (approval_gate.MAX_COMMAND_CHARS - 7)
+    assert approval_gate.redact_command(command) == command
+    assert approval_gate.redact_command(command + "a") == "curl [redacted]"
