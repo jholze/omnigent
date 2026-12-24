@@ -54,7 +54,8 @@ test LOC; fewer lines alone do not establish adequate coverage.
 
 ## React versions (web)
 
-- Web unit tests run on React 19; the app still ships React 18. Code must work on both.
+- This fork ships React 19 (`pnpm-workspace.yaml` has the version) and runs web unit tests on
+  it; upstream still ships React 18. Code must work on both.
 - Lint blocks React-19-only exports. It can't catch these, which pass unit tests and break
   on 18: `ref` as a plain prop (use `forwardRef`), `<Context value>` as a provider (use
   `.Provider`), and ref callbacks that return a cleanup (18 ignores it).
@@ -342,8 +343,6 @@ of upstream, see [docs/fork-features.md](docs/fork-features.md).
   `python3 .github/fork/scripts/auto_label.py backfill --repo jholze/omnigent --apply`.
 
 ## Local orchestration (jholze fork)
-
-The fork ships React 19.3.1 as specified in `pnpm-workspace.yaml`.
 
 Fork-only section; keep it when syncing from upstream.
 
