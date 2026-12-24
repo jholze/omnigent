@@ -4,7 +4,9 @@ Backs ADR-0012. ``claim`` is an atomic compare-and-set on
 ``status = 'pending_bot'`` so the first answer wins across processes.
 Membership follows the onboarding gate: an agent account is a member of
 project P when it is not revoked, P is in its ``project_ids``, and its
-onboarding row for P is ``active`` or absent.
+onboarding row for P is ``active`` or absent. Bot push may also include a
+non-revoked unscoped account (``project_ids`` NULL) that has a usable
+callback. The approval gate does not.
 """
 
 from __future__ import annotations
@@ -335,22 +337,29 @@ class ApprovalStore:
         workspace = parsed.get("workspace") if isinstance(parsed, dict) else None
         return workspace if isinstance(workspace, str) and workspace else None
 
-    def project_members(self, project_id: str) -> list[ProjectMember]:
-        """Return every member bot of *project_id*, oldest account first."""
+    def project_members(
+        self, project_id: str, *, include_unscoped: bool = False
+    ) -> list[ProjectMember]:
+        """Return every member bot of *project_id*, oldest account first.
+
+        With *include_unscoped*, also return non-revoked accounts whose
+        ``project_ids`` is NULL when they have a usable callback. The default
+        leaves those accounts out.
+        """
         with self._session("list_project_member_bots") as session:
+            statement = select(SqlChatAgentAccount).where(
+                SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                SqlChatAgentAccount.revoked_at.is_(None),
+            )
+            if not include_unscoped:
+                statement = statement.where(SqlChatAgentAccount.project_ids.is_not(None))
             accounts = session.execute(
-                select(SqlChatAgentAccount)
-                .where(
-                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                    SqlChatAgentAccount.revoked_at.is_(None),
-                    SqlChatAgentAccount.project_ids.is_not(None),
-                )
-                .order_by(SqlChatAgentAccount.created_at, SqlChatAgentAccount.id)
+                statement.order_by(SqlChatAgentAccount.created_at, SqlChatAgentAccount.id)
             ).scalars()
             candidates = [
                 row
                 for row in accounts
-                if project_id in (decode_project_ids(row.project_ids) or ())
+                if _is_member_row(row, project_id, include_unscoped=include_unscoped)
             ]
             if not candidates:
                 return []
@@ -397,6 +406,24 @@ class ApprovalStore:
                 ).scalars()
             }
             return [project for project in projects if project not in inactive]
+
+
+def _unscoped_callback_usable(row: SqlChatAgentAccount) -> bool:
+    """True when a NULL ``project_ids`` account has a URL and a deliverable callback."""
+    if not row.webhook_url:
+        return False
+    if row.callback_type == "grokbot_routine":
+        return bool(row.callback_auth)
+    if row.callback_type == "omnigent_signed":
+        return row.push_secret_version is not None
+    return False
+
+
+def _is_member_row(row: SqlChatAgentAccount, project_id: str, *, include_unscoped: bool) -> bool:
+    """Scoped membership, plus a usable unscoped callback when requested."""
+    if project_id in (decode_project_ids(row.project_ids) or ()):
+        return True
+    return include_unscoped and row.project_ids is None and _unscoped_callback_usable(row)
 
 
 def _blocked_accounts(session: Session, project_id: str, account_ids: list[str]) -> set[str]:

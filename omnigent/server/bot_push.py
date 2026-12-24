@@ -410,7 +410,8 @@ def publish(
 ) -> list[str]:
     """Write one outbox row per member bot with a callback and per server target.
 
-    Sync; run it off the event loop. Bots outside *project_id* get nothing.
+    Sync; run it off the event loop. Scoped bots outside *project_id* get
+    nothing. Unscoped accounts with a usable callback are included.
 
     :param message: Short status for ``grokbot_routine`` (an id, never model text).
     :returns: The inserted event ids.
@@ -426,7 +427,9 @@ def publish(
     if project_id:
         from omnigent.stores.approval_store import ApprovalStore
 
-        members = ApprovalStore(store.storage_location).project_members(project_id)
+        members = ApprovalStore(store.storage_location).project_members(
+            project_id, include_unscoped=True
+        )
         for member in members:
             if not member.webhook_url:
                 continue
