@@ -577,9 +577,11 @@ def _skip_flag_wrapper_args(
             # Long options take a separate value only in the ``--flag value``
             # form; ``--flag=value`` is a single token needing no lookahead.
             name, equals, attached = flag.partition("=")
-            if name in capture_flags:
+            # GNU also accepts abbreviations such as ``--split``.
+            captures = len(name) > 2 and any(option.startswith(name) for option in capture_flags)
+            if captures:
                 captured = attached if equals else _value_at(tokens, index)
-            if flag in value_flags and index < len(tokens):
+            if (flag in value_flags or (captures and not equals)) and index < len(tokens):
                 index += 1
             if captured is not None:
                 return index, captured
@@ -698,9 +700,11 @@ def unwrap_shell_command(tokens: list[str]) -> str | None:
         )
         if split_string is None:
             return None
-        # env inserts the split words before the remaining argv. Those words
-        # can contain more env options, while later arguments belong to the command.
-        return f"env {split_string} {shlex.join(tokens[index:])}"
+        # Keep the options before ``-S`` (``env -P ./bin -S "cat f"``); the split words
+        # follow them and can hold more options, then come the command's arguments.
+        separate = tokens[index - 1] == split_string
+        options = tokens[1 : index - (2 if separate else 1)]
+        return f"{shlex.join(['env', *options])} {split_string} {shlex.join(tokens[index:])}"
     if head in SHELL_INTERPRETERS:
         return _interpreter_command_string(tokens)
     if head == "eval":

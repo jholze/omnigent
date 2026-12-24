@@ -1842,10 +1842,16 @@ def _long_option(arg: str, option: str) -> bool:
     return len(name) > 2 and option.startswith(name) and name.startswith("--")
 
 
-def _sed_regex_end(script: str, position: int, delimiter: str) -> tuple[int, bool]:
-    """Index after the closing delimiter (-1 without one) and whether it is ambiguous.
+def _sed_regex_end(
+    script: str, position: int, delimiter: str, last_class_ends: Mapping[str, int]
+) -> tuple[int, bool, bool]:
+    """Index after the closing delimiter (-1 without one), whether it is ambiguous, and
+    whether a ``[...]`` reading is possible at all.
 
     BSD sed reads a delimiter inside ``[...]`` as a literal; GNU sed ends there.
+
+    :param last_class_ends: Last index of ``:]``, ``.]`` and ``=]`` in *script* by first
+        character; empty to read every ``[`` as a plain character.
     """
     early = -1
     in_set = False
@@ -1854,22 +1860,25 @@ def _sed_regex_end(script: str, position: int, delimiter: str) -> tuple[int, boo
         if char == "\\":
             position += 1
         elif char == delimiter and not in_set:
-            return position + 1, early >= 0
+            return position + 1, early >= 0, True
         elif char == delimiter and early < 0:
             early = position + 1
-        elif in_set and char == "[" and script[position + 1 : position + 2] in (":", ".", "="):
-            end = script.find(script[position + 1] + "]", position + 2)
-            position = end + 1 if end >= 0 else position
+        elif (
+            in_set
+            and char == "["
+            and last_class_ends.get(script[position + 1 : position + 2], -1) >= position + 2
+        ):
+            position = script.find(script[position + 1] + "]", position + 2) + 1
         elif in_set:
             in_set = char != "]"
-        elif char == "[":
+        elif char == "[" and last_class_ends:
             in_set = True
             if script[position + 1 : position + 2] == "^":
                 position += 1
             if script[position + 1 : position + 2] == "]":
                 position += 1
         position += 1
-    return early, True
+    return early, True, False
 
 
 _SED_SEPARATORS_RE = re.compile(r"[;\s{}]*")
@@ -1887,13 +1896,19 @@ def _sed_action(script: str) -> str | None:
     """Return a write target, an empty string for other risks, or None for reads."""
     position = 0
     harmless: str | None = None
+    # Emptied once a ``[`` stays open to the end: BSD sed rejects such a script, so
+    # only the GNU reading is left, and no later expression is scanned to the end.
+    last_class_ends: Mapping[str, int] = {char: script.rfind(char + "]") for char in ":.="}
     while position < len(script):
         position = _match_end(_SED_SEPARATORS_RE, script, position)
         for _ in range(2):
             if script[position : position + 1] == "/":
-                position, ambiguous = _sed_regex_end(script, position + 1, "/")
+                position, ambiguous, closed = _sed_regex_end(
+                    script, position + 1, "/", last_class_ends
+                )
                 if position < 0:
                     return ""
+                last_class_ends = last_class_ends if closed else {}
                 harmless = "" if ambiguous else harmless
             elif _SED_LINE_ADDRESS_RE.match(script, position):
                 position = _match_end(_SED_LINE_ADDRESS_RE, script, position)
@@ -1911,9 +1926,12 @@ def _sed_action(script: str) -> str | None:
             delimiter = script[position]
             position += 1
             if command == "s":
-                position, ambiguous = _sed_regex_end(script, position, delimiter)
+                position, ambiguous, closed = _sed_regex_end(
+                    script, position, delimiter, last_class_ends
+                )
                 if position < 0:
                     return ""
+                last_class_ends = last_class_ends if closed else {}
                 harmless = "" if ambiguous else harmless
             for _ in range(1 if command == "s" else 2):
                 while position < len(script) and script[position] != delimiter:

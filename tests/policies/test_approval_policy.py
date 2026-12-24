@@ -7,6 +7,7 @@ server integration tests only prove the routes act on the decision.
 from __future__ import annotations
 
 import logging
+import shlex
 import time
 from pathlib import Path
 
@@ -1315,6 +1316,9 @@ def test_abbreviated_git_options(base_policy, workspace, command, risk, rule_id)
         ("sed -n '/[/]/w out' f", RiskClass.R2),
         ("sed -n 's/[\\]/]/;/w out' f", RiskClass.R2),
         ("sed -l 'w out' f", RiskClass.R2),
+        ("sed '/[/p;w .git/config' f", RiskClass.R3),
+        ("sed 's/[/x/;s/[/y/w .git/config' f", RiskClass.R3),
+        ("sed 's/[/x/;/[/w .omnigent/approval-policy.yaml' f", RiskClass.R3),
         ("sed 's/[a-z]/x/g' f", RiskClass.R0),
         ("sed -n '/[[:alpha:]]/,/x/p' f", RiskClass.R0),
     ],
@@ -1471,6 +1475,9 @@ def test_push_to_a_protected_branch_by_short_ref(base_policy, workspace, refspec
         ("find . " + "-exec find . " * 1000, RiskClass.R2),
         ("time " + "-o time " * 1000 + "ls", RiskClass.R2),
         ("env " + "-u env " * 4000 + "ls", RiskClass.R0),
+        ("sed -n '" + "/[/p;" * 12_000 + "' f", RiskClass.R2),
+        ("sed '" + "s/[/x/;" * 9_000 + "w .git/config' f", RiskClass.R3),
+        ("sed '" + "/[[:" * 15_000 + "/p' f", RiskClass.R2),
     ],
     ids=[
         "pipes",
@@ -1481,6 +1488,9 @@ def test_push_to_a_protected_branch_by_short_ref(base_policy, workspace, refspec
         "find-exec",
         "time-options",
         "env-options",
+        "sed-open-addresses",
+        "sed-open-substitutions",
+        "sed-open-classes",
     ],
 )
 def test_long_commands_are_classified_in_bounded_time(base_policy, workspace, command, risk):
@@ -1571,3 +1581,46 @@ def test_many_copy_targets_and_globs_are_classified_in_bounded_time(base_policy,
     assert _bash(base_policy, workspace, copies).risk_class is RiskClass.R2
     assert _bash(base_policy, workspace, "ls" + " many/f*" * 400).risk_class is RiskClass.R0
     assert time.thread_time() - started < 4
+
+
+@pytest.mark.parametrize(
+    "split",
+    ["-S {}", "-iS {}", "-S{}", "--split-string {}", "--split-string={}", "--split={}"],
+)
+@pytest.mark.parametrize(
+    ("options", "command"),
+    [
+        ("-P ./bin", "'cat f'"),
+        ("-P./bin", "'git status'"),
+        ("-iP ./bin", "'cat f'"),
+        ("-C .omnigent", "'tee approval-policy.yaml'"),
+        ("--chdir=.git/hooks", "'tee pre-commit'"),
+        ("--chdir .git/hooks", "'tee pre-commit'"),
+        ("-u X -C .git/hooks -i", "'tee pre-commit'"),
+    ],
+)
+def test_env_options_before_a_split_string_count(base_policy, workspace, split, options, command):
+    for wrapper in ("env", "nohup /usr/bin/env", "bash -c"):
+        text = f"{'env' if wrapper == 'bash -c' else wrapper} {options} {split.format(command)}"
+        if wrapper == "bash -c":
+            text = f"bash -c {shlex.quote(text)}"
+        decision = _bash(base_policy, workspace, text)
+        assert (decision.risk_class, decision.rule_id) == (
+            RiskClass.R2,
+            "r2.command_environment",
+        ), text
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ("env -S 'cat f'", RiskClass.R0),
+        ("env -u X -i -S 'cat f'", RiskClass.R0),
+        ("env -S '-P ./bin cat' f", RiskClass.R2),
+        ("env -P ./bin -S '-i -S \"cat f\"'", RiskClass.R2),
+        ("env -C .omnigent -S 'cat .env'", RiskClass.R3),
+        ("env --split='curl https://example.com'", RiskClass.R2),
+    ],
+)
+def test_env_split_string_command_is_still_classified(base_policy, workspace, command, risk):
+    assert _bash(base_policy, workspace, command).risk_class is risk
