@@ -579,9 +579,13 @@ def _protected_glob_match(view: str, pattern: str) -> bool:
     """
     folded = view.casefold()
     pattern = _expand_home(pattern).casefold()
-    return _glob_match(folded, pattern) or (
+    if _glob_match(folded, pattern) or (
         pattern.endswith("/**") and _glob_match(folded + "/", pattern)
-    )
+    ):
+        return True
+    # ``.omnigent`` holds the policy file: replacing the directory replaces the file.
+    directory = pattern.rpartition("/")[0]
+    return directory.endswith("/.omnigent") and _glob_match(folded, directory)
 
 
 def _is_protected_write(policy: ApprovalPolicy, *paths: str) -> bool:
@@ -743,16 +747,18 @@ class ShellWord:
 _NO_FLAGS = {"expands": False, "tilde": False, "glob": False, "brace": False}
 
 
-def _starts_brace_expansion(text: str, index: int) -> bool:
-    """An unquoted ``{`` with an unquoted ``,`` or ``..`` before its matching ``}``.
+def _brace_expansion_starts(text: str) -> frozenset[int]:
+    """Positions of each unquoted ``{`` with a ``,`` or ``..`` before its matching ``}``.
 
     Quoted spans (``{"/etc",x}``) are skipped, not treated as the end of the word;
     nested braces count too. Over-flagging only makes a call stricter.
     """
-    depth = 1
+    starts: set[int] = set()
+    open_braces: list[int] = []
+    # Open braces that hold a separator; it counts for the enclosing ones as well.
+    separated = 0
     quote: str | None = None
-    found = False
-    position = index + 1
+    position = 0
     while position < len(text):
         char = text[position]
         if quote is not None:
@@ -765,17 +771,20 @@ def _starts_brace_expansion(text: str, index: int) -> bool:
         elif char in "'\"":
             quote = char
         elif char.isspace():
-            return False
+            open_braces.clear()
+            separated = 0
         elif char == "{":
-            depth += 1
+            open_braces.append(position)
         elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return found
+            if open_braces:
+                start = open_braces.pop()
+                if separated > len(open_braces):
+                    starts.add(start)
+                    separated = len(open_braces)
         elif char == "," or text.startswith("..", position):
-            found = True
+            separated = len(open_braces)
         position += 1
-    return False
+    return frozenset(starts)
 
 
 def _starts_expansion(text: str, index: int) -> bool:
@@ -811,6 +820,7 @@ def shell_words(segment: str) -> list[ShellWord]:
     flags = dict(_NO_FLAGS)
     in_word = quoted = joined = False
     quote: str | None = None
+    brace_starts = _brace_expansion_starts(segment)
     index = 0
     while index < len(segment):
         char = segment[index]
@@ -865,7 +875,7 @@ def shell_words(segment: str) -> list[ShellWord]:
                 if char == "=" and not buf and segment[index + 1 : index + 2].isalpha():
                     flags["expands"] = True  # zsh ``=cmd`` expands to the command's path
                 flags["glob"] = flags["glob"] or char in _GLOB_CHARS
-                if char == "{" and _starts_brace_expansion(segment, index):
+                if index in brace_starts:
                     flags["brace"] = True
                 if char == "~" and not buf:
                     flags["tilde"] = True
@@ -1088,6 +1098,9 @@ def _segment_invocation(segment: str) -> list[str]:
         return []
 
 
+_PRINTERS = frozenset({"echo", "printf"})
+
+
 def _program_input_context(
     policy: ApprovalPolicy, command: str, segments: Sequence[str]
 ) -> Classification | None:
@@ -1096,6 +1109,13 @@ def _program_input_context(
     Read commands do not have their data checked on their own, so the text is checked
     here, once a shell or another program can execute it.
     """
+    data_commands = _data_commands(policy)
+    heads: list[str] = []
+    # First protected target in the text checked so far, printed or in any segment.
+    printed: Classification | None = None
+    named: Classification | None = None
+    checked = 0
+    substituted = False
     offset = 0
     for index, segment in enumerate(segments):
         start = command.index(segment, offset)
@@ -1103,20 +1123,27 @@ def _program_input_context(
         offset = start + len(segment)
         real = _segment_invocation(segment)
         head = real[0].rsplit("/", 1)[-1] if real else ""
+        heads.append(head)
         script = head in {"source", "."} or (
             head in SHELL_INTERPRETERS and unwrap_shell_command(real) is None
         )
-        passive = head in _data_commands(policy) or head == "tee"
+        passive = head in data_commands or head == "tee"
         if not script and (passive or not piped):
             continue
         # ``bash <(printf ...)``: the substituted command follows the program.
-        inputs = segments if segment.endswith("<") else segments[:index]
-        for text in inputs:
-            producer = _segment_invocation(text)
-            prints = bool(producer) and producer[0].rsplit("/", 1)[-1] in {"echo", "printf"}
-            if prints or (script and piped):
-                if protected := _protected_context(policy, text):
-                    return protected
+        following = segments[index + 1 :] if segment.endswith("<") and not substituted else ()
+        substituted = substituted or bool(following)
+        # Each segment is checked once, so a long chain stays linear.
+        while checked < index:
+            if protected := _protected_context(policy, segments[checked]):
+                named = named or protected
+                if heads[checked] in _PRINTERS:
+                    printed = printed or protected
+            checked += 1
+        if protected := (named if script and piped else printed):
+            return protected
+        if following and (protected := _protected_context(policy, "\n".join(following))):
+            return protected
     return None
 
 
@@ -1361,6 +1388,35 @@ def _paths_class(
     return result
 
 
+def _copy_destinations(args: Sequence[str], roots: Sequence[str]) -> list[str]:
+    """Paths ``cp``, ``mv`` or ``ln`` create inside a destination directory.
+
+    ``cp -r cfg/.omnigent .`` writes ``./.omnigent``, and ``cp -r cfg/. .`` writes
+    every entry of ``cfg``.
+    """
+    operands = [arg for arg in args if not arg.startswith("-")]
+    targets = [value for value in _option_values(args, ("--target-directory",), "t") if value]
+    if targets:
+        operands = [arg for arg in operands if arg not in targets]
+    elif len(operands) > 1:
+        targets = [operands.pop()]
+    else:
+        targets = ["."]
+    created: list[str] = []
+    for source in operands:
+        name = os.path.basename(source.rstrip("/"))
+        names = [] if name in ("", ".", "..") else [name]
+        if source.endswith("/") or not names:
+            # BSD cp copies the contents of ``cfg/``, like ``cfg/.``.
+            names += [entry for entry in (".git", ".omnigent") if _holds(source, entry, roots)]
+        created += [os.path.join(target, name) for target in targets for name in names]
+    return created
+
+
+def _holds(directory: str, entry: str, roots: Sequence[str]) -> bool:
+    return os.path.lexists(os.path.join(resolve_path(directory, roots), entry))
+
+
 def _data_commands(policy: ApprovalPolicy) -> frozenset[str]:
     """Commands whose plain arguments are data: they are neither run nor contacted."""
     return policy.read_commands | policy.workspace_write_commands | {"git", "gh"}
@@ -1452,6 +1508,8 @@ def _protected_context(
     segment: str,
     prefix: Sequence[str] = (),
     real: Sequence[str] = (),
+    *,
+    nested: bool = False,
 ) -> Classification | None:
     """Protected port, deploy or external send named by a command.
 
@@ -1462,7 +1520,8 @@ def _protected_context(
     programs = [segment]
     hosts: list[str] = []
     head = real[0].rsplit("/", 1)[-1] if real else ""
-    if head in _data_commands(policy):
+    # A program inside ``find -exec find -exec`` is judged by its whole text.
+    if head in _data_commands(policy) and not (nested and head == "find"):
         args = list(real[1:])
         programs = [*prefix, real[0]]
         if head == "git":
@@ -1471,13 +1530,9 @@ def _protected_context(
         elif head == "gh":
             hosts = _without_values(args, _GH_TEXT_OPTIONS)
         elif head == "find":
-            for index, arg in enumerate(args):
-                if arg in _FIND_PROGRAM_ACTIONS:
-                    child = args[index + 1 :]
-                    if ";" in child:
-                        child = child[: child.index(";")]
-                    if protected := _tokens_context(policy, shlex.join(child), child):
-                        return protected
+            for child in _find_programs(args):
+                if protected := _tokens_context(policy, shlex.join(child), child, nested=True):
+                    return protected
         elif head == "less":
             programs += [arg for arg in args if arg.startswith(("+", "--le"))]
         else:
@@ -1497,13 +1552,44 @@ def _protected_context(
     return None
 
 
+def _find_programs(args: Sequence[str]) -> list[list[str]]:
+    """The command of each ``-exec``-style action, up to its ``;``."""
+    programs: list[list[str]] = []
+    current: list[str] | None = None
+    for arg in args:
+        if current is None:
+            if arg in _FIND_PROGRAM_ACTIONS:
+                current = []
+                programs.append(current)
+        elif arg == ";":
+            current = None
+        else:
+            current.append(arg)
+    return programs
+
+
 def _tokens_context(
-    policy: ApprovalPolicy, segment: str, tokens: list[str]
+    policy: ApprovalPolicy, segment: str, tokens: list[str], *, nested: bool = False
 ) -> Classification | None:
     real = real_invocation_tokens(tokens)
     if real and is_unresolved_invocation(real):
         return _protected_context(policy, segment)
-    return _protected_context(policy, segment, tokens[: len(tokens) - len(real)], real)
+    prefix = tokens[: len(tokens) - len(real)]
+    return _protected_context(policy, segment, prefix, real, nested=nested)
+
+
+_NETWORK_REDIRECT_RE = re.compile(r"/dev/(?:tcp|udp)/([^/]*)/0*(.*)", re.DOTALL)
+
+
+def _redirect_context(
+    policy: ApprovalPolicy, redirects: Iterable[tuple[str, str]]
+) -> Classification | None:
+    """Protected targets of bash network redirects (``> /dev/tcp/localhost/6767``)."""
+    for _kind, target in redirects:
+        if match := _NETWORK_REDIRECT_RE.fullmatch(target):
+            if protected := _protected_context(policy, f"{match[1]}:{match[2]}"):
+                return protected
+    return None
 
 
 # Assignments that make a later command run a program or read another config.
@@ -1519,9 +1605,16 @@ _PROGRAM_ENVIRONMENT = frozenset(
         "VISUAL",
         "SSH_ASKPASS",
         "RIPGREP_CONFIG_PATH",
+        "BROWSER",
+        "GH_BROWSER",
+        "PROMPT_COMMAND",
+        "PS4",
+        "SHELLOPTS",
+        "BASHOPTS",
     ]
 )
-_CONFIG_HOME_ENVIRONMENT = frozenset({"HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"})
+# Home and config directories, from which most programs load their settings.
+_CONFIG_HOME_ENVIRONMENT = frozenset({"HOME", "GH_CONFIG_DIR"})
 # Git reads its configuration, repository and helper programs from ``GIT_*``.
 _SAFE_GIT_ENVIRONMENT = re.compile(
     r"GIT_(?:(?:AUTHOR|COMMITTER)_\w+|LFS_\w+|TERMINAL_PROMPT|OPTIONAL_LOCKS|MERGE_AUTOEDIT"
@@ -1531,11 +1624,29 @@ _ASSIGNMENT_RE = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
 _HARMLESS_PROGRAMS = frozenset({"", "cat", "true", ":"})
 
 
-def _environment_class(prefix: Sequence[str], real: Sequence[str]) -> Classification | None:
-    """Class of the assignments before a command, or of an ``export``."""
+def _ignores_config_home(policy: ApprovalPolicy, head: str, args: Sequence[str]) -> bool:
+    """Commands that load no settings, or that run workspace code anyway (tests)."""
+    if _starts_with([head, *args], policy.test_commands):
+        return True
+    return head != "less" and head in policy.read_commands | policy.workspace_write_commands
+
+
+def _environment_class(
+    policy: ApprovalPolicy, prefix: Sequence[str], real: Sequence[str]
+) -> Classification | None:
+    """Class of the assignments before a command, or of an ``export`` or ``printf -v``."""
     head = real[0].rsplit("/", 1)[-1] if real else ""
     words = [*prefix, *(real[1:] if head in {"export", "declare", "typeset"} else ())]
     result = None
+    if head == "printf":
+        values = list(real[1:])
+        while values and values[0].startswith("-v"):
+            option = values.pop(0)
+            name = option[2:] or (values.pop(0) if values else "")
+            if "[" in name:
+                # A subscript (``PATH[0]``) can hold a substitution that bash runs.
+                result = Classification(RiskClass.R2, "r2.command_environment")
+            words.append(f"{name}={values[0] if values else ''}")
     if any(word.rsplit("/", 1)[-1] == "env" for word in prefix) and _option_values(
         prefix, ("--chdir",), "C"
     ):
@@ -1551,8 +1662,11 @@ def _environment_class(prefix: Sequence[str], real: Sequence[str]) -> Classifica
             risky = value not in _HARMLESS_PROGRAMS
         elif name.startswith("GIT_"):
             risky = _SAFE_GIT_ENVIRONMENT.fullmatch(name) is None
-        elif name in _CONFIG_HOME_ENVIRONMENT:
-            risky = head in {"", "git", "gh"} | SHELL_INTERPRETERS
+        elif name in _CONFIG_HOME_ENVIRONMENT or name.startswith("XDG_"):
+            risky = not _ignores_config_home(policy, head, real[1:])
+        elif name == "ENV":
+            # Startup file of ``sh``; elsewhere a common setting such as ``ENV=test``.
+            risky = head in SHELL_INTERPRETERS
         else:
             risky = name in _PROGRAM_ENVIRONMENT or name.startswith(("LESS", "DYLD_"))
         if risky:
@@ -1581,7 +1695,7 @@ def _classify_segment(
     protected = (
         _protected_context(policy, segment)
         if unresolved
-        else _tokens_context(policy, segment, tokens)
+        else _tokens_context(policy, segment, tokens) or _redirect_context(policy, redirects)
     )
     if protected:
         return protected
@@ -1611,7 +1725,7 @@ def _classify_segment(
     )
     if privileged:
         result = riskier(result, Classification(RiskClass.R2, "r2.privileged"))
-    if environment := _environment_class(prefix, real):
+    if environment := _environment_class(policy, prefix, real):
         result = riskier(result, environment)
     if not real:
         return result
@@ -1620,6 +1734,12 @@ def _classify_segment(
             return riskier(result, Classification(RiskClass.R3, "r3.unresolved_destructive"))
         return riskier(result, Classification(RiskClass.R2, "r2.shell_unresolved"))
     inner = unwrap_shell_command(real)
+    if is_shell_interpreter(real) and any(
+        word.lstrip("-").partition("=")[0] in {"rcfile", "init-file"}
+        for word in real[1:]
+        if word.startswith("-")
+    ):
+        result = riskier(result, Classification(RiskClass.R2, "r2.shell_interpreter"))
     if inner is not None:
         return riskier(result, classify_command(policy, inner, roots, depth=depth + 1))
     if is_shell_interpreter(real):
@@ -1656,6 +1776,10 @@ def _classify_argv(
         base = Classification(RiskClass.R1, "r1.workspace_write")
         if head in {"cp", "mv", "ln"}:
             base = _write_options(policy, argv[1:], roots, base, "--target-directory", "t")
+            for path in _copy_destinations(argv[1:], roots):
+                created = _classify_path(policy, path, roots, write=True)
+                if created.rule_id == "r3.protected_path":
+                    base = riskier(base, created)
         return _paths_class(
             policy,
             argv[1:],
@@ -1807,8 +1931,6 @@ def _write_options(
             continue
         base = riskier(base, Classification(RiskClass.R2, "r2.write_option"))
         if target:
-            if option == "--target-directory":
-                target = os.path.join(target, "destination")
             base = riskier(base, _classify_path(policy, target, roots, write=True))
     return base
 
@@ -1825,6 +1947,8 @@ def _classify_read_command(
         if any(_inside_git_directory(operand, roots) for operand in operands):
             # Later relative writes and git calls would hit hooks and config unseen.
             base = Classification(RiskClass.R2, "r2.cd_git_directory")
+        elif any(_inside_policy_directory(operand, roots) for operand in operands):
+            base = Classification(RiskClass.R2, "r2.cd_protected_directory")
         return _paths_class(policy, operands, roots, write=False, base=base)
     if head == "find" and any(
         arg in _FIND_PROGRAM_ACTIONS or arg == "-delete" or arg.startswith(("-fprint", "-fls"))
@@ -2087,6 +2211,16 @@ def _inside_git_directory(path: str, roots: Sequence[str]) -> bool:
     return False
 
 
+def _inside_policy_directory(path: str, roots: Sequence[str]) -> bool:
+    """Whether *path* is in an ``.omnigent`` directory below a workspace root."""
+    resolved = resolve_path(path, roots)
+    return any(
+        path_inside_roots(resolved, [root])
+        and ".omnigent" in os.path.relpath(resolved, root).casefold().split(os.sep)
+        for root in roots
+    )
+
+
 def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) -> Classification:
     result = Classification(RiskClass.R0, "r0.git_read")
     options, index = _git_global_options(args)
@@ -2181,7 +2315,29 @@ def _git_path_operands(
             path = arg.split(":", 1)[1]
         if path:
             result = riskier(result, _classify_path(policy, path, roots, write=False))
+    for path in _git_input_files(sub, rest):
+        if path and path != "-":
+            result = riskier(result, _classify_path(policy, path, roots, write=False))
     return result
+
+
+def _git_input_files(sub: str, rest: list[str]) -> list[str]:
+    """Files whose text git copies into a commit, its output or an error message."""
+    files = _option_values(rest, ("--pathspec-from-file",))
+    if sub == "blame":
+        files += _option_values(rest, ("--contents", "--ignore-revs-file"))
+    if sub in {"commit", "merge", "tag", "notes"}:
+        files += _option_values(rest, ("--file",))
+        # Skip bundles where an earlier letter takes the rest as its value (``-mFix``).
+        short = "Ft" if sub == "commit" else "F"
+        for index, arg in enumerate(rest):
+            if arg == "--":
+                break
+            if match := re.match(rf"-[^-mCcuSFt]*[{short}](.*)", arg, re.DOTALL):
+                files.append(match[1] or (rest[index + 1] if index + 1 < len(rest) else ""))
+    if sub == "commit":
+        files += _option_values(rest, ("--template",))
+    return files
 
 
 def _short_flags(args: Iterable[str]) -> set[str]:
@@ -2237,10 +2393,11 @@ def _classify_git_push(policy: ApprovalPolicy, args: list[str]) -> Classificatio
         if refspec.startswith("+"):
             return Classification(RiskClass.R3, "r3.force_push")
         source, _, destination = refspec.partition(":")
-        target = (destination or source).removeprefix("refs/heads/")
+        # Git completes ``heads/main`` to ``refs/heads/main`` on the remote.
+        target = (destination or source).removeprefix("refs/").removeprefix("heads/")
         if refspec.startswith(":"):
             return Classification(RiskClass.R3, "r3.push_delete")
-        if target in policy.protected_branches:
+        if any(fnmatch.fnmatchcase(branch, target) for branch in policy.protected_branches):
             return Classification(RiskClass.R3, "r3.push_protected_branch")
     return Classification(RiskClass.R2, "r2.git_push")
 

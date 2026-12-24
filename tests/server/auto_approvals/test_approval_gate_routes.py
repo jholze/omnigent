@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -905,3 +906,55 @@ async def test_redact_command_preserves_operators(command, operators):
     summary = approval_gate.redact_command(command)
     assert "a:pw" not in summary
     assert "".join(char for char in summary if char in "();|&") == operators
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl " + "?key" * 8_000,
+        "curl 'https://" + "a." * 16_000 + "'",
+        "ssh host " + shlex.quote("token" * 6_400 + " it's"),
+        "ssh host 'curl -u admin:hunter2 h; ls' " + "'a b' " * 5_000,
+        "curl -u admin:hunter2 https://h/x " + "a" * 200_000,
+    ],
+    ids=["query", "host", "words", "nested", "oversized"],
+)
+async def test_redacting_a_long_command_is_bounded(command):
+    """32 KB and more; measured in CPU time so a busy machine does not fail the test."""
+    started = time.thread_time()
+    summary = approval_gate.args_summary({"command": command})
+    assert time.thread_time() - started < 4
+    assert "hunter2" not in summary["command"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("https://h/x?api_token=abc&b=1", "https://h/x?api_token=[redacted]&b=1"),
+        ("https://h/x?a=1&key=a=b#frag", "https://h/x?a=1&key=[redacted]#frag"),
+        ("https://h/x?a=1&sig==x y", "https://h/x?a=1&sig=[redacted] y"),
+        ("https://h/token?page=2", "https://h/token?page=2"),
+        ("https://h/x?token=", "https://h/x?token="),
+        ("ssh://user:pw@h/x", "ssh://[redacted]@h/x"),
+    ],
+)
+async def test_url_credentials_are_redacted(text, expected):
+    assert approval_gate._redact_urls(text) == expected
+
+
+async def test_command_summary_is_built_off_the_event_loop(world: World, monkeypatch):
+    threads: list[threading.Thread] = []
+    original = approval_gate.args_summary
+
+    def recording(tool_input):
+        threads.append(threading.current_thread())
+        return original(tool_input)
+
+    monkeypatch.setattr(approval_gate, "args_summary", recording)
+    bot = world.make_bot("summary-bot")
+    eid, task = world.post_hook("Bash", CURL)
+    try:
+        await world.wait_pending(bot, eid)
+    finally:
+        await _finish(task)
+    assert threads and threading.current_thread() not in threads

@@ -123,12 +123,8 @@ _DURATION_WRAPPERS: frozenset[str] = frozenset({"timeout"})
 # slipping past detection. Matched on the basename so ``/bin/bash`` counts too.
 SHELL_INTERPRETERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
-# Matches the ``-c`` command-string flag of a shell interpreter, whether bare
-# (``-c``) or bundled with other single-char flags (``-lc`` login, ``-ic``
-# interactive, ``-xc`` trace). bash/sh still read the command from the next
-# operand in every such form, so ``bash -lc "git push …"`` must unwrap like
-# ``bash -c "git push …"`` rather than slip past as unrecognized.
-_INTERPRETER_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*$")
+# Interpreter options that take the next word: a startup file or an emulation mode.
+_INTERPRETER_VALUE_OPTIONS = frozenset({"rcfile", "init-file", "emulate"})
 
 # Guard against pathological nesting (``bash -c "bash -c …"``).
 MAX_SHELL_NESTING = 4
@@ -597,6 +593,30 @@ def _value_at(tokens: list[str], index: int) -> str | None:
     return tokens[index] if index < len(tokens) else None
 
 
+def _interpreter_command_string(tokens: list[str]) -> str | None:
+    """
+    Return the word after a shell interpreter's ``-c`` flag, alone or bundled (``-lc``).
+
+    The flag counts only before the first operand: in ``bash x.sh -c ls`` it is an
+    argument of the script ``x.sh``. A further option after it (``bash -c -x "..."``)
+    is returned as is, so a policy sees an unresolved command.
+    """
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token in ("-", "--") or token[:1] not in ("-", "+"):
+            return None
+        if token.lstrip("-") in _INTERPRETER_VALUE_OPTIONS:
+            index += 1
+        elif not token.startswith("--"):
+            if token[0] == "-" and "c" in token:
+                return tokens[index] if index < len(tokens) else None
+            # Every ``o`` or ``O`` (``-o pipefail``) takes one following word.
+            index += token.count("o") + token.count("O")
+    return None
+
+
 def unwrap_shell_command(tokens: list[str]) -> str | None:
     """
     Return the inner command string of a shell-interpreter / ``eval`` wrapper.
@@ -627,10 +647,7 @@ def unwrap_shell_command(tokens: list[str]) -> str | None:
         # can contain more env options, while later arguments belong to the command.
         return f"env {split_string} {shlex.join(tokens[index:])}"
     if head in SHELL_INTERPRETERS:
-        for i, tok in enumerate(tokens):
-            if _INTERPRETER_C_FLAG.fullmatch(tok) and i + 1 < len(tokens):
-                return tokens[i + 1]
-        return None
+        return _interpreter_command_string(tokens)
     if head == "eval":
         # ``eval`` runs its remaining words as a command (often a single quoted
         # string after shlex-splitting); rejoin them to re-parse.

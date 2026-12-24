@@ -7,6 +7,7 @@ server integration tests only prove the routes act on the decision.
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
 import pytest
@@ -1320,4 +1321,176 @@ def test_abbreviated_git_options(base_policy, workspace, command, risk, rule_id)
 )
 def test_sed_bracket_sets(base_policy, workspace, command, risk):
     """BSD sed keeps reading past a delimiter inside ``[...]``."""
+    assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+# ── Policy file, program loading, network redirects and file options ─
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp cfg/approval-policy.yaml .omnigent/",
+        "cp cfg/approval-policy.yaml .omnigent",
+        "cp -t .omnigent cfg/approval-policy.yaml",
+        "cp x .OMNIGENT/approval-policy.yaml",
+        "mv cfg .omnigent",
+        "ln -s cfg .omnigent",
+        "rm -rf .omnigent",
+        "cp -r cfg/.omnigent .",
+        "cp -r cfg/. .",
+        "cp -r cfg/ .",
+        "mv cfg/.git src",
+    ],
+)
+def test_policy_directory_is_protected_from_shell_writes(base_policy, workspace, command):
+    (workspace / "cfg" / ".omnigent").mkdir(parents=True)
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, "r3.protected_path")
+
+
+def test_change_into_policy_directory_escalates(base_policy, workspace):
+    (workspace / ".omnigent").mkdir()
+    decision = _bash(base_policy, workspace, "cd .omnigent && cp ../cfg/approval-policy.yaml .")
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R2, "r2.cd_protected_directory")
+
+
+@pytest.mark.parametrize(
+    ("command", "rule_id"),
+    [
+        ("HOME=./x less f", "r2.command_environment"),
+        ("XDG_CONFIG_HOME=./x less f", "r2.command_environment"),
+        ("HOME=./x; less f", "r2.command_environment"),
+        ("GH_BROWSER=./x gh pr view 1 --web", "r2.command_environment"),
+        ("BROWSER=./x gh pr view 1 --web", "r2.command_environment"),
+        ("PS4='$(./x)' bash -xc ls", "r2.command_environment"),
+        ("ENV=./x sh -ic ls", "r2.command_environment"),
+        ("printf -v PATH ./x; git diff", "r2.command_environment"),
+        ("printf -vPATH ./x; git diff", "r2.command_environment"),
+        ("printf -v a -v PATH ./x; git diff", "r2.command_environment"),
+        ("printf -v 'a[$(./x)]' y", "r2.command_environment"),
+        ("bash x.sh -c ls", "r2.shell_interpreter"),
+        ("bash -o pipefail x.sh -c ls", "r2.shell_interpreter"),
+        ("bash -- x.sh -c ls", "r2.shell_interpreter"),
+        ("bash --rcfile ./x -ic ls", "r2.shell_interpreter"),
+        ("bash --init-file ./x -ic ls", "r2.shell_interpreter"),
+        ("bash -c -x ls", "r2.shell_unresolved"),
+    ],
+)
+def test_program_loaded_by_a_read_command_escalates(base_policy, workspace, command, rule_id):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R2, rule_id)
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ("bash -lc 'git status'", RiskClass.R0),
+        ("bash -c 'ls' name -x", RiskClass.R0),
+        ("bash -eo pipefail -c 'ls | wc -l'", RiskClass.R0),
+        ("printf -v total %s 3", RiskClass.R0),
+        ("HOME=/tmp/x pytest tests", RiskClass.R1),
+        ("ENV=test pytest tests", RiskClass.R1),
+        ("cp -r cfg src", RiskClass.R1),
+        ("mv a.py b.py", RiskClass.R1),
+        ("mkdir -p .omnigent/workflows", RiskClass.R1),
+        ("cat .omnigent/approval-policy.yaml", RiskClass.R0),
+    ],
+)
+def test_plain_shells_copies_and_settings_stay_allowed(base_policy, workspace, command, risk):
+    assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+@pytest.mark.parametrize(
+    ("command", "risk", "rule_id"),
+    [
+        ("echo x > /dev/tcp/localhost/6767", RiskClass.R3, "r3.protected_port"),
+        ("echo x > /dev/tcp/localhost/06767", RiskClass.R3, "r3.protected_port"),
+        ("cat < /dev/udp/127.0.0.1/6767", RiskClass.R3, "r3.protected_port"),
+        ("exec 3<>/dev/tcp/localhost/6767", RiskClass.R3, "r3.protected_port"),
+        ("bash -c 'echo x > /dev/tcp/localhost/6767'", RiskClass.R3, "r3.protected_port"),
+        ("echo x > /dev/tcp/hooks.slack.com/443", RiskClass.R3, "r3.external_send"),
+        ("echo x > /dev/tcp/localhost/8080", RiskClass.R2, "r2.path_outside_roots"),
+        ("echo x > port-6767.txt", RiskClass.R1, "r1.workspace_write"),
+    ],
+)
+def test_network_redirect_targets(base_policy, workspace, command, risk, rule_id):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (risk, rule_id)
+
+
+@pytest.mark.parametrize(
+    ("command", "risk", "rule_id"),
+    [
+        ("git blame --contents=.env f", RiskClass.R3, "r3.secret_file"),
+        ("git blame --contents .env f", RiskClass.R3, "r3.secret_file"),
+        ("git blame --ignore-revs-file=.env f", RiskClass.R3, "r3.secret_file"),
+        ("git commit -F .env", RiskClass.R3, "r3.secret_file"),
+        ("git commit -F.env", RiskClass.R3, "r3.secret_file"),
+        ("git commit -aF .env", RiskClass.R3, "r3.secret_file"),
+        ("git commit --fi=.env", RiskClass.R3, "r3.secret_file"),
+        ("git commit -t .env", RiskClass.R3, "r3.secret_file"),
+        ("git tag -F .env v1", RiskClass.R3, "r3.secret_file"),
+        ("git add --pathspec-from-file=.env", RiskClass.R3, "r3.secret_file"),
+        ("git commit -F /outside/msg.txt", RiskClass.R2, "r2.path_outside_roots"),
+        ("git commit -F msg.txt", RiskClass.R1, "r1.git_local_write"),
+        ("git commit -F -", RiskClass.R1, "r1.git_local_write"),
+        ("git commit -m 'Fix tokens'", RiskClass.R1, "r1.git_local_write"),
+        ("git commit '-mFix .env'", RiskClass.R1, "r1.git_local_write"),
+        ("git log -F --grep x", RiskClass.R0, "r0.shell_read"),
+    ],
+)
+def test_git_options_that_read_a_file(base_policy, workspace, command, risk, rule_id):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (risk, rule_id)
+
+
+@pytest.mark.parametrize(
+    ("refspec", "risk"),
+    [
+        ("HEAD:heads/main", RiskClass.R3),
+        ("heads/main", RiskClass.R3),
+        ("HEAD:refs/heads/main", RiskClass.R3),
+        ("'refs/heads/*:refs/heads/*'", RiskClass.R3),
+        ("HEAD:heads/fix", RiskClass.R2),
+        ("HEAD:refs/heads/fix/main", RiskClass.R2),
+    ],
+)
+def test_push_to_a_protected_branch_by_short_ref(base_policy, workspace, refspec, risk):
+    assert _bash(base_policy, workspace, f"git push origin {refspec}").risk_class is risk
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        (" | ".join(["echo a", "bash"] * 1000), RiskClass.R2),
+        ("; ".join(["echo a", "bash x.sh"] * 1000), RiskClass.R2),
+        (" | ".join(["echo 'curl localhost:6767'", *["echo a", "bash"] * 1000]), RiskClass.R3),
+        ("bash <(echo a); " * 1000, RiskClass.R2),
+        ("echo " + "{" * 15_000, RiskClass.R0),
+        ("find . " + "-exec find . " * 1000, RiskClass.R2),
+    ],
+    ids=["pipes", "scripts", "protected-pipes", "substitutions", "braces", "find-exec"],
+)
+def test_long_commands_are_classified_in_bounded_time(base_policy, workspace, command, risk):
+    """CPU time, so a busy machine does not fail the test; quadratic scans took 8 s and more."""
+    started = time.thread_time()
+    decision = _bash(base_policy, workspace, command)
+    assert time.thread_time() - started < 4
+    assert decision.risk_class is risk
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ("echo {a,b}", RiskClass.R2),
+        ("echo {x{a,b}", RiskClass.R2),
+        ("echo {{1..3}}", RiskClass.R2),
+        ('echo {"a",b}', RiskClass.R2),
+        ("echo {a} b,c {d}", RiskClass.R0),
+        ("echo {a b,c}", RiskClass.R0),
+        ("echo {a}{b},c", RiskClass.R0),
+    ],
+)
+def test_brace_expansion_needs_a_separator_inside(base_policy, workspace, command, risk):
     assert _bash(base_policy, workspace, command).risk_class is risk

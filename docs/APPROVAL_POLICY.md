@@ -85,6 +85,15 @@ repository) is R2 (`r2.git_repository_override`).
 (R3), also as the target directory of `cp`, `mv`, `ln` or `rm`. Protected and secret
 names are compared without regard to case.
 
+`.omnigent` itself is protected in the same way, because copying into it or
+replacing it can replace the policy file. `cd` into `.git` or `.omnigent` is R2.
+
+`HOME`, `XDG_*`, `BROWSER`, `PS4` and shell startup files (`bash --rcfile`) are R2
+too, unless the command loads no settings or runs the workspace's tests. A script
+with arguments (`bash x.sh -c ls`) is judged as a script. Files that git reads into
+a commit or its output (`git commit -F`, `git blame --contents`) are checked like
+`cat`, and `> /dev/tcp/host/port` is checked like a network target.
+
 ### Known limitations
 
 The classifier errs towards escalation. These cases escalate (R2) although they

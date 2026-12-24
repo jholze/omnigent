@@ -358,23 +358,61 @@ _SECRET_HEADER_RE = re.compile(
     r"(?i)^((?:proxy-)?authorization\s*:|cookie\s*:|x-[a-z-]*(?:key|token|secret)[a-z-]*\s*:)"
 )
 _ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
-_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
-_URL_SECRET_QUERY_RE = re.compile(
-    r"(?i)([?&][^=&#\s]*(?:token|key|secret|sig|signature|password|auth)[^=&#\s]*=)[^&#\s]+"
-)
+# Commands can be long, so these patterns must stay linear on any input.
+_URL_USERINFO_RE = re.compile(r"(://)[^/\s@]+@")
+_URL_SECRET_NAME_RE = re.compile(r"(?i)token|key|secret|sig|password|auth")
+# Longer commands are not parsed for bots; the summary keeps 500 characters anyway.
+_MAX_REDACTED_COMMAND_CHARS = 65_536
 
 
 def _redact_urls(text: str) -> str:
     text = _URL_USERINFO_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}@", text)
-    return _URL_SECRET_QUERY_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}", text)
+    if "=" not in text:
+        return text
+    # Alternating query parts and delimiters: ``x?token``, ``=``, ``abc``, ``&``, ...
+    parts = re.split(r"([=&#\s])", text)
+    kept: list[str] = []
+    hidden = False
+    for index in range(0, len(parts), 2):
+        part = parts[index]
+        delimiter = parts[index + 1] if index + 1 < len(parts) else ""
+        if hidden:
+            if delimiter != "=":
+                hidden = False
+                kept.append(delimiter)
+            continue
+        kept.extend((part, delimiter))
+        name = part if index and parts[index - 1] == "&" else part.partition("?")[2]
+        following = parts[index + 2] if index + 2 < len(parts) else ""
+        has_value = following or parts[index + 3 : index + 4] == ["="]
+        if delimiter == "=" and has_value and _URL_SECRET_NAME_RE.search(name):
+            kept.append(_REDACTED)
+            hidden = True
+    return "".join(kept)
 
 
 # Text that is not valid shell is hidden only when it looks like it holds a credential.
 _CREDENTIAL_TEXT_RE = re.compile(
     rf"(?i)\b(?:{'|'.join(sorted(_CREDENTIAL_CLIENTS))})\b|\bbearer\s"
-    rf"|(?:{_SECRET_WORD_RE.pattern.removeprefix('(?i)')})[\w-]*[\"']?\s*[=:]"
-    rf"|\s--?[\w-]*(?:{_SECRET_WORD_RE.pattern.removeprefix('(?i)')})"
 )
+_TEXT_WORD_RE = re.compile(r"(?<![\w-])([\w-]+)[\"']?(\s*[=:])?")
+
+
+def _looks_like_credential_text(text: str) -> bool:
+    """Whether *text* names an HTTP client, ``token: x`` or a ``--password`` option."""
+    if _CREDENTIAL_TEXT_RE.search(text):
+        return True
+    return any(
+        (
+            match[2]
+            or (
+                match[1].startswith("-")
+                and text[max(match.start() - 1, 0) : match.start()].isspace()
+            )
+        )
+        and _SECRET_WORD_RE.search(match[1])
+        for match in _TEXT_WORD_RE.finditer(text)
+    )
 
 
 def _redact_text(text: str, depth: int) -> str:
@@ -387,7 +425,7 @@ def _redact_text(text: str, depth: int) -> str:
         for segment in split_command_segments(text):
             shlex.split(segment)
     except ValueError:
-        return _REDACTED if _CREDENTIAL_TEXT_RE.search(text) else _redact_urls(text)
+        return _REDACTED if _looks_like_credential_text(text) else _redact_urls(text)
     redacted = redact_command(text, _depth=depth + 1)
     # Prose such as a commit message keeps its own quoting.
     return redacted if _REDACTED in redacted else text
@@ -426,6 +464,8 @@ def redact_command(command: str, *, _depth: int = 0) -> str:
     if _depth >= 5:
         return _REDACTED
     try:
+        if len(command) > _MAX_REDACTED_COMMAND_CHARS:
+            raise ValueError("command too long to redact")
         segments = split_command_segments(command)
         if segments and segments != [command.strip()]:
             parts: list[str] = []
@@ -906,13 +946,15 @@ async def _gate(
         )
         _remember_owner_card(elicitation_id, context)
         return NOT_GATED
+    # Parsing a long command must not hold up the event loop.
+    summary = await asyncio.to_thread(args_summary, tool_input)
     now = int(time.time())
     candidate = Escalation(
         id=elicitation_id,
         session_id=owner_session,
         project_id=project_id,
         tool_name=tool_name,
-        args_summary=json.dumps(args_summary(tool_input), separators=(",", ":")),
+        args_summary=json.dumps(summary, separators=(",", ":")),
         risk_class=decision.risk_class.value,
         rule_id=decision.rule_id,
         policy_hash=decision.policy_hash,
