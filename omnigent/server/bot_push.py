@@ -63,6 +63,8 @@ SESSION_COMPLETED = "session.completed"
 SESSION_FAILED = "session.failed"
 RESULT_READY = "session.result_ready"
 CI_RUN_FINISHED = "ci.run_finished"
+SESSION_STALLED = "session.stalled"
+SESSION_RECOVERED = "session.recovered"
 TEST_EVENT = "bot_push.test"
 EVENT_TYPES = (
     APPROVAL_REQUESTED,
@@ -72,6 +74,8 @@ EVENT_TYPES = (
     SESSION_FAILED,
     RESULT_READY,
     CI_RUN_FINISHED,
+    SESSION_STALLED,
+    SESSION_RECOVERED,
 )
 OMNIGENT_SIGNED = "omnigent_signed"
 GROKBOT_ROUTINE = "grokbot_routine"
@@ -119,6 +123,8 @@ _TICKETS = {
     SESSION_COMPLETED: "completed",
     SESSION_FAILED: "failed",
     RESULT_READY: "result_ready",
+    SESSION_STALLED: "stalled",
+    SESSION_RECOVERED: "recovered",
     TEST_EVENT: "test",
 }
 

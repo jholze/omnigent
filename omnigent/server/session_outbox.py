@@ -612,12 +612,20 @@ def record_session_stalled(
     the clock starts at discovery time, so the new anchor does not
     collide with a stall recorded by the previous process.
     """
+    stall_data: dict[str, Any] = {"session_id": session_id}
+    if seconds_since_last_event is not None:
+        stall_data["seconds_since_last_event"] = seconds_since_last_event
+    _push_to_bots(
+        session_id=session_id,
+        event_type="session.stalled",
+        data=stall_data,
+        dedupe_key=f"stall:{anchor_ms}:stalled",
+        message="stalled",
+    )
     config = _active_config()
     if config is None:
         return
-    payload: dict[str, Any] = {"session_id": session_id}
-    if seconds_since_last_event is not None:
-        payload["seconds_since_last_event"] = seconds_since_last_event
+    payload = dict(stall_data)
     _record(
         config=config,
         session_id=session_id,
@@ -630,6 +638,13 @@ def record_session_stalled(
 
 def record_session_recovered(*, session_id: str, anchor_ms: int) -> None:
     """Record one ``session.recovered`` for the stall anchor that just ended."""
+    _push_to_bots(
+        session_id=session_id,
+        event_type="session.recovered",
+        data={"session_id": session_id},
+        dedupe_key=f"stall:{anchor_ms}:recovered",
+        message="recovered",
+    )
     config = _active_config()
     if config is None:
         return
