@@ -12,17 +12,25 @@ import hmac
 import json
 import logging
 import time
+import uuid
 from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import update
+from sqlalchemy.orm import Session
 
-from omnigent.db.utils import now_epoch_us
+from omnigent.db.db_models import SqlChatAgentAccount
+from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.server import bot_push, session_outbox
 from omnigent.server.agent_account_tokens import encrypt_callback_auth
 from omnigent.server.bot_push import BotPushSettings
+from omnigent.stores.approval_store import ApprovalStore
 from omnigent.stores.bot_push_store import BotPushStore
+from omnigent.stores.onboarding_store import OnboardingRecord, OnboardingStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.auto_approvals.testkit import (
+    Bot,
     World,
 )
 from tests.server.chat_testkit import ANNA, JENS, headers_for, tool_payload, tools_call
@@ -283,6 +291,7 @@ async def test_ac_aap_025_grokbot_routine_payload_has_the_fixed_shape_and_no_mod
     eid, task = world.post_hook("Bash", {**CURL, "description": HOSTILE})
     try:
         await world.wait_pending(bot, eid)
+        await world.wait_queued(bot, eid)
         await world.deliver()
     finally:
         task.cancel()
@@ -723,3 +732,306 @@ async def test_ac_aap_031_claimed_batch_finishes_inside_the_lease(timeout_second
     assert parsed.timeout_seconds <= bot_push.MAX_TIMEOUT_SECONDS < lease_seconds
     assert rows >= 1
     assert rows == 1 or rows * parsed.timeout_seconds <= lease_seconds * 0.8
+
+
+# ── Unscoped accounts with a usable callback ─────────────────────────
+
+
+def _drop_project_scope(world: World, bot: Bot) -> None:
+    _set_account_columns(world, bot, project_ids=None)
+
+
+def _set_account_columns(world: World, bot: Bot, **values: Any) -> None:
+    with Session(get_or_create_engine(world.db_uri)) as session:
+        session.execute(
+            update(SqlChatAgentAccount)
+            .where(SqlChatAgentAccount.id == bot.account_id)
+            .values(**values)
+        )
+        session.commit()
+
+
+def _unscoped_callback(
+    world: World,
+    handle: str,
+    *,
+    port: int,
+    callback_type: str,
+    callback_auth: str | None,
+    events: tuple[str, ...] | None = None,
+    issue_secret: bool = False,
+) -> Bot:
+    """A non-revoked account with ``project_ids`` NULL and the given callback."""
+    bot = world.make_bot(handle, callback=False)
+    assert world.push_store.set_callback(
+        bot.account_id,
+        webhook_url=f"https://127.0.0.1:{port}/hook",
+        callback_type=callback_type,
+        callback_auth=callback_auth,
+        push_events=events,
+    )
+    if issue_secret:
+        assert world.push_store.issue_push_secret(bot.account_id) == 1
+    _drop_project_scope(world, bot)
+    bot.port = port
+    return bot
+
+
+def _onboarding(world: World, bot: Bot, status: str) -> None:
+    now = now_epoch_us()
+    OnboardingStore(world.db_uri).save(
+        OnboardingRecord(
+            id=uuid.uuid4().hex,
+            account_id=bot.account_id,
+            project_id=world.project_id,
+            status=status,
+            guide_version="0",
+            guide_hash="0" * 64,
+            answers=None,
+            answers_hash=None,
+            rework_count=0,
+            findings=[],
+            owner_notices=[],
+            bot_notices=[],
+            review=None,
+            archive=[],
+            generation=1,
+            previous_id=None,
+            opened_at=now,
+            updated_at=now,
+            submitted_at=None,
+            approved_by=None,
+            host_check=None,
+        )
+    )
+
+
+async def test_unscoped_grokbot_routine_receives_pushes_with_no_scoped_members(
+    world: World,
+) -> None:
+    """An unscoped routine callback is pushed when the project has no scoped bots."""
+    url = "https://127.0.0.1:9410/hook"
+    bot = world.make_bot("unscoped-routine", callback=False)
+    sealed = encrypt_callback_auth(bot.account_id, "routine-token", callback_url=url)
+    assert world.push_store.set_callback(
+        bot.account_id,
+        webhook_url=url,
+        callback_type="grokbot_routine",
+        callback_auth=sealed,
+        push_events=None,
+    )
+    _drop_project_scope(world, bot)
+    bot.port = 9410
+    store = ApprovalStore(world.db_uri)
+
+    assert store.project_members(world.project_id) == []
+    inserted = _publish(world, "approval.requested", "unscoped-routine")
+
+    assert len(inserted) == 1
+    assert [row.account_id for row in world.deliveries(bot)] == [bot.account_id]
+    await world.deliver()
+    (body,) = world.receivers.json_bodies(9410)
+    assert body["event_type"] == "approval.requested"
+    assert body["project_id"] == world.project_id
+    (request,) = world.receivers.requests[9410]
+    assert request.headers["authorization"] == "Bearer routine-token"
+
+
+@pytest.mark.parametrize("callback_type", [bot_push.OMNIGENT_SIGNED, None])
+async def test_unscoped_omnigent_signed_receives_signed_pushes_for_each_owned_project(
+    world: World, callback_type: str | None
+) -> None:
+    """Signed pushes cover every project of the owner; a NULL type counts as signed."""
+    bot = _unscoped_callback(
+        world,
+        "unscoped-signed",
+        port=9411,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        issue_secret=True,
+    )
+    _set_account_columns(world, bot, callback_type=callback_type)
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(world.db_uri).create(other, "second-project", JENS)
+    projects = (world.project_id, other)
+
+    inserted = [
+        _publish(world, "session.completed", f"signed-{project_id}", project_id=project_id)
+        for project_id in projects
+    ]
+
+    assert [len(ids) for ids in inserted] == [1, 1]
+    await world.deliver()
+    bodies = world.receivers.json_bodies(9411)
+    assert {body["project_id"] for body in bodies} == set(projects)
+    assert {body["event_type"] for body in bodies} == {"session.completed"}
+    assert len(world.receivers.requests[9411]) == 2
+    for request in world.receivers.requests[9411]:
+        assert _signature_ok(world.secret(bot), request)
+
+
+@pytest.mark.parametrize(
+    "setup",
+    ["placeholder", "routine_without_auth", "signed_without_secret", "empty_webhook"],
+)
+async def test_unscoped_account_without_a_usable_callback_gets_no_outbox_row(
+    world: World, setup: str
+) -> None:
+    """Placeholder, incomplete, and empty callbacks do not enqueue a push."""
+    bot = world.make_bot(f"unscoped-{setup}", callback=False)
+    url = "https://127.0.0.1:9412/hook"
+    if setup == "placeholder":
+        _set_account_columns(
+            world,
+            bot,
+            project_ids=None,
+            webhook_url="https://example.com/placeholder",
+            callback_type=None,
+            callback_auth=None,
+        )
+    elif setup == "routine_without_auth":
+        assert world.push_store.set_callback(
+            bot.account_id,
+            webhook_url=url,
+            callback_type="grokbot_routine",
+            callback_auth=None,
+            push_events=None,
+        )
+        _drop_project_scope(world, bot)
+    elif setup == "signed_without_secret":
+        assert world.push_store.set_callback(
+            bot.account_id,
+            webhook_url=url,
+            callback_type=bot_push.OMNIGENT_SIGNED,
+            callback_auth=None,
+            push_events=None,
+        )
+        _drop_project_scope(world, bot)
+    else:
+        sealed = encrypt_callback_auth(bot.account_id, "unused-token", callback_url=url)
+        assert world.push_store.set_callback(
+            bot.account_id,
+            webhook_url=url,
+            callback_type="grokbot_routine",
+            callback_auth=sealed,
+            push_events=None,
+        )
+        _set_account_columns(world, bot, project_ids=None, webhook_url="")
+
+    assert _publish(world, "approval.requested", f"dead-{setup}") == []
+    assert world.deliveries(bot) == []
+    members = ApprovalStore(world.db_uri).project_members(world.project_id, include_unscoped=True)
+    assert bot.account_id not in {member.account_id for member in members}
+
+
+async def test_unscoped_account_never_receives_another_owners_project(world: World) -> None:
+    """An unscoped bot has its owner's rights, so foreign projects stay private."""
+    bot = _unscoped_callback(
+        world,
+        "unscoped-foreign",
+        port=9413,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        issue_secret=True,
+    )
+    _set_account_columns(world, bot, owner_id=ANNA)
+    own_project = uuid.uuid4().hex
+    SqlAlchemyProjectStore(world.db_uri).create(own_project, "annas-project", ANNA)
+
+    assert _publish(world, "approval.requested", "foreign") == []
+    assert _publish(world, "session.completed", "unknown", project_id=uuid.uuid4().hex) == []
+    assert len(_publish(world, "session.completed", "own", project_id=own_project)) == 1
+
+
+async def test_revoked_unscoped_account_gets_no_push(world: World) -> None:
+    """Revocation stops new rows and a row that was already queued."""
+    bot = _unscoped_callback(
+        world,
+        "unscoped-revoked",
+        port=9414,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        issue_secret=True,
+    )
+    assert len(_publish(world, "session.completed", "before-revoke")) == 1
+    _set_account_columns(world, bot, revoked_at=now_epoch_us())
+
+    assert _publish(world, "session.completed", "after-revoke") == []
+    await world.deliver()
+    assert world.receivers.requests[9414] == []
+    assert [row.last_error_code for row in world.deliveries(bot)] == ["account_revoked"]
+
+
+async def test_unscoped_accounts_honor_push_events_and_onboarding_blocks(world: World) -> None:
+    """Event filters and a non-active onboarding row still exclude unscoped accounts."""
+    narrow = _unscoped_callback(
+        world,
+        "unscoped-narrow",
+        port=9421,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        events=("session.completed",),
+        issue_secret=True,
+    )
+    blocked = _unscoped_callback(
+        world,
+        "unscoped-blocked",
+        port=9422,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        issue_secret=True,
+    )
+    clear = _unscoped_callback(
+        world,
+        "unscoped-clear",
+        port=9423,
+        callback_type=bot_push.OMNIGENT_SIGNED,
+        callback_auth=None,
+        issue_secret=True,
+    )
+    _onboarding(world, blocked, "suspended")
+    _onboarding(world, clear, "active")
+    store = ApprovalStore(world.db_uri)
+
+    included = {
+        member.account_id
+        for member in store.project_members(world.project_id, include_unscoped=True)
+    }
+    assert included == {narrow.account_id, clear.account_id}
+
+    assert len(_publish(world, "approval.requested", "unscoped-filter")) == 1
+    assert len(_publish(world, "session.completed", "unscoped-done")) == 2
+    assert [row.event_type for row in world.deliveries(narrow)] == ["session.completed"]
+    assert sorted(row.event_type for row in world.deliveries(clear)) == [
+        "approval.requested",
+        "session.completed",
+    ]
+    assert world.deliveries(blocked) == []
+
+
+async def test_default_project_members_excludes_unscoped_accounts(world: World) -> None:
+    """The approval-gate membership query still ignores unscoped accounts."""
+    scoped = world.make_bot("scoped-member")
+    outsider = world.make_bot("scoped-outsider", project_ids=("44444444444444444444444444444444",))
+    unscoped = _unscoped_callback(
+        world,
+        "unscoped-owner",
+        port=9430,
+        callback_type="grokbot_routine",
+        callback_auth="stored-auth",
+    )
+    store = ApprovalStore(world.db_uri)
+
+    default = {member.account_id for member in store.project_members(world.project_id)}
+    explicit = {
+        member.account_id
+        for member in store.project_members(world.project_id, include_unscoped=False)
+    }
+    wide = {
+        member.account_id
+        for member in store.project_members(world.project_id, include_unscoped=True)
+    }
+
+    assert default == explicit == {scoped.account_id}
+    assert outsider.account_id not in wide
+    assert wide == {scoped.account_id, unscoped.account_id}

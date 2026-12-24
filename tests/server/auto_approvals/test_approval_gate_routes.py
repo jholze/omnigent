@@ -164,6 +164,7 @@ async def test_ac_aap_009_every_member_bot_is_notified_by_pull_and_push(world: W
     try:
         await world.wait_pending(first, eid)
         await world.wait_pending(second, eid)
+        await world.wait_queued(first, eid)
         mcp = await tools_call(world.client, "approvals_pending", {}, token=first.token)
         await world.deliver()
     finally:
@@ -435,6 +436,7 @@ async def test_ac_aap_030_escalation_is_pullable_when_push_fails_or_is_unconfigu
     try:
         await world.wait_pending(failing, eid)
         await world.wait_pending(pull_only, eid)
+        await world.wait_queued(failing, eid)
         await world.deliver()
         mcp = await tools_call(world.client, "approvals_pending", {}, token=pull_only.token)
     finally:
