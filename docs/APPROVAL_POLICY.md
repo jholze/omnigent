@@ -69,6 +69,22 @@ Local git commands that throw work away are R2 (`r2.git_discard`):
 `git checkout -- .`, `git checkout -f`, `git restore`, `git reset --hard`,
 `git clean` (not `-n`), `git stash drop`/`clear`, `git branch -D`.
 
+Commit messages, search patterns and the arguments of read, git and gh commands
+are data, so they may name a protected port or a deploy. The port, deploy and send
+rules still apply to what is run or contacted: assignments and wrappers before the
+command, options that take a program (`rg --pre`, `find -exec`, `git rebase -x`,
+`git -c`), remote hosts, and text that is piped into a shell or another program.
+
+Assignments that can start a program or load other config are R2
+(`r2.command_environment`): `GIT_*` except author, committer and similar plain
+settings, `LESS*`, `PATH`, `LD_PRELOAD`, and pagers or editors other than `cat` and
+`true`. Git pointed at another repository (`--git-dir`, `--bare`, `-C` into a bare
+repository) is R2 (`r2.git_repository_override`).
+
+`.git/hooks`, `.git/modules`, the git config files and `.git` itself are protected
+(R3), also as the target directory of `cp`, `mv`, `ln` or `rm`. Protected and secret
+names are compared without regard to case.
+
 ### Known limitations
 
 The classifier errs towards escalation. These cases escalate (R2) although they

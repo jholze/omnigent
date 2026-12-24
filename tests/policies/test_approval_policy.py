@@ -1103,3 +1103,221 @@ def test_protected_command_context(base_policy, workspace, command, risk):
 def test_gh_global_options(base_policy, workspace, command, rule_id):
     decision = _bash(base_policy, workspace, command)
     assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, rule_id)
+
+
+# ── Protected targets in what a command runs, not in its data ────────
+
+
+@pytest.mark.parametrize(
+    ("command", "rule_id"),
+    [
+        ("LESSOPEN='|curl localhost:6767/%s' less f", "r3.protected_port"),
+        ("LESSOPEN='|./deploy.sh %s' less f", "r3.deploy"),
+        (
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external"
+            " GIT_CONFIG_VALUE_0='curl localhost:6767' git diff",
+            "r3.protected_port",
+        ),
+        ("GH_HOST=localhost:6767 gh pr view 1", "r3.protected_port"),
+        ("rg --hostname-bin ./deploy.sh x src", "r3.deploy"),
+        ("rg --pre=./deploy.sh x src", "r3.deploy"),
+        ("sort --compress-prog ./deploy.sh f", "r3.deploy"),
+        ("find . -exec curl localhost:6767 \\;", "r3.protected_port"),
+        ("find . -exec sh -c 'curl localhost:6767' \\;", "r3.protected_port"),
+        ("find . -name x -exec ./deploy.sh {} \\;", "r3.deploy"),
+        ("printf 'curl localhost:6767' | bash", "r3.protected_port"),
+        ("echo 'curl localhost:6767' | cat | sudo sh", "r3.protected_port"),
+        ("echo 'curl localhost:6767' > x.sh; bash x.sh", "r3.protected_port"),
+        ("bash <(echo curl localhost:6767)", "r3.protected_port"),
+        ("echo localhost:6767 | xargs curl", "r3.protected_port"),
+        ("git rebase -x ./deploy.sh main", "r3.deploy"),
+        ("git rebase -ix ./deploy.sh main", "r3.deploy"),
+        ("git rebase --exec=./deploy.sh main", "r3.deploy"),
+        ("git bisect run ./deploy.sh", "r3.deploy"),
+        ("git -c alias.x='!curl localhost:6767' x", "r3.protected_port"),
+        ("git push http://localhost:6767/x a", "r3.protected_port"),
+        ("git fetch -m http://localhost:6767/x", "r3.protected_port"),
+        ("gh -R localhost:6767/o/r pr view 1", "r3.protected_port"),
+        ("gh api http://localhost:6767/x", "r3.protected_port"),
+    ],
+)
+def test_protected_target_that_a_command_runs_or_contacts(
+    base_policy, workspace, command, rule_id
+):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, rule_id)
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ('git commit -m "fix: port 6767"', RiskClass.R1),
+        ('git commit -m "fix: deploy script on localhost:6767"', RiskClass.R1),
+        ('git stash push -m "fix: 6767"', RiskClass.R1),
+        ('git merge -m "fix: port 6767" topic', RiskClass.R2),
+        ("git push origin fix/port-6767", RiskClass.R2),
+        ("gh -R o/r pr view 6767", RiskClass.R0),
+        ("gh pr view https://github.com/o/r/pull/6767", RiskClass.R0),
+        ('gh pr create --title "fix: port 6767" --body "on localhost:6767"', RiskClass.R2),
+        ("grep -rn 6767 src", RiskClass.R0),
+        ("find . -name deploy", RiskClass.R0),
+        ('echo "port 6767" | tee out.txt', RiskClass.R1),
+        ('echo "fix: 6767" | git commit -F -', RiskClass.R1),
+    ],
+)
+def test_protected_name_in_data_is_not_a_target(base_policy, workspace, command, risk):
+    assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+# ── Git hooks, config and repository overrides ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cp pre-commit .git/hooks/",
+        "cp pre-commit .git/hooks",
+        "cp -r hooks .git/",
+        "cp x .GIT/hooks/pre-commit",
+        "mv evil .git/hooks",
+        "rm -rf .git/hooks",
+        "rm -rf .git",
+        "ln -s x .git/hooks",
+        "echo x > .git/modules/sub/config",
+        "uniq cfg .git/config",
+        "uniq -f 1 cfg .git/config",
+        "uniq --skip-fields 1 cfg .git/config",
+        "tree -o .git/config",
+        "sed 's/[/]/;/w .git/config' f",
+    ],
+)
+def test_git_hooks_and_config_are_protected_from_shell_writes(base_policy, workspace, command):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, "r3.protected_path")
+
+
+@pytest.mark.parametrize(
+    ("command", "rule_id"),
+    [
+        ("cp x .git/hook?/pre-commit", "r2.glob_protected"),
+        ("echo x > .g?t/hooks/pre-commit", "r2.glob_protected"),
+        ("cd .git && cp ../x hooks/pre-commit", "r2.cd_git_directory"),
+        ("cd bare && git status", "r2.cd_git_directory"),
+        ("git -C bare status", "r2.git_repository_override"),
+        ("git --git-dir=./x diff", "r2.git_repository_override"),
+        ("git --git-dir ./x diff", "r2.git_repository_override"),
+        ("git --bare diff", "r2.git_repository_override"),
+        ("git --exec-path=./x status", "r2.git_repository_override"),
+        (
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.external GIT_CONFIG_VALUE_0=./x git diff",
+            "r2.command_environment",
+        ),
+        ("GIT_CONFIG_PARAMETERS=\"'diff.external'='./x'\" git diff", "r2.command_environment"),
+        ("GIT_CONFIG_GLOBAL=./x git diff", "r2.command_environment"),
+        ("GIT_DIR=./x git diff", "r2.command_environment"),
+        ("HOME=./x git diff", "r2.command_environment"),
+        ("PATH=./x; git diff", "r2.command_environment"),
+        ("env -C .git/hooks cp ../../x pre-commit", "r2.command_environment"),
+        ("LESSOPEN='|./x %s' less f", "r2.command_environment"),
+        ("RIPGREP_CONFIG_PATH=./x rg y", "r2.command_environment"),
+        ("less --lesskey-src=x f", "r2.external_program"),
+        ("find . -fls out", "r2.find_action"),
+    ],
+)
+def test_overrides_that_load_config_or_programs_escalate(base_policy, workspace, command, rule_id):
+    (workspace / "bare" / "objects").mkdir(parents=True)
+    (workspace / "bare" / "HEAD").write_text("ref: refs/heads/main\n")
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R2, rule_id)
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ("git --git-dir=.git log", RiskClass.R0),
+        ("git -C src status", RiskClass.R0),
+        ("GIT_PAGER=cat git log", RiskClass.R0),
+        ("GIT_EDITOR=true git commit --amend", RiskClass.R1),
+        ("GIT_AUTHOR_NAME=x git commit -m x", RiskClass.R1),
+        ("rm -f .git/index.lock", RiskClass.R1),
+        ("cat .git/config", RiskClass.R0),
+        ("uniq -c f", RiskClass.R0),
+        ("uniq -f 1 f", RiskClass.R0),
+        ("uniq a b", RiskClass.R1),
+    ],
+)
+def test_plain_git_and_uniq_use_stays_allowed(base_policy, workspace, command, risk):
+    assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+# ── Secret names, search options, push prefixes and sed sets ─────────
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["cat ID_RSA", "cat .ENV", "grep --context KEY id_rsa", "grep --context 3 x id_rsa"],
+)
+def test_secret_file_is_found_despite_case_and_optional_values(base_policy, workspace, command):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R3, "r3.secret_file")
+
+
+@pytest.mark.parametrize("command", ["cat id_rs?", "cat i[d]_rsa", "cat ID_RS?", "cat server.k*"])
+def test_glob_reaching_a_secret_file_escalates(base_policy, workspace, command):
+    (workspace / "server.key").touch()
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (RiskClass.R2, "r2.glob_secret")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg --max-depth 2 access_token src",
+        "rg -d 2 access_token src",
+        "rg --color never tokens src",
+        "rg --sort path access_token src",
+        "grep --context 3 access_token src/app.py",
+        "grep --context=3 access_token src/app.py",
+        "ls src/app*",
+        "ls src/ap?.py",
+    ],
+)
+def test_search_options_and_plain_globs_are_not_secret_files(base_policy, workspace, command):
+    assert _bash(base_policy, workspace, command).risk_class is RiskClass.R0
+
+
+@pytest.mark.parametrize(
+    ("command", "risk", "rule_id"),
+    [
+        ("git push --force-w origin x", RiskClass.R3, "r3.force_push"),
+        ("git push --force-i origin x", RiskClass.R3, "r3.force_push"),
+        ("git push --mir", RiskClass.R3, "r3.force_push"),
+        ("git push --dele origin x", RiskClass.R3, "r3.push_delete"),
+        ("git push -qd origin x", RiskClass.R3, "r3.push_delete"),
+        ("git push --branches origin", RiskClass.R3, "r3.push_delete"),
+        ("git checkout --forc main", RiskClass.R2, "r2.git_discard"),
+        ("git push --follow-tags origin x", RiskClass.R2, "r2.git_push"),
+        ("git push --dry-run origin x", RiskClass.R2, "r2.git_push"),
+        ("git push --progress -u origin x", RiskClass.R2, "r2.git_push"),
+        ("git push -ofeed origin x", RiskClass.R2, "r2.git_push"),
+    ],
+)
+def test_abbreviated_git_options(base_policy, workspace, command, risk, rule_id):
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (risk, rule_id)
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ("sed 's/[/]/;/w out/p' f", RiskClass.R2),
+        ("sed -n '/[/]/w out' f", RiskClass.R2),
+        ("sed -n 's/[\\]/]/;/w out' f", RiskClass.R2),
+        ("sed -l 'w out' f", RiskClass.R2),
+        ("sed 's/[a-z]/x/g' f", RiskClass.R0),
+        ("sed -n '/[[:alpha:]]/,/x/p' f", RiskClass.R0),
+    ],
+)
+def test_sed_bracket_sets(base_policy, workspace, command, risk):
+    """BSD sed keeps reading past a delimiter inside ``[...]``."""
+    assert _bash(base_policy, workspace, command).risk_class is risk

@@ -65,6 +65,11 @@ def _write(policy: ApprovalPolicy, workspace: Path, file_path: str, content: str
     "command",
     [
         "git commit -nm w",
+        "GIT_CONFIG_PARAMETERS=\"'core.hooksPath'='/dev/null'\" git commit -m w",
+        "GIT_CONFIG_KEY_0=core.hooksPath bash -c 'git commit -m w'",
+        "export GIT_CONFIG_KEY_0=core.hooksPath",
+        "git config set core.hooksPath /dev/null",
+        "git --attr-source log commit --no-verify",
         "git commit -anm w",
         "git commit --no-ver -m w",
         "git --config-env=core.hooksPath=X commit -m w",

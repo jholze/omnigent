@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import shlex
+from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -34,6 +35,7 @@ from omnigent.policies.builtins._lint_config import (
 )
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
+    SHELL_INTERPRETERS,
     UnsupportedShellSyntax,
     is_shell_interpreter,
     is_unresolved_invocation,
@@ -512,10 +514,13 @@ def path_inside_roots(resolved: str, roots: Sequence[str]) -> bool:
 
 
 def _is_secret(policy: ApprovalPolicy, resolved: str) -> bool:
-    name = os.path.basename(resolved)
+    # Case is ignored: ``ID_RSA`` opens ``id_rsa`` on a case-insensitive volume.
+    name = os.path.basename(resolved).casefold()
     if name in policy.secret_path_exceptions:
         return False
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in policy.secret_path_patterns)
+    return any(
+        fnmatch.fnmatchcase(name, pattern.casefold()) for pattern in policy.secret_path_patterns
+    )
 
 
 def _glob_match(resolved: str, pattern: str) -> bool:
@@ -567,6 +572,18 @@ def _path_views(path: str) -> list[str]:
     return views
 
 
+def _protected_glob_match(view: str, pattern: str) -> bool:
+    """Case-insensitive match; ``dir/**`` also covers ``dir`` itself.
+
+    Replacing, removing or copying into the directory changes what it holds.
+    """
+    folded = view.casefold()
+    pattern = _expand_home(pattern).casefold()
+    return _glob_match(folded, pattern) or (
+        pattern.endswith("/**") and _glob_match(folded + "/", pattern)
+    )
+
+
 def _is_protected_write(policy: ApprovalPolicy, *paths: str) -> bool:
     """Whether any view of any path matches a protected-write glob.
 
@@ -588,7 +605,7 @@ def _is_protected_write(policy: ApprovalPolicy, *paths: str) -> bool:
                 candidates = [view for view in views if not view.startswith(_MACOS_DATA_VOLUME)]
             else:
                 candidates = views
-            if any(_glob_match(view, pattern) for view in candidates):
+            if any(_protected_glob_match(view, pattern) for view in candidates):
                 return True
     return False
 
@@ -950,24 +967,93 @@ def _unresolved_expansion(words: Iterable[ShellWord]) -> bool:
     return False
 
 
-def _glob_may_hit_secret(policy: ApprovalPolicy, words: Iterable[ShellWord]) -> bool:
+def _globs_overlap(first: str, second: str) -> bool:
+    """Whether one name can match both globs; a ``[...]`` set counts as any character."""
+    left = re.sub(r"\[[!^]?\]?[^\]]*\]", "?", first)
+    right = re.sub(r"\[[!^]?\]?[^\]]*\]", "?", second)
+    # ``row[j]``: the first ``i`` characters of *left* overlap the first ``j`` of *right*.
+    row = [True]
+    for char in right:
+        row.append(row[-1] and char == "*")
+    for left_char in left:
+        current = [row[0] and left_char == "*"]
+        for column, right_char in enumerate(right, 1):
+            if left_char == "*" or right_char == "*":
+                current.append(row[column] or current[column - 1])
+            else:
+                current.append(
+                    row[column - 1] and ("?" in (left_char, right_char) or left_char == right_char)
+                )
+        row = current
+    return row[-1]
+
+
+def _glob_matches_secret_file(policy: ApprovalPolicy, target: str, roots: Sequence[str]) -> bool:
+    """Whether the glob matches a secret file that exists in its literal directory."""
+    directory, _, basename = target.rpartition("/")
+    if any(char in _GLOB_CHARS for char in directory):
+        return False
+    try:
+        names = os.listdir(resolve_path(directory or ".", roots))
+    except OSError:
+        return False
+    pattern = basename.casefold()
+    return any(
+        fnmatch.fnmatchcase(name.casefold(), pattern)
+        and _is_secret(policy, name)
+        and not name.startswith(".")
+        for name in names
+    )
+
+
+def _glob_may_hit_secret(
+    policy: ApprovalPolicy, words: Iterable[ShellWord], roots: Sequence[str]
+) -> bool:
     """Whether a glob word could expand to a secret file.
 
     A glob basename starting with ``.`` reaches dotfiles such as ``.env``; any
     other basename is matched against the secret patterns in both directions.
-    A non-dot glob never matches a dotfile, as in the shell.
+    A non-dot glob never matches a dotfile, as in the shell. ``*`` overlaps almost
+    every pattern, so only globs without one (``id_rs?``) get the exact overlap test.
     """
     for word in words:
         if not word.glob:
             continue
-        basename = _word_target(word).rstrip("/").rsplit("/", 1)[-1]
+        target = _word_target(word).rstrip("/")
+        basename = target.rsplit("/", 1)[-1].casefold()
         if basename.startswith("."):
             return True
         for pattern in policy.secret_path_patterns:
             if pattern.startswith("."):
                 continue
-            if fnmatch.fnmatchcase(pattern, basename) or fnmatch.fnmatchcase(basename, pattern):
+            pattern = pattern.casefold()
+            if (
+                fnmatch.fnmatchcase(pattern, basename)
+                or fnmatch.fnmatchcase(pattern.replace("*", ""), basename)
+                or fnmatch.fnmatchcase(basename, pattern)
+                or ("*" not in basename and _globs_overlap(basename, pattern))
+            ):
                 return True
+        if _glob_matches_secret_file(policy, target, roots):
+            return True
+    return False
+
+
+def _glob_may_hit_protected(words: Iterable[ShellWord]) -> bool:
+    """Whether a glob word could reach into ``.git`` or ``.omnigent`` (``.git/hook?``)."""
+    guarded = (".git", ".omnigent")
+    for word in words:
+        if not word.glob:
+            continue
+        inside = False
+        for part in _word_target(word).casefold().split("/"):
+            if any(char in _GLOB_CHARS for char in part):
+                if inside or (
+                    part.startswith(".")
+                    and any(fnmatch.fnmatchcase(name, part) for name in guarded)
+                ):
+                    return True
+            inside = inside or part in guarded
     return False
 
 
@@ -990,7 +1076,48 @@ def classify_command(
         return Classification(RiskClass.R2, "r2.shell_unparseable")
     for segment in segments:
         result = riskier(result, _classify_segment(policy, segment, roots, depth))
+    if not unparseable and (protected := _program_input_context(policy, command, segments)):
+        result = riskier(result, protected)
     return result
+
+
+def _segment_invocation(segment: str) -> list[str]:
+    try:
+        return real_invocation_tokens(shlex.split(segment))
+    except ValueError:
+        return []
+
+
+def _program_input_context(
+    policy: ApprovalPolicy, command: str, segments: Sequence[str]
+) -> Classification | None:
+    """Protected targets in text that a later program runs (``printf 'curl ...' | bash``).
+
+    Read commands do not have their data checked on their own, so the text is checked
+    here, once a shell or another program can execute it.
+    """
+    offset = 0
+    for index, segment in enumerate(segments):
+        start = command.index(segment, offset)
+        piped = "|" in command[offset:start].replace("||", "")
+        offset = start + len(segment)
+        real = _segment_invocation(segment)
+        head = real[0].rsplit("/", 1)[-1] if real else ""
+        script = head in {"source", "."} or (
+            head in SHELL_INTERPRETERS and unwrap_shell_command(real) is None
+        )
+        passive = head in _data_commands(policy) or head == "tee"
+        if not script and (passive or not piped):
+            continue
+        # ``bash <(printf ...)``: the substituted command follows the program.
+        inputs = segments if segment.endswith("<") else segments[:index]
+        for text in inputs:
+            producer = _segment_invocation(text)
+            prints = bool(producer) and producer[0].rsplit("/", 1)[-1] in {"echo", "printf"}
+            if prints or (script and piped):
+                if protected := _protected_context(policy, text):
+                    return protected
+    return None
 
 
 def _starts_with(tokens: Sequence[str], phrases: Iterable[tuple[str, ...]]) -> bool:
@@ -1037,40 +1164,79 @@ def _looks_like_path(token: str) -> bool:
     return "/" in token or token.startswith((".", "~")) or token in ("..", ".")
 
 
-_SEARCH_VALUES = {
-    "-A",
-    "-B",
-    "-C",
-    "-m",
-    "--after-context",
-    "--before-context",
-    "--context",
-    "--max-count",
-}
+_SEARCH_VALUES = frozenset(
+    ["-A", "-B", "-C", "-m", "--after-context", "--before-context", "--context", "--max-count"]
+)
 _READ_VALUES = {
     "grep": _SEARCH_VALUES
-    | {"-D", "-d", "--devices", "--directories", "--include", "--exclude", "--exclude-dir"},
+    | frozenset(
+        [
+            "-D",
+            "-d",
+            "--devices",
+            "--directories",
+            "--include",
+            "--exclude",
+            "--exclude-dir",
+            "--exclude-from",
+            "--binary-files",
+            "--label",
+            "--group-separator",
+        ]
+    ),
     "rg": _SEARCH_VALUES
-    | {
-        "-t",
-        "-T",
-        "-g",
-        "-j",
-        "-M",
-        "-E",
-        "-r",
-        "--type",
-        "--type-not",
-        "--glob",
-        "--iglob",
-        "--threads",
-        "--max-columns",
-        "--encoding",
-        "--replace",
-    },
-    "jq": {"-L", "--indent", "--arg", "--argjson", "--slurpfile", "--rawfile", "--argfile"},
-    "sed": {"-l", "--line-length"},
+    | frozenset(
+        [
+            "-t",
+            "-T",
+            "-g",
+            "-j",
+            "-M",
+            "-E",
+            "-r",
+            "-d",
+            "--type",
+            "--type-not",
+            "--type-add",
+            "--type-clear",
+            "--glob",
+            "--iglob",
+            "--threads",
+            "--max-columns",
+            "--encoding",
+            "--replace",
+            "--max-depth",
+            "--max-filesize",
+            "--color",
+            "--colors",
+            "--context-separator",
+            "--field-context-separator",
+            "--field-match-separator",
+            "--path-separator",
+            "--sort",
+            "--sortr",
+            "--engine",
+            "--dfa-size-limit",
+            "--regex-size-limit",
+            "--hyperlink-format",
+            "--ignore-file",
+            "--pre",
+            "--pre-glob",
+            "--hostname-bin",
+            "--generate",
+        ]
+    ),
+    "jq": frozenset(
+        ["-L", "--indent", "--arg", "--argjson", "--slurpfile", "--rawfile", "--argfile"]
+    ),
+    "sed": frozenset({"-l", "--line-length"}),
 }
+# Options of read commands whose value is a program that the command runs.
+_READ_PROGRAM_OPTIONS = {
+    "rg": ("--pre", "--hostname-bin"),
+    "sort": ("--compress-program",),
+}
+_FIND_PROGRAM_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 _FIND_PATTERNS = {
     "-name",
     "-iname",
@@ -1085,6 +1251,10 @@ _FIND_PATTERNS = {
 }
 
 
+def _exists_in_roots(path: str, roots: Sequence[str]) -> bool:
+    return any(os.path.exists(os.path.join(root, path)) for root in roots)
+
+
 def _read_operands(
     head: str, args: list[str], roots: Sequence[str]
 ) -> tuple[list[str], list[str]]:
@@ -1092,18 +1262,24 @@ def _read_operands(
     expressions: list[str] = []
     needs_expression = head in {"grep", "rg", "sed", "jq"}
     options = True
-    remaining = iter(args)
-    for arg in remaining:
+    optional_context = False
+    remaining = deque(args)
+
+    def take() -> str:
+        return remaining.popleft() if remaining else ""
+
+    while remaining:
+        arg = remaining.popleft()
         if options and arg == "--":
             options = False
             continue
         if options and arg.startswith("-") and arg != "-":
             if head == "test" and arg in {"-k", "-m"}:
-                value = next(remaining, "")
+                value = take()
                 if _looks_like_path(value):
                     files.append(value)
             elif head == "find" and arg in _FIND_PATTERNS:
-                next(remaining, None)
+                take()
             elif head in _READ_VALUES:
                 name, separator, value = arg.partition("=")
                 if not arg.startswith("--"):
@@ -1118,12 +1294,18 @@ def _read_operands(
                             separator = value
                             break
                 if name in _READ_VALUES[head]:
-                    if not separator:
-                        next(remaining, None)
+                    if separator:
+                        pass
+                    elif head == "grep" and name == "--context":
+                        # BSD grep takes its number only as ``--context=NUM``.
+                        optional_context = True
+                    elif head != "sed" or (remaining and remaining[0].isdigit()):
+                        # BSD sed has a plain ``-l`` flag; the script follows it.
+                        take()
                     if head == "jq" and name in {"--arg", "--argjson"}:
-                        next(remaining, None)
+                        take()
                     elif head == "jq" and name in {"--slurpfile", "--rawfile", "--argfile"}:
-                        files.append(next(remaining, ""))
+                        files.append(take())
                     continue
                 file_option = name == "-f" or _long_option(
                     name, "--from-file" if head == "jq" else "--file"
@@ -1133,7 +1315,7 @@ def _read_operands(
                     or _long_option(name, "--expression" if head == "sed" else "--regexp")
                 )
                 if file_option or expression_option:
-                    value = value if separator else next(remaining, "")
+                    value = value if separator else take()
                     if file_option:
                         files.append(value)
                     else:
@@ -1146,10 +1328,14 @@ def _read_operands(
         elif _looks_like_path(arg) or not options:
             files.append(arg)
         elif head == "git":
-            if any(os.path.exists(os.path.join(root, arg)) for root in roots):
+            if _exists_in_roots(arg, roots):
                 files.append(arg)
         elif head not in {"echo", "printf", "basename", "dirname", "which"}:
             files.append(arg)
+    if optional_context and files and expressions and expressions[0].isdigit():
+        # GNU grep reads ``--context 3 PATTERN file``; BSD grep reads ``3`` as the pattern.
+        if not _looks_like_path(files[0]) and not _exists_in_roots(files[0], roots):
+            files.pop(0)
     if head in {"grep", "rg"}:
         files.extend(value for value in expressions if _looks_like_path(value))
     return files, expressions
@@ -1175,27 +1361,203 @@ def _paths_class(
     return result
 
 
+def _data_commands(policy: ApprovalPolicy) -> frozenset[str]:
+    """Commands whose plain arguments are data: they are neither run nor contacted."""
+    return policy.read_commands | policy.workspace_write_commands | {"git", "gh"}
+
+
+def _option_values(args: Sequence[str], options: Iterable[str], short: str = "") -> list[str]:
+    """Values of *options* (also abbreviated) and of one *short* option, up to ``--``."""
+    names = tuple(options)
+    values: list[str] = []
+    for index, arg in enumerate(args):
+        if arg == "--":
+            break
+        attached = ""
+        if any(_long_option(arg, name) for name in names):
+            attached = arg.partition("=")[2]
+        elif short and (match := re.match(rf"^-[A-Za-z]*?{short}(.*)$", arg)):
+            attached = match[1]
+        else:
+            continue
+        values.append(attached or (args[index + 1] if index + 1 < len(args) else ""))
+    return values
+
+
+def _without_values(args: Sequence[str], options: frozenset[str]) -> list[str]:
+    """*args* without the values of free-text *options* such as ``--message``."""
+    kept: list[str] = []
+    remaining = iter(args)
+    for arg in remaining:
+        name, equals, _value = arg.partition("=")
+        if name.startswith("--") and any(_long_option(name, option) for option in options):
+            if not equals:
+                next(remaining, None)
+        elif arg in options:
+            next(remaining, None)
+        elif arg[:2] not in options:
+            kept.append(arg)
+    return kept
+
+
+_GIT_MESSAGE_OPTIONS = frozenset({"-m", "--message"})
+# ``-m`` means something else elsewhere, e.g. ``git fetch -m`` is ``--multiple``.
+_GIT_MESSAGE_SUBCOMMANDS = frozenset({"merge", "tag", "notes"})
+_GH_TEXT_OPTIONS = frozenset(
+    [
+        "-b",
+        "-t",
+        "-n",
+        "-S",
+        "-q",
+        "--body",
+        "--title",
+        "--notes",
+        "--subject",
+        "--description",
+        "--search",
+        "--jq",
+    ]
+)
+
+
+def _git_programs_and_targets(
+    policy: ApprovalPolicy, args: list[str]
+) -> tuple[list[str], list[str]]:
+    """Git arguments that git runs, and those that may name a remote host."""
+    options, index = _git_global_options(args)
+    programs = [value for name, value in options if name in {"-c", "--config-env", "--exec-path"}]
+    if index >= len(args):
+        return programs, []
+    sub, rest = args[index], args[index + 1 :]
+    if sub in policy.git_read_subcommands or sub in policy.git_local_write_subcommands:
+        return programs, []
+    programs += _option_values(
+        rest,
+        ("--exec", "--extcmd", "--upload-pack", "--receive-pack"),
+        "x" if sub in {"rebase", "difftool"} else "",
+    )
+    if sub in {"config", "filter-branch"}:
+        programs += rest
+    for name, marker in (("bisect", "run"), ("submodule", "foreach")):
+        if sub == name and marker in rest:
+            programs += rest[rest.index(marker) + 1 :]
+    if sub in _GIT_MESSAGE_SUBCOMMANDS:
+        rest = _without_values(rest, _GIT_MESSAGE_OPTIONS)
+    return programs, rest
+
+
 def _protected_context(
-    policy: ApprovalPolicy, segment: str, real: list[str]
+    policy: ApprovalPolicy,
+    segment: str,
+    prefix: Sequence[str] = (),
+    real: Sequence[str] = (),
 ) -> Classification | None:
-    commands = targets = segment
-    if real:
-        head = real[0].rsplit("/", 1)[-1]
-        if head in policy.read_commands or head in policy.workspace_write_commands:
-            commands = targets = real[0]
-        elif head in {"git", "gh"}:
-            # The git and gh parsers check subcommands after global options.
-            commands = real[0]
-            targets = " ".join(arg for arg in real if "://" in arg or ":" in arg)
-            if any(arg.startswith(("--hostname", "--host=", "--repo=", "-R")) for arg in real):
-                targets = segment
-    if _mentions_protected_port(policy, targets):
+    """Protected port, deploy or external send named by a command.
+
+    The whole *segment* counts unless *real* is a known command whose arguments are
+    data. Then only what is run or contacted counts: the *prefix* (environment and
+    wrappers), arguments that name a program, and remote hosts.
+    """
+    programs = [segment]
+    hosts: list[str] = []
+    head = real[0].rsplit("/", 1)[-1] if real else ""
+    if head in _data_commands(policy):
+        args = list(real[1:])
+        programs = [*prefix, real[0]]
+        if head == "git":
+            git_programs, hosts = _git_programs_and_targets(policy, args)
+            programs += git_programs
+        elif head == "gh":
+            hosts = _without_values(args, _GH_TEXT_OPTIONS)
+        elif head == "find":
+            for index, arg in enumerate(args):
+                if arg in _FIND_PROGRAM_ACTIONS:
+                    child = args[index + 1 :]
+                    if ";" in child:
+                        child = child[: child.index(";")]
+                    if protected := _tokens_context(policy, shlex.join(child), child):
+                        return protected
+        elif head == "less":
+            programs += [arg for arg in args if arg.startswith(("+", "--le"))]
+        else:
+            programs += _option_values(args, _READ_PROGRAM_OPTIONS.get(head, ()))
+        # ``NAME='|./deploy.sh'``: let the word patterns see each part of a value.
+        programs += [re.sub(r"[^\w./:-]+", " ", word) for word in programs]
+    commands = "\n".join(programs)
+    # A bare number is an issue, a branch or a count; only ``host:PORT`` is a target.
+    ports = " ".join(port for word in hosts for port in re.findall(r":\d+", word))
+    if _mentions_protected_port(policy, f"{commands}\n{ports}"):
         return Classification(RiskClass.R3, "r3.protected_port")
     if any(pattern.search(commands) for pattern in policy.deploy_patterns):
         return Classification(RiskClass.R3, "r3.deploy")
+    targets = "\n".join([commands, *hosts])
     if any(pattern.search(targets) for pattern in policy.external_send_patterns):
         return Classification(RiskClass.R3, "r3.external_send")
     return None
+
+
+def _tokens_context(
+    policy: ApprovalPolicy, segment: str, tokens: list[str]
+) -> Classification | None:
+    real = real_invocation_tokens(tokens)
+    if real and is_unresolved_invocation(real):
+        return _protected_context(policy, segment)
+    return _protected_context(policy, segment, tokens[: len(tokens) - len(real)], real)
+
+
+# Assignments that make a later command run a program or read another config.
+_PROGRAM_ENVIRONMENT = frozenset(
+    [
+        "PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ZDOTDIR",
+        "SHELL",
+        "VISUAL",
+        "SSH_ASKPASS",
+        "RIPGREP_CONFIG_PATH",
+    ]
+)
+_CONFIG_HOME_ENVIRONMENT = frozenset({"HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"})
+# Git reads its configuration, repository and helper programs from ``GIT_*``.
+_SAFE_GIT_ENVIRONMENT = re.compile(
+    r"GIT_(?:(?:AUTHOR|COMMITTER)_\w+|LFS_\w+|TERMINAL_PROMPT|OPTIONAL_LOCKS|MERGE_AUTOEDIT"
+    r"|(?:LITERAL|GLOB|NOGLOB|ICASE)_PATHSPECS)"
+)
+_ASSIGNMENT_RE = re.compile(r"([A-Za-z_]\w*)=(.*)", re.DOTALL)
+_HARMLESS_PROGRAMS = frozenset({"", "cat", "true", ":"})
+
+
+def _environment_class(prefix: Sequence[str], real: Sequence[str]) -> Classification | None:
+    """Class of the assignments before a command, or of an ``export``."""
+    head = real[0].rsplit("/", 1)[-1] if real else ""
+    words = [*prefix, *(real[1:] if head in {"export", "declare", "typeset"} else ())]
+    result = None
+    if any(word.rsplit("/", 1)[-1] == "env" for word in prefix) and _option_values(
+        prefix, ("--chdir",), "C"
+    ):
+        # ``env -C .git/hooks cp ...``: paths are relative to another directory.
+        result = Classification(RiskClass.R2, "r2.command_environment")
+    for match in filter(None, map(_ASSIGNMENT_RE.fullmatch, words)):
+        name, value = match.groups()
+        if (
+            re.fullmatch(r"GIT_CONFIG_KEY_\d+", name) and value.casefold() == "core.hookspath"
+        ) or (name == "GIT_CONFIG_PARAMETERS" and "core.hookspath" in value.casefold()):
+            return Classification(RiskClass.R3, "r3.git_hook_bypass")
+        if name.endswith(("PAGER", "EDITOR")):
+            risky = value not in _HARMLESS_PROGRAMS
+        elif name.startswith("GIT_"):
+            risky = _SAFE_GIT_ENVIRONMENT.fullmatch(name) is None
+        elif name in _CONFIG_HOME_ENVIRONMENT:
+            risky = head in {"", "git", "gh"} | SHELL_INTERPRETERS
+        else:
+            risky = name in _PROGRAM_ENVIRONMENT or name.startswith(("LESS", "DYLD_"))
+        if risky:
+            result = Classification(RiskClass.R2, "r2.command_environment")
+    return result
 
 
 def _classify_segment(
@@ -1216,9 +1578,14 @@ def _classify_segment(
     result = Classification(RiskClass.R0, "r0.shell_read")
     real = real_invocation_tokens(tokens)
     unresolved = _unresolved_expansion(words)
-    context = [] if unresolved or (real and is_unresolved_invocation(real)) else real
-    if protected := _protected_context(policy, segment, context):
+    protected = (
+        _protected_context(policy, segment)
+        if unresolved
+        else _tokens_context(policy, segment, tokens)
+    )
+    if protected:
         return protected
+    prefix = tokens[: len(tokens) - len(real)]
     if unresolved:
         # The real argument is unknown, so in-workspace path checks prove nothing.
         result = (
@@ -1226,8 +1593,13 @@ def _classify_segment(
             if _mentions_destructive(segment)
             else Classification(RiskClass.R2, "r2.unresolved_expansion")
         )
-    if _glob_may_hit_secret(policy, words):
+    if _glob_may_hit_secret(policy, words, roots):
         result = riskier(result, Classification(RiskClass.R2, "r2.glob_secret"))
+    writes = any(kind == "write" for kind, _target in redirects) or (
+        bool(real) and real[0].rsplit("/", 1)[-1] in policy.workspace_write_commands | {"tee"}
+    )
+    if writes and _glob_may_hit_protected(words):
+        result = riskier(result, Classification(RiskClass.R2, "r2.glob_protected"))
     for kind, target in redirects:
         if not target:
             # ``cmd >`` with nothing after it (or a split ``>(...)``): the target is unknown.
@@ -1239,36 +1611,19 @@ def _classify_segment(
     )
     if privileged:
         result = riskier(result, Classification(RiskClass.R2, "r2.privileged"))
+    if environment := _environment_class(prefix, real):
+        result = riskier(result, environment)
     if not real:
         return result
     if is_unresolved_invocation(real):
         if _mentions_destructive(segment):
             return riskier(result, Classification(RiskClass.R3, "r3.unresolved_destructive"))
         return riskier(result, Classification(RiskClass.R2, "r2.shell_unresolved"))
-    if any(
-        token.partition("=")[0]
-        in {
-            "GIT_EXTERNAL_DIFF",
-            "GIT_PAGER",
-            "PAGER",
-            "GIT_SSH_COMMAND",
-            "GIT_SSH",
-            "PATH",
-            "LD_PRELOAD",
-            "DYLD_INSERT_LIBRARIES",
-        }
-        and "=" in token
-        for token in tokens[: len(tokens) - len(real)]
-    ):
-        result = riskier(result, Classification(RiskClass.R2, "r2.command_environment"))
     inner = unwrap_shell_command(real)
     if inner is not None:
         return riskier(result, classify_command(policy, inner, roots, depth=depth + 1))
     if is_shell_interpreter(real):
         return riskier(result, Classification(RiskClass.R2, "r2.shell_interpreter"))
-    # GIT_CONFIG_KEY_N=core.hooksPath env override in the segment tokens.
-    if real[0].rsplit("/", 1)[-1] == "git" and _git_env_has_hookspath_override(tokens):
-        return riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
     return riskier(result, _classify_argv(policy, real, roots))
 
 
@@ -1328,17 +1683,67 @@ def _long_option(arg: str, option: str) -> bool:
     return len(name) > 2 and option.startswith(name) and name.startswith("--")
 
 
+def _sed_regex_end(script: str, position: int, delimiter: str) -> tuple[int, bool]:
+    """Index after the closing delimiter (-1 without one) and whether it is ambiguous.
+
+    BSD sed reads a delimiter inside ``[...]`` as a literal; GNU sed ends there.
+    """
+    early = -1
+    in_set = False
+    while position < len(script):
+        char = script[position]
+        if char == "\\":
+            position += 1
+        elif char == delimiter and not in_set:
+            return position + 1, early >= 0
+        elif char == delimiter and early < 0:
+            early = position + 1
+        elif in_set and char == "[" and script[position + 1 : position + 2] in (":", ".", "="):
+            end = script.find(script[position + 1] + "]", position + 2)
+            position = end + 1 if end >= 0 else position
+        elif in_set:
+            in_set = char != "]"
+        elif char == "[":
+            in_set = True
+            if script[position + 1 : position + 2] == "^":
+                position += 1
+            if script[position + 1 : position + 2] == "]":
+                position += 1
+        position += 1
+    return early, True
+
+
+_SED_SEPARATORS_RE = re.compile(r"[;\s{}]*")
+_SED_LINE_ADDRESS_RE = re.compile(r"\d+|\$")
+_SED_ADDRESS_GAP_RE = re.compile(r"[ \t]*,?[ \t]*")
+_SED_NEGATION_RE = re.compile(r"!?[ \t]*")
+
+
+def _match_end(pattern: re.Pattern[str], text: str, position: int) -> int:
+    match = pattern.match(text, position)
+    return match.end() if match else position
+
+
 def _sed_action(script: str) -> str | None:
     """Return a write target, an empty string for other risks, or None for reads."""
     position = 0
+    harmless: str | None = None
     while position < len(script):
-        address = re.compile(
-            r"(?:[;\s{}]*)(?:(?:\d+|\$|/(?:\\.|[^/\\])*/)[ \t]*,?[ \t]*){0,2}!?[ \t]*"
-        )
-        prefix = address.match(script, position)
-        if not prefix or prefix.end() == len(script):
-            return None
-        position = prefix.end()
+        position = _match_end(_SED_SEPARATORS_RE, script, position)
+        for _ in range(2):
+            if script[position : position + 1] == "/":
+                position, ambiguous = _sed_regex_end(script, position + 1, "/")
+                if position < 0:
+                    return ""
+                harmless = "" if ambiguous else harmless
+            elif _SED_LINE_ADDRESS_RE.match(script, position):
+                position = _match_end(_SED_LINE_ADDRESS_RE, script, position)
+            else:
+                break
+            position = _match_end(_SED_ADDRESS_GAP_RE, script, position)
+        position = _match_end(_SED_NEGATION_RE, script, position)
+        if position == len(script):
+            return harmless
         command = script[position]
         position += 1
         if command in "sy":
@@ -1346,7 +1751,12 @@ def _sed_action(script: str) -> str | None:
                 return ""
             delimiter = script[position]
             position += 1
-            for _ in range(2):
+            if command == "s":
+                position, ambiguous = _sed_regex_end(script, position, delimiter)
+                if position < 0:
+                    return ""
+                harmless = "" if ambiguous else harmless
+            for _ in range(1 if command == "s" else 2):
                 while position < len(script) and script[position] != delimiter:
                     position += 2 if script[position] == "\\" else 1
                 if position >= len(script):
@@ -1368,7 +1778,7 @@ def _sed_action(script: str) -> str | None:
             position += 1
         if position < len(script) and script[position] not in ";\n}":
             return ""
-    return None
+    return harmless
 
 
 def _write_options(
@@ -1378,8 +1788,12 @@ def _write_options(
     base: Classification,
     option: str,
     short: str = "",
+    stops: str = "",
 ) -> Classification:
-    stops = "tkST" if short == "o" else ""
+    """Raise *base* by each value of a write option.
+
+    :param stops: Short options that take the rest of a bundled word as their value.
+    """
     for index, arg in enumerate(args):
         if arg == "--":
             break
@@ -1408,12 +1822,24 @@ def _classify_read_command(
         # ``cd`` alone or ``cd -`` moves to a directory the policy cannot see.
         if not operands or "-" in operands:
             return Classification(RiskClass.R2, "r2.cd_unknown_target")
+        if any(_inside_git_directory(operand, roots) for operand in operands):
+            # Later relative writes and git calls would hit hooks and config unseen.
+            base = Classification(RiskClass.R2, "r2.cd_git_directory")
         return _paths_class(policy, operands, roots, write=False, base=base)
     if head == "find" and any(
-        arg in ("-delete", "-exec", "-execdir", "-ok", "-okdir") or arg.startswith("-fprint")
+        arg in _FIND_PROGRAM_ACTIONS or arg == "-delete" or arg.startswith(("-fprint", "-fls"))
         for arg in args
     ):
         return Classification(RiskClass.R2, "r2.find_action")
+    if head == "uniq":
+        operands = _uniq_operands(args)
+        result = _paths_class(policy, operands[:1], roots, write=False, base=base)
+        if operands[1:]:
+            written = Classification(RiskClass.R1, "r1.workspace_write")
+            result = riskier(
+                result, _paths_class(policy, operands[1:], roots, write=True, base=written)
+            )
+        return result
     files, expressions = _read_operands(head, args, roots)
     if head == "sed":
         in_place = any(
@@ -1451,12 +1877,42 @@ def _classify_read_command(
                     result = riskier(result, _classify_path(policy, target, roots, write=True))
         return result
     if head == "sort":
-        base = _write_options(policy, args, roots, base, "--output", "o")
-    if (head == "sort" and any(_long_option(arg, "--compress-program") for arg in args)) or (
-        head == "rg" and any(_long_option(arg, "--pre") for arg in args)
+        base = _write_options(policy, args, roots, base, "--output", "o", "tkST")
+    if head in {"less", "tree"}:
+        base = _write_options(policy, args, roots, base, "--log-file", "o")
+    if head == "less":
+        base = _write_options(policy, args, roots, base, "--LOG-FILE", "O")
+    if _option_values(args, _READ_PROGRAM_OPTIONS.get(head, ())) or (
+        head == "less"
+        and any(
+            (arg.startswith("+") and any(char in arg for char in "!|#"))
+            # A lesskey file or string can set ``LESSOPEN``.
+            or arg.startswith("--le")
+            or re.match(r"^-[A-Za-z]*k", arg)
+            for arg in args
+        )
     ):
         base = riskier(base, Classification(RiskClass.R2, "r2.external_program"))
     return _paths_class(policy, files, roots, write=False, base=base)
+
+
+_UNIQ_VALUE_OPTIONS = ("--skip-fields", "--skip-chars", "--check-chars")
+
+
+def _uniq_operands(args: list[str]) -> list[str]:
+    """Operands of ``uniq [options] [input [output]]``."""
+    operands: list[str] = []
+    remaining = iter(args)
+    for arg in remaining:
+        if arg == "--":
+            operands.extend(remaining)
+        elif arg == "-" or not arg.startswith("-"):
+            operands.append(arg)
+        elif re.fullmatch(r"-[A-Za-z]*[fsw]", arg) or (
+            "=" not in arg and any(_long_option(arg, option) for option in _UNIQ_VALUE_OPTIONS)
+        ):
+            next(remaining, None)
+    return operands
 
 
 def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) -> Classification:
@@ -1498,7 +1954,17 @@ def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) 
 
 
 _GIT_GLOBAL_VALUE_OPTIONS = frozenset(
-    {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace"}
+    {
+        "-C",
+        "-c",
+        "--config-env",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--attr-source",
+        "--shallow-file",
+        "--super-prefix",
+    }
 )
 
 # ---------------------------------------------------------------------------
@@ -1548,9 +2014,6 @@ _GIT_CONFIG_READ_FLAGS: frozenset[str] = frozenset(
     }
 )
 
-# Pattern to find GIT_CONFIG_KEY_N=<key> env assignments in shell segments.
-_GIT_CONFIG_KEY_ENV_RE = re.compile(r"^GIT_CONFIG_KEY_\d+=(.+)$", re.IGNORECASE)
-
 
 def _is_hookspath_config_key(config_pair: str) -> bool:
     """Return True when a git -c KEY[=VALUE] pair targets core.hooksPath."""
@@ -1588,45 +2051,65 @@ def _git_config_has_hookspath_write(rest: list[str]) -> bool:
     # For --unset or a plain set, the first operand is the key name.
     # Allow --remove-section: it removes a whole section which is too coarse
     # to reliably attribute to hook-bypass intent.
+    if operands[:1] in (["set"], ["unset"]):
+        operands = operands[1:]
     return bool(operands) and operands[0].lower() == "core.hookspath"
 
 
-def _git_env_has_hookspath_override(tokens: list[str]) -> bool:
-    """Return True when any shell token is a GIT_CONFIG_KEY_N=core.hooksPath assignment.
+def _git_global_options(args: Sequence[str]) -> tuple[list[tuple[str, str]], int]:
+    """Options before the git subcommand, and the subcommand's index."""
+    options: list[tuple[str, str]] = []
+    index = 0
+    while index < len(args) and args[index].startswith("-"):
+        name, equals, value = args[index].partition("=")
+        if name in _GIT_GLOBAL_VALUE_OPTIONS and not equals:
+            index += 1
+            value = args[index] if index < len(args) else ""
+        options.append((name, value))
+        index += 1
+    return options, index
 
-    Covers both leading shell-level env assignments and ``env`` arguments:
-    ``GIT_CONFIG_KEY_0=core.hooksPath git commit`` and
-    ``env GIT_CONFIG_KEY_0=core.hooksPath git commit`` are both flagged.
+
+def _inside_git_directory(path: str, roots: Sequence[str]) -> bool:
+    """Whether *path* is in a ``.git`` directory or a bare repository.
+
+    Git run there uses that directory's own config, which may name programs.
     """
-    for token in tokens:
-        m = _GIT_CONFIG_KEY_ENV_RE.match(token)
-        if m and m.group(1).lower() == "core.hookspath":
+    current = resolve_path(path, roots)
+    while path_inside_roots(current, roots):
+        if os.path.basename(current).casefold() == ".git":
             return True
+        if os.path.isfile(os.path.join(current, "HEAD")) and any(
+            os.path.exists(os.path.join(current, name)) for name in ("objects", "commondir")
+        ):
+            return True
+        current = os.path.dirname(current)
     return False
 
 
 def _classify_git(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) -> Classification:
     result = Classification(RiskClass.R0, "r0.git_read")
-    index = 0
-    while index < len(args) and args[index].startswith("-"):
-        option = args[index]
-        name, equals, value = option.partition("=")
-        if name in _GIT_GLOBAL_VALUE_OPTIONS:
-            if not equals:
-                index += 1
-                value = args[index] if index < len(args) else ""
-            if name in ("-c", "--config-env"):
-                # Specifically flag core.hooksPath overrides as hook bypass (R3);
-                # other -c overrides remain R2.
-                if _is_hookspath_config_key(value):
-                    result = riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
-                else:
-                    result = riskier(
-                        result, Classification(RiskClass.R2, "r2.git_config_override")
-                    )
-            elif value:
-                result = riskier(result, _classify_path(policy, value, roots, write=False))
-        index += 1
+    options, index = _git_global_options(args)
+    for name, value in options:
+        if name in ("-c", "--config-env"):
+            # core.hooksPath overrides bypass hooks (R3); other overrides are R2.
+            if _is_hookspath_config_key(value):
+                result = riskier(result, Classification(RiskClass.R3, "r3.git_hook_bypass"))
+            else:
+                result = riskier(result, Classification(RiskClass.R2, "r2.git_config_override"))
+        elif name == "--bare" or (name == "--exec-path" and value):
+            result = riskier(result, Classification(RiskClass.R2, "r2.git_repository_override"))
+        elif name in ("-C", "--git-dir", "--work-tree") and value:
+            result = riskier(result, _classify_path(policy, value, roots, write=False))
+            if name == "--git-dir":
+                own = {resolve_path(os.path.join(root, ".git"), roots) for root in roots}
+                foreign = resolve_path(value, roots) not in own
+            else:
+                foreign = name == "-C" and _inside_git_directory(value, roots)
+            if foreign:
+                result = riskier(
+                    result, Classification(RiskClass.R2, "r2.git_repository_override")
+                )
     if index >= len(args):
         return result
     sub, rest = args[index], args[index + 1 :]
@@ -1712,35 +2195,42 @@ def _short_flags(args: Iterable[str]) -> set[str]:
 
 def _git_discards_work(sub: str, rest: list[str]) -> bool:
     """Local git commands that throw away uncommitted work, stashes or branches."""
+    forced = any(_long_option(arg, "--force") for arg in rest)
     if sub == "clean":
         return not ("-n" in rest or "--dry-run" in rest)
     if sub == "reset":
         return any(arg in ("--hard", "--merge", "--keep") for arg in rest)
     if sub == "checkout":
-        return "--" in rest or "." in rest or bool({"f"} & _short_flags(rest)) or "--force" in rest
+        return "--" in rest or "." in rest or bool({"f"} & _short_flags(rest)) or forced
     if sub == "restore":
         return "--staged" not in rest or "--worktree" in rest
     if sub == "switch":
-        return "--discard-changes" in rest or "--force" in rest or "f" in _short_flags(rest)
+        return (
+            forced
+            or "f" in _short_flags(rest)
+            or any(_long_option(arg, "--discard-changes") for arg in rest)
+        )
     if sub == "stash":
         return rest[:1] in (["drop"], ["clear"])
     if sub == "branch":
-        return bool({"D", "f", "M", "C"} & _short_flags(rest)) or "--force" in rest
+        return bool({"D", "f", "M", "C"} & _short_flags(rest)) or forced
     return False
 
 
 def _classify_git_push(policy: ApprovalPolicy, args: list[str]) -> Classification:
-    force_flags = ("--force", "-f", "--force-with-lease", "--force-if-includes", "--mirror")
+    # Git accepts any unambiguous prefix of a long option, e.g. ``--force-w``.
     for arg in args:
-        if arg in force_flags or arg.startswith("--force-with-lease="):
+        # ``-o`` takes the rest of the word as its value.
+        short = "" if arg.startswith("--") or arg[:1] != "-" else arg[1:].partition("o")[0]
+        if "f" in short or any(
+            _long_option(arg, option)
+            for option in ("--force", "--force-with-lease", "--force-if-includes", "--mirror")
+        ):
             return Classification(RiskClass.R3, "r3.force_push")
-        if arg.startswith("-") and not arg.startswith("--") and "f" in arg[1:]:
-            return Classification(RiskClass.R3, "r3.force_push")
-        if arg in ("--delete", "-d", "--all", "--prune"):
+        if "d" in short or any(
+            _long_option(arg, option) for option in ("--delete", "--all", "--branches", "--prune")
+        ):
             return Classification(RiskClass.R3, "r3.push_delete")
-        # git push -n is --dry-run (safe); --no-verify bypasses pre-push hook.
-        if arg == "--no-verify":
-            return Classification(RiskClass.R3, "r3.git_hook_bypass")
     operands = [arg for arg in args if not arg.startswith("-")]
     refspecs = operands[1:]
     for refspec in refspecs:

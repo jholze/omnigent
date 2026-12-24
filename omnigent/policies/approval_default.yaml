@@ -88,7 +88,8 @@ secret_path_exceptions: [".env.example", ".env.sample", ".env.template"]
 # approval policy files themselves). `~` is the server user's home.
 protected_write_patterns:
   ["~/.omnigent/*", "~/.omnigent/**", "/etc/**", "/var/db/**", "/var/root/**", "/usr/**", "/System/**",
-   "/Library/**", "**/.git/config", "**/.git/hooks/**", "**/.omnigent/approval-policy.yaml", "**/.omnigent/approval-policies/**"]
+   "/Library/**", "**/.git", "**/.git/config", "**/.git/config.worktree", "**/.git/worktrees/*/config.worktree",
+   "**/.git/hooks/**", "**/.git/modules/**", "**/.omnigent/approval-policy.yaml", "**/.omnigent/approval-policies/**"]
 
 # Extra rules, checked before the class table. Each rule needs a stable `id`.
 #   - id: allow-gh-pr-comment
