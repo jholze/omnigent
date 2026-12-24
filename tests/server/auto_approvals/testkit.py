@@ -275,6 +275,18 @@ class World:
             await asyncio.sleep(0.05)
         raise AssertionError(f"{elicitation_id} never became pending for {bot.handle}")
 
+    async def wait_queued(self, bot: Bot, elicitation_id: str) -> None:
+        """Wait for the ``approval.requested`` row, written after the escalation is visible."""
+        deadline = asyncio.get_running_loop().time() + 15
+        while asyncio.get_running_loop().time() < deadline:
+            if any(
+                row.event_type == "approval.requested" and elicitation_id in row.payload
+                for row in self.deliveries(bot)
+            ):
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"{elicitation_id} was never queued for {bot.handle}")
+
     async def owner_pending_ids(self, session_id: str | None = None) -> list[str]:
         response = await self.client.get(
             f"/v1/sessions/{session_id or self.session_id}", headers=headers_for(JENS)

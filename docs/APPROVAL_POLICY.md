@@ -133,6 +133,12 @@ Members of project P are agent accounts that are not revoked, have P in
 `project_ids`, and whose onboarding row for P is `active` (or that have no
 onboarding row). Bots of different owners are included.
 
+An unscoped account (`project_ids` is null) is not a member: it does not make
+the gate escalate and cannot answer an escalation. It still receives
+[bot pushes](#bot-push) for the projects its owner owns, once its callback is
+usable: a URL plus a signing secret (`omnigent_signed`, also when no type is
+set) or a stored `callback_auth` (`grokbot_routine`).
+
 An R2 call in a project with members creates an escalation in state
 `pending_bot`. No human card is shown. Every member is notified:
 
