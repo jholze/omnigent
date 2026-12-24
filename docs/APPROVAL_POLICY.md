@@ -94,6 +94,10 @@ with arguments (`bash x.sh -c ls`) is judged as a script. Files that git reads i
 a commit or its output (`git commit -F`, `git blame --contents`) are checked like
 `cat`, and `> /dev/tcp/host/port` is checked like a network target.
 
+A known command named by a path outside the usual program directories (`./cat`,
+`sub/git`) is R2 (`r2.other_program`), as is `env -P`. `time -o FILE` is checked as a
+write to `FILE`.
+
 ### Known limitations
 
 The classifier errs towards escalation. These cases escalate (R2) although they

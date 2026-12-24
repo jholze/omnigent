@@ -42,6 +42,7 @@ from omnigent.policies.builtins._shell import (
     real_invocation_tokens,
     split_command_segments,
     unwrap_shell_command,
+    wrapper_arguments,
 )
 
 _logger = logging.getLogger(__name__)
@@ -998,22 +999,17 @@ def _globs_overlap(first: str, second: str) -> bool:
     return row[-1]
 
 
-def _glob_matches_secret_file(policy: ApprovalPolicy, target: str, roots: Sequence[str]) -> bool:
-    """Whether the glob matches a secret file that exists in its literal directory."""
-    directory, _, basename = target.rpartition("/")
+def _secret_names(policy: ApprovalPolicy, directory: str, roots: Sequence[str]) -> list[str]:
+    """Casefolded names of the secret files in *directory*, without dotfiles."""
     if any(char in _GLOB_CHARS for char in directory):
-        return False
+        return []
     try:
         names = os.listdir(resolve_path(directory or ".", roots))
     except OSError:
-        return False
-    pattern = basename.casefold()
-    return any(
-        fnmatch.fnmatchcase(name.casefold(), pattern)
-        and _is_secret(policy, name)
-        and not name.startswith(".")
-        for name in names
-    )
+        return []
+    return [
+        name.casefold() for name in names if not name.startswith(".") and _is_secret(policy, name)
+    ]
 
 
 def _glob_may_hit_secret(
@@ -1026,6 +1022,7 @@ def _glob_may_hit_secret(
     A non-dot glob never matches a dotfile, as in the shell. ``*`` overlaps almost
     every pattern, so only globs without one (``id_rs?``) get the exact overlap test.
     """
+    secrets: dict[str, list[str]] = {}
     for word in words:
         if not word.glob:
             continue
@@ -1044,7 +1041,10 @@ def _glob_may_hit_secret(
                 or ("*" not in basename and _globs_overlap(basename, pattern))
             ):
                 return True
-        if _glob_matches_secret_file(policy, target, roots):
+        directory = target.rpartition("/")[0]
+        if directory not in secrets:
+            secrets[directory] = _secret_names(policy, directory, roots)
+        if any(fnmatch.fnmatchcase(name, basename) for name in secrets[directory]):
             return True
     return False
 
@@ -1397,16 +1397,23 @@ def _copy_destinations(args: Sequence[str], roots: Sequence[str]) -> list[str]:
     operands = [arg for arg in args if not arg.startswith("-")]
     targets = [value for value in _option_values(args, ("--target-directory",), "t") if value]
     if targets:
-        operands = [arg for arg in operands if arg not in targets]
+        values = set(targets)
+        operands = [arg for arg in operands if arg not in values]
+        # Only one target directory is valid, and each is checked as a write anyway.
+        targets = targets[-1:]
     elif len(operands) > 1:
         targets = [operands.pop()]
     else:
         targets = ["."]
+    # GNU ``cp -rT cfg .`` copies the contents of ``cfg``, too.
+    contents = "T" in _short_flags(args) or any(
+        _long_option(arg, "--no-target-directory") for arg in args
+    )
     created: list[str] = []
     for source in operands:
         name = os.path.basename(source.rstrip("/"))
         names = [] if name in ("", ".", "..") else [name]
-        if source.endswith("/") or not names:
+        if contents or source.endswith("/") or not names:
             # BSD cp copies the contents of ``cfg/``, like ``cfg/.``.
             names += [entry for entry in (".git", ".omnigent") if _holds(source, entry, roots)]
         created += [os.path.join(target, name) for target in targets for name in names]
@@ -1611,6 +1618,7 @@ _PROGRAM_ENVIRONMENT = frozenset(
         "PS4",
         "SHELLOPTS",
         "BASHOPTS",
+        "CDPATH",
     ]
 )
 # Home and config directories, from which most programs load their settings.
@@ -1647,10 +1655,10 @@ def _environment_class(
                 # A subscript (``PATH[0]``) can hold a substitution that bash runs.
                 result = Classification(RiskClass.R2, "r2.command_environment")
             words.append(f"{name}={values[0] if values else ''}")
-    if any(word.rsplit("/", 1)[-1] == "env" for word in prefix) and _option_values(
-        prefix, ("--chdir",), "C"
-    ):
-        # ``env -C .git/hooks cp ...``: paths are relative to another directory.
+    env_options = wrapper_arguments(list(prefix), "env")
+    if _option_values(env_options, ("--chdir",), "C") or _option_values(env_options, (), "P"):
+        # ``env -C .git/hooks cp ...``: paths are relative to another directory;
+        # ``env -P ./bin cat``: the program comes from another directory.
         result = Classification(RiskClass.R2, "r2.command_environment")
     for match in filter(None, map(_ASSIGNMENT_RE.fullmatch, words)):
         name, value = match.groups()
@@ -1672,6 +1680,27 @@ def _environment_class(
         if risky:
             result = Classification(RiskClass.R2, "r2.command_environment")
     return result
+
+
+_PROGRAM_DIRECTORIES = frozenset(
+    ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin", "/opt/homebrew/bin"]
+)
+
+
+def _names_other_program(
+    policy: ApprovalPolicy, prefix: Sequence[str], real: Sequence[str]
+) -> bool:
+    """Whether a path such as ``./cat`` only looks like a known command or wrapper."""
+    programs = [
+        word for word in prefix if not word.startswith("-") and not _ASSIGNMENT_RE.fullmatch(word)
+    ]
+    head = real[0].rsplit("/", 1)[-1] if real else ""
+    if head in _data_commands(policy) | SHELL_INTERPRETERS | {"tee", "env"}:
+        programs.append(real[0])
+    return any(
+        "/" in word and os.path.dirname(os.path.normpath(word)) not in _PROGRAM_DIRECTORIES
+        for word in programs
+    )
 
 
 def _classify_segment(
@@ -1727,6 +1756,12 @@ def _classify_segment(
         result = riskier(result, Classification(RiskClass.R2, "r2.privileged"))
     if environment := _environment_class(policy, prefix, real):
         result = riskier(result, environment)
+    # ``time -o FILE ls`` writes FILE.
+    result = _write_options(
+        policy, wrapper_arguments(prefix, "time"), roots, result, "--output", "o", "f"
+    )
+    if _names_other_program(policy, prefix, real):
+        result = riskier(result, Classification(RiskClass.R2, "r2.other_program"))
     if not real:
         return result
     if is_unresolved_invocation(real):

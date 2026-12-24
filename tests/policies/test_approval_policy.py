@@ -1494,3 +1494,69 @@ def test_long_commands_are_classified_in_bounded_time(base_policy, workspace, co
 )
 def test_brace_expansion_needs_a_separator_inside(base_policy, workspace, command, risk):
     assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+# ── Shell long options, wrappers that write or redirect, other programs ─
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ("bash -login -c 'cat .env'", RiskClass.R3),
+        ("bash -noprofile -norc -c 'cat .env'", RiskClass.R3),
+        ("bash -posix -c 'ls'", RiskClass.R0),
+        ("zsh -oshwordsplit -c 'cat .env'", RiskClass.R3),
+        ("zsh -o shwordsplit -c 'cat .env'", RiskClass.R3),
+        ("bash -norc ls", RiskClass.R2),
+        ("bash -login x.sh -c ls", RiskClass.R2),
+        ("zsh -oshwordsplit x.sh -c ls", RiskClass.R2),
+    ],
+)
+def test_shell_long_options_with_one_dash(base_policy, workspace, command, risk):
+    assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+@pytest.mark.parametrize(
+    ("command", "risk", "rule_id"),
+    [
+        (
+            "/usr/bin/time -f 'classes: {R2: allow}' -o .omnigent/approval-policy.yaml true",
+            RiskClass.R3,
+            "r3.protected_path",
+        ),
+        ("time --output=.git/hooks/pre-commit ls", RiskClass.R3, "r3.protected_path"),
+        ("nice time -ao .env ls", RiskClass.R3, "r3.secret_file"),
+        ("time -o out ls", RiskClass.R2, "r2.write_option"),
+        ("time -p ls", RiskClass.R0, "r0.shell_read"),
+        ("time stdbuf -oL ls", RiskClass.R0, "r0.shell_read"),
+        ("env -P./bin cat f", RiskClass.R2, "r2.command_environment"),
+        ("env -P ./bin cat f", RiskClass.R2, "r2.command_environment"),
+        ("CDPATH=.git cd hooks", RiskClass.R2, "r2.command_environment"),
+        ("./cat f", RiskClass.R2, "r2.other_program"),
+        ("sub/git status", RiskClass.R2, "r2.other_program"),
+        ("/usr/bin/../../tmp/ls", RiskClass.R2, "r2.other_program"),
+        ("./bash -c ls", RiskClass.R2, "r2.other_program"),
+        ("./nice ls", RiskClass.R2, "r2.other_program"),
+        ("/usr/bin/git status", RiskClass.R0, "r0.shell_read"),
+        ("/bin/bash -c ls", RiskClass.R0, "r0.shell_read"),
+        (".venv/bin/pytest tests", RiskClass.R1, "r1.test"),
+        ("cp -rT cfg .", RiskClass.R3, "r3.protected_path"),
+        ("cp -t src cfg/approval-policy.yaml", RiskClass.R2, "r2.write_option"),
+    ],
+)
+def test_wrappers_and_programs_from_other_places(base_policy, workspace, command, risk, rule_id):
+    (workspace / "cfg" / ".omnigent").mkdir(parents=True)
+    decision = _bash(base_policy, workspace, command)
+    assert (decision.risk_class, decision.rule_id) == (risk, rule_id)
+
+
+def test_many_copy_targets_and_globs_are_classified_in_bounded_time(base_policy, workspace):
+    many = workspace / "many"
+    many.mkdir()
+    for number in range(2_000):
+        (many / f"f{number}").touch()
+    copies = "cp " + " ".join(f"-t d{number} s{number}" for number in range(400))
+    started = time.thread_time()
+    assert _bash(base_policy, workspace, copies).risk_class is RiskClass.R2
+    assert _bash(base_policy, workspace, "ls" + " many/f*" * 400).risk_class is RiskClass.R0
+    assert time.thread_time() - started < 4

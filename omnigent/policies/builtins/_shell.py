@@ -98,7 +98,8 @@ _FLAG_WRAPPERS: dict[str, frozenset[str]] = {
     ),
     # ``-S`` takes a value like the rest, but that value is a command string —
     # see :data:`_ENV_SPLIT_STRING_FLAGS`, which captures it instead of skipping.
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    # ``-P`` is BSD: the search path for the command.
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}),
     "command": frozenset(),
     "time": frozenset({"-f", "--format", "-o", "--output"}),
     "exec": frozenset({"-a"}),
@@ -125,6 +126,27 @@ SHELL_INTERPRETERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ks
 
 # Interpreter options that take the next word: a startup file or an emulation mode.
 _INTERPRETER_VALUE_OPTIONS = frozenset({"rcfile", "init-file", "emulate"})
+# Long options that bash also accepts with a single dash (``bash -login -c "..."``).
+_INTERPRETER_LONG_OPTIONS = frozenset(
+    {
+        "debug",
+        "debugger",
+        "dump-po-strings",
+        "dump-strings",
+        "help",
+        "login",
+        "noediting",
+        "noprofile",
+        "norc",
+        "posix",
+        "pretty-print",
+        "protected",
+        "restricted",
+        "verbose",
+        "version",
+        "wordexp",
+    }
+)
 
 # Guard against pathological nesting (``bash -c "bash -c …"``).
 MAX_SHELL_NESTING = 4
@@ -601,20 +623,48 @@ def _interpreter_command_string(tokens: list[str]) -> str | None:
     argument of the script ``x.sh``. A further option after it (``bash -c -x "..."``)
     is returned as is, so a policy sees an unresolved command.
     """
+    attaches_values = tokens[0].rsplit("/", 1)[-1] in ("zsh", "ksh")
     index = 1
     while index < len(tokens):
         token = tokens[index]
         index += 1
         if token in ("-", "--") or token[:1] not in ("-", "+"):
             return None
-        if token.lstrip("-") in _INTERPRETER_VALUE_OPTIONS:
+        name = token.lstrip("-")
+        if name in _INTERPRETER_VALUE_OPTIONS:
             index += 1
-        elif not token.startswith("--"):
-            if token[0] == "-" and "c" in token:
-                return tokens[index] if index < len(tokens) else None
-            # Every ``o`` or ``O`` (``-o pipefail``) takes one following word.
-            index += token.count("o") + token.count("O")
+            continue
+        if token.startswith("--") or name in _INTERPRETER_LONG_OPTIONS:
+            continue
+        flags, option, attached = token.partition("o") if attaches_values else (token, "", "")
+        if flags[:1] == "-" and "c" in flags:
+            return tokens[index] if index < len(tokens) else None
+        # Every ``o`` or ``O`` takes one following word (``-o pipefail``), which is
+        # never an option itself; zsh and ksh also accept it attached (``-opipefail``).
+        values = int(bool(option) and not attached) if attaches_values else 0
+        values += flags.count("o") + flags.count("O")
+        while values and index < len(tokens) and tokens[index][:1] not in ("-", "+"):
+            index += 1
+            values -= 1
     return None
+
+
+def wrapper_arguments(tokens: list[str], wrapper: str) -> list[str]:
+    """
+    Return the options and option values that *wrapper* itself receives.
+
+    :param tokens: Tokens of one segment, e.g. ``["time", "-o", "out", "ls", "-l"]``.
+    :param wrapper: A :data:`_FLAG_WRAPPERS` name, e.g. ``"time"``.
+    :returns: Its own arguments, e.g. ``["-o", "out"]``; empty without the wrapper.
+    """
+    found: list[str] = []
+    for index, token in enumerate(tokens):
+        if token.rsplit("/", 1)[-1] == wrapper:
+            end, _captured = _skip_flag_wrapper_args(
+                tokens, index + 1, value_flags=_FLAG_WRAPPERS[wrapper], has_duration=False
+            )
+            found += tokens[index + 1 : end]
+    return found
 
 
 def unwrap_shell_command(tokens: list[str]) -> str | None:

@@ -958,3 +958,35 @@ async def test_command_summary_is_built_off_the_event_loop(world: World, monkeyp
     finally:
         await _finish(task)
     assert threads and threading.current_thread() not in threads
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        '"$(cat b)"',
+        "`cat b`",
+        "<<EOF\nx\nEOF",
+        "<<< x",
+        "$'x'",
+        "# note",
+        "\\\n x",
+        "'open",
+        "a" * 70_000,
+    ],
+    ids=["dollar", "backtick", "heredoc", "herestring", "ansi", "comment", "line", "open", "long"],
+)
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "STRIPE_KEY=hunter2 aws s3 ls",
+        "DB_PASS=hunter2 x",
+        "https://u:hunter2@h/",
+        "'MYSQL_PWD=hunter2' x",
+    ],
+)
+async def test_unparsed_command_hides_credentials_in_its_first_word(prefix, suffix):
+    assert "hunter2" not in approval_gate.redact_command(f"{prefix} {suffix}")
+
+
+async def test_unparsed_command_keeps_a_plain_command_name():
+    assert approval_gate.redact_command('aws s3 ls "$(cat b)"') == "aws [redacted]"

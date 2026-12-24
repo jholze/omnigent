@@ -447,13 +447,26 @@ def _redact_word(word: str, depth: int) -> str:
     return _redact_text(word, depth)
 
 
+_PLAIN_COMMAND_RE = re.compile(r"[\w./+-]+")
+
+
+def _first_word_only(command: str) -> str:
+    """The command name, or the assigned name, of a command that is not parsed."""
+    head = command.strip().split(maxsplit=1)
+    if not head:
+        return ""
+    if assignment := _ASSIGNMENT_RE.match(head[0]):
+        return f"{assignment.group(1)}={_REDACTED} {_REDACTED}"
+    return f"{head[0]} {_REDACTED}" if _PLAIN_COMMAND_RE.fullmatch(head[0]) else _REDACTED
+
+
 def redact_command(command: str, *, _depth: int = 0) -> str:
     """Drop credential values from a shell command shown to bots.
 
     Values of ``-u``/``-H``/``--token``-style options, ``KEY=value``
     assignments, URL userinfo and secret query parameters are replaced, also in
     arguments that are commands themselves (``ssh host "..."``). A command that
-    does not split into words keeps only its first word.
+    does not split into words keeps only its first word, if that is a plain name.
     """
     from omnigent.policies.builtins._shell import (
         real_invocation_tokens,
@@ -490,8 +503,7 @@ def redact_command(command: str, *, _depth: int = 0) -> str:
     except ValueError:
         if _depth:
             return _REDACTED
-        head = command.strip().split(maxsplit=1)
-        return f"{head[0]} {_REDACTED}" if head else ""
+        return _first_word_only(command)
     names = {word.rsplit("/", 1)[-1] for word in words}
     client = bool(names & _CREDENTIAL_CLIENTS)
     secret_options = (
