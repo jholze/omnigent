@@ -1624,3 +1624,43 @@ def test_env_options_before_a_split_string_count(base_policy, workspace, split, 
 )
 def test_env_split_string_command_is_still_classified(base_policy, workspace, command, risk):
     assert _bash(base_policy, workspace, command).risk_class is risk
+
+
+@pytest.mark.parametrize(
+    "options", ["-li.bak", "-nli.bak", "-lI.bak", "-lEi", "-ali.bak", "-Hi.f"]
+)
+@pytest.mark.parametrize(
+    ("target", "risk", "rule_id"),
+    [
+        (".omnigent/approval-policy.yaml", RiskClass.R3, "r3.protected_path"),
+        (".git/config", RiskClass.R3, "r3.protected_path"),
+        ("src/app.py", RiskClass.R2, "r2.sed_in_place"),
+    ],
+)
+def test_sed_in_place_in_an_option_bundle(base_policy, workspace, options, target, risk, rule_id):
+    """BSD sed has a plain ``-l`` flag, so ``-li.bak`` edits the file in place."""
+    decision = _bash(base_policy, workspace, f"sed {options} 's/a/b/' {target}")
+    assert (decision.risk_class, decision.rule_id) == (risk, rule_id)
+
+
+@pytest.mark.parametrize(
+    ("command", "risk"),
+    [
+        ("sed -lf script f", RiskClass.R2),
+        ("sed -nlf script f", RiskClass.R2),
+        ("sed -lf .env f", RiskClass.R3),
+        ("sed -le p f", RiskClass.R2),
+        ("sed -e p -le 'w out' f", RiskClass.R2),
+        ("sed -e p -le 'w .git/config' f", RiskClass.R3),
+        ("sed -e p -lne 'w .git/config' f", RiskClass.R3),
+        ("sed -l5x p f", RiskClass.R2),
+        ("sed -l p f", RiskClass.R0),
+        ("sed -nl p f", RiskClass.R0),
+        ("sed -l5 p f", RiskClass.R0),
+        ("sed -nl 5 p f", RiskClass.R0),
+        ("sed -l5 'w .git/config' f", RiskClass.R3),
+        ("sed -l 'w .git/config' f", RiskClass.R3),
+    ],
+)
+def test_sed_line_option_in_a_bundle(base_policy, workspace, command, risk):
+    assert _bash(base_policy, workspace, command).risk_class is risk

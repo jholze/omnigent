@@ -1312,6 +1312,12 @@ def _read_operands(
                 if not arg.startswith("--"):
                     for index, letter in enumerate(arg[1:], 1):
                         name = "-" + letter
+                        rest = arg[index + 1 :]
+                        if head == "sed" and letter == "l" and rest and not rest.isdigit():
+                            # BSD sed: ``-l`` is a flag, so ``-le`` and ``-li.bak`` go on.
+                            continue
+                        if head == "sed" and letter in "iI":
+                            break  # The rest is the backup suffix.
                         if (
                             name in _READ_VALUES[head]
                             or letter == "f"
@@ -2020,7 +2026,7 @@ def _classify_read_command(
     files, expressions = _read_operands(head, args, roots)
     if head == "sed":
         in_place = any(
-            re.match(r"^-[Enrsuz]*[iI]", arg) or _long_option(arg, "--in-place") for arg in args
+            re.match(r"^-[EHalnrsuz]*[iI]", arg) or _long_option(arg, "--in-place") for arg in args
         )
         result = _paths_class(policy, files, roots, write=in_place, base=base)
         if in_place:
@@ -2040,7 +2046,7 @@ def _classify_read_command(
                 "--sandbox",
                 "--debug",
             }
-            and not re.fullmatch(r"-[Enrsuz]*(?:[el].*)?", arg)
+            and not re.fullmatch(r"-[Enrsuz]*(?:e.*|l[0-9]*)?", arg)
             and not _long_option(arg, "--expression")
             and arg.partition("=")[0] != "--line-length"
             for arg in args
