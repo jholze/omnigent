@@ -33,7 +33,6 @@ from typing import Any
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.approval_policy import (
-    MAX_COMMAND_CHARS,
     ApprovalDecision,
     ApprovalPolicy,
     ApprovalPolicyError,
@@ -360,6 +359,8 @@ _ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 # Commands can be long, so these patterns must stay linear on any input.
 _URL_USERINFO_RE = re.compile(r"(://)[^/\s@]+@")
 _URL_SECRET_NAME_RE = re.compile(r"(?i)token|key|secret|sig|password|auth")
+# Longer commands are not parsed for bots; the summary keeps 500 characters anyway.
+_MAX_REDACTED_COMMAND_CHARS = 65_536
 
 
 def _redact_urls(text: str) -> str:
@@ -490,7 +491,7 @@ def redact_command(command: str, *, _depth: int = 0) -> str:
     if _depth >= 5:
         return _REDACTED
     try:
-        if len(command) > MAX_COMMAND_CHARS:
+        if len(command) > _MAX_REDACTED_COMMAND_CHARS:
             raise ValueError("command too long to redact")
         segments = split_command_segments(command)
         if segments and segments != [command.strip()]:

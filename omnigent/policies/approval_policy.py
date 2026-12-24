@@ -19,7 +19,6 @@ import logging
 import os
 import re
 import shlex
-from bisect import bisect_left
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -64,25 +63,12 @@ _NULL_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
 # Characters after ``$`` that start a parameter, arithmetic or command expansion.
 _EXPANSION_FOLLOWERS = frozenset("_{(@*#?$!-")
 _GLOB_CHARS = frozenset("*?[")
-# A longer command always needs approval, whatever else its classification says.
-MAX_COMMAND_CHARS = 16_384
-
 # Destructive commands spotted in raw text, for segments whose words cannot be
 # trusted (expansions, substitutions, unparseable syntax).
-_COMMAND_RUN_RE = re.compile(r"[^;&|\n]+")
-# A command, what makes it destructive, and a later word that makes it harmless.
 _DESTRUCTIVE_TEXT_PATTERNS = (
-    (
-        re.compile(r"(?<![\w.-])git\b"),
-        re.compile(r"\bpush\b"),
-        re.compile(r"\bstash\b"),
-    ),
-    (re.compile(r"(?<![\w.-])gh\b"), re.compile(r"\bpr\s+merge\b"), None),
-    (
-        re.compile(r"(?<![\w.-])rm\b"),
-        re.compile(r"\s-(?:-recursive|-force|[A-Za-z]*[rRf])"),
-        None,
-    ),
+    re.compile(r"(?<![\w.-])git\b(?![^;&|\n]*\bstash\b)[^;&|\n]*?\bpush\b"),
+    re.compile(r"(?<![\w.-])gh\b[^;&|\n]*?\bpr\s+merge\b"),
+    re.compile(r"(?<![\w.-])rm\b[^;&|\n]*?\s-(?:-recursive|-force|[A-Za-z]*[rRf])"),
 )
 
 
@@ -704,9 +690,6 @@ def classify(
             command = shlex.join(command)
         if not isinstance(command, str) or not command.strip():
             return Classification(RiskClass.R2, "r2.shell_unparseable")
-        if len(command) > MAX_COMMAND_CHARS:
-            too_long = _long_command_floor(policy, command)
-            return classify_command(policy, command, roots, floor=too_long)
         return classify_command(policy, command, roots)
     if tool_name in policy.network_tools:
         url = args.get("url")
@@ -918,21 +901,7 @@ def shlex_view(words: Iterable[ShellWord]) -> list[str]:
 
 
 def _mentions_destructive(text: str) -> bool:
-    """Whether *text* names a push, a PR merge or a recursive rm, in linear time."""
-    for command, action, harmless in _DESTRUCTIVE_TEXT_PATTERNS:
-        actions = [match.start() for match in action.finditer(text)]
-        if not actions:
-            continue
-        for run in _COMMAND_RUN_RE.finditer(text):
-            position, end = run.span()
-            if harmless is not None:
-                for match in harmless.finditer(text, position, end):
-                    position = match.end()
-            if named := command.search(text, position, end):
-                following = bisect_left(actions, named.end())
-                if following < len(actions) and actions[following] <= end:
-                    return True
-    return False
+    return any(pattern.search(text) for pattern in _DESTRUCTIVE_TEXT_PATTERNS)
 
 
 _ANSI_C_QUOTE_RE = re.compile(r"\$'((?:[^'\\]|\\.)*)'")
@@ -1098,27 +1067,10 @@ def _glob_may_hit_protected(words: Iterable[ShellWord]) -> bool:
     return False
 
 
-def _long_command_floor(policy: ApprovalPolicy, command: str) -> Classification:
-    """Lowest class of a command above the length limit, judged by its text alone."""
-    if protected := _protected_context(policy, command):
-        return protected
-    if _mentions_destructive(command):
-        return Classification(RiskClass.R3, "r3.unresolved_destructive")
-    return Classification(RiskClass.R2, "r2.command_too_long")
-
-
-_READ_ONLY_FLOOR = Classification(RiskClass.R0, "r0.shell_read")
-
-
 def classify_command(
-    policy: ApprovalPolicy,
-    command: str,
-    roots: Sequence[str],
-    *,
-    depth: int = 0,
-    floor: Classification = _READ_ONLY_FLOOR,
+    policy: ApprovalPolicy, command: str, roots: Sequence[str], *, depth: int = 0
 ) -> Classification:
-    """Classify a shell command string by its riskiest segment, but at least as *floor*."""
+    """Classify a shell command string by its riskiest segment."""
     if depth > MAX_SHELL_NESTING:
         return Classification(RiskClass.R2, "r2.shell_nesting")
     unparseable = False
@@ -1127,13 +1079,13 @@ def classify_command(
     except UnsupportedShellSyntax as exc:
         segments = exc.completed_segments
         unparseable = True
-    result = floor
+    result = Classification(RiskClass.R0, "r0.shell_read")
     if unparseable:
-        result = riskier(result, _unparseable(policy, command, roots))
+        result = _unparseable(policy, command, roots)
     if not segments and not unparseable:
         return Classification(RiskClass.R2, "r2.shell_unparseable")
     for segment in segments:
-        result = riskier(result, _classify_segment(policy, segment, roots, depth, floor))
+        result = riskier(result, _classify_segment(policy, segment, roots, depth))
     if not unparseable and (protected := _program_input_context(policy, command, segments)):
         result = riskier(result, protected)
     return result
@@ -1425,7 +1377,7 @@ def _paths_class(
     base: Classification,
 ) -> Classification:
     result = base
-    for token in dict.fromkeys(tokens):
+    for token in tokens:
         if token.startswith("-"):
             continue
         if not write and not _looks_like_path(token):
@@ -1752,11 +1704,7 @@ def _names_other_program(
 
 
 def _classify_segment(
-    policy: ApprovalPolicy,
-    segment: str,
-    roots: Sequence[str],
-    depth: int,
-    floor: Classification,
+    policy: ApprovalPolicy, segment: str, roots: Sequence[str], depth: int
 ) -> Classification:
     try:
         raw_tokens = shlex.split(segment)
@@ -1770,7 +1718,7 @@ def _classify_segment(
     tokens, redirects = _split_redirects(
         [word.text for word in words], [word.redirect for word in words]
     )
-    result = floor
+    result = Classification(RiskClass.R0, "r0.shell_read")
     real = real_invocation_tokens(tokens)
     unresolved = _unresolved_expansion(words)
     protected = (
@@ -1788,15 +1736,14 @@ def _classify_segment(
             if _mentions_destructive(segment)
             else Classification(RiskClass.R2, "r2.unresolved_expansion")
         )
-    # A match only means R2, so a segment that is R2 already skips the search.
-    if result.risk_class.rank < RiskClass.R2.rank and _glob_may_hit_secret(policy, words, roots):
+    if _glob_may_hit_secret(policy, words, roots):
         result = riskier(result, Classification(RiskClass.R2, "r2.glob_secret"))
     writes = any(kind == "write" for kind, _target in redirects) or (
         bool(real) and real[0].rsplit("/", 1)[-1] in policy.workspace_write_commands | {"tee"}
     )
     if writes and _glob_may_hit_protected(words):
         result = riskier(result, Classification(RiskClass.R2, "r2.glob_protected"))
-    for kind, target in dict.fromkeys(redirects):
+    for kind, target in redirects:
         if not target:
             # ``cmd >`` with nothing after it (or a split ``>(...)``): the target is unknown.
             result = riskier(result, Classification(RiskClass.R2, "r2.shell_unparseable"))
@@ -1829,9 +1776,7 @@ def _classify_segment(
     ):
         result = riskier(result, Classification(RiskClass.R2, "r2.shell_interpreter"))
     if inner is not None:
-        return riskier(
-            result, classify_command(policy, inner, roots, depth=depth + 1, floor=floor)
-        )
+        return riskier(result, classify_command(policy, inner, roots, depth=depth + 1))
     if is_shell_interpreter(real):
         return riskier(result, Classification(RiskClass.R2, "r2.shell_interpreter"))
     return riskier(result, _classify_argv(policy, real, roots))
@@ -2157,7 +2102,7 @@ def _classify_rm(policy: ApprovalPolicy, args: list[str], roots: Sequence[str]) 
         )
         for arg in args
     )
-    targets = dict.fromkeys(arg for arg in args if not arg.startswith("-"))
+    targets = [arg for arg in args if not arg.startswith("-")]
     if not targets:
         return Classification(RiskClass.R1, "r1.workspace_write")
     result = Classification(RiskClass.R1, "r1.workspace_write")
