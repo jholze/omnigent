@@ -916,8 +916,10 @@ async def test_redact_command_preserves_operators(command, operators):
         "ssh host " + shlex.quote("token" * 6_400 + " it's"),
         "ssh host 'curl -u admin:hunter2 h; ls' " + "'a b' " * 5_000,
         "curl -u admin:hunter2 https://h/x " + "a" * 200_000,
+        "curl h x-" + "key" * 21_000,
+        "ssh h 'echo x-" + "key" * 21_000 + "'",
     ],
-    ids=["query", "host", "words", "nested", "oversized"],
+    ids=["query", "host", "words", "nested", "oversized", "header", "nested-header"],
 )
 async def test_redacting_a_long_command_is_bounded(command):
     """32 KB and more; measured in CPU time so a busy machine does not fail the test."""
@@ -990,3 +992,52 @@ async def test_unparsed_command_hides_credentials_in_its_first_word(prefix, suff
 
 async def test_unparsed_command_keeps_a_plain_command_name():
     assert approval_gate.redact_command('aws s3 ls "$(cat b)"') == "aws [redacted]"
+
+
+_LONG_HEADER_WORD = "x-" + "key" * 21_000
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"curl h {_LONG_HEADER_WORD}",
+        f"curl h '{_LONG_HEADER_WORD} y'",
+        f"ssh h 'echo {_LONG_HEADER_WORD}'",
+        f"bash -c 'curl h {_LONG_HEADER_WORD}'",
+        f"""ssh h "ssh h 'echo {_LONG_HEADER_WORD}'\"""",
+    ],
+    ids=["direct", "quoted", "ssh", "bash", "nested-twice"],
+)
+async def test_redacting_a_long_header_word_keeps_the_event_loop_free(command):
+    """A regex holds the GIL, so a slow one would stop the loop even from a thread."""
+    worker = asyncio.create_task(
+        asyncio.to_thread(approval_gate.args_summary, {"command": command})
+    )
+    loop = asyncio.get_running_loop()
+    longest = 0.0
+    while not worker.done():
+        before = loop.time()
+        await asyncio.sleep(0.005)
+        longest = max(longest, loop.time() - before)
+    await worker
+    assert longest < 2
+
+
+@pytest.mark.parametrize(
+    ("word", "expected"),
+    [
+        ("X-Api-Key:hunter2", "X-Api-Key:[redacted]"),
+        ("x-auth-token : hunter2", "x-auth-token :[redacted]"),
+        ("X-Client-Secret-Id:hunter2:more", "X-Client-Secret-Id:[redacted]"),
+        ("Authorization:Bearer hunter2", "Authorization:[redacted]"),
+        ("Proxy-Authorization: Basic hunter2", "Proxy-Authorization:[redacted]"),
+        ("Cookie:session=hunter2", "Cookie:[redacted]"),
+        ("X-Request-Id:42", "X-Request-Id:42"),
+        ("x-api-key", "x-api-key"),
+    ],
+)
+async def test_header_words_hide_only_credentials(word, expected):
+    assert approval_gate._redact_word(word, 0) == expected
+    nested = approval_gate.redact_command(f"ssh h {shlex.quote(f'http h {shlex.quote(word)}')}")
+    assert ("hunter2" in word) == ("[redacted]" in nested)
+    assert "hunter2" not in nested

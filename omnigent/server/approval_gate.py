@@ -353,10 +353,8 @@ _CREDENTIAL_CLIENTS = frozenset(
     }
 )
 _SECRET_WORD_RE = re.compile(r"(?i)token|secret|passw|pwd|api[_-]?key|auth|cred|cookie|bearer")
-# httpie-style header words, e.g. ``Authorization:Bearer x`` or ``X-Api-Key:...``.
-_SECRET_HEADER_RE = re.compile(
-    r"(?i)^((?:proxy-)?authorization\s*:|cookie\s*:|x-[a-z-]*(?:key|token|secret)[a-z-]*\s*:)"
-)
+_HEADER_NAME_RE = re.compile(r"(?i)[a-z-]+")
+_SECRET_HEADER_NAME_RE = re.compile(r"(?i)key|token|secret")
 _ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 # Commands can be long, so these patterns must stay linear on any input.
 _URL_USERINFO_RE = re.compile(r"(://)[^/\s@]+@")
@@ -431,10 +429,26 @@ def _redact_text(text: str, depth: int) -> str:
     return redacted if _REDACTED in redacted else text
 
 
+def _is_secret_header(name: str) -> bool:
+    """Whether *name*, the text before the first colon, is a header with a credential.
+
+    Covers httpie-style words such as ``Authorization:Bearer x`` or ``X-Api-Key:...``.
+    The name is checked in separate steps, so a long word takes linear time.
+    """
+    name = name.rstrip().lower()
+    if name in ("authorization", "proxy-authorization", "cookie"):
+        return True
+    return (
+        name.startswith("x-")
+        and _HEADER_NAME_RE.fullmatch(name) is not None
+        and _SECRET_HEADER_NAME_RE.search(name, 2) is not None
+    )
+
+
 def _redact_word(word: str, depth: int) -> str:
-    header = _SECRET_HEADER_RE.match(word)
-    if header is not None:
-        return f"{header.group(1)}{_REDACTED}"
+    header, colon, _ = word.partition(":")
+    if colon and _is_secret_header(header):
+        return f"{header}:{_REDACTED}"
     option, equals, value = word.partition("=")
     if equals and option.startswith("-"):
         if option in _SECRET_VALUE_OPTIONS or _SECRET_WORD_RE.search(option):
