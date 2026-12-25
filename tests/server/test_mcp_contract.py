@@ -18,7 +18,7 @@ import pytest
 import omnigent.server.mcp_endpoint as mcp_endpoint
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
-from omnigent.server.mcp_tool_meta import MIXED_ALIASES, TOOLSET_BY_TOOL, toolset_of
+from omnigent.server.mcp_tool_meta import MIXED_ALIASES, TOOLSET_BY_TOOL, TOOLSETS, toolset_of
 from tests.server.chat_testkit import (
     AGENT_SECRET,
     JENS,
@@ -182,8 +182,27 @@ async def test_catalog_contract_all_features(
         db_uri, tmp_path, monkeypatch, features=_ALL_FEATURES, automations=True
     ) as client:
         tools = await _tools(client)
+        assert json.dumps(await _tools(client)) == json.dumps(tools)
+        scoped = {
+            label: [tool["name"] for tool in await _tools(client, query=query)]
+            for label, query in {
+                "toolsets": {"toolsets": "chat,core"},
+                "toolsets_reversed": {"toolsets": "core,chat"},
+                "read_only": {"read_only": "true"},
+            }.items()
+        }
     _assert_contract(tools)
     assert {tool["name"] for tool in tools} == set(TOOLSET_BY_TOOL)
+    names = [tool["name"] for tool in tools]
+    assert names == [
+        name
+        for toolset in TOOLSETS
+        for name in sorted(name for name, owner in TOOLSET_BY_TOOL.items() if owner == toolset)
+    ]
+    # Narrowing the list drops tools without reordering the rest.
+    assert scoped["toolsets"] == scoped["toolsets_reversed"]
+    for narrowed in scoped.values():
+        assert narrowed == [name for name in names if name in narrowed]
     for tool in tools:
         if tool["name"].startswith("chat_"):
             assert "idempotentHint" in tool["annotations"]

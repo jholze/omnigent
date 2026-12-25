@@ -303,6 +303,15 @@ def toolset_of(name: str) -> str | None:
     return TOOLSET_BY_TOOL.get(name)
 
 
+def catalog_order(name: str) -> tuple[int, str]:
+    """Sort key for ``tools/list``: :data:`TOOLSETS` order, then tool name.
+
+    A tool without a toolset sorts after every known one.
+    """
+    toolset = toolset_of(name)
+    return (len(TOOLSETS) if toolset is None else TOOLSETS.index(toolset), name)
+
+
 def is_read_only(name: str) -> bool:
     """Whether calling *name* can never change state."""
     return name in READ_ONLY_TOOLS
