@@ -50,12 +50,14 @@ from omnigent.harnesses.codex_egress import CertificateFailure, detect_certifica
 from omnigent.harnesses.codex_native.bridge import (
     clear_certificate_failure,
     mirror_applied_codex_settings,
+    read_applied_codex_effort,
     read_codex_config_model,
     read_codex_home_config_effort,
     read_codex_home_config_model,
     read_unmirrored_codex_settings,
     record_applied_codex_effort,
     record_certificate_failure,
+    write_applied_codex_effort,
     write_policy_hook_config,
 )
 from omnigent.harnesses.codex_native.diagnostics import collect_codex_startup_diagnostics
@@ -5878,6 +5880,29 @@ async def preload_codex_thread_for_resume(
     return None
 
 
+@contextlib.asynccontextmanager
+async def applying_codex_effort(bridge_dir: Path, effort: object) -> AsyncIterator[None]:
+    """Record *effort* as applied by Omnigent around the RPC that applies it.
+
+    A refusal puts the earlier record back. After any other failure Codex may
+    still have applied the level, so the new one stays.
+
+    :param bridge_dir: The session's native-Codex bridge directory.
+    :param effort: The level being sent; anything but a string records nothing.
+    """
+    if not isinstance(effort, str):
+        yield
+        return
+    earlier = await asyncio.to_thread(read_applied_codex_effort, bridge_dir)
+    record = await asyncio.to_thread(record_applied_codex_effort, bridge_dir, effort)
+    try:
+        yield
+    except CodexAppServerResponseError:
+        if record == await asyncio.to_thread(read_applied_codex_effort, bridge_dir):
+            await asyncio.to_thread(write_applied_codex_effort, bridge_dir, earlier)
+        raise
+
+
 async def apply_codex_thread_effort(
     transport: str,
     thread_id: str,
@@ -5916,15 +5941,18 @@ async def apply_codex_thread_effort(
         applied_effort = await resolve_codex_effort_for_model(
             client, effort, model, transport=transport
         )
-        if bridge_dir is not None and applied_effort is not None:
-            await asyncio.to_thread(record_applied_codex_effort, bridge_dir, applied_effort)
-        await asyncio.wait_for(
-            client.request(
-                "thread/settings/update",
-                {"threadId": thread_id, "effort": applied_effort},
-            ),
-            timeout=_EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS,
-        )
+        async with (
+            applying_codex_effort(bridge_dir, applied_effort)
+            if bridge_dir is not None
+            else contextlib.nullcontext()
+        ):
+            await asyncio.wait_for(
+                client.request(
+                    "thread/settings/update",
+                    {"threadId": thread_id, "effort": applied_effort},
+                ),
+                timeout=_EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS,
+            )
         # The mirror takes a cross-process file lock, so keep it off the event loop.
         if bridge_dir is not None and await asyncio.to_thread(
             mirror_applied_codex_settings, bridge_dir, {"effort": applied_effort}
@@ -5949,6 +5977,7 @@ async def apply_codex_thread_collaboration_mode(
     *,
     model: str,
     effort: str | None = None,
+    bridge_dir: Path | None = None,
 ) -> None:
     """
     Set a loaded thread's collaboration mode via ``thread/settings/update``.
@@ -5961,6 +5990,7 @@ async def apply_codex_thread_collaboration_mode(
     :param model: Model the thread runs; Codex requires it in the mode settings.
     :param effort: Session-persisted effort, or ``None``; resolved to a level
         ``model`` accepts, as :func:`apply_codex_thread_effort` does.
+    :param bridge_dir: Session bridge directory recording the applied effort.
     :raises Exception: If the app-server rejects the update.
     """
     client = client_for_transport(transport, client_name="omnigent-codex-native-plan-mode")
@@ -5971,23 +6001,28 @@ async def apply_codex_thread_collaboration_mode(
             if effort is not None
             else effort_for_model_switch(None, model)
         )
-        await asyncio.wait_for(
-            client.request(
-                "thread/settings/update",
-                {
-                    "threadId": thread_id,
-                    "collaborationMode": {
-                        "mode": mode,
-                        "settings": {
-                            "model": model,
-                            "reasoning_effort": applied_effort,
-                            "developer_instructions": None,
+        async with (
+            applying_codex_effort(bridge_dir, applied_effort)
+            if bridge_dir is not None
+            else contextlib.nullcontext()
+        ):
+            await asyncio.wait_for(
+                client.request(
+                    "thread/settings/update",
+                    {
+                        "threadId": thread_id,
+                        "collaborationMode": {
+                            "mode": mode,
+                            "settings": {
+                                "model": model,
+                                "reasoning_effort": applied_effort,
+                                "developer_instructions": None,
+                            },
                         },
                     },
-                },
-            ),
-            timeout=_EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS,
-        )
+                ),
+                timeout=_EFFORT_SETTINGS_UPDATE_TIMEOUT_SECONDS,
+            )
     finally:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(client.close(), timeout=_EFFORT_CLOSE_TIMEOUT_SECONDS)

@@ -86,9 +86,9 @@ the server starts.
 - **What is kept.** An effort from the caller always wins: on create, by
   `PATCH`, in the composer, over MCP, in the message itself, from the agent
   spec, in the terminal (`/effort`), or in its launch arguments. A native
-  terminal does not read the effort of a message; routing then picks none. Clearing it (`default`) allows
-  routing to pick again the next time the session is routed. A session whose
-  model is already pinned is not routed again.
+  terminal does not read the effort of a message; routing then picks none.
+  Clearing it (`default`) allows routing to pick again the next time the session
+  is routed. A session whose model is already pinned is not routed again.
 - **What is applied.** The pick is fitted to the harness and model: an alias
   (`ultra`, `max`) becomes `xhigh` where needed, otherwise the next lower level
   is used, and `effort_caps` apply last. An unknown value is ignored; it never
@@ -101,7 +101,8 @@ the server starts.
 
 When a Claude Code terminal reports the level that is already routed, it counts
 as routed, also if someone typed the same `/effort` by hand. Set it in Omnigent
-to pin it.
+to pin it. If its report arrives after a later message was already routed to
+another level, it counts as `caller`.
 
 On a running Claude Code or Codex terminal the effort is applied together with
 the message. Other native terminals take it only when the session is created

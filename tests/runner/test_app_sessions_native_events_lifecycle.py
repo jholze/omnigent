@@ -778,8 +778,8 @@ async def test_codex_native_effort_uses_the_applied_model_after_a_failed_mirror(
     write_model = codex_native_bridge.write_codex_config_model
     mirror = {"works": False}
 
-    def flaky_write_model(bridge_dir: Path, model: str) -> bool:
-        return mirror["works"] and write_model(bridge_dir, model)
+    def flaky_write_model(bridge_dir: Path, model: str, **kwargs: Any) -> bool:
+        return mirror["works"] and write_model(bridge_dir, model, **kwargs)
 
     monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", flaky_write_model)
     app, _ = await _build_app_for_spec(_harness_spec("codex-native", model="gpt-5.4"))

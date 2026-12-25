@@ -21,6 +21,11 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from tests.runner.conftest import _build_app_for_spec, _runner_client
 from tests.runner.native_helpers import _harness_spec
 from tests.server.helpers import create_test_agent
+from tests.server.integration.test_routing_integration import (
+    FakeRoutingClient,
+    RoutingResult,
+    _dispatch_native_turn,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -91,6 +96,7 @@ class _NativeSession:
     codex: _CodexClient
     remembered_efforts: dict[str, str]
     runner: httpx.AsyncClient
+    harness: Any
 
 
 @pytest.fixture
@@ -100,7 +106,9 @@ async def native_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[_NativeSession]:
-    agent = await create_test_agent(client)
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+    )
     created = await client.post(
         "/v1/sessions",
         json={
@@ -142,7 +150,9 @@ async def native_session(
         return build_native_controls(**kwargs)
 
     monkeypatch.setattr(runner_app, "build_native_controls", capture_controls)
-    app, _ = await _build_app_for_spec(_harness_spec("codex-native", model="gpt-5.4"))
+    app, process_manager = await _build_app_for_spec(
+        _harness_spec("codex-native", model="gpt-5.4")
+    )
     async with _runner_client(app) as runner:
         initialized = await runner.post(
             "/v1/sessions", json={"session_id": session_id, "agent_id": agent["id"]}
@@ -152,7 +162,15 @@ async def native_session(
         monkeypatch.setattr(
             "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=runner)
         )
-        yield _NativeSession(session_id, store, bridge_dir, codex, remembered_efforts, runner)
+        yield _NativeSession(
+            session_id,
+            store,
+            bridge_dir,
+            codex,
+            remembered_efforts,
+            runner,
+            process_manager._client,
+        )
 
 
 @pytest.mark.parametrize(("requested", "applied"), [("minimal", "low"), ("default", "medium")])
@@ -398,6 +416,175 @@ async def test_forwarder_recovers_a_failed_immediate_effort_mirror(
     assert attempts == 2
 
 
+class _Observer:
+    """Report the terminal's effort, as the forwarder does on each turn."""
+
+    def __init__(self, client: httpx.AsyncClient, session: _NativeSession) -> None:
+        self.client = client
+        self.session = session
+        self.state = forwarder._CodexForwarderState()
+
+    async def report(self) -> tuple[str | None, str | None]:
+        forwarder._refresh_effort_from_config(self.session.bridge_dir, self.state)
+        return await self.sync()
+
+    async def sync(self) -> tuple[str | None, str | None]:
+        await forwarder._sync_reasoning_effort_change(
+            self.client,
+            session_id=self.session.session_id,
+            forwarder_state=self.state,
+            bridge_dir=self.session.bridge_dir,
+        )
+        stored = self.session.store.get_conversation(self.session.session_id)
+        return stored.reasoning_effort, stored.reasoning_effort_source
+
+
+async def test_a_routed_effort_after_a_reset_lasts_until_the_terminal_changes_it(
+    client: httpx.AsyncClient,
+    native_session: _NativeSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Later messages are not routed, and must not bring an older effort back."""
+    from omnigent.inner import codex_native_executor
+    from omnigent.inner.executor import ExecutorConfig
+    from omnigent.runtime.routing_settings import RoutingSettings
+
+    session = native_session
+    session.codex.failure = None
+    monkeypatch.setattr(
+        "omnigent.server.smart_routing.routing_settings",
+        lambda *_: RoutingSettings(effort_routing=True),
+    )
+    monkeypatch.setattr(
+        codex_native_executor, "_request_codex_turn_start", AsyncMock(return_value=None)
+    )
+    session.store.update_conversation(
+        session.session_id, _unset_model_override=True, cost_control_mode_override="on"
+    )
+    observer = _Observer(client, session)
+
+    async def send() -> tuple[str | None, str | None]:
+        """One web message through server, runner and the Codex settings step."""
+        conv = session.store.get_conversation(session.session_id)
+        _, forwarded = await _dispatch_native_turn(
+            conv,
+            session.store,
+            model="gpt-5.4",
+            routing_client=FakeRoutingClient(
+                RoutingResult(
+                    model="gpt-5.4", rationale="r", harness="codex", reasoning_effort="high"
+                )
+            ),
+        )
+        session.harness.posted_bodies.clear()
+        accepted = await session.runner.post(
+            f"/v1/sessions/{session.session_id}/events", json=forwarded[-1]
+        )
+        assert accepted.status_code == 202, accepted.text
+        async with asyncio.timeout(10):
+            while not session.harness.posted_bodies:
+                await asyncio.sleep(0.01)
+        effort = session.harness.posted_bodies[-1]["reasoning"]["effort"]
+        await codex_native_executor._start_codex_turn(
+            session.codex,
+            bridge_dir=session.bridge_dir,
+            state=bridge.read_bridge_state(session.bridge_dir),
+            input_items=[],
+            settings_overrides=codex_native_executor._model_effort_overrides(
+                ExecutorConfig(extra={"reasoning_effort": effort})
+            ),
+        )
+        assert session.codex.requests[-1][1]["effort"] == effort
+        return await observer.report()
+
+    reset = await client.patch(
+        f"/v1/sessions/{session.session_id}", json={"reasoning_effort": "default"}
+    )
+    assert reset.status_code == 200, reset.text
+    assert await observer.report() == ("medium", "default")
+    # The runner still remembers the level the reset resolved to.
+    assert session.remembered_efforts[session.session_id] == "medium"
+    assert await send() == ("high", "smart_routing")
+    assert session.store.get_conversation(session.session_id).model_override is not None
+    assert await send() == ("high", "smart_routing")
+
+    assert bridge.write_codex_config_effort(session.bridge_dir, "low")
+    assert await observer.report() == ("low", "caller")
+    assert await send() == ("low", "caller")
+
+
+async def test_a_refused_effort_is_not_taken_for_one_omnigent_applied(
+    client: httpx.AsyncClient, native_session: _NativeSession
+) -> None:
+    session = native_session
+    session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
+    session.store.set_routed_reasoning_effort(session.session_id, "high")
+    assert bridge.write_codex_config_effort(session.bridge_dir, "high")
+    bridge.record_applied_codex_effort(session.bridge_dir, "high")
+    observer = _Observer(client, session)
+    assert await observer.report() == ("high", "smart_routing")
+
+    session.codex.failure = "update_refused"
+    refused = await client.patch(
+        f"/v1/sessions/{session.session_id}", json={"reasoning_effort": "low"}
+    )
+    assert refused.status_code == 503, refused.text
+    assert await observer.report() == ("high", "smart_routing")
+    # Choosing that same level in the terminal is the user's own pick.
+    assert bridge.write_codex_config_effort(session.bridge_dir, "low")
+    assert await observer.report() == ("low", "caller")
+
+
+async def test_a_late_report_of_the_previous_pick_does_not_end_routing(
+    client: httpx.AsyncClient, native_session: _NativeSession
+) -> None:
+    session = native_session
+    session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
+    observer = _Observer(client, session)
+    for effort in ("medium", "high", "low"):
+        session.store.set_routed_reasoning_effort(session.session_id, effort)
+        bridge.record_applied_codex_effort(session.bridge_dir, effort)
+    # Codex reports the pick before the last one only now.
+    for effort in ("high", "low"):
+        observer.state.effort = effort
+        assert await observer.sync() == (effort, "smart_routing")
+    observer.state.effort = "high"
+    assert await observer.sync() == ("high", "caller")
+
+
+def test_a_model_switch_with_an_effort_records_only_that_effort(
+    native_session: _NativeSession,
+) -> None:
+    bridge_dir = native_session.bridge_dir
+    bridge.record_applied_codex_effort(bridge_dir, "high")
+    # The config still says xhigh, which this model does not take.
+    bridge.mirror_applied_codex_settings(bridge_dir, {"model": "glm-5-2", "effort": "high"})
+    assert bridge.read_applied_codex_effort(bridge_dir).effort == "high"
+    assert bridge.write_codex_config_effort(bridge_dir, "xhigh")
+    bridge.mirror_applied_codex_settings(bridge_dir, {"model": "glm-5-2"})
+    clamped = bridge.read_codex_config_effort(bridge_dir)
+    assert clamped != "xhigh"
+    assert bridge.read_applied_codex_effort(bridge_dir).effort == clamped
+
+
+async def test_a_codex_side_chat_keeps_who_chose_the_effort(
+    client: httpx.AsyncClient, native_session: _NativeSession
+) -> None:
+    session = native_session
+    session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
+    session.store.set_routed_reasoning_effort(session.session_id, "high")
+    started = await client.post(
+        f"/v1/sessions/{session.session_id}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread_side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert started.status_code < 300, started.text
+    child = session.store.get_conversation(started.json()["child_session_id"])
+    assert (child.reasoning_effort, child.reasoning_effort_source) == ("high", "smart_routing")
+
+
 async def test_a_routed_effort_codex_lowers_stays_routed_until_the_terminal_changes_it(
     client: httpx.AsyncClient,
     native_session: _NativeSession,
@@ -412,19 +599,7 @@ async def test_a_routed_effort_codex_lowers_stays_routed_until_the_terminal_chan
     monkeypatch.setattr(
         codex_native_executor, "_request_codex_turn_start", AsyncMock(return_value=None)
     )
-    observer = forwarder._CodexForwarderState()
-
-    async def report() -> tuple[str | None, str | None]:
-        """Mirror what the terminal runs at, as the forwarder does on each turn."""
-        forwarder._refresh_effort_from_config(session.bridge_dir, observer)
-        await forwarder._sync_reasoning_effort_change(
-            client,
-            session_id=session.session_id,
-            forwarder_state=observer,
-            bridge_dir=session.bridge_dir,
-        )
-        stored = session.store.get_conversation(session.session_id)
-        return stored.reasoning_effort, stored.reasoning_effort_source
+    observer = _Observer(client, session)
 
     # This model's catalog ends at xhigh.
     state = bridge.read_bridge_state(session.bridge_dir)
@@ -435,13 +610,13 @@ async def test_a_routed_effort_codex_lowers_stays_routed_until_the_terminal_chan
         input_items=[],
         settings_overrides={"effort": "max"},
     )
-    assert await report() == ("xhigh", "smart_routing")
+    assert await observer.report() == ("xhigh", "smart_routing")
 
     # ``/model`` in the terminal rewrites the config; returning to the same level
     # is a choice as well.
     for chosen in ("low", "xhigh"):
         assert bridge.write_codex_config_effort(session.bridge_dir, chosen)
-        assert await report() == (chosen, "caller")
+        assert await observer.report() == (chosen, "caller")
 
 
 async def test_the_level_a_codex_terminal_opens_at_is_nobodys_choice(
@@ -450,14 +625,7 @@ async def test_the_level_a_codex_terminal_opens_at_is_nobodys_choice(
     session = native_session
     session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
     bridge.record_applied_codex_effort(session.bridge_dir, "xhigh")
-    observer = forwarder._CodexForwarderState()
-    forwarder._refresh_effort_from_config(session.bridge_dir, observer)
-    await forwarder._sync_reasoning_effort_change(
-        client,
-        session_id=session.session_id,
-        forwarder_state=observer,
-        bridge_dir=session.bridge_dir,
-    )
+    assert await _Observer(client, session).report() == ("xhigh", "default")
     snapshot = (await client.get(f"/v1/sessions/{session.session_id}")).json()
     assert snapshot["reasoning_effort"] == "xhigh"
     assert snapshot["reasoning_effort_source"] == "default"

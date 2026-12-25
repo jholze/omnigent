@@ -1670,7 +1670,7 @@ def test_mirror_applied_codex_settings_records_failed_writes_until_the_config_ch
     config = home / "config.toml"
     config.write_text('model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n')
     write_model = codex_native_bridge.write_codex_config_model
-    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_: False)
+    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_, **__: False)
 
     failed = codex_native_bridge.mirror_applied_codex_settings(
         bridge_dir, {"effort": "high", "model": "gpt-6-sol"}
@@ -1739,7 +1739,7 @@ def test_mirror_applied_codex_settings_ignores_values_codex_rewrote_after_them(
     home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"
     config.write_text('model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n')
-    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_: False)
+    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_, **__: False)
     record = codex_native_bridge.write_unmirrored_codex_settings
 
     def terminal_switch_then_record(*args: Any, **kwargs: Any) -> None:

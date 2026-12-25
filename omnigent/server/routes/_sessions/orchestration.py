@@ -8742,6 +8742,7 @@ def _build_native_terminal_message_event(
     body: SessionEventInput,
     model_override: str | None = None,
     routed_effort: str | None = None,
+    stored_effort: str | None = None,
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
 ) -> dict[str, Any]:
@@ -8759,6 +8760,8 @@ def _build_native_terminal_message_event(
         event). ``None`` when routing did not pick a model.
     :param routed_effort: Effort Smart Routing picked for this message, or
         ``None`` to leave the pane's effort alone.
+    :param stored_effort: The session's stored effort, which a Codex message
+        carries so the runner does not reuse an older one it remembers.
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :returns: Harness ``MessageEvent`` body for the runner-local
@@ -8819,6 +8822,12 @@ def _build_native_terminal_message_event(
         if routed_effort != conv.reasoning_effort:
             # The pane's effort was set or cleared since its last routed one.
             event["reasoning"]["changed"] = "true"
+    elif stored_effort is not None and harness == "codex-native":
+        from omnigent.server.smart_routing import effort_routing_enabled
+
+        # A pick outlives the option, so a routed session keeps this while it is off.
+        if effort_routing_enabled() or conv.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING:
+            event["reasoning"] = {"effort": stored_effort}
     return event
 
 
@@ -8831,6 +8840,7 @@ async def _forward_native_terminal_message(
     artifact_store: ArtifactStore | None = None,
     model_override: str | None = None,
     routed_effort: str | None = None,
+    stored_effort: str | None = None,
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
@@ -8877,6 +8887,7 @@ async def _forward_native_terminal_message(
         body,
         model_override=model_override,
         routed_effort=routed_effort,
+        stored_effort=stored_effort,
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
@@ -10993,6 +11004,7 @@ async def _dispatch_session_event_to_runner_impl(
         # disable routing for every later turn and misattribute usage.
         _native_applied_model: str | None = None
         _native_effort: str | None = None
+        _native_stored_effort = conv.reasoning_effort
         if _native_routing_enabled and (
             conv.model_override is None or conv.parent_conversation_id is not None
         ):
@@ -11092,6 +11104,7 @@ async def _dispatch_session_event_to_runner_impl(
                         _settled_effort, _native_verdict = await _settle_routed_effort(
                             session_id, conv, conversation_store, _native_verdict
                         )
+                        _native_stored_effort = _settled_effort
                         if (
                             _native_verdict.get("reasoning_effort_source")
                             == EFFORT_SOURCE_SMART_ROUTING
@@ -11136,6 +11149,7 @@ async def _dispatch_session_event_to_runner_impl(
                     _native_routed_model if _native_applied_model is not None else None
                 ),
                 routed_effort=_native_effort,
+                stored_effort=_native_stored_effort,
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 name_sender=sender_context and native_harness == "claude-native",

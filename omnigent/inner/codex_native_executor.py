@@ -25,6 +25,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexAppServerResponseError,
     CodexMessage,
     CodexParams,
+    applying_codex_effort,
     client_for_transport,
     codex_resume_required_model_provider,
     codex_resume_unconfigured_model_provider,
@@ -60,7 +61,6 @@ from omnigent.harnesses.codex_native.bridge import (
     read_unmirrored_codex_settings,
     reconcile_shell_command_state,
     record_acknowledged_turn_id,
-    record_applied_codex_effort,
 )
 from omnigent.harnesses.codex_native.shell_input import (
     native_shell_command_is_authorized,
@@ -653,11 +653,11 @@ async def _start_codex_turn(
         )
     if settings_overrides:
         _require_codex_binding(bridge_dir, state)
-        applied_effort = settings_overrides.get("effort")
-        if isinstance(applied_effort, str):
-            await asyncio.to_thread(record_applied_codex_effort, bridge_dir, applied_effort)
         try:
-            async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+            async with (
+                applying_codex_effort(bridge_dir, settings_overrides.get("effort")),
+                asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS),
+            ):
                 await client.request(
                     "thread/settings/update",
                     {

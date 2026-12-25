@@ -710,7 +710,7 @@ async def test_start_pins_reasoning_effort_in_config(
     assert tomllib.loads(rendered)["model_reasoning_effort"] == "ultra"
     # The forwarder reads this to tell the launch level from a user's pick.
     applied = read_applied_codex_effort(server.bridge_dir)
-    assert applied is not None and applied[0] == "ultra"
+    assert applied is not None and applied.effort == "ultra"
     assert rendered.count("model_reasoning_effort") == 1
     assert (real_codex_home / "config.toml").read_text(encoding="utf-8") == original
 

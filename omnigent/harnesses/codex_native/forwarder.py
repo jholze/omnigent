@@ -4751,13 +4751,19 @@ async def _sync_model_change(
 def _is_applied_effort(bridge_dir: Path, forwarder_state: _CodexForwarderState) -> bool:
     """Whether the current effort is the one Omnigent gave the thread last."""
     record = read_applied_codex_effort(bridge_dir)
-    if record is None or record[1] == forwarder_state.superseded_effort_record:
+    if record is None or record.record_id == forwarder_state.superseded_effort_record:
         return False
-    if record[0] == forwarder_state.effort:
+    if record.effort == forwarder_state.effort:
+        return True
+    if (
+        record.previous == forwarder_state.effort
+        and forwarder_state.posted_effort != record.effort
+    ):
+        # A late report of the level before; Codex has yet to reach the new one.
         return True
     # The user moved off it, so coming back to the same level is a choice too.
     if forwarder_state.posted_effort_known:
-        forwarder_state.superseded_effort_record = record[1]
+        forwarder_state.superseded_effort_record = record.record_id
     return False
 
 

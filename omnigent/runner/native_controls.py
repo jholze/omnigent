@@ -541,6 +541,7 @@ def build_native_controls(
         """Apply *settings* and return the response with the settings as resolved."""
         from omnigent.harnesses.codex_native.app_server import (
             CodexAppServerResponseError,
+            applying_codex_effort,
             client_for_transport,
             resolve_codex_effort_for_model,
         )
@@ -549,7 +550,6 @@ def build_native_controls(
             mirror_applied_codex_settings,
             read_codex_config_effort,
             read_codex_config_model,
-            record_applied_codex_effort,
         )
         from omnigent.runner.native.orchestration import _AUTO_CODEX_APP_SERVERS
         from omnigent.runner.turn_routing import SETTINGS_UPDATE_TIMEOUT_S
@@ -688,13 +688,15 @@ def build_native_controls(
                         codex_client, effort, model, transport=state.socket_path
                     )
                     settings["effort"] = resolved
-            applied_effort = settings.get("effort")
-            if isinstance(applied_effort, str):
-                await asyncio.to_thread(record_applied_codex_effort, bridge_dir, applied_effort)
             update_pending = False
             try:
-                async with asyncio.timeout(
-                    _LEGACY_SERVER_UPDATE_TIMEOUT_S if legacy_server else SETTINGS_UPDATE_TIMEOUT_S
+                async with (
+                    applying_codex_effort(bridge_dir, settings.get("effort")),
+                    asyncio.timeout(
+                        _LEGACY_SERVER_UPDATE_TIMEOUT_S
+                        if legacy_server
+                        else SETTINGS_UPDATE_TIMEOUT_S
+                    ),
                 ):
                     params = {"threadId": state.thread_id, **settings}
                     update_pending = True
