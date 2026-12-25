@@ -275,6 +275,7 @@ class AgentProjectScopeMiddleware:
     The account is re-read through the same ``ogc_`` resolution as
     authentication, so a list change, revoke, or rotate applies to the next
     request. A request without an ``ogc_`` bearer runs with no scope bound.
+    The account's role preset is applied to direct ``/v1/chat`` calls here too.
     """
 
     def __init__(self, app: ASGIApp, conversation_store: Any | None = None) -> None:
@@ -286,6 +287,9 @@ class AgentProjectScopeMiddleware:
             await self._app(scope, receive, send)
             return
         project_scope = await self._resolve(scope)
+        if not self._preset_permits(scope):
+            await self._refuse(scope, receive, send)
+            return
         if project_scope is not None:
             connection = HTTPConnection(scope)
             method = scope.get("method", "GET") if scope["type"] == "http" else "GET"
@@ -316,6 +320,30 @@ class AgentProjectScopeMiddleware:
             route=connection.url.path,
             conversation_store=self._conversation_store,
         )
+
+    @staticmethod
+    def _preset_permits(scope: Scope) -> bool:
+        """Apply the token's role preset to direct ``/v1/chat`` calls.
+
+        ``/mcp`` checks each tool itself, and an in-process call already passed it.
+        """
+        from omnigent.server.mcp_tool_meta import preset_allows_chat_route
+
+        path = HTTPConnection(scope).url.path
+        if scope.get("mcp_inprocess") is True or not path.startswith("/v1/chat"):
+            return True
+        preset = scope.get("mcp_preset")
+        if preset_allows_chat_route(preset, scope.get("method", "GET"), path):
+            return True
+        import omnigent.debug_logging as debug_logging
+
+        debug_logging.add_audit_attrs(
+            actor_kind="agent_account",
+            account_id=scope.get("mcp_account_id"),
+            scope_denied="mcp_preset",
+            denied_route=path,
+        )
+        return False
 
     @staticmethod
     async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:

@@ -80,7 +80,8 @@ def bot_push_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "bot_push_retry",
-            "Move a dead-lettered bot-push delivery back to pending. Needs confirm.",
+            "Set a dead-lettered bot-push delivery back to pending so it is sent again. Dry-run "
+            "unless confirm is true.",
             {
                 "event_id": {"type": "string"},
                 "account_id": {"type": "string", "description": "Account id; default self."},
@@ -90,8 +91,8 @@ def bot_push_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "bot_push_rotate_secret",
-            "Rotate the bot-push signing secret. The new value is shown once; the old one "
-            "still signs during a short overlap. Needs confirm.",
+            "Rotate the bot-push signing secret. The new value is shown once; the old one still "
+            "signs during a short overlap. Dry-run unless confirm is true.",
             {
                 "account_id": {"type": "string", "description": "Account id; default self."},
                 "confirm": _CONFIRM,
@@ -106,15 +107,15 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
     return [
         _tool(
             "get_elicitation",
-            "Read one elicitation.",
+            "Read one elicitation: a question or approval a session is waiting on.",
             {"session_id": _SESSION, "elicitation_id": {"type": "string"}},
             ["session_id", "elicitation_id"],
         ),
         _tool(
             "answer_elicitation",
-            "Answer a needs_input elicitation. approve/deny map to accept/decline. "
-            "text is sent as content. wait:true reads the live stream after the verdict. "
-            "Dry-run unless confirm is true.",
+            "Answer an elicitation of a session. approve/deny mean accept/decline; text is sent "
+            "as content.text. wait:true returns when the turn ends. Dry-run unless confirm is "
+            "true.",
             {
                 "session_id": _SESSION,
                 "elicitation_id": {"type": "string"},
@@ -137,7 +138,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- session_files (split) ---
         _tool(
             "session_files_read",
-            "Session files: list, get, or fetch content. Upload is multipart and not a tool.",
+            "Files attached to a session: list, get metadata, or read content. For files in the "
+            "working directory use session_workspace_read. Uploading is not a tool.",
             {
                 "action": _enum(("list", "get", "content"), "What to do."),
                 "session_id": _SESSION,
@@ -148,7 +150,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "session_file_delete",
-            "Delete a session file. Names the file in will_lose. Needs confirm.",
+            "Delete one file attached to a session, not a workspace file. The preview names it "
+            "in will_lose. Dry-run unless confirm is true.",
             {
                 "session_id": _SESSION,
                 "file_id": {"type": "string"},
@@ -159,8 +162,9 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- session_workspace (split) ---
         _tool(
             "session_workspace_read",
-            "Workspace files: list, read, search, changes, or diff. "
-            "diff is mounted but omitted from openapi.json.",
+            "Files in the session's working directory: list, read, search, changes, or diff. "
+            "For attached files use session_files_read; for the pull request use "
+            "session_github_read.",
             {
                 "action": _enum(("list", "read", "search", "changes", "diff"), "What to do."),
                 "session_id": _SESSION,
@@ -176,8 +180,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "session_workspace_write",
-            "Write, edit, delete, or run a shell command in the workspace. "
-            "Needs confirm. shell is owner-only. delete names the path in will_lose.",
+            "Write, edit, or delete workspace files, or run a shell command (owner-only). The "
+            "delete preview names the path in will_lose. Dry-run unless confirm is true.",
             {
                 "action": _enum(("write", "edit", "delete", "shell"), "What to do."),
                 "session_id": _SESSION,
@@ -202,8 +206,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- session_github (split) ---
         _tool(
             "session_github_read",
-            "GitHub info, changes, or diff for the session workspace. "
-            "diff is mounted but omitted from openapi.json.",
+            "GitHub info, changes, or diff for the session's pull request. For local files and "
+            "changes use session_workspace_read.",
             {
                 "action": _enum(("info", "changes", "diff"), "What to do."),
                 "session_id": _SESSION,
@@ -214,8 +218,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "session_github_write",
-            "Attach a pull request or set GitHub account preferences for the session. "
-            "Needs confirm.",
+            "Attach or remove a pull request on the session, or set its GitHub account "
+            "preferences. Dry-run unless confirm is true.",
             {
                 "action": _enum(("attach_pr", "preferences"), "What to do."),
                 "session_id": _SESSION,
@@ -234,7 +238,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- manage_session (split) ---
         _tool(
             "manage_session_read",
-            "Session metadata reads: children, agent config, or labels.",
+            "Read a session's children, agent config, or labels. For its state use get_session.",
             {
                 "action": _enum(("children", "agent", "labels"), "What to do."),
                 "session_id": _SESSION,
@@ -244,8 +248,9 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "manage_session_write",
-            "Session writes: update (rename, archive, labels, model, workspace, host), "
-            "fork, delete, or reset_model. Needs confirm. delete names what is removed.",
+            "Change a session: update (title, archive, labels, model, project, workspace, "
+            "host), fork, delete, or reset_model. The delete preview names what is removed. "
+            "Dry-run unless confirm is true.",
             {
                 "action": _enum(("update", "fork", "delete", "reset_model"), "What to do."),
                 "session_id": _SESSION,
@@ -285,7 +290,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- session_comments (split) ---
         _tool(
             "session_comments_list",
-            "List review comments on a session, optionally filtered by path.",
+            "List review comments on a session, optionally for one path.",
             {
                 "session_id": _SESSION,
                 "path": {"type": "string"},
@@ -294,8 +299,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "session_comments_write",
-            "Add, update, delete, or send review comments. Needs confirm. "
-            "delete names the comment. send marks comments addressed.",
+            "Add, update, delete, or send review comments; send marks them addressed. The "
+            "delete preview names the comment. Dry-run unless confirm is true.",
             {
                 "action": _enum(("add", "update", "delete", "send"), "What to do."),
                 "session_id": _SESSION,
@@ -315,7 +320,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- host_fs (split) ---
         _tool(
             "host_fs_read",
-            "List a host directory or its git worktrees. Needs a live host.",
+            "List a directory or the git worktrees on a live host. For a session's files use "
+            "session_workspace_read.",
             {
                 "action": _enum(("list", "worktrees"), "What to do."),
                 "host_id": {"type": "string", "description": "Host id from list_hosts."},
@@ -325,7 +331,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "host_fs_mkdir",
-            "Create a directory on a live host. Needs confirm.",
+            "Create a directory on a live host. Dry-run unless confirm is true.",
             {
                 "host_id": {"type": "string", "description": "Host id from list_hosts."},
                 "path": {"type": "string"},
@@ -336,7 +342,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- project (split) ---
         _tool(
             "project_read",
-            "Get a project by id, read usage, or read the current project order.",
+            "Read one project (get), its usage, or the project order. To list projects use "
+            "list_projects.",
             {
                 "action": _enum(("get", "usage", "order"), "What to do."),
                 "project_id": {"type": "string"},
@@ -345,8 +352,9 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "project_write",
-            "Create, update, delete, or reorder projects. Writes need confirm. "
-            "delete keeps sessions unfiled. order: null ordered_project_ids = alphabetical.",
+            "Create, update, delete, or reorder projects. Deleting keeps the sessions, unfiled. "
+            "order with null ordered_project_ids sorts alphabetically. Dry-run unless confirm "
+            "is true.",
             {
                 "action": _enum(("create", "update", "delete", "order"), "What to do."),
                 "project_id": {"type": "string"},
@@ -364,7 +372,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- policy (split) ---
         _tool(
             "policy_read",
-            "List, get, or read the policy registry. scope defaults to session.",
+            "List policies, get one, or read the policy registry. scope is session (default) or "
+            "global.",
             {
                 "action": _enum(("list", "get", "registry"), "What to do."),
                 "scope": _enum(
@@ -377,8 +386,9 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "policy_write",
-            "Create, update, delete, or evaluate policies. Writes need confirm. "
-            "evaluate can rewrite content. delete names the policy that stops applying.",
+            "Create, update, delete, or evaluate policies. evaluate can rewrite content. The "
+            "delete preview names the policy that stops applying. Dry-run unless confirm is "
+            "true.",
             {
                 "action": _enum(("create", "update", "delete", "evaluate"), "What to do."),
                 "scope": _enum(("session", "global"), "Defaults to session."),
@@ -400,7 +410,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- session_mcp (split) ---
         _tool(
             "session_mcp_list",
-            "List MCP servers on the session agent.",
+            "List the MCP servers of the session's agent.",
             {
                 "session_id": _SESSION,
             },
@@ -408,8 +418,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "session_mcp_write",
-            "Create, update, or delete MCP servers on the session agent. "
-            "Writes change the agent bundle and need confirm. delete names the server removed.",
+            "Create, update, or delete MCP servers of the session's agent; this changes the "
+            "agent bundle. The delete preview names the server. Dry-run unless confirm is true.",
             {
                 "action": _enum(("create", "update", "delete"), "What to do."),
                 "session_id": _SESSION,
@@ -425,7 +435,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "list_skills",
-            "Read skills. Pass session_id, or host_id plus harness and path.",
+            "List skills of a session (session_id) or of a host (host_id, harness, and path).",
             {
                 "session_id": _SESSION,
                 "host_id": {"type": "string"},
@@ -436,20 +446,20 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "list_extensions",
-            "List installed extensions. GET /v1/extensions.",
+            "List extensions installed on the server.",
             {},
             [],
         ),
         _tool(
             "get_extension",
-            "Read one extension. GET /v1/extensions/{extension_id}.",
+            "Read one installed extension by id.",
             {"extension_id": {"type": "string"}},
             ["extension_id"],
         ),
         # --- session_access (split) ---
         _tool(
             "session_access_read",
-            "List access grants or read the owner of a session.",
+            "List who has access to a session, or read its owner.",
             {
                 "action": _enum(("list", "owner"), "What to do."),
                 "session_id": _SESSION,
@@ -458,8 +468,8 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "session_access_write",
-            "Grant or revoke session access. Needs confirm. "
-            "revoke names the user who loses access.",
+            "Grant or revoke a user's access to a session. The revoke preview names the user "
+            "who loses access. Dry-run unless confirm is true.",
             {
                 "action": _enum(("grant", "revoke"), "What to do."),
                 "session_id": _SESSION,
@@ -472,13 +482,14 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- sharing (split) ---
         _tool(
             "sharing_get",
-            "Read the server's current sharing settings.",
+            "Read the server-wide sharing settings. For one session use session_access_read.",
             {},
             [],
         ),
         _tool(
             "sharing_set",
-            "Change sharing settings. A deployment-managed setting is refused. Needs confirm.",
+            "Change server-wide sharing settings. A deployment-managed setting is refused. "
+            "Dry-run unless confirm is true.",
             {
                 "sharing_mode": {"type": "string"},
                 "public_sharing": {"type": "boolean"},

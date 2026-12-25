@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TypedDict, Unpack
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ class ChatAgentAccount:
     :param token_prefix: Eight-character display hint. Never the raw token.
     :param project_ids: Allowed project ids. ``None`` is unscoped (owner
         rights); an empty tuple denies every scoped request.
+    :param mcp_preset: MCP role preset. ``None`` keeps the full catalog.
     """
 
     id: str
@@ -96,6 +98,14 @@ class ChatAgentAccount:
     last_seen_at: int | None = None
     revoked_at: int | None = None
     project_ids: tuple[str, ...] | None = None
+    mcp_preset: str | None = None
+
+
+class AgentAccountLimits(TypedDict, total=False):
+    """Limits an owner can change on an account. A missing key is left unchanged."""
+
+    project_ids: tuple[str, ...] | None
+    mcp_preset: str | None
 
 
 @dataclass(frozen=True)
@@ -414,6 +424,7 @@ class ChatStore(ABC):
         *,
         webhook_url: str = "",
         project_ids: tuple[str, ...] | None = None,
+        mcp_preset: str | None = None,
     ) -> AccountWriteResult:
         """Create an agent account and mint its first ``ogc_`` token.
 
@@ -425,13 +436,15 @@ class ChatStore(ABC):
         ...
 
     @abstractmethod
-    def set_agent_account_projects(
+    def update_agent_account_limits(
         self,
         account_id: str,
         owner_id: str,
-        project_ids: tuple[str, ...] | None,
+        **limits: Unpack[AgentAccountLimits],
     ) -> AccountWriteResult:
-        """Replace the project allow-list. ``None`` makes the account unscoped.
+        """Replace the project allow-list, the MCP role preset, or both in one write.
+
+        A key that is not passed keeps its value. ``None`` removes that limit.
 
         A wrong owner or unknown id is ``not_found``. A revoked account is
         ``revoked_account``. A project the owner does not own is

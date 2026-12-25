@@ -55,7 +55,7 @@ _BODY_CLIP = 4000
 _Handler = Callable[[_Api, dict[str, Any]], Awaitable[dict[str, Any]]]
 _CONFIRM = {
     "type": "boolean",
-    "description": "Perform the request. Default false returns the request and sends nothing.",
+    "description": "true performs the request; false (default) only previews it.",
 }
 
 
@@ -98,8 +98,8 @@ def chat_tool_definitions(*, include_output_schema: bool = False) -> list[dict[s
         _tool(
             "chat_post",
             "Post chat message",
-            "Post a message; thread_root_id replies in a thread. Mention as <@user:id>, "
-            "<@agent_account:id>, <@omnigent_agent:handle>. " + _UNTRUSTED_SHORT,
+            "Post to a channel or thread. Mentions: <@user:id>, <@agent_account:id>, "
+            "<@omnigent_agent:handle>. Dry-run unless confirm is true. " + _UNTRUSTED_SHORT,
             {
                 "channel": {"type": "string"},
                 "channel_id": {"type": "string"},
@@ -116,9 +116,8 @@ def chat_tool_definitions(*, include_output_schema: bool = False) -> list[dict[s
         _tool(
             "chat_open_dm",
             "Open direct message",
-            "Open the DM with 1-8 other principals. An agent account can be "
-            "included only when its owner is a participant. Repeating the same "
-            "set returns the existing DM.",
+            "Open the direct message with 1-8 other principals, or return the existing one. An "
+            "agent account can join only with its owner. Dry-run unless confirm is true.",
             {
                 "principals": {"type": "array", "items": {"type": "string"}},
                 "confirm": _CONFIRM,
@@ -152,8 +151,8 @@ def chat_tool_definitions(*, include_output_schema: bool = False) -> list[dict[s
         _tool(
             "chat_mark_read",
             "Mark chat as read",
-            "Advance the caller's read cursor to a message. The cursor only "
-            "moves forward. Pass thread_root_id to mark a thread.",
+            "Move the caller's read cursor forward to a message; thread_root_id marks a thread. "
+            "Dry-run unless confirm is true.",
             {
                 "channel": {"type": "string"},
                 "channel_id": {"type": "string"},

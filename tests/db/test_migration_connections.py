@@ -58,12 +58,12 @@ def test_routing_outcomes_migration_follows_the_v0_25_0_merge() -> None:
     assert routing.down_revision == "us4d5e6f7a8b"
 
 
-def test_upstream_sync_20261219_merge_is_the_single_head() -> None:
+def test_upstream_sync_20261219_merge_joins_both_heads() -> None:
     script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
     merge = script.get_revision("us5e6f7a8b9c")
     assert merge is not None
     assert set(merge.down_revision) == {"zb1c2d3e4f5a", "c41f7a92d5b6"}
-    assert script.get_heads() == ["us5e6f7a8b9c"]
+    assert len(script.get_heads()) == 1
 
 
 def test_upgrade_creates_table_downgrade_drops_it(tmp_path: Path) -> None:

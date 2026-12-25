@@ -42,7 +42,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 
 | Feature | What it adds | Flag / Env / CLI | Reference |
 |---|---|---|---|
-| Agent accounts | Bot identities with their own HMAC-signed tokens; project scope (out-of-scope endpoint classes → 403, out-of-scope sessions/projects → 404); rate limits; audit log | `OMNIGENT_CHAT_AGENT_SECRET`, `OMNIGENT_AGENT_ACCOUNT_LIMIT`, `OMNIGENT_AGENT_MCP_RPM`, `OMNIGENT_BOT_SESSION_QUOTA` | [docs/agent-accounts.md](agent-accounts.md) |
+| Agent accounts | Bot identities with their own HMAC-signed tokens; project scope (out-of-scope endpoint classes → 403, out-of-scope sessions/projects → 404); MCP role presets (`lead`, `observer`, `admin`); rate limits; audit log | `OMNIGENT_CHAT_AGENT_SECRET`, `OMNIGENT_AGENT_ACCOUNT_LIMIT`, `OMNIGENT_AGENT_MCP_RPM`, `OMNIGENT_BOT_SESSION_QUOTA` | [docs/agent-accounts.md](agent-accounts.md) |
 | Admin CLI | `omnigent admin agent-account create\|list\|revoke` without HTTP, reads DB directly | `OMNIGENT_CHAT_AGENT_SECRET`, `OMNIGENT_AGENT_ACCOUNT_LIMIT`, `--plist`, `--database-uri` | [docs/agent-accounts.md](agent-accounts.md) |
 
 ### Approval and security

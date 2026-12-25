@@ -896,6 +896,7 @@ def _resolve_agent_account_principal(
     # enforced per request by AgentProjectScopeMiddleware and the session checks.
     project_ids = getattr(account, "project_ids", None)
     request.scope["mcp_project_scope"] = tuple(project_ids) if project_ids is not None else None
+    request.scope["mcp_preset"] = getattr(account, "mcp_preset", None)
     if inprocess:
         request.scope["mcp_effective_principal"] = account.owner_id
         return account.owner_id

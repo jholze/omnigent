@@ -61,6 +61,7 @@ curl -X POST https://<server>/v1/agent-accounts \
 | `display_name` | yes | 1–40 characters |
 | `webhook_url` | no | HTTPS endpoint for bot-push deliveries |
 | `project_ids` | no | List of project ids for project scope (see below) |
+| `mcp_preset` | no | MCP role preset: `lead`, `observer`, or `admin` (see below) |
 
 ## REST API reference
 
@@ -71,7 +72,7 @@ when calling through the gated path).
 |---|---|---|
 | `GET` | `/agent-accounts` | List your accounts |
 | `POST` | `/agent-accounts` | Create an account (201) |
-| `PATCH` | `/agent-accounts/{id}` | Update display name, handle, webhook URL, or project scope |
+| `PATCH` | `/agent-accounts/{id}` | Update project scope, MCP role preset, or both; an omitted field keeps its value |
 | `POST` | `/agent-accounts/{id}/revoke` | Revoke the account (204) |
 | `DELETE` | `/agent-accounts/{id}` | Delete the account (204) |
 | `POST` | `/agent-accounts/{id}/rotate` | Rotate the token; returns new credentials |
@@ -96,6 +97,14 @@ the scope answer `403 out_of_scope`. Out-of-scope sessions and projects answer
 
 An unscoped account (no `project_ids`) has the same rights as its owner across
 the whole server.
+
+## MCP role preset
+
+`mcp_preset` limits which MCP tools the token can list and call: `lead`,
+`observer` (read-only), or `admin` (full catalog). Without a preset nothing is
+limited. Set it on create, with `PATCH`, or with
+`omnigent admin agent-account create --mcp-preset <preset>`. See
+[docs/mcp.md](mcp.md#toolset-profiles-and-role-presets) for the tools of each preset.
 
 ## Rate limits
 

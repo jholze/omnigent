@@ -30,6 +30,8 @@ from typing import Any
 
 import click
 
+from omnigent.server.mcp_tool_meta import MCP_PRESETS
+
 _SECRET_ENV = "OMNIGENT_CHAT_AGENT_SECRET"
 _LIMIT_ENV = "OMNIGENT_AGENT_ACCOUNT_LIMIT"
 _PLIST_ENV_KEYS = (_SECRET_ENV, _LIMIT_ENV)
@@ -99,11 +101,24 @@ def _open_chat_store(uri: str) -> Any:
     return SqlAlchemyChatStore(uri)
 
 
-def _audit(action: str, *, account_id: str | None, owner_id: str, outcome: str) -> None:
+def _audit(
+    action: str,
+    *,
+    account_id: str | None,
+    owner_id: str,
+    outcome: str,
+    mcp_preset: str | None = None,
+) -> None:
     """Append one audit line. Never receives the token, secret, or webhook URL."""
     from omnigent.debug_logging import add_audit_attrs
 
-    add_audit_attrs(action=action, account_id=account_id, owner_id=owner_id, outcome=outcome)
+    add_audit_attrs(
+        action=action,
+        account_id=account_id,
+        owner_id=owner_id,
+        outcome=outcome,
+        mcp_preset=mcp_preset,
+    )
     record = {
         "ts": int(time.time()),
         "action": action,
@@ -113,6 +128,8 @@ def _audit(action: str, *, account_id: str | None, owner_id: str, outcome: str) 
         "os_user": getpass.getuser(),
         "via": "omnigent admin",
     }
+    if mcp_preset is not None:
+        record["mcp_preset"] = mcp_preset
     path = _data_dir() / _AUDIT_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -197,6 +214,12 @@ def register_admin_commands(cli: click.Group) -> None:
     @click.option(
         "--unscoped", is_flag=True, help="Create with full owner rights (no project scope)."
     )
+    @click.option(
+        "--mcp-preset",
+        type=click.Choice(MCP_PRESETS),
+        default=None,
+        help="MCP role preset. Omit for the full tool catalog.",
+    )
     @click.option("--webhook-url", default=None, help="Optional webhook URL (SSRF-checked).")
     @click.option(
         "--out",
@@ -214,6 +237,7 @@ def register_admin_commands(cli: click.Group) -> None:
         display_name: str,
         project_ids: tuple[str, ...],
         unscoped: bool,
+        mcp_preset: str | None,
         webhook_url: str | None,
         out_path: str | None,
         server_url: str | None,
@@ -261,7 +285,12 @@ def register_admin_commands(cli: click.Group) -> None:
         _require_owner(uri, owner_id)
         store = _open_chat_store(uri)
         result = store.create_agent_account(
-            owner_id, name, handle, webhook_url=webhook, project_ids=scope
+            owner_id,
+            name,
+            handle,
+            webhook_url=webhook,
+            project_ids=scope,
+            mcp_preset=mcp_preset,
         )
         if result.status is AccountStatus.HANDLE_TAKEN:
             _audit(
@@ -300,6 +329,7 @@ def register_admin_commands(cli: click.Group) -> None:
             "handle": account.handle,
             "owner_id": account.owner_id,
             "project_ids": list(account.project_ids) if account.project_ids is not None else None,
+            "mcp_preset": account.mcp_preset,
             "token": result.issue.token,
             "webhook_secret": derive_webhook_secret(account.id, account.secret_version),
         }
@@ -323,10 +353,11 @@ def register_admin_commands(cli: click.Group) -> None:
             account_id=account.id,
             owner_id=owner_id,
             outcome="created",
+            mcp_preset=account.mcp_preset,
         )
         click.echo(
             f"created {account.handle} (id {account.id[:8]}…, prefix {account.token_prefix}), "
-            f"scope {payload['project_ids']}"
+            f"scope {payload['project_ids']}, MCP preset {account.mcp_preset or 'none'}"
         )
         click.echo(f"credentials: {target} (0600)")
 
@@ -355,6 +386,7 @@ def register_admin_commands(cli: click.Group) -> None:
                 "owner_id": a.owner_id,
                 "token_prefix": a.token_prefix,
                 "project_ids": list(a.project_ids) if a.project_ids is not None else None,
+                "mcp_preset": a.mcp_preset,
             }
             for a in accounts
         ]
@@ -363,7 +395,8 @@ def register_admin_commands(cli: click.Group) -> None:
             return
         for row in rows:
             scope = ",".join(row["project_ids"]) if row["project_ids"] else "unscoped"
-            click.echo(f"{row['handle']}\t{row['id'][:8]}…\t{row['owner_id']}\t{scope}")
+            preset = row["mcp_preset"] or "-"
+            click.echo(f"{row['handle']}\t{row['id'][:8]}…\t{row['owner_id']}\t{scope}\t{preset}")
         owners = {r["owner_id"] for r in rows}
         for owner in sorted(owners):
             count = sum(1 for r in rows if r["owner_id"] == owner)

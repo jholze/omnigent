@@ -53,6 +53,7 @@ from omnigent.server.mcp_tool_meta import (
     catalog_order,
     is_read_only,
     parse_toolsets,
+    preset_allows,
     toolset_of,
 )
 from omnigent.server.mcp_untrusted import encode_json, untrusted_text, untrusted_tool_text
@@ -64,7 +65,7 @@ from omnigent.version import VERSION
 _logger = logging.getLogger(__name__)
 
 # Shared by every write tool. Boolean true is required; the string "true" is not.
-_CONFIRM_HELP = "Perform the request. Default false returns the request and sends nothing."
+_CONFIRM_HELP = "true performs the request; false (default) only previews it."
 
 _MCP_ENV = "OMNIGENT_MCP_ENABLED"
 _MAX_RESPONSE_ENV = "OMNIGENT_MCP_MAX_RESPONSE_BYTES"
@@ -218,22 +219,22 @@ def tool_definitions() -> list[dict[str, Any]]:
     core: list[dict[str, Any]] = [
         {
             "name": "health",
-            "description": ("Liveness probe. Returns {status: ok} when the server is up."),
+            "description": ("Check that the server is up. Returns {status: ok}."),
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "info",
             "description": (
-                "Runtime capabilities: auth mode, server version, single-user flag, "
-                "sandbox providers."
+                "Read server capabilities: auth mode, version, single-user flag, sandbox "
+                "providers."
             ),
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "list_agents",
             "description": (
-                "List agents (id and name). scope=user lists the caller's own agents. "
-                "create_session accepts either field."
+                "List agents (id and name) for create_session. scope=user lists only the "
+                "caller's own agents."
             ),
             "inputSchema": {
                 "type": "object",
@@ -253,7 +254,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "list_hosts",
-            "description": "List hosts owned by the caller, online and offline.",
+            "description": "List the caller's hosts, online and offline.",
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
@@ -263,15 +264,18 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "list_projects",
-            "description": ("List the caller's projects: id, name, workspace, default_agent."),
+            "description": (
+                "List the caller's projects: id, name, workspace, default_agent. "
+                "For one project's full config use project_read."
+            ),
             "inputSchema": {"type": "object", "properties": {}},
         },
         {
             "name": "list_sessions",
             "description": (
-                "List sessions as compact rows. Default is top-level sessions only; "
-                "kind=sub_agent lists children, kind=any both. project filters by "
-                "list_projects id or name; visibility defaults to all."
+                "List sessions as compact rows, top-level only by default (kind=sub_agent for "
+                "children, kind=any for both). Filter by project id or name, agent, or "
+                "search_query."
             ),
             "inputSchema": {
                 "type": "object",
@@ -307,6 +311,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "visibility": {
                         "type": "string",
                         "enum": ["all", "mine", "shared", "archived"],
+                        "description": "Default all.",
                     },
                 },
             },
@@ -314,9 +319,9 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "get_session",
             "description": (
-                "Fetch one session, including kind, parent_session_id and "
-                "root_conversation_id (absent on a top-level session). "
-                "Items are omitted; use get_session_items for the transcript."
+                "Read one session's state and settings, including kind, parent_session_id and "
+                "root_conversation_id (absent on a top-level session). For the transcript use "
+                "get_session_items."
             ),
             "inputSchema": {
                 "type": "object",
@@ -327,8 +332,8 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "get_session_items",
             "description": (
-                "Conversation transcript. Default is the newest 30 items (order=desc); "
-                "text is truncated."
+                "Read a session's transcript, newest 30 items first by default. Long text is "
+                "truncated to max_chars."
             ),
             "inputSchema": {
                 "type": "object",
@@ -360,10 +365,10 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "create_session",
             "description": (
-                "Create a session for an agent_id or agent_name (see list_agents). "
-                "Dry-run unless confirm is true. parent_session_id makes a sub-agent child; "
-                "git creates or binds a worktree (needs host_id). To wait for a reply, "
-                "omit message, then send_message."
+                "Create a session for agent_id or agent_name (see list_agents). message is only "
+                "stored unless a runner is already bound: omit it and call send_message to "
+                "start work. parent_session_id makes a sub-agent. Dry-run unless confirm is "
+                "true."
             ),
             "inputSchema": {
                 "type": "object",
@@ -405,32 +410,31 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "parent_session_id": {
                         "type": "string",
                         "description": (
-                            "Parent session id. The new session is created as a "
-                            "sub-agent child of this session. Requires edit access. "
-                            "Included in the dry-run body. Nothing is written unless "
-                            "confirm is true."
+                            "Create the session as a sub-agent child of this session. "
+                            "Requires edit access."
                         ),
                     },
                     "sub_agent_name": {
                         "type": "string",
                         "description": (
-                            "Sub-agent type declared on the bound agent, "
-                            "e.g. summarizer. Passed through to POST /v1/sessions."
+                            "Sub-agent type declared on the bound agent, e.g. summarizer."
                         ),
                     },
-                    "message": {"type": "string", "description": "Optional first user message."},
+                    "message": {
+                        "type": "string",
+                        "description": (
+                            "Optional first user message. Without a bound runner it is only "
+                            "stored and starts no turn."
+                        ),
+                    },
                     "git": {
                         "type": "object",
                         "description": (
-                            "Git worktree options. Requires host_id. "
-                            "Two modes: create (default) and bind (existing_worktree: true). "
-                            "Create mode: the server creates a worktree on a new branch and "
-                            "runs the session there; workspace is the source repo directory. "
-                            "Bind mode: workspace is already a worktree; branch_name is "
-                            "recorded as git_branch with no worktree created. "
-                            "Omitted: when the server's session worktree default is on, a "
-                            "session in a git workspace gets its own worktree and a child "
-                            "shares its parent's (see no_worktree to opt out)."
+                            "Git worktree options; needs host_id. Default: create a worktree "
+                            "on a new branch from the repo in workspace. existing_worktree: "
+                            "true binds the worktree already at workspace. Omitted: the "
+                            "server's worktree default applies, and a child shares its "
+                            "parent's worktree (see no_worktree)."
                         ),
                         "properties": {
                             "branch_name": {
@@ -476,8 +480,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "model_override": {
                         "type": "string",
                         "description": (
-                            "LLM model for the session. Blank or omitted uses the server "
-                            "default. Sent as model_override in POST /v1/sessions body."
+                            "LLM model for the session. Blank or omitted uses the server default."
                         ),
                     },
                     "confirm": {"type": "boolean", "description": _CONFIRM_HELP},
@@ -487,9 +490,9 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "send_message",
             "description": (
-                "Post a user message into a session. Dry-run unless confirm is true. "
-                "wait reads the live stream and returns when the turn settles to idle or "
-                "failed, an elicitation arrives, or timeout_seconds (default 120) passes."
+                "Send a user message to an existing session so its agent acts on it. wait:true "
+                "returns when the turn ends, an elicitation arrives, or timeout_seconds "
+                "(default 120) passes. Dry-run unless confirm is true."
             ),
             "inputSchema": {
                 "type": "object",
@@ -512,8 +515,8 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "interrupt_turn",
             "description": (
-                "Cancel the in-flight turn without deleting the session. "
-                "Dry-run unless confirm is true."
+                "Cancel the running turn and keep the session. To end the process use "
+                "stop_session. Dry-run unless confirm is true."
             ),
             "inputSchema": {
                 "type": "object",
@@ -527,8 +530,9 @@ def tool_definitions() -> list[dict[str, Any]]:
         {
             "name": "stop_session",
             "description": (
-                "Stop the live session process without deleting the conversation. "
-                "Owner-only; the next message can relaunch it. Dry-run unless confirm is true."
+                "Stop the session's process and keep the conversation; the next message can "
+                "relaunch it. Owner-only. To cancel only the turn use interrupt_turn. Dry-run "
+                "unless confirm is true."
             ),
             "inputSchema": {
                 "type": "object",
@@ -700,6 +704,8 @@ async def _dispatch(
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri:
             raise _RpcFailure(-32602, "uri is required")
+        if not preset_allows(request.scope.get("mcp_preset"), "onboarding_get_guide"):
+            raise _RpcFailure(-32002, "toolset_not_enabled")
         try:
             return read_onboarding_resource(request, auth_provider, uri)
         except OnboardingError as exc:
@@ -829,20 +835,56 @@ def _caller_is_agent(request: Request, auth_provider: AuthProvider | None) -> bo
 
 @dataclass(frozen=True)
 class _Scope:
-    """Opt-in ``/mcp`` query narrowing: ``?read_only=`` and ``?toolsets=``."""
+    """``/mcp`` narrowing: the query (``?read_only=``, ``?toolsets=``) and the token's preset.
+
+    A tool must pass all of them, so the query can never widen a preset.
+    """
 
     read_only: bool = False
     toolsets: frozenset[str] | None = None
+    preset: str | None = None
 
     def allows(self, name: str) -> bool:
-        """Whether *name* is inside the selected toolsets and read-only mode."""
+        """Whether *name* is inside the preset, the selected toolsets, and read-only mode."""
+        if not preset_allows(self.preset, name):
+            return False
         if self.toolsets is not None and toolset_of(name) not in self.toolsets:
             return False
         return not self.read_only or is_read_only(name)
 
+    def refusal(self, name: str, canonical: str) -> ToolFailure | None:
+        """Why *canonical* may not be called, with a hint, or ``None`` when it may."""
+        if self.allows(canonical):
+            return None
+        if not preset_allows(self.preset, canonical):
+            hint = (
+                f"This token has the {self.preset} role preset; call tools/list for the "
+                "allowed tools, or ask the account owner to change mcp_preset."
+            )
+            if self.preset == "observer":
+                return ToolFailure(
+                    f"{name} is disabled in read-only mode. {hint}", code="read_only_mode"
+                )
+            return ToolFailure(
+                f"{name} is not enabled for this token. {hint}", code="toolset_not_enabled"
+            )
+        if self.toolsets is not None and toolset_of(canonical) not in self.toolsets:
+            return ToolFailure(
+                f"{name} is not in the selected toolsets. "
+                f"Add {toolset_of(canonical)} to ?toolsets= in the server URL.",
+                code="toolset_not_enabled",
+            )
+        return ToolFailure(
+            f"{name} is disabled in read-only mode. "
+            "Remove read_only from the server URL to allow writes.",
+            code="read_only_mode",
+        )
+
 
 def read_only_requested(request: Request) -> bool:
-    """Keep the request read-only if any supplied value opts in."""
+    """Whether the request may store nothing: any ``read_only`` value opts in, or an observer."""
+    if request.scope.get("mcp_preset") == "observer":
+        return True
     return any(
         value.strip().lower() in {"1", "true", "yes"}
         for value in request.query_params.getlist("read_only")
@@ -850,7 +892,10 @@ def read_only_requested(request: Request) -> bool:
 
 
 def _request_scope(request: Request) -> _Scope:
-    """Read the scoping query. An unknown toolset is a clean ``-32602``."""
+    """Read the scoping query and the token's role preset.
+
+    An unknown toolset is a clean ``-32602``.
+    """
     query = request.query_params
     raw = query.get("toolsets", "").strip()
     toolsets = None
@@ -859,16 +904,18 @@ def _request_scope(request: Request) -> _Scope:
             toolsets = parse_toolsets(raw)
         except ValueError as exc:
             raise _RpcFailure(-32602, str(exc)) from None
-    return _Scope(read_only=read_only_requested(request), toolsets=toolsets)
+    preset = request.scope.get("mcp_preset")
+    return _Scope(read_only=read_only_requested(request), toolsets=toolsets, preset=preset)
 
 
 def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list[dict[str, Any]]:
     """Tools this caller may see.
 
     Owners see every enabled tool. An agent account sees the same names minus
-    those it can never call. ``?toolsets=`` and ``?read_only=true`` narrow the
-    list. ``outputSchema`` is omitted below protocol 2025-06-18. The order is
-    stable, so clients can cache the list and reuse prompt prefixes.
+    those it can never call. A role preset, ``?toolsets=`` and
+    ``?read_only=true`` narrow the list. ``outputSchema`` is omitted below
+    protocol 2025-06-18. The order is stable, so clients can cache the list and
+    reuse prompt prefixes.
     """
     from omnigent.server.mcp_chat import chat_tool_definitions
 
@@ -1219,12 +1266,9 @@ async def _perform_call(
             if "action" in args and not isinstance(action, str):
                 raise ToolFailure("action must be a string", code="invalid_arguments")
             scope_name = alias_canonical(name, action, args)
-            if not scope.allows(scope_name):
-                if scope.toolsets is not None and toolset_of(scope_name) not in scope.toolsets:
-                    raise ToolFailure(
-                        f"{name} is not in the selected toolsets", code="toolset_not_enabled"
-                    )
-                raise ToolFailure(f"{name} is disabled in read-only mode", code="read_only_mode")
+            refusal = scope.refusal(name, scope_name)
+            if refusal is not None:
+                raise refusal
             validate_tool_arguments(name, args, dispatchable=dispatchable)
             reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)

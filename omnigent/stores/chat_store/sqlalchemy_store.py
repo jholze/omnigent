@@ -6,6 +6,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Callable, Collection
+from typing import Unpack
 
 from sqlalchemy import Select, and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -35,6 +36,7 @@ from omnigent.server.chat_mentions import parse_mentions
 from omnigent.stores.chat_store import (
     AccountStatus,
     AccountWriteResult,
+    AgentAccountLimits,
     AgentTokenIssue,
     ChangesPage,
     ChatAgentAccount,
@@ -131,6 +133,7 @@ def _to_agent_account(row: SqlChatAgentAccount) -> ChatAgentAccount:
         last_seen_at=row.last_seen_at,
         revoked_at=row.revoked_at,
         project_ids=decode_project_ids(row.project_ids),
+        mcp_preset=row.mcp_preset,
     )
 
 
@@ -738,6 +741,7 @@ class SqlAlchemyChatStore(ChatStore):
         *,
         webhook_url: str = "",
         project_ids: tuple[str, ...] | None = None,
+        mcp_preset: str | None = None,
     ) -> AccountWriteResult:
         """Mint an agent account. See the base class."""
         raw, token_hash, token_prefix = mint_agent_token()
@@ -771,6 +775,7 @@ class SqlAlchemyChatStore(ChatStore):
                 webhook_url=webhook_url,
                 created_at=created_at,
                 project_ids=encode_project_ids(project_ids),
+                mcp_preset=mcp_preset,
             )
             session.add(row)
             session.flush()
@@ -831,13 +836,14 @@ class SqlAlchemyChatStore(ChatStore):
 
         return run_write_transaction(self._session_immediate, "revoke_chat_agent_account", _write)
 
-    def set_agent_account_projects(
+    def update_agent_account_limits(
         self,
         account_id: str,
         owner_id: str,
-        project_ids: tuple[str, ...] | None,
+        **limits: Unpack[AgentAccountLimits],
     ) -> AccountWriteResult:
-        """Replace the project allow-list. See the base class."""
+        """Replace the project allow-list, the role preset, or both. See the base class."""
+        project_ids = limits.get("project_ids")
 
         def _write(session: Session) -> AccountWriteResult:
             row = _owned_account(session, account_id, owner_id)
@@ -847,12 +853,15 @@ class SqlAlchemyChatStore(ChatStore):
                 return AccountWriteResult(AccountStatus.REVOKED_ACCOUNT)
             if project_ids is not None and not owner_has_projects(session, owner_id, project_ids):
                 return AccountWriteResult(AccountStatus.PROJECT_NOT_FOUND)
-            row.project_ids = encode_project_ids(project_ids)
+            if "project_ids" in limits:
+                row.project_ids = encode_project_ids(project_ids)
+            if "mcp_preset" in limits:
+                row.mcp_preset = limits["mcp_preset"]
             session.flush()
             return AccountWriteResult(AccountStatus.UPDATED, account=_to_agent_account(row))
 
         return run_write_transaction(
-            self._session_immediate, "set_chat_agent_account_projects", _write
+            self._session_immediate, "update_chat_agent_account_limits", _write
         )
 
     def principal_for_token_hash(self, token_hash: str) -> str | None:
