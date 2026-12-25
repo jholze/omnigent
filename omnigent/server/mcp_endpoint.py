@@ -1041,9 +1041,9 @@ def _chat_success_result(name: str, data: dict[str, Any], version: str) -> dict[
     return _tool_result(text, structured=structured)
 
 
-def _untrusted_result(data: Any, *, structured: bool) -> dict[str, Any]:
+def _untrusted_result(data: Any, *, strip_none: bool, structured: bool) -> dict[str, Any]:
     """Result of a read tool: one fence around the JSON text, plain structured content."""
-    payload, text = _capped_payload(data, encode=untrusted_tool_text)
+    payload, text = _capped_payload(data, strip_none=strip_none, encode=untrusted_tool_text)
     return _tool_result(
         text, structured=payload if structured and isinstance(payload, dict) else None
     )
@@ -1256,15 +1256,19 @@ async def _perform_call(
             if result.get("isError"):
                 outcome, error_code = "error", "response_too_large"
             return result
-        if scope_name in UNTRUSTED_READ_TOOLS:
-            with_file = action in FILE_CONTENT_ACTIONS.get(scope_name, ())
-            return _untrusted_result(data, structured=with_file and _structured_output(version))
-        # A watched turn that ended failed keeps its observed fields but is
-        # an error result; the marker never reaches the serialized payload.
-        failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
         # Fixed-shape results where null is part of the contract
         # (e.g. manage_session reports a cleared runner_id as null).
         keep_nulls = name in _KEEP_NULL_TOOLS or name in AUTOMATION_TOOL_NAMES
+        if scope_name in UNTRUSTED_READ_TOOLS:
+            with_file = action in FILE_CONTENT_ACTIONS.get(scope_name, ())
+            return _untrusted_result(
+                data,
+                strip_none=not keep_nulls,
+                structured=with_file and _structured_output(version),
+            )
+        # A watched turn that ended failed keeps its observed fields but is
+        # an error result; the marker never reaches the serialized payload.
+        failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
         return _tool_result(_compact_json(data, strip_none=not keep_nulls), is_error=failed_turn)
     except BaseException as exc:
         outcome = "error"

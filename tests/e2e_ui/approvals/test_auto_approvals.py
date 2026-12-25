@@ -44,7 +44,7 @@ from tests.e2e_ui.collaboration._multi_user_server import (
     MultiUserServer,
     spawn_multi_user_server,
 )
-from tests.server.chat_testkit import AGENT_SECRET
+from tests.server.chat_testkit import AGENT_SECRET, result_json
 from tests.server.test_mcp_onboarding import _answers, _write_guide
 
 OWNER_EMAIL = "aap-owner@ui.test"
@@ -154,11 +154,10 @@ class AapServer:
         result = response.json()["result"]
         structured = result.get("structuredContent")
         if not isinstance(structured, dict):
-            text = result["content"][0]["text"] if result.get("content") else "{}"
             try:
-                structured = json.loads(text)
+                structured = result_json(result) if result.get("content") else {}
             except ValueError:
-                structured = {"text": text}
+                structured = {"text": result["content"][0]["text"]}
         return result.get("isError") is not True, structured
 
     def create_bot(self, handle: str) -> Bot:

@@ -76,23 +76,22 @@ READ_ONLY_TOOLS = _names(
     "project_read policy_read session_mcp_list session_access_read sharing_get"
 )
 
-# Reads that return text written by users, agents, repositories, GitHub, or files.
-# Their result text is fenced as untrusted data.
+# Reads that return text written by users, agents, repositories, GitHub, or files,
+# such as messages, pending questions, and skill descriptions. Their text is fenced.
 UNTRUSTED_READ_TOOLS = _names(
-    "chat_read chat_unread get_session_items get_elicitation approvals_pending "
-    "session_files_read session_workspace_read session_github_read "
-    "session_comments_list host_fs_read"
+    "chat_read chat_unread get_session get_session_items manage_session_read "
+    "get_elicitation approvals_pending list_skills session_files_read "
+    "session_workspace_read session_github_read session_comments_list host_fs_read"
 )
 
-# Reads that return server records: ids, states, names, and settings. Not fenced.
+# Reads limited to ids, states, names, titles, and owner-managed settings. Not fenced.
 # Every read tool must be in exactly one of these two sets.
 METADATA_READ_TOOLS = _names(
     "health info list_agents list_hosts list_harnesses list_projects list_sessions "
-    "get_session bot_push_deliveries list_skills list_extensions get_extension "
+    "bot_push_deliveries list_extensions get_extension "
     "automation_list automation_get automation_runs_list "
     "onboarding_get_guide onboarding_status chat_list_channels chat_list_members "
-    "manage_session_read project_read policy_read session_mcp_list "
-    "session_access_read sharing_get"
+    "project_read policy_read session_mcp_list session_access_read sharing_get"
 )
 
 # Actions that return file contents. ``structuredContent`` carries them verbatim.
