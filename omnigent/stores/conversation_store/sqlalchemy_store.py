@@ -1555,7 +1555,11 @@ def _matches_principals(column: Any, user_id: str) -> Any:
     """
     from omnigent.server.principals import principals
 
-    ids = tuple(sorted(principals(user_id)))
+    return _matches_ids(column, principals(user_id))
+
+
+def _matches_ids(column: Any, principals: frozenset[str]) -> Any:
+    ids = tuple(sorted(principals))
     if len(ids) == 1:
         return column == ids[0]
     return column.in_(ids)
@@ -6396,15 +6400,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # (workspace_id, user_id, conversation_id). accessible_by and
                 # owned_by are intersected (both applied), matching the
                 # prefetch path.
+                from omnigent.server.principals import principals
+
+                single_principal = False
                 if accessible_by is not None:
+                    ids = principals(accessible_by)
+                    single_principal = len(ids) == 1
                     access_query = select(SqlSessionPermission.conversation_id).where(
                         SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
                         SqlSessionPermission.conversation_id == SqlConversation.id,
-                        _matches_principals(SqlSessionPermission.user_id, accessible_by),
+                        _matches_ids(SqlSessionPermission.user_id, ids),
                     )
-                    # A user's grant is unique per session, so access and
-                    # ownership can use the same primary-key probe.
-                    if owned_by is None or owned_by == accessible_by:
+                    # Only a single grant can double as the username ownership probe.
+                    if single_principal and (owned_by is None or owned_by == accessible_by):
                         if shared_only:
                             access_query = access_query.where(
                                 SqlSessionPermission.level < LEVEL_OWNER
@@ -6416,7 +6424,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     stmt = stmt.where(access_query.exists())
                 if shared_only:
                     owner_user = owned_by if owned_by is not None else accessible_by
-                    if owner_user != accessible_by:
+                    if not single_principal or owner_user != accessible_by:
                         stmt = stmt.where(
                             ~select(SqlSessionPermission.conversation_id)
                             .where(
@@ -6427,7 +6435,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                             .exists()
                         )
-                elif owned_by is not None and owned_by != accessible_by:
+                elif owned_by is not None and (not single_principal or owned_by != accessible_by):
                     stmt = stmt.where(
                         select(SqlSessionPermission.conversation_id)
                         .where(

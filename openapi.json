@@ -2181,7 +2181,9 @@
               "passed",
               "failed",
               "error",
-              "cancelled"
+              "cancelled",
+              "no_tests",
+              "stalled"
             ],
             "title": "Status",
             "type": "string"

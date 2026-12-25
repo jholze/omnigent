@@ -605,9 +605,10 @@ class OnboardingService:
         guide: OnboardingGuide,
         now: int,
     ) -> None:
-        record.status = "rejected_auto"
-        record.answers = None
-        record.answers_hash = None
+        if record.status not in {"suspended", "blocked", "active"}:
+            record.status = "rejected_auto"
+            record.answers = None
+            record.answers_hash = None
         record.updated_at = now
         _add_notice(
             record.owner_notices,

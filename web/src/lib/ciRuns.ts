@@ -1,7 +1,8 @@
 // Test runs `omnigent ci run` reports to a session (`ci_run` events), and
 // how the session's shell rows refer to them.
 
-export type CiRunStatus = "running" | "passed" | "failed" | "error" | "cancelled";
+export type CiRunStatus =
+  "running" | "passed" | "failed" | "error" | "cancelled" | "no_tests" | "stalled";
 
 export interface CiRun {
   runId: string;
@@ -34,6 +35,8 @@ const STATUSES: ReadonlySet<string> = new Set([
   "failed",
   "error",
   "cancelled",
+  "no_tests",
+  "stalled",
 ]);
 
 function count(value: unknown): number {
@@ -93,6 +96,13 @@ export function ciRunFailures(run: Pick<CiRun, "failed" | "errors">): number {
   return run.failed + run.errors;
 }
 
+/** Older reporters trusted a successful shell exit even with failed or missing tests. */
+export function ciDisplayStatus(run: CiRun): CiRunStatus {
+  if (run.status !== "passed") return run.status;
+  if (ciRunFailures(run)) return "failed";
+  return run.passed || run.skipped ? "passed" : "no_tests";
+}
+
 // `omnigent ci run ... --name <label> ... -- <command>`, with the label
 // quoted, unquoted, or joined by `=`.
 const CI_RUN_COMMAND_RE = /(?:^|[\s;&|(])omnigent\s+ci\s+run\b(?<options>.*?)(?:\s--(?:\s|$)|$)/s;
@@ -131,7 +141,7 @@ export function ciRunIdFromOutput(output: string | null): string | null {
 
 // `CI <name>: failed — 3 failed, 10 passed in 41m12s · first failure x · log /p`
 const SUMMARY_RE =
-  /^CI (?<name>.+?): (?<status>running|passed|failed|error|cancelled) — (?<counts>.+?) in (?<duration>[\dhms]+)(?<rest>(?: · .*)?)$/m;
+  /^CI (?<name>.+?): (?<status>running|passed|failed|error|cancelled|no_tests|stalled) — (?<counts>.+?) in (?<duration>[\dhms]+)(?<rest>(?: · .*)?)$/m;
 
 function parseDuration(text: string): number {
   let seconds = 0;
@@ -195,6 +205,8 @@ export const CI_STATUS_LABEL: Record<CiRunStatus, string> = {
   failed: "Failed",
   error: "Error",
   cancelled: "Cancelled",
+  no_tests: "No tests reported",
+  stalled: "Stalled",
 };
 
 /** What the composer chip shows for a session's runs and its PR checks. */
@@ -203,6 +215,7 @@ export interface CiChipSummary {
   /** Progress of the running runs, weighted by their test counts. */
   percent: number | null;
   failures: number;
+  failingChecks: number;
   label: string;
 }
 
@@ -223,9 +236,10 @@ export function summarizeCi(
     if (!current || run.startedAt >= current.startedAt) latest.set(run.name, run);
   }
   const current = [...latest.values()];
-  const failures =
-    current.reduce((sum, run) => sum + ciRunFailures(run), 0) +
-    checks.reduce((sum, check) => sum + check.failing, 0);
+  const failures = current.reduce((sum, run) => sum + ciRunFailures(run), 0);
+  const failingChecks = checks.reduce((sum, check) => sum + check.failing, 0);
+  const stalled = current.some((run) => run.status === "stalled");
+  const empty = current.some((run) => ciDisplayStatus(run) === "no_tests");
   const running = current.filter((run) => run.status === "running");
   const pendingChecks = checks.some((check) => check.pending > 0);
   const broken = current.some((run) => run.status === "failed" || run.status === "error");
@@ -241,26 +255,23 @@ export function summarizeCi(
       );
     }
   }
-  const state: CiChipSummary["state"] =
-    running.length > 0 || pendingChecks
-      ? "running"
-      : failures > 0 || broken
-        ? "failed"
-        : cancelled
-          ? "idle"
-          : "passed";
-  const failedText = `${failures} failed`;
-  const label =
-    state === "running"
-      ? percent !== null
-        ? `CI ${percent}% · ${failedText}`
-        : `CI running · ${failedText}`
-      : state === "failed"
-        ? failures > 0
-          ? `CI ${failedText}`
-          : "CI failed"
-        : state === "idle"
-          ? "CI cancelled"
-          : "CI passed";
-  return { state, percent, failures, label };
+  if (percent !== null) percent = Math.min(99, percent);
+  const active = running.length > 0 || pendingChecks;
+  const issues = [
+    failures && `${failures} test${failures === 1 ? "" : "s"} failed`,
+    failingChecks && `${failingChecks} check${failingChecks === 1 ? "" : "s"} failing`,
+    stalled && "stalled",
+    broken && !failures && "failed",
+    empty && "no tests reported",
+  ].filter(Boolean);
+  const state = active
+    ? "running"
+    : failures || failingChecks || stalled || broken
+      ? "failed"
+      : empty || cancelled
+        ? "idle"
+        : "passed";
+  if (active) issues.unshift(percent === null ? "running" : `${percent}%`);
+  const label = `CI ${issues.join(" · ") || (cancelled ? "cancelled" : "passed")}`;
+  return { state, percent, failures, failingChecks, label };
 }

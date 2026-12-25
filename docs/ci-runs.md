@@ -69,11 +69,23 @@ not set, so it is safe if loaded outside `omnigent ci run`.
 
 ## What is shown
 
-A `CiStatusChip` in the composer shows the run name and status. Clicking it
-opens a popover listing every run of the session, each as a `CiRunCard`
-(status tag, counts, progress bar, failures). The same card is rendered inline
-for an `omnigent ci run` tool call in the transcript (`CiToolRun`); `CiMotion`
-holds the shared status, counter and progress-bar components. With `--notify`
+The composer chip counts failed tests separately from failing GitHub checks.
+Open **Test runs** for the check revision and individual run cards. Hover a
+run name to inspect its command. The reporter redacts common credential
+patterns and limits the command to 500 characters. Keep secrets out of command
+arguments because the session can be shared.
+
+A running suite stays below 100% until the command exits. A zero exit code
+with failed tests or errors shows **Failed**. With no outcomes it shows
+**No tests reported**, also for a successful command that is not pytest. Model
+routing counts such a run as passed. The CLI still returns the command's exit code.
+
+Quiet runs send a heartbeat every 12 seconds. After two minutes without an
+update the card shows **Stalled** and freezes the elapsed time at the last
+report. A newer report can resume the run. The session keeps 16 runs and
+removes the oldest completed runs first, retaining all active runs.
+
+With `--notify`
 (the default for `--detach`) a wake message with the result is posted to the
 session when the run ends, so an idle agent sees it.
 

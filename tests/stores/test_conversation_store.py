@@ -12769,3 +12769,27 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+@pytest.mark.parametrize("shared_only", [False, True])
+def test_list_conversations_linked_email_ownership(conversation_store, shared_only):
+    from omnigent.server.principals import set_principal_resolver
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    both = conversation_store.create_conversation()
+    mail_owned = conversation_store.create_conversation()
+    permissions = SqlAlchemyPermissionStore(conversation_store.storage_location)
+    email = "alice@example.test"
+    permissions.ensure_user("alice")
+    permissions.ensure_user(email)
+    permissions.grant("alice", both.id, 4)
+    permissions.grant(email, both.id, 1)
+    permissions.grant(email, mail_owned.id, 4)
+    set_principal_resolver(lambda user: frozenset({email}) if user == "alice" else frozenset())
+    try:
+        page = conversation_store.list_conversations(
+            accessible_by="alice", owned_by="alice", shared_only=shared_only
+        )
+        assert [item.id for item in page.data] == [mail_owned.id if shared_only else both.id]
+    finally:
+        set_principal_resolver(None)

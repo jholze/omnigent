@@ -30,6 +30,8 @@ _logger = logging.getLogger(__name__)
 
 # Valid ci_result values
 CI_FINAL_STATUSES: frozenset[str] = frozenset({"passed", "failed", "error", "cancelled"})
+# A successful command with no pytest counts, such as a web test or lint run.
+_CI_RESULT_ALIASES: dict[str, str] = {"no_tests": "passed"}
 CI_RESULT_UNKNOWN = "unknown"
 REVIEW_RESULT_UNKNOWN = "unknown"
 QUALITY_UNKNOWN = "unknown"
@@ -90,11 +92,15 @@ def latest_routing_decision_for_session(
     for item in item_list:
         data = item.data if hasattr(item, "data") else {}
         if isinstance(data, dict):
+            if data.get("applied") is False:
+                continue
             decision_id = data.get("decision_id")
             harness = data.get("harness") or "unknown"
             model = data.get("model") or "unknown"
             cost_at = data.get("cost_at_decision_usd")
         else:
+            if getattr(data, "applied", None) is False:
+                continue
             decision_id = getattr(data, "decision_id", None)
             harness = getattr(data, "harness", None) or "unknown"
             model = getattr(data, "model", None) or "unknown"
@@ -220,12 +226,13 @@ def record_ci_result(
     """Create or update the outcome record with a final CI result.
 
     :param session_id: Session/conversation identifier.
-    :param ci_result: Final CI status: passed/failed/error/cancelled.
+    :param ci_result: Final CI status: passed/failed/error/cancelled/no_tests.
     :param conversation_store: Store to look up the routing decision.
     :param db_session: SQLAlchemy session (must be flushed/committed by caller).
     :param current_cost_usd: Current ``total_cost_usd`` for cost delta.
     :returns: True when the record was created or updated.
     """
+    ci_result = _CI_RESULT_ALIASES.get(ci_result, ci_result)
     if ci_result not in CI_FINAL_STATUSES:
         _logger.debug(
             "outcome.record_ci_result: non-final status %r for session=%s, skipping",
@@ -290,12 +297,13 @@ def record_ci_result_v2(
     after the first (CI failed once → rework_count=0; failed twice → 1; etc.).
 
     :param session_id: Session/conversation identifier.
-    :param ci_result: Final CI status: passed/failed/error/cancelled.
+    :param ci_result: Final CI status: passed/failed/error/cancelled/no_tests.
     :param conversation_store: Store to look up the routing decision.
     :param db_session: SQLAlchemy session (must be flushed/committed by caller).
     :param current_cost_usd: Current ``total_cost_usd`` for cost delta.
     :returns: True when the record was created or updated.
     """
+    ci_result = _CI_RESULT_ALIASES.get(ci_result, ci_result)
     if ci_result not in CI_FINAL_STATUSES:
         return False
 

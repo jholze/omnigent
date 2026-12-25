@@ -277,6 +277,31 @@ class TestAC1_DurableOutcomeRecord:
             asyncio.run(record_ci_run_event(conv_id, _ci_payload, conversation_store=store))
             assert store.get_routing_outcome_for_session(conv_id) is None
 
+    def test_a_successful_run_without_test_counts_clears_an_earlier_failure(
+        self, session_maker
+    ) -> None:
+        """A fixed web or lint run reports ``no_tests``; the model must not stay failed."""
+        store = _StubConversationStore(session_maker)
+        conv_id = _make_conv_id()
+        with workspace_scope(0):
+            with session_maker("seed") as sess:
+                _seed_routing_decision(sess, conv_id=conv_id, decision_id=_make_decision_id())
+            results = []
+            for run_id, status in (("ci_first", "error"), ("ci_second", "no_tests")):
+                payload = {
+                    "run_id": run_id,
+                    "name": "Web",
+                    "status": status,
+                    "started_at": 0.0,
+                    "updated_at": 1.0,
+                    "finished_at": 1.0,
+                }
+                asyncio.run(record_ci_run_event(conv_id, payload, conversation_store=store))
+                outcome = store.get_routing_outcome_for_session(conv_id)
+                assert outcome is not None
+                results.append((outcome["ci_result"], outcome["quality"]))
+        assert results == [("error", "fail"), ("passed", "pass")]
+
     def test_outcome_created_on_review_verdict(self, session_maker) -> None:
         """record_verdict_routing_outcome creates a routing_outcome row on APPROVE."""
         store = _StubConversationStore(session_maker)
@@ -1061,6 +1086,8 @@ class TestB3_DenyProviders:
         assert client._filter_available(["gpt-4o"]) == []
 
     async def test_health_is_rechecked_after_outcome_query(self) -> None:
+        import time
+
         monitor, provider_model_map = _make_monitor(
             catalog={"primary": {"small"}, "reserve": {"large"}},
             chains={"pool": [("primary", "small"), ("reserve", "large")]},
@@ -1072,7 +1099,7 @@ class TestB3_DenyProviders:
             assert models == ["small", "large"]
             primary = monitor.target("tenant", "primary", "small")
             assert primary is not None
-            monitor.registry.failure(primary, "attempt", "credit", 1.0)
+            monitor.registry.failure(primary, "attempt", "credit", time.time())
             return {"small": (5, 5), "large": (5, 5)}
 
         store.get_routing_outcome_counts.side_effect = counts
@@ -1278,3 +1305,30 @@ class TestAC1_ProductionServerPath:
         assert outcome is not None
         assert outcome["review_result"] == "passed"
         assert outcome["quality"] == "pass"
+
+
+async def test_applied_decision_cost_survives_preview(session_maker, monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions import helpers
+
+    session_id = _make_conv_id()
+    store = MagicMock()
+    store.get_conversation.return_value.session_usage = {"total_cost_usd": 1.25}
+    monkeypatch.setattr(helpers.session_stream, "publish", MagicMock())
+    with workspace_scope(0):
+        decision_id = await helpers._emit_server_routing_decision(
+            session_id, store, "small", {}, harness="claude-native"
+        )
+        applied = store.append.call_args.args[1][0]
+        preview = SimpleNamespace(
+            data={"decision_id": _make_decision_id(), "applied": False, "model": "large"}
+        )
+        outcomes = _StubConversationStore(session_maker)
+        monkeypatch.setattr(outcomes, "list_items", lambda *args, **kwargs: [preview, applied])
+        assert record_verdict_routing_outcome(
+            session_id, "APPROVE", conversation_store=outcomes, current_cost_usd=1.75
+        )
+        outcome = outcomes.get_routing_outcome_for_session(session_id)
+        assert outcome["decision_id"] == decision_id
+        assert outcome["cost_usd"] == 0.5

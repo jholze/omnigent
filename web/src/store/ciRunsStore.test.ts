@@ -40,9 +40,10 @@ describe("ciRunsStore", () => {
 
   it("bounds retained runs and sessions", () => {
     const { upsert } = useCiRunsStore.getState();
-    for (let index = 0; index < 9; index++) upsert("c1", ciRun({ runId: `run_${index}` }));
+    for (let index = 0; index < 17; index++)
+      upsert("c1", ciRun({ runId: `run_${index}`, status: "passed" }));
     expect(useCiRunsStore.getState().byConversation.c1.map((run) => run.runId)).toEqual(
-      Array.from({ length: 8 }, (_, index) => `run_${index + 1}`),
+      Array.from({ length: 16 }, (_, index) => `run_${index + 1}`),
     );
     for (let index = 2; index <= 129; index++) upsert(`c${index}`, ciRun());
     expect(Object.keys(useCiRunsStore.getState().byConversation)).toHaveLength(128);
@@ -55,4 +56,18 @@ describe("ciRunsStore", () => {
     expect(findCiRun(runs, { runId: null, name: "unit" })?.runId).toBe("b");
     expect(findCiRun(runs, { runId: "missing", name: "unit" })).toBeNull();
   });
+});
+
+it("retains active runs over the cap and recovers after a missed heartbeat", () => {
+  const { seed, upsert } = useCiRunsStore.getState();
+  seed(
+    "c1",
+    Array.from({ length: 17 }, (_, index) => ciRun({ runId: String(index) })),
+  );
+  expect(useCiRunsStore.getState().byConversation.c1).toHaveLength(17);
+  upsert("c1", ciRun({ runId: "1", status: "passed" }));
+  expect(useCiRunsStore.getState().byConversation.c1.map((run) => run.runId)).not.toContain("1");
+  seed("c2", [ciRun({ status: "stalled" })]);
+  upsert("c2", ciRun({ updatedAt: 1100 }));
+  expect(useCiRunsStore.getState().byConversation.c2[0].status).toBe("running");
 });

@@ -1219,9 +1219,6 @@ async def _perform_call(
             validate_tool_arguments(name, args, dispatchable=dispatchable)
             reject_blocked_write(request, auth_provider, name, args)
             data = await _call_tool(request, auth_provider, name, args)
-        except _UnknownTool:
-            outcome, error_code = "error", "unknown_tool"
-            raise
         except ToolFailure as exc:
             code = exc.code or ("validation_error" if name in CHAT_TOOL_NAMES else None)
             outcome, error_code = "error", code
@@ -1257,6 +1254,19 @@ async def _perform_call(
         # (e.g. manage_session reports a cleared runner_id as null).
         keep_nulls = name in _KEEP_NULL_TOOLS or name in AUTOMATION_TOOL_NAMES
         return _tool_result(_compact_json(data, strip_none=not keep_nulls), is_error=failed_turn)
+    except BaseException as exc:
+        outcome = "error"
+        if isinstance(exc, asyncio.CancelledError):
+            error_code = "cancelled"
+        elif isinstance(exc, _UnknownTool):
+            error_code = "unknown_tool"
+        elif isinstance(exc, _RpcFailure):
+            error_code = "rpc_error"
+        elif isinstance(exc, OmnigentError):
+            error_code = "omnigent_error"
+        else:
+            error_code = "internal_error"
+        raise
     finally:
         if isinstance(name, str) and name:
             account_id = request.scope.get("mcp_account_id") if agent else None
@@ -1404,7 +1414,7 @@ class _Api:
             and quota_path == "/v1/sessions"
             and isinstance(account_id, str)
         ):
-            _reject_bot_session_quota(self._app, account_id)
+            await asyncio.to_thread(_reject_bot_session_quota, self._app, account_id)
         response = await self._transport_request(
             method, path, headers=headers, content=content, timeout=timeout
         )
@@ -1840,7 +1850,7 @@ async def _call_tool(
         if args.get("confirm") is True:
             account_id = request.scope.get("mcp_account_id")
             if isinstance(account_id, str):
-                _reject_bot_session_quota(request.app, account_id)
+                await asyncio.to_thread(_reject_bot_session_quota, request.app, account_id)
         body = await _build_create_body(api, args)
         parent_session_id = body.get("parent_session_id")
         if isinstance(parent_session_id, str):
