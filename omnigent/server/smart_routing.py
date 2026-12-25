@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -239,12 +239,16 @@ class RoutingResult:
         resolved to a servable catalog id (they differ when the router names an
         arm this workspace has no endpoint for). ``None`` when the two are the
         same or the client does not distinguish them.
+    :param reasoning_effort: The router's recommended effort as it answered,
+        unchecked. ``None`` when it named none. :func:`route_turn` and
+        :func:`route_session_harness` fit it to the final target.
     """
 
     model: str
     rationale: str
     harness: str | None = None
     raw_model: str | None = None
+    reasoning_effort: str | None = None
     #: Source label written by a client that knows which router answered, e.g.
     #: ``"learned"``.  ``None`` defers to the :class:`RoutedCall` source.
     source: str | None = None
@@ -557,18 +561,32 @@ Return **strict JSON only**:
 """
 
 
-def _build_rubric(available_models: dict[str, list[str]]) -> str:
+#: Appended to the judge prompt only while effort routing is on.
+_EFFORT_RUBRIC = """
+Also add a "reasoning_effort" field to that JSON: how much thinking the task
+needs, independent of the model. Use the lowest level that is enough:
+
+  low     simple lookups, one-line fixes, short answers
+  medium  ordinary edits and debugging with a clear scope
+  high    multi-file work, unclear bugs, design decisions
+  xhigh   long, high-risk work such as migrations or security analysis
+  max     only when the user asks for the most thorough thinking
+"""
+
+
+def _build_rubric(available_models: dict[str, list[str]], *, include_effort: bool = False) -> str:
     """Format the judge prompt with the harness → models structure."""
     sections: list[str] = []
     for harness, models in available_models.items():
         model_lines = "\n".join(f"    - {m}" for m in models)
         sections.append(f"  harness: {harness}\n{model_lines}")
-    return _JUDGE_SYSTEM_TEMPLATE.format(
+    rubric = _JUDGE_SYSTEM_TEMPLATE.format(
         harness_menu="\n".join(sections),
         fast_intent=ModelIntent.FAST.value,
         balanced_intent=ModelIntent.BALANCED.value,
         powerful_intent=ModelIntent.POWERFUL.value,
     )
+    return rubric + _EFFORT_RUBRIC if include_effort else rubric
 
 
 _STATED_TIER = re.compile(r"This is an? (SIMPLE|MODERATE|COMPLEX) task\b")
@@ -622,6 +640,21 @@ _VERDICT_SCHEMA: dict[str, object] = {
     "additionalProperties": False,
 }
 
+_VERDICT_SCHEMA_WITH_EFFORT: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "harness": {"type": "string"},
+        "model": {"type": "string"},
+        "rationale": {"type": "string"},
+        "reasoning_effort": {
+            "type": "string",
+            "enum": ["low", "medium", "high", "xhigh", "max"],
+        },
+    },
+    "required": ["harness", "model", "rationale", "reasoning_effort"],
+    "additionalProperties": False,
+}
+
 
 class LLMRoutingClient:
     """Default routing client using the server-level PolicyLLMClient.
@@ -647,7 +680,8 @@ class LLMRoutingClient:
         import asyncio
 
         flat = _flatten_models(available_models)
-        rubric = _build_rubric(available_models)
+        include_effort = effort_routing_enabled()
+        rubric = _build_rubric(available_models, include_effort=include_effort)
         _logger.info(
             "LLMRoutingClient: available_models=%s prompt_chars=%d",
             dict(available_models),
@@ -672,7 +706,9 @@ class LLMRoutingClient:
                             "type": "json_schema",
                             "name": "routing_verdict",
                             "strict": True,
-                            "schema": _VERDICT_SCHEMA,
+                            "schema": (
+                                _VERDICT_SCHEMA_WITH_EFFORT if include_effort else _VERDICT_SCHEMA
+                            ),
                         }
                     },
                     timeout=ROUTING_REQUEST_TIMEOUT_S,
@@ -738,7 +774,13 @@ class LLMRoutingClient:
             model = _reconcile_with_stated_tier(
                 model, str(rationale), available_models[chosen_harness]
             )
-        return RoutingResult(model=model, rationale=str(rationale), harness=chosen_harness)
+        effort = verdict.get("reasoning_effort")
+        return RoutingResult(
+            model=model,
+            rationale=str(rationale),
+            harness=chosen_harness,
+            reasoning_effort=effort if isinstance(effort, str) else None,
+        )
 
 
 def _bearer_auth(token: str) -> httpx.Auth:
@@ -1131,6 +1173,7 @@ def parse_routing_tables(
             glm-5-2:
               fallback: medium
               unsupported: [xhigh, max]
+          effort_routing: true
 
     Each key is independent and a malformed one is dropped (routing keeps its
     default rather than failing the boot). An explicit empty mapping is honoured
@@ -1138,7 +1181,8 @@ def parse_routing_tables(
 
     :param routing_cfg: The parsed ``routing:`` mapping, or ``None``.
     :returns: Keyword arguments for :class:`RoutingSettings`; every value is
-        ``None`` when the block names none of these keys.
+        ``None`` (``effort_routing``: ``False``) when the block names none of
+        these keys.
     """
     from omnigent.util.reasoning_effort import ModelEffortCaps
 
@@ -1166,6 +1210,8 @@ def parse_routing_tables(
         "servable_aliases": _alias_table(cfg.get("servable_aliases")),
         "current_generation_models": _id_table(cfg.get("current_generation_models")),
         "model_effort_caps": caps,
+        # Only a real YAML ``true`` opts in; a malformed value stays off.
+        "effort_routing": cfg.get("effort_routing") is True,
     }
 
 
@@ -1183,6 +1229,7 @@ class RoutePick:
 
     model: str
     harness: str | None = None
+    reasoning_effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1193,11 +1240,13 @@ class ResolvedRoute:
     :param harness: Harness derived from the picked arm's family.
     :param raw_model: The router's pick verbatim, kept for the decision
         payload so the UI can show what the router actually said.
+    :param reasoning_effort: The router's recommended effort, verbatim.
     """
 
     model: str
     harness: str | None
     raw_model: str
+    reasoning_effort: str | None = None
 
 
 # Harness family that serves several vendors and so never wins family matching
@@ -1541,7 +1590,12 @@ class TaskV1RouteOptionSource:
             # No offered harness runs the pick itself: keep the harness it would
             # have landed on (a child must not leave its family) and swap the
             # model for one that harness's gateway accepts.
-            return self._substitute_within_harness(raw, harnesses, catalog)
+            substituted = self._substitute_within_harness(raw, harnesses, catalog)
+            return (
+                replace(substituted, reasoning_effort=pick.reasoning_effort)
+                if substituted is not None
+                else None
+            )
         local = self._local_id(raw, harness, catalog)
         if local is None:
             # Only an arm we injected may be substituted; anything else is a
@@ -1558,6 +1612,7 @@ class TaskV1RouteOptionSource:
             model=apply_servable_alias(local, self._model_prefixes, aliases=self._aliases),
             harness=harness,
             raw_model=raw,
+            reasoning_effort=pick.reasoning_effort,
         )
 
     def _is_menu_arm(
@@ -1682,6 +1737,29 @@ def routing_settings(caps: Any = None) -> RoutingSettings:  # type: ignore[expli
         caps = _caps
     settings = getattr(caps, "routing_settings", None) if caps is not None else None
     return settings if isinstance(settings, RoutingSettings) else RoutingSettings()
+
+
+def effort_routing_enabled() -> bool:
+    """Whether Smart Routing may pick ``reasoning_effort``; read on every call."""
+    return routing_settings().effort_routing
+
+
+def _routed_effort(result: RoutingResult, harness: str | None, model: str) -> str | None:
+    """Fit the router's recommended effort to the final target.
+
+    :param result: The router's verdict.
+    :param harness: Harness the decision landed on.
+    :param model: Model the decision landed on.
+    :returns: An effort the target accepts, or ``None`` when effort routing is
+        off, the router named nothing usable, or the harness is unknown.
+    """
+    if not effort_routing_enabled():
+        return None
+    from omnigent.util.reasoning_effort import clamp_effort_to_target, efforts_for_harness
+
+    if not efforts_for_harness(harness):
+        return None
+    return clamp_effort_to_target(result.reasoning_effort, harness=harness, model=model)
 
 
 def routing_last_error(client: Any) -> str | None:  # type: ignore[explicit-any]
@@ -2028,11 +2106,17 @@ class ExternalRoutingClient:
             self.last_error = "router returned no route selection"
             return None
         selected = out.route_selection[0].route_option
+        # Router-specific extras travel in ``params``; most routers send none.
+        effort = json_format.MessageToDict(out.route_selection[0].params).get("reasoning_effort")
         if not selected.model:
             self.last_error = "router returned an empty model"
             return None
         resolved = self._source.resolve_selection(
-            RoutePick(model=selected.model, harness=selected.harness or None),
+            RoutePick(
+                model=selected.model,
+                harness=selected.harness or None,
+                reasoning_effort=effort if isinstance(effort, str) else None,
+            ),
             harnesses,
             available_models,
         )
@@ -2056,6 +2140,7 @@ class ExternalRoutingClient:
             rationale=out.rationale,
             harness=resolved.harness,
             raw_model=resolved.raw_model,
+            reasoning_effort=resolved.reasoning_effort,
         )
 
 
@@ -2176,7 +2261,9 @@ async def route_session_harness(
         models the pane cannot run. ``False`` declines instead.
     :returns: ``(harness, model, verdict, error)`` — on success ``error`` is
         ``None``; on failure ``harness``, ``model``, and ``verdict`` are ``None``
-        and ``error`` carries a human-readable reason shown in the UI.
+        and ``error`` carries a human-readable reason shown in the UI. While
+        effort routing is on, ``verdict["reasoning_effort"]`` holds the
+        recommended effort, already fitted to the harness and model.
     """
     if not user_message:
         return None, None, None, None
@@ -2359,6 +2446,9 @@ async def route_session_harness(
         verdict["raw_model"] = raw_model
     if quota_filtered:
         verdict["quota_filtered"] = True
+    routed_effort = _routed_effort(result, chosen_harness, chosen_model)
+    if routed_effort is not None:
+        verdict["reasoning_effort"] = routed_effort
 
     _logger.info(
         "smart_routing: auto-harness harness=%s model=%s",
@@ -2400,6 +2490,9 @@ async def route_turn(
         may supply candidates. Callers pass ``gateway_backed`` because those
         Unity Catalog ids are unreachable off the gateway. ``False`` declines
         instead.
+    :returns: ``(model, verdict)``. While effort routing is on,
+        ``verdict["reasoning_effort"]`` holds the recommended effort, already
+        fitted to the harness and model.
     """
     try:
         from omnigent.runtime._globals import _caps
@@ -2546,6 +2639,9 @@ async def route_turn(
         verdict["raw_model"] = raw_model
     if quota_filtered:
         verdict["quota_filtered"] = True
+    routed_effort = _routed_effort(result, harness, model)
+    if routed_effort is not None:
+        verdict["reasoning_effort"] = routed_effort
     return model, verdict
 
 

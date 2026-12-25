@@ -1033,6 +1033,7 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        reasoning_effort_routed: bool = False,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -1098,6 +1099,8 @@ class ConversationStore(ABC):
         :param side_chat_parent_id: The session whose Workspace rail lists this
             conversation as a side chat, e.g. ``"conv_abc123"``; ``None`` for
             anything else.
+        :param reasoning_effort_routed: Whether Smart Routing chose
+            ``reasoning_effort``, rather than the caller or the agent spec.
         :returns: The newly created :class:`Conversation`.
         :raises NameAlreadyExistsError: If
             ``parent_conversation_id`` is not ``None`` and a
@@ -1874,6 +1877,21 @@ class ConversationStore(ABC):
         already-``None`` value, reports ``False``.
         """
         ...
+
+    def set_routed_reasoning_effort(
+        self, conversation_id: str, effort: str | None
+    ) -> tuple[str | None, str | None] | None:
+        """Store the effort Smart Routing chose, unless an explicit one is set.
+
+        Compared and written atomically, so an effort the caller sets while the
+        router is still deciding wins.
+
+        :param conversation_id: Unique conversation identifier, e.g. ``"conv_abc123"``.
+        :param effort: The routed effort, or ``None`` to drop an earlier routed one.
+        :returns: The stored ``(effort, source)`` afterwards, or ``None`` when the
+            conversation does not exist.
+        """
+        raise NotImplementedError
 
     @abstractmethod
     def restore_session_settings_if_matches(

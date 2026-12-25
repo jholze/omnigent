@@ -117,6 +117,13 @@ class AcpBinding(Entry):
     env_passthrough: list[str]
 
 
+class EffortCap(Settings):
+    """One model's effort ceiling, as ``routing.effort_caps`` spells it."""
+
+    fallback: str | None = None
+    unsupported: list[str] = []
+
+
 class TurnPlan(Settings):
     primary: str
     model: str
@@ -125,6 +132,8 @@ class TurnPlan(Settings):
     cooldown: Cooldown
     switches: NonNegativeInt
     alternatives: list[Entry]
+    # Bare model id -> cap; ``None`` keeps the built-in caps.
+    effort_caps: dict[str, EffortCap] | None = None
 
 
 class AcpPlan(TurnPlan):

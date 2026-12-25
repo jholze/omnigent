@@ -7232,13 +7232,18 @@ def create_runner_app(
 
         :param conv: Session/conversation id.
         :param msg_body: The dispatched message body.
-        :returns: ``{"effort": "<level>"}`` or ``None``.
+        :returns: ``{"effort": "<level>"}`` or ``None``. ``"routed": "true"`` is
+            kept when Smart Routing picked the effort for this message.
         """
+        if msg_body.get("reasoning_cleared") is True:
+            # The turn's model takes no effort: skip the remembered one.
+            return None
         raw = msg_body.get("reasoning")
         if isinstance(raw, dict):
             effort = raw.get("effort")
             if isinstance(effort, str) and effort:
-                return {"effort": effort}
+                routed = {"routed": "true"} if raw.get("routed") == "true" else {}
+                return {"effort": effort, **routed}
         remembered = _session_reasoning_effort.get(conv)
         return {"effort": remembered} if remembered else None
 

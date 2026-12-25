@@ -10224,6 +10224,10 @@ async def _emit_server_routing_decision(
         ),
         "cost_at_decision_usd": cost_at_decision_usd,
     }
+    # Recorded only once settled: a router's raw recommendation has no source.
+    if verdict.get("reasoning_effort_source") and verdict.get("reasoning_effort"):
+        item_data["reasoning_effort"] = verdict["reasoning_effort"]
+        item_data["reasoning_effort_source"] = verdict["reasoning_effort_source"]
     if router_source == "fallback":
         for key in (
             "source",

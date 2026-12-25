@@ -230,6 +230,7 @@ from omnigent.stores.session_journal_store import (
     fork_journal_entry_id,
     reserve_fork_journal,
 )
+from omnigent.util.reasoning_effort import EFFORT_SOURCE_CALLER, EFFORT_SOURCE_SMART_ROUTING
 from omnigent.util.session_lifecycle import title_without_closed_marker
 
 _logger = logging.getLogger(__name__)
@@ -428,6 +429,13 @@ def _bind_runner(meta: SqlConversationMetadata, runner_id: str | None) -> None:
     meta.runner_id = runner_id
 
 
+def _effort_source(overrides: dict[str, str | None]) -> str | None:
+    """Who chose the stored effort; one without a marker is an explicit choice."""
+    if overrides["reasoning_effort"] is None:
+        return None
+    return overrides["reasoning_effort_source"] or EFFORT_SOURCE_CALLER
+
+
 def _to_conversation(
     row: SqlConversation,
     meta: SqlConversationMetadata | None = None,
@@ -479,6 +487,7 @@ def _to_conversation(
         session_usage=session_usage,
         session_todos=session_todos,
         reasoning_effort=overrides["reasoning_effort"],
+        reasoning_effort_source=_effort_source(overrides),
         model_override=overrides["model_override"],
         inference_snapshot=(
             json.loads(meta.inference_snapshot)
@@ -1812,6 +1821,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        reasoning_effort_routed: bool = False,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -1888,6 +1898,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_overrides = _encode_session_overrides(
             {
                 "reasoning_effort": reasoning_effort,
+                "reasoning_effort_source": (
+                    EFFORT_SOURCE_SMART_ROUTING
+                    if reasoning_effort is not None and reasoning_effort_routed
+                    else None
+                ),
                 "model_override": model_override,
                 "cost_control_mode_override": cost_control_mode_override,
                 "subagent_routing_override": subagent_routing_override,
@@ -7128,10 +7143,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             if _unset_reasoning_effort:
                 reasoning_effort_changed = overrides["reasoning_effort"] is not None
                 overrides["reasoning_effort"] = None
+                overrides["reasoning_effort_source"] = None
                 overrides_changed = True
             elif reasoning_effort is not None:
                 reasoning_effort_changed = overrides["reasoning_effort"] != reasoning_effort
                 overrides["reasoning_effort"] = reasoning_effort
+                # An explicit write takes the effort over from Smart Routing.
+                overrides["reasoning_effort_source"] = None
                 overrides_changed = True
             if _unset_model_override:
                 model_override_changed = overrides["model_override"] is not None
@@ -7414,6 +7432,37 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._session_immediate, "archive_if_runner", write)
 
+    def set_routed_reasoning_effort(
+        self, conversation_id: str, effort: str | None
+    ) -> tuple[str | None, str | None] | None:
+        """Store Smart Routing's effort unless an explicit one is set."""
+
+        def write(session: Session) -> tuple[str | None, str | None] | None:
+            query = select(SqlConversation).where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                query = query.with_for_update()
+            row = session.scalar(query)
+            if row is None:
+                return None
+            overrides = _decode_session_overrides(row.session_overrides)
+            if _effort_source(overrides) != EFFORT_SOURCE_CALLER:
+                overrides["reasoning_effort"] = effort
+                overrides["reasoning_effort_source"] = (
+                    EFFORT_SOURCE_SMART_ROUTING if effort is not None else None
+                )
+                encoded = _encode_session_overrides(overrides)
+                if encoded != row.session_overrides:
+                    row.session_overrides = encoded
+                    row.updated_at = now_epoch()
+            return overrides["reasoning_effort"], _effort_source(overrides)
+
+        return run_write_transaction(
+            self._conv_session_immediate, "set_routed_reasoning_effort", write
+        )
+
     def restore_session_settings_if_matches(
         self,
         conversation_id: str,
@@ -7447,6 +7496,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             for key, (expected, original) in settings.items():
                 if overrides.get(key) == expected and expected != original:
                     overrides[key] = original
+                    if key == "reasoning_effort":
+                        overrides["reasoning_effort_source"] = (
+                            EFFORT_SOURCE_SMART_ROUTING
+                            if previous.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING
+                            else None
+                        )
                     changed = True
             if changed:
                 row.session_overrides = _encode_session_overrides(overrides)
@@ -9580,6 +9635,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             fork_overrides = _encode_session_overrides(
                 {
                     "reasoning_effort": fork_effort,
+                    "reasoning_effort_source": (
+                        source_overrides["reasoning_effort_source"]
+                        if copy_model_settings and not override_reasoning_effort_set
+                        else None
+                    ),
                     "model_override": fork_model,
                     "harness_override": (
                         source_overrides["harness_override"] if copy_model_settings else None
