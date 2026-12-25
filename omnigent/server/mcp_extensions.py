@@ -41,6 +41,7 @@ from omnigent.server.mcp_endpoint import (
     validate_tool_arguments,
 )
 from omnigent.server.mcp_tool_meta import annotate_tools
+from omnigent.util.reasoning_effort import EFFORT_CLEAR_VALUES
 
 NOT_AN_EXTENSION = object()
 
@@ -248,7 +249,7 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "manage_session_write",
-            "Change a session: update (title, archive, labels, model, project, workspace, "
+            "Change a session: update (title, archive, labels, model, effort, project, workspace, "
             "host), fork, delete, or reset_model. The delete preview names what is removed. "
             "Dry-run unless confirm is true.",
             {
@@ -264,6 +265,10 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
                 "model_override": {
                     "type": "string",
                     "description": "Set, or default/off/reset to clear.",
+                },
+                "reasoning_effort": {
+                    "type": "string",
+                    "description": "For update: set, or default/off/reset or empty to clear.",
                 },
                 "workspace": {
                     "type": "string",
@@ -1186,7 +1191,7 @@ async def _manage_session(api: _Api, args: dict[str, Any]) -> Any:
     if not body:
         raise ToolFailure(
             "update needs title, archived, project_id, labels, model_override, "
-            "workspace, or host_id"
+            "reasoning_effort, workspace, or host_id"
         )
     return await _write(
         api,
@@ -1220,6 +1225,14 @@ def _session_patch(args: Mapping[str, Any]) -> dict[str, Any]:
         body["labels"] = _string_map(args.get("labels"), "labels")
     if "model_override" in args and args.get("model_override") is not None:
         body["model_override"] = _nonempty(args, "model_override")
+    if "reasoning_effort" in args and args.get("reasoning_effort") is not None:
+        effort = args.get("reasoning_effort")
+        if not isinstance(effort, str):
+            raise ToolFailure("reasoning_effort must be a string")
+        # The route clears only on a lower-case word, so empty becomes one.
+        effort = effort.strip() or "default"
+        clears = effort.lower() in EFFORT_CLEAR_VALUES
+        body["reasoning_effort"] = effort.lower() if clears else effort
     if "workspace" in args and args.get("workspace") is not None:
         body["workspace"] = _nonempty(args, "workspace")
     if "host_id" in args and args.get("host_id") is not None:
