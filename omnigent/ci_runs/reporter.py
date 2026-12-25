@@ -264,7 +264,8 @@ def run_and_report(
     with ExitStack() as handlers:
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-                if sig is not None:
+                # Under ``nohup`` SIGHUP is already ignored; keep it that way.
+                if sig is not None and signal.getsignal(sig) is not signal.SIG_IGN:
                     previous = signal.signal(sig, stop)
                     handlers.callback(signal.signal, sig, previous)
         try:

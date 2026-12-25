@@ -234,6 +234,28 @@ def test_signal_closes_run(tmp_path: Path, name: str) -> None:
     assert signal.getsignal(signum) == original
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_an_ignored_hangup_stays_ignored(tmp_path: Path) -> None:
+    """``nohup`` ignores SIGHUP, so closing the terminal must not cancel the run."""
+    original = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        command = _script(
+            tmp_path,
+            """
+            import os, signal
+            os.kill(os.getppid(), signal.SIGHUP)
+            print("1 passed in 0.10s", flush=True)
+            """,
+        )
+        code, run = run_and_report(
+            name="nohup", command=command, post=None, log_path=tmp_path / "run.log"
+        )
+        assert (code, run.status) == (0, "passed")
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, original)
+
+
 def test_heartbeat_and_finished_progress(tmp_path: Path) -> None:
     now = 100.0
     tracker = CiRunTracker(

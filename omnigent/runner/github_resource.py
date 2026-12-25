@@ -983,13 +983,10 @@ def _summarize_checks(rollup: Any) -> dict[str, Any]:
     """
     counts = {"passing": 0, "failing": 0, "pending": 0, "cancelled": 0, "skipped": 0}
     runs: list[dict[str, Any]] = []
-    optional_failures = 0
     if isinstance(rollup, list):
         for check in _latest_checks(rollup):
             bucket = _classify_check(check)
             counts[bucket] += 1
-            if bucket == "failing" and check.get("isRequired") is False:
-                optional_failures += 1
             if len(runs) < _MAX_CHECK_RUNS:
                 # CheckRun → name (falling back to the workflow); StatusContext
                 # → context. Link is detailsUrl (CheckRun) or targetUrl (status).
@@ -1003,7 +1000,6 @@ def _summarize_checks(rollup: Any) -> dict[str, Any]:
                 )
     return {
         **counts,
-        **({"optional_failing": optional_failures} if optional_failures else {}),
         "total": sum(counts.values()),
         "runs": runs,
     }

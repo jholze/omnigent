@@ -3092,18 +3092,6 @@ def test_a_conversation_comment_without_an_anchor_has_no_number(url: object) -> 
     assert github_resource._issue_comment_number(url) is None
 
 
-def test_only_explicitly_optional_failures_are_nonblocking() -> None:
-    result = _summarize_checks(
-        [
-            {"state": "FAILURE", "isRequired": False},
-            {"state": "ERROR", "isRequired": True},
-            {"state": "FAILURE"},
-            {"state": "SUCCESS", "isRequired": False},
-        ]
-    )
-    assert (result["total"], result["failing"], result["optional_failing"]) == (4, 3, 1)
-
-
 class _PrReadGh(_ScriptedAuthGh):
     """A signed-in ``gh`` whose ``gh pr view`` calls answer in turn, then keep the last."""
 

@@ -77,7 +77,8 @@ arguments because the session can be shared.
 
 A running suite stays below 100% until the command exits. A zero exit code
 with failed tests or errors shows **Failed**. With no outcomes it shows
-**No tests reported**. The CLI still returns the command's exit code.
+**No tests reported**, also for a successful command that is not pytest. Model
+routing counts such a run as passed. The CLI still returns the command's exit code.
 
 Quiet runs send a heartbeat every 12 seconds. After two minutes without an
 update the card shows **Stalled** and freezes the elapsed time at the last

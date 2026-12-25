@@ -36,12 +36,9 @@ const CHIP_TINT: Record<CiChipSummary["state"], string> = {
 function PullRequestChecksRow({ pr }: { pr: CiChipPullRequest }) {
   const checks = pr.checks;
   if (!checks) return null;
-  const optional = checks.optional_failing ?? 0;
-  const failing = checks.failing - optional;
-  const state = failing > 0 ? "failed" : checks.pending > 0 ? "running" : "passed";
+  const state = checks.failing > 0 ? "failed" : checks.pending > 0 ? "running" : "passed";
   const detail = [
-    failing > 0 ? `${failing} failing` : null,
-    optional > 0 ? `${optional} non-blocking failed` : null,
+    checks.failing > 0 ? `${checks.failing} failing` : null,
     checks.pending > 0 ? `${checks.pending} pending` : null,
   ]
     .filter(Boolean)

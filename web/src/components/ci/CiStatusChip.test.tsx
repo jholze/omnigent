@@ -53,7 +53,7 @@ describe("CiStatusChip", () => {
   });
 });
 
-it("separates checks, non-blocking failures and tests at the checked revision", async () => {
+it("separates checks and tests at the checked revision", async () => {
   useCiRunsStore.setState({ byConversation: { c1: [ciRun({ status: "passed", failed: 1 })] } });
   render(
     <CiStatusChip
@@ -62,7 +62,7 @@ it("separates checks, non-blocking failures and tests at the checked revision", 
           number: 7,
           repository: "o/r",
           head_sha: "123456789abc",
-          checks: { failing: 4, optional_failing: 1, pending: 0 },
+          checks: { failing: 3, pending: 0 },
         },
       ]}
     />,
@@ -71,7 +71,7 @@ it("separates checks, non-blocking failures and tests at the checked revision", 
   expect(chip).toHaveTextContent("CI 1 test failed · 3 checks failing");
   await userEvent.click(chip);
   expect(await screen.findByText("1234567")).toBeInTheDocument();
-  expect(screen.getByTestId("ci-pr-checks")).toHaveTextContent("3 failing · 1 non-blocking");
+  expect(screen.getByTestId("ci-pr-checks")).toHaveTextContent("3 failing");
 });
 
 it("stalls an open chip after two silent minutes and resets the deadline on a heartbeat", () => {

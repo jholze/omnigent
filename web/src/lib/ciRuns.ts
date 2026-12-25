@@ -222,7 +222,6 @@ export interface CiChipSummary {
 export interface PullRequestChecks {
   failing: number;
   pending: number;
-  optional_failing?: number;
 }
 
 export function summarizeCi(
@@ -238,10 +237,7 @@ export function summarizeCi(
   }
   const current = [...latest.values()];
   const failures = current.reduce((sum, run) => sum + ciRunFailures(run), 0);
-  const failingChecks = checks.reduce(
-    (sum, check) => sum + check.failing - (check.optional_failing ?? 0),
-    0,
-  );
+  const failingChecks = checks.reduce((sum, check) => sum + check.failing, 0);
   const stalled = current.some((run) => run.status === "stalled");
   const empty = current.some((run) => ciDisplayStatus(run) === "no_tests");
   const running = current.filter((run) => run.status === "running");

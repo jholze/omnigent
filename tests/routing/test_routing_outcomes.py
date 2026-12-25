@@ -277,6 +277,31 @@ class TestAC1_DurableOutcomeRecord:
             asyncio.run(record_ci_run_event(conv_id, _ci_payload, conversation_store=store))
             assert store.get_routing_outcome_for_session(conv_id) is None
 
+    def test_a_successful_run_without_test_counts_clears_an_earlier_failure(
+        self, session_maker
+    ) -> None:
+        """A fixed web or lint run reports ``no_tests``; the model must not stay failed."""
+        store = _StubConversationStore(session_maker)
+        conv_id = _make_conv_id()
+        with workspace_scope(0):
+            with session_maker("seed") as sess:
+                _seed_routing_decision(sess, conv_id=conv_id, decision_id=_make_decision_id())
+            results = []
+            for run_id, status in (("ci_first", "error"), ("ci_second", "no_tests")):
+                payload = {
+                    "run_id": run_id,
+                    "name": "Web",
+                    "status": status,
+                    "started_at": 0.0,
+                    "updated_at": 1.0,
+                    "finished_at": 1.0,
+                }
+                asyncio.run(record_ci_run_event(conv_id, payload, conversation_store=store))
+                outcome = store.get_routing_outcome_for_session(conv_id)
+                assert outcome is not None
+                results.append((outcome["ci_result"], outcome["quality"]))
+        assert results == [("error", "fail"), ("passed", "pass")]
+
     def test_outcome_created_on_review_verdict(self, session_maker) -> None:
         """record_verdict_routing_outcome creates a routing_outcome row on APPROVE."""
         store = _StubConversationStore(session_maker)
