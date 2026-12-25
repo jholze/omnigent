@@ -44,8 +44,10 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
     ALIAS_PROPERTIES,
+    FILE_CONTENT_ACTIONS,
     MIXED_ALIASES,
     SPLIT_TOOL_ACTIONS,
+    UNTRUSTED_READ_TOOLS,
     alias_canonical,
     annotate_tools,
     catalog_order,
@@ -53,6 +55,7 @@ from omnigent.server.mcp_tool_meta import (
     parse_toolsets,
     toolset_of,
 )
+from omnigent.server.mcp_untrusted import encode_json, untrusted_text, untrusted_tool_text
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
@@ -1024,10 +1027,8 @@ def _chat_failure_result(
 
 def _chat_success_result(name: str, data: dict[str, Any], version: str) -> dict[str, Any]:
     """Text block plus structured content when the protocol allows it."""
-    from omnigent.server.mcp_chat import untrusted_text
-
-    encoded = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
-    text = untrusted_text(data) if name in {"chat_read", "chat_unread"} else encoded
+    encoded = encode_json(data)
+    text = untrusted_text(data) if name in UNTRUSTED_READ_TOOLS else encoded
     limit = _max_response_bytes()
     if max(len(text.encode()), len(encoded.encode())) > limit:
         return _chat_failure_result(
@@ -1038,6 +1039,14 @@ def _chat_success_result(name: str, data: dict[str, Any], version: str) -> dict[
         )
     structured = data if _structured_output(version) else None
     return _tool_result(text, structured=structured)
+
+
+def _untrusted_result(data: Any, *, strip_none: bool, structured: bool) -> dict[str, Any]:
+    """Result of a read tool: one fence around the JSON text, plain structured content."""
+    payload, text = _capped_payload(data, strip_none=strip_none, encode=untrusted_tool_text)
+    return _tool_result(
+        text, structured=payload if structured and isinstance(payload, dict) else None
+    )
 
 
 def _tool_result(
@@ -1247,12 +1256,19 @@ async def _perform_call(
             if result.get("isError"):
                 outcome, error_code = "error", "response_too_large"
             return result
-        # A watched turn that ended failed keeps its observed fields but is
-        # an error result; the marker never reaches the serialized payload.
-        failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
         # Fixed-shape results where null is part of the contract
         # (e.g. manage_session reports a cleared runner_id as null).
         keep_nulls = name in _KEEP_NULL_TOOLS or name in AUTOMATION_TOOL_NAMES
+        if scope_name in UNTRUSTED_READ_TOOLS:
+            with_file = action in FILE_CONTENT_ACTIONS.get(scope_name, ())
+            return _untrusted_result(
+                data,
+                strip_none=not keep_nulls,
+                structured=with_file and _structured_output(version),
+            )
+        # A watched turn that ended failed keeps its observed fields but is
+        # an error result; the marker never reaches the serialized payload.
+        failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
         return _tool_result(_compact_json(data, strip_none=not keep_nulls), is_error=failed_turn)
     except BaseException as exc:
         outcome = "error"
@@ -1321,20 +1337,30 @@ def _max_response_bytes() -> int:
 
 def _compact_json(data: Any, *, strip_none: bool = True) -> str:
     """Compact JSON for a tool result, or a small valid envelope over the size cap."""
+    return _capped_payload(data, strip_none=strip_none)[1]
+
+
+def _capped_payload(
+    data: Any, *, strip_none: bool = True, encode: Callable[[Any], str] = encode_json
+) -> tuple[Any, str]:
+    """The payload to send and its encoded text, or an envelope over the size cap.
+
+    The cap covers the encoded text, so a fence added by *encode* is never cut.
+    """
     payload = _compact_payload(data) if strip_none else data
-    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    text = encode(payload)
     limit = _max_response_bytes()
     size = len(text.encode())
     if size <= limit:
-        return text
+        return payload, text
     envelope: dict[str, Any] = {
         "truncated": True,
         "original_bytes": size,
         "max_bytes": limit,
         "hint": "Response exceeded size cap; narrow filters, lower limit, or paginate.",
-        "preview": text[: min(_TRUNCATED_PREVIEW_CHARS, limit // 8)],
+        "preview": encode_json(payload)[: min(_TRUNCATED_PREVIEW_CHARS, limit // 10)],
     }
-    return json.dumps(envelope, separators=(",", ":"), ensure_ascii=False)
+    return envelope, encode(envelope)
 
 
 def _rpc_error(rpc_id: Any, code: int, message: str, *, status: int = 200) -> JSONResponse:
@@ -1400,8 +1426,15 @@ class _Api:
         self.last_status = 0
 
     async def call(
-        self, method: str, path: str, body: Any = _UNSET, *, timeout: float = 30.0
+        self,
+        method: str,
+        path: str,
+        body: Any = _UNSET,
+        *,
+        timeout: float = 30.0,
+        raw: bool = False,
     ) -> Any:
+        """Call one route and return its JSON, or the response bytes when *raw*."""
         headers = dict(self._headers)
         content: bytes | None = None
         if body is not _UNSET:
@@ -1452,6 +1485,8 @@ class _Api:
                 http_status=response.status_code,
                 retry_after_seconds=retry_after,
             )
+        if raw:
+            return response.content
         if not text:
             return None
         try:

@@ -691,7 +691,7 @@ def _stores(request: Any, chat_store: ChatStore) -> tuple[Any, Any, Any, Any, An
 
 async def _post_first_message(request: Any, session_id: str, text: str) -> None:
     """Send the thread context through the existing session-event handler."""
-    from omnigent.server.mcp_chat import untrusted_text
+    from omnigent.server.mcp_untrusted import untrusted_text
     from omnigent.server.schemas import SessionEventInput
 
     endpoint = _find_post_event(request.app)

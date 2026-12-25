@@ -10,7 +10,6 @@ Set ``OMNIGENT_E2E_SHOT_DIR`` to also save a screenshot per step.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any
@@ -22,6 +21,7 @@ from playwright.sync_api import Page, expect
 from omnigent.db.utils import builtin_agent_id
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from tests.e2e_ui.scheduled.test_scheduled_tasks_page import _open_automations_page, _row_by_name
+from tests.server.chat_testkit import result_json
 
 _VIEWPORTS = [
     pytest.param({"width": 1280, "height": 800}, id="desktop-1280x800"),
@@ -45,7 +45,7 @@ def _mcp_tool(base_url: str, name: str, arguments: dict[str, Any]) -> dict[str, 
     response.raise_for_status()
     result = response.json()["result"]
     assert result.get("isError") is not True, result
-    return json.loads(result["content"][0]["text"])
+    return result_json(result)
 
 
 def _shot(page: Page, label: str, viewport: dict[str, int]) -> None:

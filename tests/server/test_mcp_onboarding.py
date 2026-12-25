@@ -40,6 +40,7 @@ from tests.server.chat_testkit import (
     headers_for,
     rpc,
     tool_payload,
+    tool_result,
     tools_call,
 )
 
@@ -947,6 +948,7 @@ async def test_mcp_flow_gates_writes_until_the_owner_approves(
         },
     )
     assert tool_payload(readonly)["status"] == "access_ok"
+    assert tool_result(readonly)["content"][0]["text"].startswith("UNTRUSTED CONTENT")
     stored = store.get(account.id, project_id)
     assert stored is not None and stored.status == "invited"
     assert agent_row(db_uri, account.id).last_seen_at == last_seen

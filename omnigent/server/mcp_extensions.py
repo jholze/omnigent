@@ -19,6 +19,7 @@ Not exposed, because the route does not do what a JSON tool would imply:
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from urllib.parse import quote, unquote
@@ -927,10 +928,11 @@ async def _session_files(api: _Api, args: dict[str, Any]) -> Any:
     if action == "get":
         return await _read(api, "GET", path)
     if action == "content":
-        payload = await _read(api, "GET", f"{path}/content")
-        if isinstance(payload, str):
-            return {"content": payload}
-        return payload
+        raw = await api.call("GET", f"{path}/content", raw=True)
+        try:
+            return {"content": raw.decode("utf-8")}
+        except UnicodeDecodeError:
+            return {"content": base64.b64encode(raw).decode("ascii"), "encoding": "base64"}
     return await _write(
         api,
         args,

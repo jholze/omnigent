@@ -52,6 +52,7 @@ from tests.server.chat_testkit import (
     agent_row,
     ensure_live_user,
     headers_for,
+    result_json,
     rpc,
     tools_call,
 )
@@ -198,7 +199,7 @@ def _text_payload(response: httpx.Response) -> dict:
     structured = result.get("structuredContent")
     if isinstance(structured, dict) and "data" in structured:
         return structured
-    return json.loads(result["content"][0]["text"])
+    return result_json(result)
 
 
 async def _listed_ids(client: httpx.AsyncClient, *, token: str | None = None, user=None) -> set:
