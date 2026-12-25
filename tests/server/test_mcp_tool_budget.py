@@ -380,6 +380,17 @@ async def test_an_unknown_stored_preset_permits_nothing(world: _World) -> None:
     assert await world.names(token=token) == set()
     refused = await world.call("list_sessions", {}, token=token)
     assert _error(refused)[0] == "toolset_not_enabled"
+    guide = await world.client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/read",
+            "params": {"uri": f"omnigent://onboarding/{'a' * 32}"},
+        },
+        headers=headers_for(None, token),
+    )
+    assert guide.json()["error"]["message"] == "toolset_not_enabled"
     direct = await world.client.get("/v1/chat/bootstrap", headers=headers_for(None, token))
     assert direct.status_code == 403
 
@@ -405,6 +416,42 @@ async def test_direct_chat_routes_follow_the_preset(world: _World) -> None:
     assert statuses["plain"] == statuses["lead"]
     assert statuses["plain"] < 300
     assert statuses["observer"] == 403
+
+
+async def test_an_observer_leaves_no_presence_stamp(world: _World) -> None:
+    seen: dict[str, bool] = {}
+    for preset in ("lead", "observer"):
+        account_id, token = await world.account(preset, mcp_preset=preset)
+        await world.call("list_sessions", {}, token=token)
+        await world.client.get("/v1/chat/channels", headers=headers_for(None, token))
+        with Session(get_or_create_engine(world.db_uri)) as session:
+            row = session.query(SqlChatAgentAccount).filter_by(id=account_id).one()
+            seen[preset] = row.last_seen_at is not None
+    assert seen == {"lead": True, "observer": False}
+
+
+async def test_one_audit_row_names_every_changed_limit(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows: list[dict[str, str | None]] = []
+
+    def record(**attrs: Any) -> None:
+        if str(attrs.get("action", "")).startswith("chat.agent_account."):
+            rows.append({key: attrs[key] for key in ("action", "outcome", "mcp_preset")})
+
+    monkeypatch.setattr("omnigent.server.routes.agent_accounts.add_audit_attrs", record)
+    account_id, _ = await world.account("bot", mcp_preset="lead")
+    await world.patch(account_id, {"project_ids": None, "mcp_preset": "observer"})
+    await world.patch(account_id, {"project_ids": None})
+    await world.patch(account_id, {"mcp_preset": None})
+
+    scope, preset = "chat.agent_account.scope", "chat.agent_account.mcp_preset"
+    assert rows == [
+        {"action": "chat.agent_account.create", "outcome": "created", "mcp_preset": "lead"},
+        {"action": scope, "outcome": "unscoped", "mcp_preset": "observer"},
+        {"action": scope, "outcome": "unscoped", "mcp_preset": None},
+        {"action": preset, "outcome": "updated", "mcp_preset": "cleared"},
+    ]
 
 
 async def test_a_lead_posts_to_chat_over_mcp(world: _World) -> None:

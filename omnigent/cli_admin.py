@@ -101,11 +101,24 @@ def _open_chat_store(uri: str) -> Any:
     return SqlAlchemyChatStore(uri)
 
 
-def _audit(action: str, *, account_id: str | None, owner_id: str, outcome: str) -> None:
+def _audit(
+    action: str,
+    *,
+    account_id: str | None,
+    owner_id: str,
+    outcome: str,
+    mcp_preset: str | None = None,
+) -> None:
     """Append one audit line. Never receives the token, secret, or webhook URL."""
     from omnigent.debug_logging import add_audit_attrs
 
-    add_audit_attrs(action=action, account_id=account_id, owner_id=owner_id, outcome=outcome)
+    add_audit_attrs(
+        action=action,
+        account_id=account_id,
+        owner_id=owner_id,
+        outcome=outcome,
+        mcp_preset=mcp_preset,
+    )
     record = {
         "ts": int(time.time()),
         "action": action,
@@ -115,6 +128,8 @@ def _audit(action: str, *, account_id: str | None, owner_id: str, outcome: str) 
         "os_user": getpass.getuser(),
         "via": "omnigent admin",
     }
+    if mcp_preset is not None:
+        record["mcp_preset"] = mcp_preset
     path = _data_dir() / _AUDIT_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -338,6 +353,7 @@ def register_admin_commands(cli: click.Group) -> None:
             account_id=account.id,
             owner_id=owner_id,
             outcome="created",
+            mcp_preset=account.mcp_preset,
         )
         click.echo(
             f"created {account.handle} (id {account.id[:8]}…, prefix {account.token_prefix}), "

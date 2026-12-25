@@ -222,10 +222,20 @@ def register_agent_account_routes(
     """
 
     def _audit_account(
-        action: str, *, account_id: str | None, owner_id: str, outcome: str
+        action: str,
+        *,
+        account_id: str | None,
+        owner_id: str,
+        outcome: str,
+        **extra: str | None,
     ) -> None:
-        """Record an account change without the token, secret, or webhook URL."""
-        audit_attrs(action=action, account_id=account_id, owner_id=owner_id, outcome=outcome)
+        """Record an account change without the token, secret, or webhook URL.
+
+        A request has one audit row, so a second call would replace the first.
+        """
+        audit_attrs(
+            action=action, account_id=account_id, owner_id=owner_id, outcome=outcome, **extra
+        )
 
     @router.get(base_path, response_model=list[AgentAccountResponse])
     async def list_agent_accounts(request: Request) -> list[AgentAccountResponse]:
@@ -283,6 +293,7 @@ def register_agent_account_routes(
             account_id=account.id,
             owner_id=caller,
             outcome="created",
+            mcp_preset=account.mcp_preset,
         )
         return AgentAccountCreatedResponse(
             account=_agent_account_response(account),
@@ -352,20 +363,19 @@ def register_agent_account_routes(
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if result.account is None:
             raise OmnigentError("agent account was not updated", code=ErrorCode.INTERNAL_ERROR)
+        preset = (limits["mcp_preset"] or "cleared") if "mcp_preset" in limits else None
         if "project_ids" in limits:
-            _audit_account(
-                "chat.agent_account.scope",
-                account_id=result.account.id,
-                owner_id=caller,
-                outcome="scoped" if limits["project_ids"] is not None else "unscoped",
-            )
-        if "mcp_preset" in limits:
-            _audit_account(
-                "chat.agent_account.mcp_preset",
-                account_id=result.account.id,
-                owner_id=caller,
-                outcome=limits["mcp_preset"] or "cleared",
-            )
+            action = "chat.agent_account.scope"
+            outcome = "scoped" if limits["project_ids"] is not None else "unscoped"
+        else:
+            action, outcome = "chat.agent_account.mcp_preset", "updated"
+        _audit_account(
+            action,
+            account_id=result.account.id,
+            owner_id=caller,
+            outcome=outcome,
+            mcp_preset=preset,
+        )
         return _agent_account_response(result.account)
 
     async def _revoke(caller: str, account_id: str) -> None:

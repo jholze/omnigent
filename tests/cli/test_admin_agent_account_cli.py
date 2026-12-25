@@ -328,6 +328,7 @@ def test_create_stores_and_lists_the_mcp_preset(env: str, tmp_path: Path) -> Non
     created = _create(env, tmp_path, "lead-bot", "--unscoped", "--mcp-preset", "lead")
     assert created.exit_code == 0, created.output
     assert "MCP preset lead" in created.output
+    assert _audit_lines(tmp_path)[-1]["mcp_preset"] == "lead"
     assert _create(env, tmp_path, "plain-bot", "--unscoped").exit_code == 0
     refused = _create(env, tmp_path, "bad-bot", "--unscoped", "--mcp-preset", "owner")
     assert refused.exit_code != 0

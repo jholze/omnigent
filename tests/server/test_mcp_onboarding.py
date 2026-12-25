@@ -952,6 +952,17 @@ async def test_mcp_flow_gates_writes_until_the_owner_approves(
     stored = store.get(account.id, project_id)
     assert stored is not None and stored.status == "invited"
     assert agent_row(db_uri, account.id).last_seen_at == last_seen
+    # An observer preset stores nothing either, without the query parameter.
+    chat_store = SqlAlchemyChatStore(db_uri)
+    chat_store.update_agent_account_limits(account.id, JENS, mcp_preset="observer")
+    observed = await tools_call(
+        client, "onboarding_status", {"project_id": project_id}, token=bot_token
+    )
+    assert tool_payload(observed)["status"] == "access_ok"
+    stored = store.get(account.id, project_id)
+    assert stored is not None and stored.status == "invited"
+    assert agent_row(db_uri, account.id).last_seen_at == last_seen
+    chat_store.update_agent_account_limits(account.id, JENS, mcp_preset=None)
     current = tool_payload(
         await tools_call(
             client,

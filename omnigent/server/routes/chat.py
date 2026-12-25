@@ -397,7 +397,7 @@ def create_chat_router(
 
         Agent accounts also share the 120-request window with ``/mcp`` unless
         this call was started in-process by a tool (FR-092). Presence is
-        stamped at most once per minute (FR-076).
+        stamped at most once per minute (FR-076), except for a read-only observer.
         """
         if not flags.enabled(Feature.TEAM_CHAT):
             raise OmnigentError("team chat is disabled", code=ErrorCode.NOT_FOUND)
@@ -409,7 +409,8 @@ def create_chat_router(
         retry_after = consume_agent_request(caller)
         if retry_after is not None:
             _raise_rate_limited(retry_after)
-        await asyncio.to_thread(chat_store.touch_agent_last_seen, caller)
+        if request.scope.get("mcp_preset") != "observer":
+            await asyncio.to_thread(chat_store.touch_agent_last_seen, caller)
 
     async def _channels_with_counts(caller: str, rows: list[ChatChannel]) -> list[ChannelResponse]:
         """Attach unread and mention counts for *rows* (FR-008)."""

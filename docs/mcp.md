@@ -168,12 +168,12 @@ URL, so this saves tokens but is not a restriction.
 
 | Consumer | URL | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 20,225 | 5,056 | 62 % |
-| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,098 | 5,024 | 62 % |
-| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,495 | 4,873 | 63 % |
-| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,315 | 2,328 | 82 % |
-| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,285 | 2,571 | 81 % |
-| Full admin (default) | `/mcp` | 67 | 53,065 | 13,266 | - |
+| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 20,296 | 5,074 | 62 % |
+| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,169 | 5,042 | 62 % |
+| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,566 | 4,891 | 63 % |
+| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 82 % |
+| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,356 | 2,589 | 81 % |
+| Full admin (default) | `/mcp` | 67 | 53,136 | 13,284 | - |
 
 **Role presets on the token.** The owner binds a preset to an agent account, and
 the server enforces it for every request with that `ogc_` token. The bot connects
@@ -181,9 +181,9 @@ to plain `/mcp`.
 
 | Preset | Allows | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 34,509 | 8,627 | 35 % |
-| `observer` | Every read tool, no write tool | 35 | 20,272 | 5,068 | 62 % |
-| `admin` | The full catalog of an agent account | 65 | 51,832 | 12,958 | 2 % |
+| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 34,580 | 8,645 | 35 % |
+| `observer` | Every read tool, no write tool | 35 | 20,301 | 5,075 | 62 % |
+| `admin` | The full catalog of an agent account | 65 | 51,903 | 12,975 | 2 % |
 
 Sizes are the compact JSON of the tool list with all features on and protocol
 `2025-11-25`; tokens are bytes divided by 4. `tests/server/test_mcp_tool_budget.py`
@@ -205,6 +205,7 @@ curl -X PATCH https://<server>/v1/agent-accounts/<account-id> \
 * A change applies to the next request. Rotating the token keeps the preset. Only the owner can change it, never the bot.
 * A refused call does nothing and returns `toolset_not_enabled` (`lead`, or a tool outside `?toolsets=`) or `read_only_mode` (`observer`, or a write under `?read_only=true`). The message says what to change. The old mixed-action names follow the same rules.
 * The token also works on `/v1/chat/*`. There an `observer` can only read, and a `lead` cannot use the bot-push write routes under `/v1/chat/agent-accounts`. The answer is `403 out_of_scope`.
+* An `observer` stores nothing, the same as `?read_only=true`: a status read does not advance the onboarding record, and the bot is not shown as active in team chat.
 * An `observer` cannot submit onboarding answers. Finish onboarding first, then set the preset.
 * A preset limits the tools of the token, not what a session does. A `lead` can still start a session whose agent writes files or runs commands. Use project scope and approval policies for that.
 * An unknown stored value permits nothing.

@@ -311,6 +311,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "visibility": {
                         "type": "string",
                         "enum": ["all", "mine", "shared", "archived"],
+                        "description": "Default all.",
                     },
                 },
             },
@@ -432,7 +433,8 @@ def tool_definitions() -> list[dict[str, Any]]:
                             "Git worktree options; needs host_id. Default: create a worktree "
                             "on a new branch from the repo in workspace. existing_worktree: "
                             "true binds the worktree already at workspace. Omitted: the "
-                            "server's worktree default applies (see no_worktree)."
+                            "server's worktree default applies, and a child shares its "
+                            "parent's worktree (see no_worktree)."
                         ),
                         "properties": {
                             "branch_name": {
@@ -702,6 +704,8 @@ async def _dispatch(
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri:
             raise _RpcFailure(-32602, "uri is required")
+        if not preset_allows(request.scope.get("mcp_preset"), "onboarding_get_guide"):
+            raise _RpcFailure(-32002, "toolset_not_enabled")
         try:
             return read_onboarding_resource(request, auth_provider, uri)
         except OnboardingError as exc:
@@ -878,7 +882,9 @@ class _Scope:
 
 
 def read_only_requested(request: Request) -> bool:
-    """Keep the request read-only if any supplied value opts in."""
+    """Whether the request may store nothing: any ``read_only`` value opts in, or an observer."""
+    if request.scope.get("mcp_preset") == "observer":
+        return True
     return any(
         value.strip().lower() in {"1", "true", "yes"}
         for value in request.query_params.getlist("read_only")
