@@ -71,6 +71,9 @@ async def test_ac_092a_tools_call_over_the_limit_is_a_tool_error(
     error = result["structuredContent"]["error"]
     assert error["code"] == "rate_limited"
     assert 1 <= error["retry_after_s"] <= 60
+    assert error["retryable"] is True
+    assert error["retry_after_seconds"] == error["retry_after_s"]
+    assert f"Wait {error['retry_after_s']} seconds" in error["hint"]
     read = await chat_client.get(
         f"/v1/chat/channels/{billing}/messages", headers=headers_for(JENS)
     )

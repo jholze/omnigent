@@ -441,6 +441,14 @@ def mock_llm() -> Iterator[ControllableMockClient]:
 
 
 @pytest.fixture(autouse=True)
+def _reset_rate_limits() -> None:
+    """Start every test with empty rate-limit windows; they are process-global."""
+    from omnigent.server.chat_rate_limit import reset_chat_rate_limits
+
+    reset_chat_rate_limits()
+
+
+@pytest.fixture(autouse=True)
 def _reset_elicitation_state() -> Iterator[None]:
     """
     Clear the module-global elicitation state after every test.

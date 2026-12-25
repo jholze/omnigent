@@ -113,6 +113,7 @@ limited. Set it on create, with `PATCH`, or with
 | `OMNIGENT_AGENT_ACCOUNT_LIMIT` | (none) | Maximum agent accounts per owner |
 | `OMNIGENT_AGENT_MCP_RPM` | 120 | MCP + `/v1/chat/*` requests per account per minute |
 | `OMNIGENT_AGENT_CHAT_POST_RPM` | 30 | Chat posts per account per channel per minute |
+| `OMNIGENT_MCP_LIMIT_*_RPM`, `OMNIGENT_MCP_MAX_CONCURRENT_WAITS` | per tool | Limits of expensive MCP write tools, see [docs/mcp.md](mcp.md#rate-limits-per-tool) |
 | `OMNIGENT_BOT_SESSION_QUOTA` | (none) | Sessions an account may start per 24 hours |
 
 Limits are per process and use in-process sliding windows.
