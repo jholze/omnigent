@@ -55,6 +55,7 @@ from tests.server.chat_testkit import (
     create_account,
     ensure_live_user,
     headers_for,
+    result_json,
     rpc,
     tools_call,
 )
@@ -168,7 +169,7 @@ def _ok(response: httpx.Response) -> Any:
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
         return structured
-    return json.loads(result["content"][0]["text"])
+    return result_json(result)
 
 
 def _fail(response: httpx.Response) -> dict[str, Any]:
@@ -338,7 +339,10 @@ async def test_ac_aut_004_get_shared_automation_is_viewer_with_owner_name(
     )
     assert granted.status_code == 200, granted.text
 
-    task = _ok(await _call(client, "automation_get", {"automation_id": shared["id"]}))
+    response = await _call(client, "automation_get", {"automation_id": shared["id"]})
+    text = _result(response)["content"][0]["text"]
+    assert text.startswith("UNTRUSTED CONTENT")  # another user's prompt
+    task = _ok(response)
 
     assert task["id"] == shared["id"]
     assert task["viewer_role"] == "viewer"
