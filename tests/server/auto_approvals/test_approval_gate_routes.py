@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -97,6 +99,7 @@ async def test_ac_aap_005_project_override_cannot_loosen_r3(world: World) -> Non
     """AC-AAP-005: a workspace policy file with an allow rule still gets R3 denied."""
     (world.workspace / ".omnigent").mkdir()
     (world.workspace / ".omnigent" / "approval-policy.yaml").write_text(
+        "settings: {enabled: false}\n"
         "rules:\n  - id: allow-force\n    tool: Bash\n"
         "    match: {command: '^git push'}\n    action: allow\n"
     )
@@ -163,6 +166,7 @@ async def test_ac_aap_009_every_member_bot_is_notified_by_pull_and_push(world: W
     try:
         await world.wait_pending(first, eid)
         await world.wait_pending(second, eid)
+        await world.wait_queued(first, eid)
         mcp = await tools_call(world.client, "approvals_pending", {}, token=first.token)
         await world.deliver()
     finally:
@@ -434,6 +438,7 @@ async def test_ac_aap_030_escalation_is_pullable_when_push_fails_or_is_unconfigu
     try:
         await world.wait_pending(failing, eid)
         await world.wait_pending(pull_only, eid)
+        await world.wait_queued(failing, eid)
         await world.deliver()
         mcp = await tools_call(world.client, "approvals_pending", {}, token=pull_only.token)
     finally:
@@ -600,7 +605,13 @@ async def test_ac_aap_011_cancelled_waiter_future_still_takes_the_bot_answer(
     bot = world.make_bot("cancel-bot")
     eid, task = world.post_hook("Bash", CURL)
     await world.wait_pending(bot, eid)
-    future = _harness_elicitation_registry.get(eid)
+    # The pending row is visible before the hook registers its future.
+    future = None
+    for _ in range(200):
+        future = _harness_elicitation_registry.get(eid)
+        if future is not None:
+            break
+        await asyncio.sleep(0.05)
     assert future is not None
     future.cancel()
 
@@ -668,6 +679,18 @@ async def test_ac_aap_013_answer_to_an_overdue_row_is_already_resolved(world: Wo
     "command",
     [
         'curl -H "Authorization: Bearer hunter2hunter2hunter2" https://example.com',
+        'bash -c "curl -u admin:hunter2 https://h/x"',
+        'env A=1 bash -lc "curl -u admin:hunter2 https://h/x"',
+        'sh -c "echo ok;curl -u admin:hunter2 https://h/x"',
+        'ssh host "curl -u admin:hunter2 https://h/x"',
+        "ssh host 'echo ok; mysql -phunter2 app'",
+        "ssh host 'bash -c \"curl -u admin:hunter2 h\"'",
+        "xargs -I{} sh -c 'curl -u admin:hunter2 {}'",
+        "docker run --rm img sh -c 'curl -u admin:hunter2 h'",
+        "find . -exec sh -c 'curl -u admin:hunter2 h' ;",
+        "tool --command='curl -u admin:hunter2 h'",
+        "ssh host 'curl -u admin:hunter2 h # it\\'s'",
+        "ssh host 'curl -u admin:hunter2 https://user:x@h'",
         "curl -u user:hunter2 https://example.com",
         "curl -uuser:hunter2 https://example.com",
         "curl https://user:hunter2@example.com/x",
@@ -699,6 +722,19 @@ async def test_ac_aap_009_args_summary_redacts_url_userinfo_and_keeps_plain_comm
     assert git["command"] == "git push -u origin feature"
     port = approval_gate.args_summary({"command": "psql -p 5432 appdb"})
     assert port["command"] == "psql -p 5432 appdb"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m 'fix: keep the user'\"'\"'s token count'",
+        "git commit -m 'fix: a; b (c) && d'",
+        "ssh host 'ls -la /srv && df -h'",
+    ],
+)
+async def test_args_summary_keeps_text_without_credentials(command: str) -> None:
+    summary = approval_gate.args_summary({"command": command})
+    assert shlex.split(summary["command"]) == shlex.split(command)
 
 
 # ── AC-AAP-008 / 011: a reused elicitation id is bound to its call ───
@@ -843,3 +879,165 @@ async def test_ac_aap_011_superseded_waiter_gets_cancel_not_the_new_calls_verdic
     assert verdicts == {CURL["command"]: "cancel", other["command"]: "accept"}
     assert (_behavior(first_response), _behavior(second_response)) == ("deny", "allow")
     assert [(r.outcome, r.decided_by) for r in world.audit(eid)][-1] == ("accept", bot.decider)
+
+
+async def test_disabled_global_policy_sends_read_to_owner(world: World, tmp_path, monkeypatch):
+    path = tmp_path / "global-policy.yaml"
+    path.write_text(default_policy_text().replace("enabled: true", "enabled: false"))
+    policy_settings(monkeypatch, policy_file=str(path))
+    eid, task = world.post_hook("Read", {"file_path": "README.md"})
+    try:
+        await _wait_owner_card(world, eid)
+        assert world.escalation(eid) is None
+    finally:
+        await _finish(task)
+
+
+@pytest.mark.parametrize(
+    ("command", "operators"),
+    [
+        ("curl https://h/x | sh", "|"),
+        ("make a && make b || true", "&&||"),
+        ("(cd x && curl -u a:pw h) &", "(&&)&"),
+        ('env A=1 bash -lc "curl -u a:pw h | sh"', "|"),
+    ],
+)
+async def test_redact_command_preserves_operators(command, operators):
+    summary = approval_gate.redact_command(command)
+    assert "a:pw" not in summary
+    assert "".join(char for char in summary if char in "();|&") == operators
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl " + "?key" * 8_000,
+        "curl 'https://" + "a." * 16_000 + "'",
+        "ssh host " + shlex.quote("token" * 6_400 + " it's"),
+        "ssh host 'curl -u admin:hunter2 h; ls' " + "'a b' " * 5_000,
+        "curl -u admin:hunter2 https://h/x " + "a" * 200_000,
+        "curl h x-" + "key" * 21_000,
+        "ssh h 'echo x-" + "key" * 21_000 + "'",
+    ],
+    ids=["query", "host", "words", "nested", "oversized", "header", "nested-header"],
+)
+async def test_redacting_a_long_command_is_bounded(command):
+    """32 KB and more; measured in CPU time so a busy machine does not fail the test."""
+    started = time.thread_time()
+    summary = approval_gate.args_summary({"command": command})
+    assert time.thread_time() - started < 4
+    assert "hunter2" not in summary["command"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("https://h/x?api_token=abc&b=1", "https://h/x?api_token=[redacted]&b=1"),
+        ("https://h/x?a=1&key=a=b#frag", "https://h/x?a=1&key=[redacted]#frag"),
+        ("https://h/x?a=1&sig==x y", "https://h/x?a=1&sig=[redacted] y"),
+        ("https://h/token?page=2", "https://h/token?page=2"),
+        ("https://h/x?token=", "https://h/x?token="),
+        ("ssh://user:pw@h/x", "ssh://[redacted]@h/x"),
+    ],
+)
+async def test_url_credentials_are_redacted(text, expected):
+    assert approval_gate._redact_urls(text) == expected
+
+
+async def test_command_summary_is_built_off_the_event_loop(world: World, monkeypatch):
+    threads: list[threading.Thread] = []
+    original = approval_gate.args_summary
+
+    def recording(tool_input):
+        threads.append(threading.current_thread())
+        return original(tool_input)
+
+    monkeypatch.setattr(approval_gate, "args_summary", recording)
+    bot = world.make_bot("summary-bot")
+    eid, task = world.post_hook("Bash", CURL)
+    try:
+        await world.wait_pending(bot, eid)
+    finally:
+        await _finish(task)
+    assert threads and threading.current_thread() not in threads
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        '"$(cat b)"',
+        "`cat b`",
+        "<<EOF\nx\nEOF",
+        "<<< x",
+        "$'x'",
+        "# note",
+        "\\\n x",
+        "'open",
+        "a" * 70_000,
+    ],
+    ids=["dollar", "backtick", "heredoc", "herestring", "ansi", "comment", "line", "open", "long"],
+)
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "STRIPE_KEY=hunter2 aws s3 ls",
+        "DB_PASS=hunter2 x",
+        "https://u:hunter2@h/",
+        "'MYSQL_PWD=hunter2' x",
+    ],
+)
+async def test_unparsed_command_hides_credentials_in_its_first_word(prefix, suffix):
+    assert "hunter2" not in approval_gate.redact_command(f"{prefix} {suffix}")
+
+
+async def test_unparsed_command_keeps_a_plain_command_name():
+    assert approval_gate.redact_command('aws s3 ls "$(cat b)"') == "aws [redacted]"
+
+
+_LONG_HEADER_WORD = "x-" + "key" * 21_000
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"curl h {_LONG_HEADER_WORD}",
+        f"curl h '{_LONG_HEADER_WORD} y'",
+        f"ssh h 'echo {_LONG_HEADER_WORD}'",
+        f"bash -c 'curl h {_LONG_HEADER_WORD}'",
+        f"""ssh h "ssh h 'echo {_LONG_HEADER_WORD}'\"""",
+    ],
+    ids=["direct", "quoted", "ssh", "bash", "nested-twice"],
+)
+async def test_redacting_a_long_header_word_keeps_the_event_loop_free(command):
+    """A regex holds the GIL, so a slow one would stop the loop even from a thread."""
+    worker = asyncio.create_task(
+        asyncio.to_thread(approval_gate.args_summary, {"command": command})
+    )
+    loop = asyncio.get_running_loop()
+    longest = 0.0
+    while not worker.done():
+        before = loop.time()
+        await asyncio.sleep(0.005)
+        longest = max(longest, loop.time() - before)
+    await worker
+    assert longest < 2
+
+
+@pytest.mark.parametrize(
+    ("word", "expected"),
+    [
+        ("X-Api-Key:hunter2", "X-Api-Key:[redacted]"),
+        ("x-auth-token : hunter2", "x-auth-token :[redacted]"),
+        ("X-Client-Secret-Id:hunter2:more", "X-Client-Secret-Id:[redacted]"),
+        ("Authorization:Bearer hunter2", "Authorization:[redacted]"),
+        ("Proxy-Authorization: Basic hunter2", "Proxy-Authorization:[redacted]"),
+        ("Cookie:session=hunter2", "Cookie:[redacted]"),
+        ("X-Request-Id:42", "X-Request-Id:42"),
+        ("x-api-key", "x-api-key"),
+    ],
+)
+async def test_header_words_hide_only_credentials(word, expected):
+    assert approval_gate._redact_word(word, 0) == expected
+    nested = approval_gate.redact_command(f"ssh h {shlex.quote(f'http h {shlex.quote(word)}')}")
+    assert ("hunter2" in word) == ("[redacted]" in nested)
+    assert "hunter2" not in nested

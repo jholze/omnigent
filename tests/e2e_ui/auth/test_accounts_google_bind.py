@@ -97,7 +97,12 @@ def _skip_google(route: Route, server: AccountsServer) -> None:
     Google's consent page.
     """
     path = urlsplit(route.request.url).path
-    started = route.fetch(url=f"{server.base_url}{path}", max_redirects=0)
+    # Keep the public origin so the loopback fetch skips the canonical-host redirect.
+    started = route.fetch(
+        url=f"{server.base_url}{path}",
+        headers={"X-Forwarded-Host": urlsplit(server.public_url).netloc},
+        max_redirects=0,
+    )
     location = started.headers["location"]
     assert location.startswith("https://accounts.google.com/"), location
     query = parse_qs(urlsplit(location).query)

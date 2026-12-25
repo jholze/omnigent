@@ -117,6 +117,11 @@ def test_observe_only_previews_within_chain(caplog):
         assert preview.verdict()["chain_id"] == "simple"
     assert "would_switch_to=secondary/small" in caplog.text
     assert monitor.observe(first, "attempt", "credit", 2) is None
+    monitor.registry.seed(second, "rate_limit", 3)
+    assert monitor.registry.any_unavailable("secondary", "small", now=2)
+    assert monitor.preview(first, "credit", now=2) is None
+    assert not monitor.registry.any_unavailable("secondary", "small", now=3)
+    assert monitor.preview(first, "credit", now=3) is not None
     assert monitor.observe(second, "next", "credit", 3) is None
     assert monitor.registry.health(first).failures == 1
     assert monitor.registry.health(replace(first, tenant="other")).state == "closed"

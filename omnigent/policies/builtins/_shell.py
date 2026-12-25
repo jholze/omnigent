@@ -29,6 +29,8 @@ import shlex
 SHELL_TOOLS: frozenset[str] = frozenset(
     {
         "sys_os_shell",  # Omnigent built-in (SDK harnesses)
+        "sys_watch_set",  # Omnigent built-in session watcher (runs command via shell)
+        "mcp__omnigent__sys_watch_set",  # Native MCP-relayed session watcher
         "Bash",  # Claude Code / Codex native
         "bash",  # pi / opencode native
         "Shell",  # Cursor
@@ -96,7 +98,8 @@ _FLAG_WRAPPERS: dict[str, frozenset[str]] = {
     ),
     # ``-S`` takes a value like the rest, but that value is a command string —
     # see :data:`_ENV_SPLIT_STRING_FLAGS`, which captures it instead of skipping.
-    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    # ``-P`` is BSD: the search path for the command.
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-P"}),
     "command": frozenset(),
     "time": frozenset({"-f", "--format", "-o", "--output"}),
     "exec": frozenset({"-a"}),
@@ -121,12 +124,29 @@ _DURATION_WRAPPERS: frozenset[str] = frozenset({"timeout"})
 # slipping past detection. Matched on the basename so ``/bin/bash`` counts too.
 SHELL_INTERPRETERS: frozenset[str] = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 
-# Matches the ``-c`` command-string flag of a shell interpreter, whether bare
-# (``-c``) or bundled with other single-char flags (``-lc`` login, ``-ic``
-# interactive, ``-xc`` trace). bash/sh still read the command from the next
-# operand in every such form, so ``bash -lc "git push …"`` must unwrap like
-# ``bash -c "git push …"`` rather than slip past as unrecognized.
-_INTERPRETER_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*$")
+# Interpreter options that take the next word: a startup file or an emulation mode.
+_INTERPRETER_VALUE_OPTIONS = frozenset({"rcfile", "init-file", "emulate"})
+# Long options that bash also accepts with a single dash (``bash -login -c "..."``).
+_INTERPRETER_LONG_OPTIONS = frozenset(
+    {
+        "debug",
+        "debugger",
+        "dump-po-strings",
+        "dump-strings",
+        "help",
+        "login",
+        "noediting",
+        "noprofile",
+        "norc",
+        "posix",
+        "pretty-print",
+        "protected",
+        "restricted",
+        "verbose",
+        "version",
+        "wordexp",
+    }
+)
 
 # Guard against pathological nesting (``bash -c "bash -c …"``).
 MAX_SHELL_NESTING = 4
@@ -557,9 +577,11 @@ def _skip_flag_wrapper_args(
             # Long options take a separate value only in the ``--flag value``
             # form; ``--flag=value`` is a single token needing no lookahead.
             name, equals, attached = flag.partition("=")
-            if name in capture_flags:
+            # GNU also accepts abbreviations such as ``--split``.
+            captures = len(name) > 2 and any(option.startswith(name) for option in capture_flags)
+            if captures:
                 captured = attached if equals else _value_at(tokens, index)
-            if flag in value_flags and index < len(tokens):
+            if (flag in value_flags or (captures and not equals)) and index < len(tokens):
                 index += 1
             if captured is not None:
                 return index, captured
@@ -595,6 +617,63 @@ def _value_at(tokens: list[str], index: int) -> str | None:
     return tokens[index] if index < len(tokens) else None
 
 
+def _interpreter_command_string(tokens: list[str]) -> str | None:
+    """
+    Return the word after a shell interpreter's ``-c`` flag, alone or bundled (``-lc``).
+
+    The flag counts only before the first operand: in ``bash x.sh -c ls`` it is an
+    argument of the script ``x.sh``. A further option after it (``bash -c -x "..."``)
+    is returned as is, so a policy sees an unresolved command.
+    """
+    attaches_values = tokens[0].rsplit("/", 1)[-1] in ("zsh", "ksh")
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token in ("-", "--") or token[:1] not in ("-", "+"):
+            return None
+        name = token.lstrip("-")
+        if name in _INTERPRETER_VALUE_OPTIONS:
+            index += 1
+            continue
+        if token.startswith("--") or name in _INTERPRETER_LONG_OPTIONS:
+            continue
+        flags, option, attached = token.partition("o") if attaches_values else (token, "", "")
+        if flags[:1] == "-" and "c" in flags:
+            return tokens[index] if index < len(tokens) else None
+        # Every ``o`` or ``O`` takes one following word (``-o pipefail``), which is
+        # never an option itself; zsh and ksh also accept it attached (``-opipefail``).
+        values = int(bool(option) and not attached) if attaches_values else 0
+        values += flags.count("o") + flags.count("O")
+        while values and index < len(tokens) and tokens[index][:1] not in ("-", "+"):
+            index += 1
+            values -= 1
+    return None
+
+
+def wrapper_arguments(tokens: list[str], wrapper: str) -> list[str]:
+    """
+    Return the options and option values that *wrapper* itself receives.
+
+    :param tokens: Tokens of one segment, e.g. ``["time", "-o", "out", "ls", "-l"]``.
+    :param wrapper: A :data:`_FLAG_WRAPPERS` name, e.g. ``"time"``.
+    :returns: Its own arguments, e.g. ``["-o", "out"]``; empty without the wrapper.
+    """
+    found: list[str] = []
+    index = 0
+    while index < len(tokens):
+        is_wrapper = tokens[index].rsplit("/", 1)[-1] == wrapper
+        index += 1
+        if is_wrapper:
+            end, _captured = _skip_flag_wrapper_args(
+                tokens, index, value_flags=_FLAG_WRAPPERS[wrapper], has_duration=False
+            )
+            found += tokens[index:end]
+            # An option value may itself be named like the wrapper (``time -o time``).
+            index = end
+    return found
+
+
 def unwrap_shell_command(tokens: list[str]) -> str | None:
     """
     Return the inner command string of a shell-interpreter / ``eval`` wrapper.
@@ -621,14 +700,13 @@ def unwrap_shell_command(tokens: list[str]) -> str | None:
         )
         if split_string is None:
             return None
-        # env inserts the split words before the remaining argv. Those words
-        # can contain more env options, while later arguments belong to the command.
-        return f"env {split_string} {shlex.join(tokens[index:])}"
+        # Keep the options before ``-S`` (``env -P ./bin -S "cat f"``); the split words
+        # follow them and can hold more options, then come the command's arguments.
+        separate = tokens[index - 1] == split_string
+        options = tokens[1 : index - (2 if separate else 1)]
+        return f"{shlex.join(['env', *options])} {split_string} {shlex.join(tokens[index:])}"
     if head in SHELL_INTERPRETERS:
-        for i, tok in enumerate(tokens):
-            if _INTERPRETER_C_FLAG.fullmatch(tok) and i + 1 < len(tokens):
-                return tokens[i + 1]
-        return None
+        return _interpreter_command_string(tokens)
     if head == "eval":
         # ``eval`` runs its remaining words as a command (often a single quoted
         # string after shlex-splitting); rejoin them to re-parse.

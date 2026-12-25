@@ -101,6 +101,13 @@ only**; publish by hand on GitHub. Notes are grouped by label
 (`.github/release.yml` for generated notes, `.github/release-drafter.yml` for
 the draft; both use the same categories).
 
+The workflow reads `omnigent/version.py` at the target commit through `gh`,
+falling back to the newest versioned `Upstream-Sync:` subject if unavailable.
+Both the workflow and installed CLI use release versions unchanged. A development
+version `X.Y.0.devN` maps to `X.(Y-1).0`, so `0.27.0.dev0` gives `0.26.0`.
+A zero minor or nonzero patch on a development version requires an explicit
+release base. `--base` accepts release versions only.
+
 - After `scripts/fork/deploy-local.sh` deployed a commit, run
   `scripts/fork/release-draft.sh`. It reads version and commit from the
   installed `omnigent --version`, then creates or updates the draft for that

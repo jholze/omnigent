@@ -36,6 +36,7 @@ from omnigent.db.utils import (
 )
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -572,12 +573,12 @@ def _context_text(
 
 def _find_post_event(app: Any) -> Any:
     """Return the existing session-event endpoint, without an HTTP self-call."""
-    pending = list(getattr(app, "routes", []))
+    pending = list(iter_effective_routes(getattr(app, "routes", [])))
     while pending:
         route = pending.pop()
         nested = getattr(route, "routes", None)
         if nested:
-            pending.extend(list(nested))
+            pending.extend(iter_effective_routes(list(nested)))
         path = getattr(route, "path", "")
         methods = getattr(route, "methods", None) or set()
         if (
@@ -585,7 +586,7 @@ def _find_post_event(app: Any) -> Any:
             and path.endswith("/sessions/{session_id}/events")
             and "POST" in methods
         ):
-            return getattr(route, "endpoint", None)
+            return getattr(original_route(route), "endpoint", None)
     return None
 
 

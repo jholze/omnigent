@@ -4,7 +4,9 @@ Backs ADR-0012. ``claim`` is an atomic compare-and-set on
 ``status = 'pending_bot'`` so the first answer wins across processes.
 Membership follows the onboarding gate: an agent account is a member of
 project P when it is not revoked, P is in its ``project_ids``, and its
-onboarding row for P is ``active`` or absent.
+onboarding row for P is ``active`` or absent. Bot push may also include a
+non-revoked unscoped account (``project_ids`` NULL) with a usable callback
+when its owner owns P. The approval gate does not.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
-from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids
+from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids, owner_has_projects
 
 PENDING_BOT = "pending_bot"
 TIMEOUT = "timeout"
@@ -335,22 +337,31 @@ class ApprovalStore:
         workspace = parsed.get("workspace") if isinstance(parsed, dict) else None
         return workspace if isinstance(workspace, str) and workspace else None
 
-    def project_members(self, project_id: str) -> list[ProjectMember]:
-        """Return every member bot of *project_id*, oldest account first."""
+    def project_members(
+        self, project_id: str, *, include_unscoped: bool = False
+    ) -> list[ProjectMember]:
+        """Return every member bot of *project_id*, oldest account first.
+
+        With *include_unscoped*, also return non-revoked accounts whose
+        ``project_ids`` is NULL when they have a usable callback and their
+        owner owns *project_id*: an unscoped account has its owner's rights,
+        not server-wide ones. The default leaves those accounts out.
+        """
         with self._session("list_project_member_bots") as session:
+            statement = select(SqlChatAgentAccount).where(
+                SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                SqlChatAgentAccount.revoked_at.is_(None),
+            )
+            if not include_unscoped:
+                statement = statement.where(SqlChatAgentAccount.project_ids.is_not(None))
             accounts = session.execute(
-                select(SqlChatAgentAccount)
-                .where(
-                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                    SqlChatAgentAccount.revoked_at.is_(None),
-                    SqlChatAgentAccount.project_ids.is_not(None),
-                )
-                .order_by(SqlChatAgentAccount.created_at, SqlChatAgentAccount.id)
+                statement.order_by(SqlChatAgentAccount.created_at, SqlChatAgentAccount.id)
             ).scalars()
             candidates = [
                 row
                 for row in accounts
                 if project_id in (decode_project_ids(row.project_ids) or ())
+                or (include_unscoped and _is_unscoped_recipient(session, row, project_id))
             ]
             if not candidates:
                 return []
@@ -397,6 +408,25 @@ class ApprovalStore:
                 ).scalars()
             }
             return [project for project in projects if project not in inactive]
+
+
+def _unscoped_callback_usable(row: SqlChatAgentAccount) -> bool:
+    """True when a NULL ``project_ids`` account has a URL and a deliverable callback."""
+    if not row.webhook_url:
+        return False
+    if row.callback_type == "grokbot_routine":
+        return bool(row.callback_auth)
+    # Delivery treats a NULL type as ``omnigent_signed``.
+    return row.push_secret_version is not None
+
+
+def _is_unscoped_recipient(session: Session, row: SqlChatAgentAccount, project_id: str) -> bool:
+    """True for an unscoped account with a usable callback whose owner owns *project_id*."""
+    return (
+        row.project_ids is None
+        and _unscoped_callback_usable(row)
+        and owner_has_projects(session, row.owner_id, (project_id,))
+    )
 
 
 def _blocked_accounts(session: Session, project_id: str, account_ids: list[str]) -> set[str]:

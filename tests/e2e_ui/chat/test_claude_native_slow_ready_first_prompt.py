@@ -462,7 +462,9 @@ def slow_ready_claude_session(
                 f"Runner log:\n{runner_log.read_text()[-3000:]}"
             )
 
-        session_id = _create_native_claude_session(base_url, runner_id)
+        session_id = _create_native_claude_session(
+            base_url, runner_id, workspace=tmp_path_factory.mktemp("slow_ready_workspace")
+        )
         yield (base_url, session_id, gate_started, delay_s, ready_timeout_s)
     finally:
         if session_id is not None:
