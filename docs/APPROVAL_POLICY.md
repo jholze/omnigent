@@ -69,6 +69,35 @@ Local git commands that throw work away are R2 (`r2.git_discard`):
 `git checkout -- .`, `git checkout -f`, `git restore`, `git reset --hard`,
 `git clean` (not `-n`), `git stash drop`/`clear`, `git branch -D`.
 
+Commit messages, search patterns and the arguments of read, git and gh commands
+are data, so they may name a protected port or a deploy. The port, deploy and send
+rules still apply to what is run or contacted: assignments and wrappers before the
+command, options that take a program (`rg --pre`, `find -exec`, `git rebase -x`,
+`git -c`), remote hosts, and text that is piped into a shell or another program.
+
+Assignments that can start a program or load other config are R2
+(`r2.command_environment`): `GIT_*` except author, committer and similar plain
+settings, `LESS*`, `PATH`, `LD_PRELOAD`, and pagers or editors other than `cat` and
+`true`. Git pointed at another repository (`--git-dir`, `--bare`, `-C` into a bare
+repository) is R2 (`r2.git_repository_override`).
+
+`.git/hooks`, `.git/modules`, the git config files and `.git` itself are protected
+(R3), also as the target directory of `cp`, `mv`, `ln` or `rm`. Protected and secret
+names are compared without regard to case.
+
+`.omnigent` itself is protected in the same way, because copying into it or
+replacing it can replace the policy file. `cd` into `.git` or `.omnigent` is R2.
+
+`HOME`, `XDG_*`, `BROWSER`, `PS4` and shell startup files (`bash --rcfile`) are R2
+too, unless the command loads no settings or runs the workspace's tests. A script
+with arguments (`bash x.sh -c ls`) is judged as a script. Files that git reads into
+a commit or its output (`git commit -F`, `git blame --contents`) are checked like
+`cat`, and `> /dev/tcp/host/port` is checked like a network target.
+
+A known command named by a path outside the usual program directories (`./cat`,
+`sub/git`) is R2 (`r2.other_program`), as is `env -P`. `time -o FILE` is checked as a
+write to `FILE`.
+
 ### Known limitations
 
 The classifier errs towards escalation. These cases escalate (R2) although they
@@ -98,6 +127,9 @@ approval_policy:
   escalation_timeout_seconds: 900  # overrides the policy file
   policy_file: /srv/omnigent/approval-policy.yaml  # only this file may change R3
 ```
+
+Setting `settings.enabled` to `false` in the global policy file also routes every
+card to the session owner. Project overrides cannot disable the gate.
 
 A project may override `classes` (R0–R2), `rules`, and
 `settings.escalation_timeout_seconds`. The first file that exists wins:

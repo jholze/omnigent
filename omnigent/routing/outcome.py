@@ -90,11 +90,15 @@ def latest_routing_decision_for_session(
     for item in item_list:
         data = item.data if hasattr(item, "data") else {}
         if isinstance(data, dict):
+            if data.get("applied") is False:
+                continue
             decision_id = data.get("decision_id")
             harness = data.get("harness") or "unknown"
             model = data.get("model") or "unknown"
             cost_at = data.get("cost_at_decision_usd")
         else:
+            if getattr(data, "applied", None) is False:
+                continue
             decision_id = getattr(data, "decision_id", None)
             harness = getattr(data, "harness", None) or "unknown"
             model = getattr(data, "model", None) or "unknown"

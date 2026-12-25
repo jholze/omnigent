@@ -353,50 +353,171 @@ _CREDENTIAL_CLIENTS = frozenset(
     }
 )
 _SECRET_WORD_RE = re.compile(r"(?i)token|secret|passw|pwd|api[_-]?key|auth|cred|cookie|bearer")
-# httpie-style header words, e.g. ``Authorization:Bearer x`` or ``X-Api-Key:...``.
-_SECRET_HEADER_RE = re.compile(
-    r"(?i)^((?:proxy-)?authorization\s*:|cookie\s*:|x-[a-z-]*(?:key|token|secret)[a-z-]*\s*:)"
-)
+_HEADER_NAME_RE = re.compile(r"(?i)[a-z-]+")
+_SECRET_HEADER_NAME_RE = re.compile(r"(?i)key|token|secret")
 _ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
-_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@")
-_URL_SECRET_QUERY_RE = re.compile(
-    r"(?i)([?&][^=&#\s]*(?:token|key|secret|sig|signature|password|auth)[^=&#\s]*=)[^&#\s]+"
-)
+# Commands can be long, so these patterns must stay linear on any input.
+_URL_USERINFO_RE = re.compile(r"(://)[^/\s@]+@")
+_URL_SECRET_NAME_RE = re.compile(r"(?i)token|key|secret|sig|password|auth")
+# Longer commands are not parsed for bots; the summary keeps 500 characters anyway.
+_MAX_REDACTED_COMMAND_CHARS = 65_536
 
 
 def _redact_urls(text: str) -> str:
     text = _URL_USERINFO_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}@", text)
-    return _URL_SECRET_QUERY_RE.sub(lambda match: f"{match.group(1)}{_REDACTED}", text)
+    if "=" not in text:
+        return text
+    # Alternating query parts and delimiters: ``x?token``, ``=``, ``abc``, ``&``, ...
+    parts = re.split(r"([=&#\s])", text)
+    kept: list[str] = []
+    hidden = False
+    for index in range(0, len(parts), 2):
+        part = parts[index]
+        delimiter = parts[index + 1] if index + 1 < len(parts) else ""
+        if hidden:
+            if delimiter != "=":
+                hidden = False
+                kept.append(delimiter)
+            continue
+        kept.extend((part, delimiter))
+        name = part if index and parts[index - 1] == "&" else part.partition("?")[2]
+        following = parts[index + 2] if index + 2 < len(parts) else ""
+        has_value = following or parts[index + 3 : index + 4] == ["="]
+        if delimiter == "=" and has_value and _URL_SECRET_NAME_RE.search(name):
+            kept.append(_REDACTED)
+            hidden = True
+    return "".join(kept)
 
 
-def _redact_word(word: str) -> str:
-    header = _SECRET_HEADER_RE.match(word)
-    if header is not None:
-        return f"{header.group(1)}{_REDACTED}"
-    option, equals, _value = word.partition("=")
+# Text that is not valid shell is hidden only when it looks like it holds a credential.
+_CREDENTIAL_TEXT_RE = re.compile(
+    rf"(?i)\b(?:{'|'.join(sorted(_CREDENTIAL_CLIENTS))})\b|\bbearer\s"
+)
+_TEXT_WORD_RE = re.compile(r"(?<![\w-])([\w-]+)[\"']?(\s*[=:])?")
+
+
+def _looks_like_credential_text(text: str) -> bool:
+    """Whether *text* names an HTTP client, ``token: x`` or a ``--password`` option."""
+    if _CREDENTIAL_TEXT_RE.search(text):
+        return True
+    return any(
+        (
+            match[2]
+            or (
+                match[1].startswith("-")
+                and text[max(match.start() - 1, 0) : match.start()].isspace()
+            )
+        )
+        and _SECRET_WORD_RE.search(match[1])
+        for match in _TEXT_WORD_RE.finditer(text)
+    )
+
+
+def _redact_text(text: str, depth: int) -> str:
+    """Redact an argument that may itself be a command (``ssh host "curl -u a:b h"``)."""
+    from omnigent.policies.builtins._shell import split_command_segments
+
+    if not re.search(r"\s", text):
+        return _redact_urls(text)
+    try:
+        for segment in split_command_segments(text):
+            shlex.split(segment)
+    except ValueError:
+        return _REDACTED if _looks_like_credential_text(text) else _redact_urls(text)
+    redacted = redact_command(text, _depth=depth + 1)
+    # Prose such as a commit message keeps its own quoting.
+    return redacted if _REDACTED in redacted else text
+
+
+def _is_secret_header(name: str) -> bool:
+    """Whether *name*, the text before the first colon, is a header with a credential.
+
+    Covers httpie-style words such as ``Authorization:Bearer x`` or ``X-Api-Key:...``.
+    The name is checked in separate steps, so a long word takes linear time.
+    """
+    name = name.rstrip().lower()
+    if name in ("authorization", "proxy-authorization", "cookie"):
+        return True
+    return (
+        name.startswith("x-")
+        and _HEADER_NAME_RE.fullmatch(name) is not None
+        and _SECRET_HEADER_NAME_RE.search(name, 2) is not None
+    )
+
+
+def _redact_word(word: str, depth: int) -> str:
+    header, colon, _ = word.partition(":")
+    if colon and _is_secret_header(header):
+        return f"{header}:{_REDACTED}"
+    option, equals, value = word.partition("=")
     if equals and option.startswith("-"):
         if option in _SECRET_VALUE_OPTIONS or _SECRET_WORD_RE.search(option):
             return f"{option}={_REDACTED}"
-        return _redact_urls(word)
+        return f"{option}={_redact_text(value, depth)}"
     assignment = _ASSIGNMENT_RE.match(word)
     if assignment is not None:
         # Environment assignments (``KEY=value``) often carry credentials.
         return f"{assignment.group(1)}={_REDACTED}"
-    return _redact_urls(word)
+    return _redact_text(word, depth)
 
 
-def redact_command(command: str) -> str:
+_PLAIN_COMMAND_RE = re.compile(r"[\w./+-]+")
+
+
+def _first_word_only(command: str) -> str:
+    """The command name, or the assigned name, of a command that is not parsed."""
+    head = command.strip().split(maxsplit=1)
+    if not head:
+        return ""
+    if assignment := _ASSIGNMENT_RE.match(head[0]):
+        return f"{assignment.group(1)}={_REDACTED} {_REDACTED}"
+    return f"{head[0]} {_REDACTED}" if _PLAIN_COMMAND_RE.fullmatch(head[0]) else _REDACTED
+
+
+def redact_command(command: str, *, _depth: int = 0) -> str:
     """Drop credential values from a shell command shown to bots.
 
     Values of ``-u``/``-H``/``--token``-style options, ``KEY=value``
-    assignments, URL userinfo and secret query parameters are replaced. A
-    command that does not split into words keeps only its first word.
+    assignments, URL userinfo and secret query parameters are replaced, also in
+    arguments that are commands themselves (``ssh host "..."``). A command that
+    does not split into words keeps only its first word, if that is a plain name.
     """
+    from omnigent.policies.builtins._shell import (
+        real_invocation_tokens,
+        split_command_segments,
+        unwrap_shell_command,
+    )
+
+    if _depth >= 5:
+        return _REDACTED
     try:
+        if len(command) > _MAX_REDACTED_COMMAND_CHARS:
+            raise ValueError("command too long to redact")
+        segments = split_command_segments(command)
+        if segments and segments != [command.strip()]:
+            parts: list[str] = []
+            offset = 0
+            for segment in segments:
+                start = command.index(segment, offset)
+                parts.extend((command[offset:start], redact_command(segment, _depth=_depth + 1)))
+                offset = start + len(segment)
+            parts.append(command[offset:])
+            # Only copy whitespace and shell operators from the original command.
+            if any(re.search(r"[^\s;|&()]", gap) for gap in parts[::2]):
+                return _REDACTED
+            return "".join(parts)
         words = shlex.split(command)
+        invocation = real_invocation_tokens(words)
+        inner = unwrap_shell_command(invocation) if invocation else None
+        if inner is not None:
+            if inner not in words:
+                return _REDACTED
+            index = words.index(inner, len(words) - len(invocation) + 1)
+            words[index] = redact_command(inner, _depth=_depth + 1)
     except ValueError:
-        head = command.strip().split(maxsplit=1)
-        return f"{head[0]} {_REDACTED}" if head else ""
+        if _depth:
+            return _REDACTED
+        return _first_word_only(command)
     names = {word.rsplit("/", 1)[-1] for word in words}
     client = bool(names & _CREDENTIAL_CLIENTS)
     secret_options = (
@@ -421,7 +542,7 @@ def redact_command(command: str) -> str:
             redacted.append(word)
             hide_next = True
             continue
-        redacted.append(_redact_word(word))
+        redacted.append(_redact_word(word, _depth))
     return shlex.join(redacted)
 
 
@@ -807,7 +928,7 @@ async def _gate(
     if evaluated is None:
         return NOT_GATED
     policy, decision, project_id = evaluated
-    if policy.is_passthrough(tool_name):
+    if not policy.enabled or policy.is_passthrough(tool_name):
         return NOT_GATED
     context = _DecisionContext(
         session_id=session_id, project_id=project_id, tool_name=tool_name, decision=decision
@@ -851,13 +972,15 @@ async def _gate(
         )
         _remember_owner_card(elicitation_id, context)
         return NOT_GATED
+    # Parsing a long command must not hold up the event loop.
+    summary = await asyncio.to_thread(args_summary, tool_input)
     now = int(time.time())
     candidate = Escalation(
         id=elicitation_id,
         session_id=owner_session,
         project_id=project_id,
         tool_name=tool_name,
-        args_summary=json.dumps(args_summary(tool_input), separators=(",", ":")),
+        args_summary=json.dumps(summary, separators=(",", ":")),
         risk_class=decision.risk_class.value,
         rule_id=decision.rule_id,
         policy_hash=decision.policy_hash,

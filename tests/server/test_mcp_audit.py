@@ -195,3 +195,33 @@ async def test_ac_076b_last_seen_updates_at_most_once_per_minute(chat_client, db
     denied = await rpc(chat_client, "tools/list", token=token)
     assert denied.status_code == 401, denied.text
     assert agent_row(db_uri, account["id"]).last_seen_at == seen
+
+
+async def test_failed_calls_audited(chat_client, monkeypatch):
+    seen = []
+
+    async def crash(*args):
+        raise RuntimeError(_MARKER)
+
+    monkeypatch.setattr("omnigent.server.mcp_endpoint._call_tool", crash)
+    monkeypatch.setattr(
+        "omnigent.server.mcp_endpoint.add_audit_attrs", lambda **attrs: seen.append(attrs)
+    )
+    for query, code, reason in [
+        ("", -32603, "internal_error"),
+        ("?toolsets=bogus", -32602, "rpc_error"),
+    ]:
+        response = await chat_client.post(
+            "/mcp" + query,
+            headers=headers_for(JENS, None),
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "list_sessions", "arguments": {}},
+            },
+        )
+        assert response.json()["error"]["code"] == code
+        assert _MARKER not in response.text
+        assert (seen[-1]["outcome"], seen[-1]["error_code"]) == ("error", reason)
+        assert _MARKER not in str(seen)

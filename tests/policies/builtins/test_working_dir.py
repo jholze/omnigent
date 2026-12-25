@@ -317,6 +317,8 @@ def test_background_operator_does_not_hide_the_cd(command: str) -> None:
         '/bin/bash -c "cd /etc"',
         "sh -c 'cd /etc'",
         'eval "cd /etc"',
+        'bash -login -c "cd /etc"',
+        'bash -noprofile -c "cd /etc"',
     ],
 )
 def test_shell_interpreter_wrapping_is_unwrapped(command: str) -> None:

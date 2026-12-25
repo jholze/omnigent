@@ -10192,6 +10192,18 @@ async def _emit_server_routing_decision(
     """
     import uuid
 
+    if cost_at_decision_usd is None:
+        try:
+            conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conversation is not None:
+                cost_at_decision_usd = (conversation.session_usage or {}).get(
+                    "total_cost_usd", 0.0
+                )
+        except Exception:  # noqa: BLE001
+            _logger.warning(
+                "Could not load routing cost for session=%s", session_id, exc_info=True
+            )
+
     rationale = verdict.get("rationale", "")
     applied = verdict.get("applied", True)
     resolved_decision_id = decision_id or str(uuid.uuid4())

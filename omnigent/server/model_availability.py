@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -90,6 +91,9 @@ class Health:
     last_success: float | None = None
     # Quota nearly used up until this time. Read by routing and the UI, never a breaker state.
     low_until: float | None = None
+
+    def unavailable(self, now: float) -> bool:
+        return self.state != "closed" and (self.open_until is None or now < self.open_until)
 
     def blocks(self, now: float) -> bool:
         """Whether this row is open and unexpired at *now*."""
@@ -210,19 +214,27 @@ class AvailabilityRegistry:
             self._rows.pop(target, None)
             self._rows.pop(self._pool(target), None)
 
-    def any_unavailable(self, provider: str, model: str, workspace_id: int | None = None) -> bool:
-        """Return True if any recorded health entry for *provider*+*model* is not closed.
+    def any_unavailable(
+        self,
+        provider: str,
+        model: str,
+        workspace_id: int | None = None,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Return True if any recorded health entry for *provider*+*model* is still unavailable.
 
         When *workspace_id* is given, restricts the check to that workspace's
         targets.  Without it, checks across all workspaces (conservative:
         excludes the model if it is down anywhere — accepted limitation, noted
         in the PR).
         """
+        now = time.time() if now is None else now
         with self._lock:
             return any(
                 t.provider == provider
                 and t.model in (model, "")
-                and h.state != "closed"
+                and h.unavailable(now)
                 and (workspace_id is None or t.workspace == workspace_id)
                 for t, h in self._rows.items()
             )
@@ -416,10 +428,13 @@ class ProviderMonitor:
         health = self.registry.health(target)
         return health.open_until if health.blocks(now) else None
 
-    def preview(self, target: Target, reason: Reason) -> SwitchPreview | None:
-        """The next closed chain entry after *target*, as an unapplied switch."""
+    def preview(
+        self, target: Target, reason: Reason, *, now: float | None = None
+    ) -> SwitchPreview | None:
+        """The next available chain entry after *target*, as an unapplied switch."""
         if not self.settings.max_switches_per_turn or self.settings.provider_allowlist:
             return None
+        now = time.time() if now is None else now
         current = Entry(provider=target.provider, model=target.model)
         matches = [
             name
@@ -438,7 +453,7 @@ class ProviderMonitor:
             candidate = Target(
                 target.tenant, entry.provider, entry.provider, entry.model, entry.quota_pool
             )
-            if self.registry.health(candidate).state == "closed":
+            if not self.registry.health(candidate).unavailable(now):
                 logging.getLogger(__name__).info(
                     "provider failure reason=%s would_switch_to=%s/%s",
                     reason,
@@ -468,7 +483,7 @@ class ProviderMonitor:
             or self.settings.mode != "observe"
         ):
             return None
-        return self.preview(canonical, reason)
+        return self.preview(canonical, reason, now=now)
 
 
 _Candidate = TypeVar("_Candidate")

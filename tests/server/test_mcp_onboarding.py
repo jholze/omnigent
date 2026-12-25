@@ -293,8 +293,9 @@ def test_happy_path_reaches_active_without_storing_a_secret(
     assert _FAKE_SECRET not in detail
 
 
+@pytest.mark.parametrize("status", [None, "suspended", "blocked", "active"])
 def test_secret_submit_stores_nothing_and_can_be_replaced(
-    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    status: str | None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
     monkeypatch.setenv("OMNIGENT_ONBOARDING_ALLOW_CLOCK", "1")
@@ -307,6 +308,14 @@ def test_secret_submit_stores_nothing_and_can_be_replaced(
     service.start(_owner(), account_ref=bot.handle, project_id=project_id, now_us=_NOW)
     service.status(_agent(bot), account_ref=None, project_id=project_id, now_us=_NOW)
     guide = service.get_guide(_agent(bot), project_id)
+    if status:
+        store = OnboardingStore(db_uri)
+        record = store.get(bot.id, project_id)
+        assert record is not None
+        record.status = status
+        record.answers = _answers()
+        record.answers_hash = "previous"
+        store.save(record)
     with pytest.raises(OnboardingError, match="secret_detected"):
         service.submit(
             _agent(bot),
@@ -317,8 +326,9 @@ def test_secret_submit_stores_nothing_and_can_be_replaced(
         )
     stored = OnboardingStore(db_uri).get(bot.id, project_id)
     assert stored is not None
-    assert stored.status == "rejected_auto"
-    assert stored.answers is None
+    assert stored.status == (status or "rejected_auto")
+    assert stored.answers == (_answers() if status else None)
+    assert stored.answers_hash == ("previous" if status else None)
     owner_view = service.status(
         _owner(), account_ref=bot.handle, project_id=project_id, now_us=_NOW + 1
     )
@@ -328,6 +338,17 @@ def test_secret_submit_stores_nothing_and_can_be_replaced(
         _agent(bot), account_ref=None, project_id=project_id, now_us=_NOW + 1
     )
     assert "owner_notices" not in bot_view
+    if status:
+        if status == "suspended":
+            with pytest.raises(OnboardingError, match="invalid_status"):
+                service.submit(
+                    _agent(bot),
+                    project_id=project_id,
+                    guide_hash=guide["guide_hash"],
+                    answers=_answers(),
+                    now_us=_NOW + 2,
+                )
+        return
     replaced = service.submit(
         _agent(bot),
         project_id=project_id,

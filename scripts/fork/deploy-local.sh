@@ -440,7 +440,7 @@ main() {
   # 1. Wheels (built from a detached worktree so the source checkout stays untouched).
   if [ "${rollback}" = 1 ]; then
     [ -d "${wheels}" ] || { echo "no ${wheels} to roll back to" >&2; exit 1; }
-  elif [ ! -f "${wheels}/omnigent-0.18.0.dev0-py3-none-any.whl" ] || [ "$(wheel_count "${wheels}")" -lt 3 ]; then
+  elif ! first_omnigent_wheel "${wheels}" >/dev/null || [ "$(wheel_count "${wheels}")" -lt 3 ]; then
     log "building wheels for ${short} in ${BUILD}"
     git -C "${BUILD}" fetch -q origin main "${sha}" 2>/dev/null || git -C "${BUILD}" fetch -q origin main
     git -C "${BUILD}" checkout -q --detach "${sha}"
