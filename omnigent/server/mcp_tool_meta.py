@@ -76,24 +76,27 @@ READ_ONLY_TOOLS = _names(
     "project_read policy_read session_mcp_list session_access_read sharing_get"
 )
 
-# Reads that can return free text written by users, agents, repositories, GitHub, or
-# files: messages, prompts, descriptions, findings, error details, or opaque settings.
+# Reads that can return text chosen by users, agents, repositories, GitHub, or files,
+# including names, titles, and labels. Their result text is fenced as untrusted data.
 UNTRUSTED_READ_TOOLS = _names(
-    "chat_read chat_unread list_agents list_skills get_session get_session_items "
-    "manage_session_read session_mcp_list get_elicitation approvals_pending "
+    "chat_read chat_unread chat_list_channels chat_list_members "
+    "list_agents list_hosts list_projects list_sessions list_skills "
+    "get_session get_session_items manage_session_read session_mcp_list "
+    "session_access_read get_elicitation approvals_pending "
     "session_files_read session_workspace_read session_github_read "
     "session_comments_list host_fs_read project_read policy_read "
-    "automation_get automation_runs_list onboarding_status"
+    "automation_list automation_get automation_runs_list onboarding_status"
 )
 
-# Reads limited to ids, states, names, titles, and paths, plus the operator's own
-# onboarding guide. Not fenced. Every read tool must be in exactly one of these two sets.
-METADATA_READ_TOOLS = _names(
-    "health info list_hosts list_harnesses list_projects list_sessions "
-    "list_extensions get_extension bot_push_deliveries automation_list "
-    "onboarding_get_guide chat_list_channels chat_list_members "
-    "session_access_read sharing_get"
+# Reads limited to data of the server and its operator. Not fenced.
+# Every read tool must be in exactly one of the three sets.
+SERVER_READ_TOOLS = _names(
+    "health info list_harnesses list_extensions get_extension bot_push_deliveries sharing_get"
 )
+
+# The only unfenced read of written instructions: the bot must follow the operator's guide.
+# Valid only while agents cannot write the guide file; otherwise fence it.
+OPERATOR_GUIDE_TOOLS = _names("onboarding_get_guide")
 
 # Actions that return file contents. ``structuredContent`` carries them verbatim.
 FILE_CONTENT_ACTIONS: dict[str, frozenset[str]] = {

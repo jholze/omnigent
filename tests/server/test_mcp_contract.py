@@ -25,6 +25,7 @@ from tests.server.chat_testkit import (
     build_chat_app,
     create_account,
     headers_for,
+    result_json,
 )
 
 _ALL_FEATURES = "team_chat,agent_onboarding"
@@ -405,7 +406,7 @@ async def test_oversized_results_become_a_valid_truncation_envelope(
         chat_result = await _call(client, "chat_list_channels", {})
     text = result["content"][0]["text"]
     assert len(text.encode()) <= cap
-    envelope = json.loads(text)
+    envelope = result_json(result)
     assert envelope["truncated"] is True
     assert envelope["max_bytes"] == cap
     assert envelope["original_bytes"] > cap
