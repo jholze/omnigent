@@ -37,6 +37,8 @@ from fastapi.responses import JSONResponse, Response
 
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import canonicalize_harness
+from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.server.agent_account_tokens import consume_mcp_request
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.chat_access import principal_kind
@@ -99,7 +101,8 @@ class ToolFailure(Exception):
 
     :param code: Stable machine code such as ``rate_limited`` or ``bot_streak_limit``.
     :param retry_after_seconds: Hint copied into ``structuredContent`` when set.
-    :param hint: What to do next, for a ``rate_limited`` failure.
+    :param hint: What to do next; added to the text and ``structuredContent``.
+    :param retryable: Whether the same call can succeed later, when known.
     """
 
     def __init__(
@@ -110,12 +113,14 @@ class ToolFailure(Exception):
         http_status: int | None = None,
         retry_after_seconds: int | None = None,
         hint: str | None = None,
+        retryable: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.http_status = http_status
         self.retry_after_seconds = retry_after_seconds
         self.hint = hint
+        self.retryable = retryable
 
 
 class _RpcFailure(Exception):
@@ -494,6 +499,13 @@ def tool_definitions() -> list[dict[str, Any]]:
                         "type": "string",
                         "description": (
                             "LLM model for the session. Blank or omitted uses the server default."
+                        ),
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "description": (
+                            "Such as low, medium, high, xhigh, or max. Blank or omitted uses "
+                            "the agent's default."
                         ),
                     },
                     "confirm": {"type": "boolean", "description": _CONFIRM_HELP},
@@ -1022,6 +1034,7 @@ def _tool_error(
     http_status: int | None = None,
     retry_after_seconds: int | None = None,
     hint: str | None = None,
+    retryable: bool | None = None,
 ) -> dict[str, Any]:
     """Tool error with optional structured ``code``, REST status, and retry hint."""
     structured: dict[str, Any] | None = None
@@ -1033,6 +1046,11 @@ def _tool_error(
             structured["retry_after_seconds"] = retry_after_seconds
         if code == ErrorCode.RATE_LIMITED:
             structured.update(_retry_guidance(retry_after_seconds, hint))
+        elif hint is not None:
+            structured["hint"] = hint
+        if retryable is not None:
+            structured["retryable"] = retryable
+        if "hint" in structured:
             message = f"{message} {structured['hint']}"
     return _tool_result(message, is_error=True, structured=structured)
 
@@ -1439,6 +1457,7 @@ async def _perform_call(
                 code=exc.code,
                 retry_after_seconds=exc.retry_after_seconds,
                 hint=exc.hint,
+                retryable=exc.retryable,
             )
         if name in CHAT_TOOL_NAMES and isinstance(data, dict):
             result = _chat_success_result(name, data, version)
@@ -1932,6 +1951,7 @@ def _compact_session(item: Any) -> Any:
         "status": item.get("status"),
         "agent_name": item.get("agent_name"),
         "project_id": item.get("project_id"),
+        "reasoning_effort": item.get("reasoning_effort"),
         "working_directory": working_directory_from_labels(labels),
         "updated_at": item.get("updated_at"),
         "stalled": item.get("stalled", False),
@@ -2305,6 +2325,11 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
     model_override = _blank_to_none(_optional_str(args.get("model_override"), "model_override"))
     if model_override:
         body["model_override"] = model_override
+    reasoning_effort = _blank_to_none(
+        _optional_str(args.get("reasoning_effort"), "reasoning_effort")
+    )
+    if reasoning_effort:
+        body["reasoning_effort"] = reasoning_effort
     return body
 
 
@@ -2381,11 +2406,57 @@ async def _control(api: _Api, args: Mapping[str, Any], event_type: str) -> Any:
     return await api.call("POST", path, body)
 
 
+# These open a menu in the Claude Code terminal, so no turn starts and a waiting call hangs.
+_TERMINAL_MENU_COMMANDS = {
+    "skills": "Call list_skills with this session_id instead.",
+    "plugins": "Manage plugins in the session's terminal instead.",
+    "config": (
+        "Change settings in the session's terminal, or call manage_session_write with action "
+        "update for model_override and reasoning_effort."
+    ),
+    "mcp": "Call session_mcp_list or session_mcp_write instead.",
+    "model": "Call manage_session_write with action update and model_override instead.",
+}
+
+
+async def _reject_terminal_menu_command(api: _Api, session_id: str, text: str) -> None:
+    """Refuse a Claude Code menu command for a ``claude-native`` session before it is queued."""
+    from omnigent.harnesses.claude_native.bridge import _first_slash_command_name
+
+    command = _first_slash_command_name(text)
+    if command not in _TERMINAL_MENU_COMMANDS:
+        return
+    session = await api.call(
+        "GET", _with_query(_session_path(session_id), {"include_items": False})
+    )
+    if not isinstance(session, dict) or _session_harness(session) != "claude-native":
+        return
+    raise ToolFailure(
+        f"/{command} opens a menu in the Claude Code terminal and starts no turn, "
+        "so it was not sent.",
+        code="interactive_command",
+        hint=_TERMINAL_MENU_COMMANDS[command],
+        retryable=False,
+    )
+
+
+def _session_harness(session: Mapping[str, Any]) -> str | None:
+    """The harness a session runs; an unrouted ``auto`` session is named by its wrapper label."""
+    harness = canonicalize_harness(session.get("harness"))
+    if harness and harness != "auto":
+        return harness
+    native = native_coding_agent_for_wrapper_label(
+        (session.get("labels") or {}).get("omnigent.wrapper")
+    )
+    return native.harness if native is not None else harness
+
+
 async def _send_message(api: _Api, args: Mapping[str, Any]) -> Any:
     session_id = _require_id(
         _require_present_str(args.get("session_id"), "session_id"), "session_id"
     )
     text = _require_text(args.get("text"))
+    await _reject_terminal_menu_command(api, session_id, text)
     body = _user_message_event(text)
     path = f"{_session_path(session_id)}/events"
     wait = args.get("wait") is True

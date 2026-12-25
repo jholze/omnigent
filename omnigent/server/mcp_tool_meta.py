@@ -243,6 +243,7 @@ ALIAS_PROPERTIES: dict[str, frozenset[str]] = {
             "project_id",
             "labels",
             "model_override",
+            "reasoning_effort",
             "workspace",
             "host_id",
             "expected_model_override",

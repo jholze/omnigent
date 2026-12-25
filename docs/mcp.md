@@ -168,12 +168,12 @@ URL, so this saves tokens but is not a restriction.
 
 | Consumer | URL | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 20,975 | 5,243 | 61 % |
-| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,169 | 5,042 | 63 % |
-| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,566 | 4,891 | 64 % |
+| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 21,113 | 5,278 | 61 % |
+| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,307 | 5,076 | 62 % |
+| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,704 | 4,926 | 64 % |
 | Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 83 % |
-| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,356 | 2,589 | 81 % |
-| Full admin (default) | `/mcp` | 67 | 53,815 | 13,453 | - |
+| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,494 | 2,623 | 81 % |
+| Full admin (default) | `/mcp` | 67 | 54,071 | 13,517 | - |
 
 **Role presets on the token.** The owner binds a preset to an agent account, and
 the server enforces it for every request with that `ogc_` token. The bot connects
@@ -181,9 +181,9 @@ to plain `/mcp`.
 
 | Preset | Allows | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,259 | 8,814 | 34 % |
+| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,515 | 8,878 | 34 % |
 | `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 62 % |
-| `admin` | The full catalog of an agent account | 65 | 52,582 | 13,145 | 2 % |
+| `admin` | The full catalog of an agent account | 65 | 52,838 | 13,209 | 2 % |
 
 Sizes are the compact JSON of the tool list with all features on and protocol
 `2025-11-25`; tokens are bytes divided by 4. `tests/server/test_mcp_tool_budget.py`
@@ -439,6 +439,51 @@ After the session is created, `manage_session_write` with action `update` and
 default only when the session's current `model_override` still matches the
 `expected_model_override` you supply; see the `manage_session_write` reference below
 for the full conditional-update semantics.
+
+### reasoning_effort
+
+`create_session` accepts an optional `reasoning_effort` and sends it unchanged to
+`POST /v1/sessions`. The server accepts `none`, `minimal`, `low`, `medium`, `high`,
+`xhigh`, `max`, and `ultra`; which of them work depends on the harness and the model.
+Blank or omitted uses the agent's default.
+
+`manage_session_write` with action `update` changes it on a running session through
+`PATCH /v1/sessions/{id}`. `default`, `reset`, `off`, or an empty string clears it:
+
+```json
+{
+  "name": "manage_session_write",
+  "arguments": {
+    "action": "update",
+    "session_id": "…",
+    "reasoning_effort": "high",
+    "confirm": true
+  }
+}
+```
+
+`get_session` and `list_sessions` return `reasoning_effort` when the session has one.
+Action `fork` ignores the argument, as it does `model_override`; the fork keeps the
+source's effort.
+
+### Terminal menu commands in `send_message`
+
+On a `claude-native` session, `/skills`, `/plugins`, `/config`, `/mcp`, and `/model`, alone
+or with arguments, need the Claude Code terminal. No turn would start and a call with
+`wait: true` would hang, so `send_message` refuses them, in a dry run too. Nothing is sent:
+
+```json
+{
+  "code": "interactive_command",
+  "message": "/skills opens a menu in the Claude Code terminal and starts no turn, so it was not sent.",
+  "retryable": false,
+  "hint": "Call list_skills with this session_id instead."
+}
+```
+
+Every other slash command, such as `/effort`, `/compact`, `/clear`, `/code-review`, or a
+custom skill, is sent as written, and so is any text for another harness. The check covers
+`send_message` only, not the first `message` of `create_session`.
 
 ### Schema refresh after deploy
 
