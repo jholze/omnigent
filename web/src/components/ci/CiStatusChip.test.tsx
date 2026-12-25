@@ -1,6 +1,6 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useChatStore } from "@/store/chatStore";
 import { useCiRunsStore } from "@/store/ciRunsStore";
 import { ciRun } from "@/test/ciRunFixtures";
@@ -26,8 +26,8 @@ describe("CiStatusChip", () => {
     useCiRunsStore.setState({
       byConversation: {
         c1: [
-          ciRun({ runId: "a", name: "unit" }),
-          ciRun({ runId: "b", name: "db", percent: 10, total: 100 }),
+          ciRun({ runId: "a", name: "unit", updatedAt: Date.now() / 1000 }),
+          ciRun({ runId: "b", name: "db", updatedAt: Date.now() / 1000, percent: 10, total: 100 }),
         ],
       },
     });
@@ -37,7 +37,7 @@ describe("CiStatusChip", () => {
       />,
     );
     const chip = screen.getByTestId("ci-status-chip");
-    expect(chip).toHaveTextContent("CI 34% · 0 failed");
+    expect(chip).toHaveTextContent("CI 34%");
     expect(chip).toHaveAttribute("data-state-ci", "running");
     await userEvent.click(chip);
     expect(await screen.findAllByTestId("ci-run-card")).toHaveLength(2);
@@ -49,6 +49,51 @@ describe("CiStatusChip", () => {
     render(<CiStatusChip compact />);
     const chip = screen.getByTestId("ci-status-chip-compact");
     expect(chip).toHaveTextContent(/^3$/);
-    expect(chip).toHaveAccessibleName("CI 3 failed. Show test runs");
+    expect(chip).toHaveAccessibleName("CI 3 tests failed. Show test runs");
   });
+});
+
+it("separates checks and tests at the checked revision", async () => {
+  useCiRunsStore.setState({ byConversation: { c1: [ciRun({ status: "passed", failed: 1 })] } });
+  render(
+    <CiStatusChip
+      pullRequests={[
+        {
+          number: 7,
+          repository: "o/r",
+          head_sha: "123456789abc",
+          checks: { failing: 3, pending: 0 },
+        },
+      ]}
+    />,
+  );
+  const chip = screen.getByTestId("ci-status-chip");
+  expect(chip).toHaveTextContent("CI 1 test failed · 3 checks failing");
+  await userEvent.click(chip);
+  expect(await screen.findByText("1234567")).toBeInTheDocument();
+  expect(screen.getByTestId("ci-pr-checks")).toHaveTextContent("3 failing");
+});
+
+it("stalls an open chip after two silent minutes and resets the deadline on a heartbeat", () => {
+  vi.useFakeTimers();
+  try {
+    const { upsert } = useCiRunsStore.getState();
+    upsert("c1", ciRun({ updatedAt: Date.now() / 1000, percent: 100 }));
+    render(<CiStatusChip />);
+    const chip = screen.getByTestId("ci-status-chip");
+    act(() => {
+      vi.advanceTimersByTime(110000);
+    });
+    act(() => upsert("c1", ciRun({ updatedAt: Date.now() / 1000, percent: 100 })));
+    act(() => {
+      vi.advanceTimersByTime(119000);
+    });
+    expect(chip).toHaveTextContent("CI 99%");
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(chip).toHaveTextContent("CI stalled");
+  } finally {
+    vi.useRealTimers();
+  }
 });

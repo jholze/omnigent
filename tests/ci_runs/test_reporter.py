@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shlex
+import signal
 import sys
 import textwrap
 from pathlib import Path
@@ -12,6 +14,7 @@ from omnigent.ci_runs.model import CiRun, summary_line
 from omnigent.ci_runs.pytest_progress import PytestProgress
 from omnigent.ci_runs.reporter import (
     PLUGIN_MODULE,
+    CiRunTracker,
     final_status,
     plugin_environment,
     run_and_report,
@@ -63,7 +66,7 @@ def test_reports_progress_final_state_and_wakes_the_agent(tmp_path: Path) -> Non
 
     runs = [CiRun.model_validate(data) for kind, data in posted if kind == "ci_run"]
     assert runs[0].status == "running" and runs[-1].status == "failed"
-    assert all(item.run_id == "ci_test1" and item.command is None for item in runs)
+    assert all(item.run_id == "ci_test1" and item.command == shlex.join(command) for item in runs)
     kind, wake = posted[-1]
     assert kind == "message" and wake["is_meta"] is True
     text = wake["content"][0]["text"]  # type: ignore[index]
@@ -159,7 +162,14 @@ def test_plugin_environment_appends_to_existing_settings(tmp_path: Path) -> None
 
 @pytest.mark.parametrize(
     ("exit_code", "failed", "expected"),
-    [(0, 0, "passed"), (1, 2, "failed"), (130, 0, "cancelled"), (5, 0, "error"), (2, 0, "error")],
+    [
+        (0, 0, "no_tests"),
+        (0, 2, "failed"),
+        (1, 2, "failed"),
+        (130, 0, "cancelled"),
+        (5, 0, "error"),
+        (2, 0, "error"),
+    ],
 )
 def test_final_status(exit_code: int, failed: int, expected: str) -> None:
     assert final_status(exit_code, PytestProgress(failed=failed)) == expected
@@ -181,3 +191,118 @@ def test_summary_line_is_compact() -> None:
         summary_line(run)
         == "CI DB: error — no tests reported in 41m12s · exit code 5 · log /tmp/l.log"
     )
+
+
+@pytest.mark.parametrize(
+    ("output", "status"),
+    [
+        ("1 failed in 0.1s", "failed"),
+        ("1 error in 0.1s", "failed"),
+        ("collected 0 items", "no_tests"),
+        ("1 skipped in 0.1s", "passed"),
+    ],
+)
+def test_successful_shell_reports_actual_outcome(tmp_path: Path, output: str, status: str) -> None:
+    posted: Posted = []
+    code, run = run_and_report(
+        name="suite",
+        command=_script(tmp_path, f"print({output!r})"),
+        post=_poster(posted),
+        log_path=tmp_path / "run.log",
+    )
+    assert code == 0 and run.status == status
+    assert posted[-1][1]["status"] == status and run.finished_at is not None
+    if status == "no_tests":
+        assert run.percent is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGHUP"])
+def test_signal_closes_run(tmp_path: Path, name: str) -> None:
+    signum = getattr(signal, name)
+    original = signal.getsignal(signum)
+    posted: Posted = []
+    command = _script(
+        tmp_path, f"import os, time; os.kill(os.getppid(), {int(signum)}); time.sleep(3)"
+    )
+    code, run = run_and_report(
+        name=name, command=command, post=_poster(posted), log_path=tmp_path / "run.log"
+    )
+    assert code == 128 + signum and run.status == "cancelled"
+    assert run.finished_at is not None
+    assert [data for _, data in posted if data["status"] != "running"] == [run.model_dump()]
+    assert signal.getsignal(signum) == original
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+def test_an_ignored_hangup_stays_ignored(tmp_path: Path) -> None:
+    """``nohup`` ignores SIGHUP, so closing the terminal must not cancel the run."""
+    original = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        command = _script(
+            tmp_path,
+            """
+            import os, signal
+            os.kill(os.getppid(), signal.SIGHUP)
+            print("1 passed in 0.10s", flush=True)
+            """,
+        )
+        code, run = run_and_report(
+            name="nohup", command=command, post=None, log_path=tmp_path / "run.log"
+        )
+        assert (code, run.status) == (0, "passed")
+        assert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN
+    finally:
+        signal.signal(signal.SIGHUP, original)
+
+
+def test_heartbeat_and_finished_progress(tmp_path: Path) -> None:
+    now = 100.0
+    tracker = CiRunTracker(
+        run_id="ci_test",
+        name="suite",
+        log_path=tmp_path / "run.log",
+        clock=lambda: now,
+        command=["pytest", "a" * 600],
+    )
+    tracker.progress.feed_line("1 passed in 0.1s")
+    running = tracker.snapshot()
+    assert running.percent == 99 and running.eta_seconds is None
+    assert running.command and len(running.command) == 500
+    assert tracker.due(running)
+    now += 11
+    assert not tracker.due(tracker.snapshot())
+    now += 1
+    assert tracker.due(tracker.snapshot())
+    assert tracker.due(tracker.snapshot(status="passed"))
+    now += 20
+    assert not tracker.due(tracker.snapshot(status="passed"))
+
+
+def test_command_scrubbed_before_truncation(tmp_path: Path) -> None:
+    tracker = CiRunTracker(
+        run_id="ci_test",
+        name="suite",
+        log_path=tmp_path / "run.log",
+        command=["pytest", "--password", "example value", "test file.py"],
+    )
+    command = tracker.snapshot().command
+    assert command and "example value" not in command and "'test file.py'" in command
+
+
+def test_heartbeat_during_continuous_output(tmp_path: Path) -> None:
+    from io import StringIO
+
+    output = StringIO()
+    posted: Posted = []
+    command = _script(tmp_path, 'print("log\\n" * 2048 + "1 failed in 0.1s")')
+    _, run = run_and_report(
+        name="verbose",
+        command=command,
+        post=_poster(posted),
+        log_path=tmp_path / "run.log",
+        echo=output,
+        clock=lambda: output.tell() / 100,
+    )
+    assert any(data["status"] == "running" and data["failed"] == 0 for _, data in posted[1:])
+    assert run.status == "failed" and output.getvalue().count("log\n") == 2048

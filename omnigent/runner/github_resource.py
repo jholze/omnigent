@@ -136,8 +136,8 @@ _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", def
 # Always pass --json (bare gh pr view opens a pager); body, comments, reviews,
 # labels, projects, milestone, and the merge fields feed the Summary and Comments tabs.
 _PR_VIEW_FIELDS = (
-    "number,title,state,url,isDraft,author,baseRefName,headRefName,statusCheckRollup,body,comments"
-    ",reviews,reviewRequests,latestReviews,labels,projectItems,milestone"
+    "number,title,state,url,isDraft,author,baseRefName,headRefName,headRefOid,statusCheckRollup,body"
+    ",comments,reviews,reviewRequests,latestReviews,labels,projectItems,milestone"
     ",mergeStateStatus,autoMergeRequest,additions,deletions,changedFiles,updatedAt"
 )
 _PR_REVIEW_FIELDS = frozenset({"reviewRequests", "latestReviews"})
@@ -1980,6 +1980,7 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
             "author": author.get("login") if isinstance(author, dict) else None,
             "base_ref": data.get("baseRefName"),
             "head_ref": data.get("headRefName"),
+            "head_sha": data.get("headRefOid"),
             **_checks_fields(data),
             **_size_fields(data),
             # An empty body is null so the Summary tab shows its empty state.
@@ -2344,7 +2345,7 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
         data, outcome = _pr_json_unless_unchanged(
             root,
             reference,
-            _PR_VIEW_FIELDS + ",headRefOid,baseRefOid,headRepository,headRepositoryOwner",
+            _PR_VIEW_FIELDS + ",baseRefOid,headRepository,headRepositoryOwner",
         )
     info["pr_read"] = outcome.read
     if outcome.reason is not None:

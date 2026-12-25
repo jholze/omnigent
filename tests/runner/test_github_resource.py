@@ -327,6 +327,7 @@ def test_github_info_pr_via_pr_view(repo: Path, monkeypatch: pytest.MonkeyPatch)
         "author": {"login": "alice"},
         "baseRefName": "main",
         "headRefName": "alice/feature",
+        "headRefOid": "abc1234567",
         "statusCheckRollup": [],
     }
     calls: list[tuple[str, ...]] = []
@@ -350,6 +351,7 @@ def test_github_info_pr_via_pr_view(repo: Path, monkeypatch: pytest.MonkeyPatch)
     info = github_info(str(repo))
     assert info["pr"]["number"] == 42
     assert info["pr"]["head_ref"] == "alice/feature"
+    assert info["pr"]["head_sha"] == "abc1234567"
     assert info["pr"]["is_draft"] is True
     assert info["base_ref"] == "main"
     assert info["pr"]["checks_supported"] is True

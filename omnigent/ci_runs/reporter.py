@@ -4,25 +4,33 @@ from __future__ import annotations
 
 import os
 import queue
+import shlex
+import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from pathlib import Path
+from types import FrameType
 from typing import IO, Protocol
 
 from omnigent.ci_runs.model import CI_RUN_EVENT_TYPE, CiRun, summary_line
 from omnigent.ci_runs.pytest_progress import PytestProgress
+from omnigent.cli_diagnostics import redact_secrets
+from omnigent.process_logging import redact_log_text
 
 PLUGIN_DIR = Path(__file__).resolve().parent / "_pytest_plugin"
 PLUGIN_MODULE = "omnigent_ci_pytest"
 EVENTS_ENV = "OMNIGENT_CI_EVENTS"
 REPORT_INTERVAL_SECONDS = 2.0
+HEARTBEAT_SECONDS = 12.0
 _POLL_SECONDS = 0.25
+_MAX_LINES_PER_POLL = 512
 # Exit codes of a run stopped by a signal: shells report 128+N, Popen -N.
-_CANCEL_EXIT_CODES = frozenset({130, 143, -2, -15})
+_CANCEL_EXIT_CODES = frozenset({129, 130, 143, -1, -2, -15})
 
 
 class EventPoster(Protocol):
@@ -58,12 +66,12 @@ def plugin_environment(base: dict[str, str], events_path: Path) -> dict[str, str
 
 def final_status(exit_code: int, progress: PytestProgress) -> str:
     """The run's outcome from the command's exit code and what it reported."""
-    if exit_code == 0:
-        return "passed"
-    if exit_code in _CANCEL_EXIT_CODES:
-        return "cancelled"
     if progress.failed or progress.errors:
         return "failed"
+    if exit_code in _CANCEL_EXIT_CODES:
+        return "cancelled"
+    if exit_code == 0:
+        return "passed" if progress.done else "no_tests"
     return "error"
 
 
@@ -76,11 +84,18 @@ class CiRunTracker:
         run_id: str,
         name: str,
         log_path: Path,
+        command: Sequence[str] = (),
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.run_id = run_id
         self.name = name
         self.log_path = log_path
+        self.command = (
+            redact_secrets(
+                redact_log_text(shlex.join(command), include_whitespace_credentials=True)
+            )[:500]
+            or None
+        )
         self.clock = clock
         self.progress = PytestProgress()
         self.started_at = clock()
@@ -91,6 +106,11 @@ class CiRunTracker:
         """The run as it stands now."""
         now = self.clock()
         progress = self.progress
+        percent = progress.percent
+        if status == "running" and percent is not None:
+            percent = min(percent, 99)
+        elif status == "no_tests":
+            percent = None
         eta: int | None = None
         if status == "running" and progress.percent and 0 < progress.percent < 100:
             elapsed = max(0, now - self.started_at)
@@ -100,7 +120,8 @@ class CiRunTracker:
                 "run_id": self.run_id,
                 "name": self.name,
                 "status": status,
-                "percent": 100 if status == "passed" else progress.percent,
+                "percent": 100 if status == "passed" else percent,
+                "command": self.command,
                 "passed": progress.passed,
                 "failed": progress.failed,
                 "skipped": progress.skipped,
@@ -128,7 +149,11 @@ class CiRunTracker:
             run.errors,
             run.total,
         )
-        if key == self._last_posted and not force:
+        if (
+            key == self._last_posted
+            and not force
+            and (run.is_final or run.updated_at - self._last_posted_at < HEARTBEAT_SECONDS)
+        ):
             return False
         urgent = self._last_posted is None or key[:2] != self._last_posted[:2]
         if (
@@ -141,9 +166,11 @@ class CiRunTracker:
 
 
 def _pump(stream: IO[str], lines: queue.Queue[str | None]) -> None:
-    for line in stream:
-        lines.put(line)
-    lines.put(None)
+    try:
+        for line in stream:
+            lines.put(line)
+    finally:
+        lines.put(None)
 
 
 def wake_message(run: CiRun) -> dict[str, object]:
@@ -176,80 +203,110 @@ def run_and_report(
     log_path.parent.mkdir(parents=True, exist_ok=True)
     events_path = log_path.with_name(f"{log_path.name}.events.jsonl")
     events_path.write_text("", encoding="utf-8")
-    tracker = CiRunTracker(run_id=run_id, name=name, log_path=log_path, clock=clock)
+    tracker = CiRunTracker(
+        run_id=run_id, name=name, log_path=log_path, command=command, clock=clock
+    )
 
     def report(run: CiRun, *, force: bool = False) -> None:
         if post is not None and tracker.due(run, force=force):
             post(CI_RUN_EVENT_TYPE, run.model_dump(mode="json"))
 
-    report(tracker.snapshot())
-    lines: queue.Queue[str | None] = queue.Queue()
-    with (
-        log_path.open("w", encoding="utf-8") as log,
-        events_path.open("r", encoding="utf-8") as events,
-    ):
-        if banner:
-            log.write(banner + "\n")
-        try:
-            process = subprocess.Popen(
-                list(command),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                text=True,
-                errors="replace",
-                bufsize=1,
-                env=plugin_environment(dict(os.environ), events_path),
-            )
-        except OSError as exc:
-            log.write(f"omnigent ci run: cannot start {command[0]!r}: {exc}\n")
-            run = tracker.snapshot(status="error", exit_code=127)
-            report(run, force=True)
-            if notify_agent and post is not None:
-                post("message", wake_message(run))
-            return 127, run
+    interrupted = 0
+
+    def stop(signum: int, _frame: FrameType | None) -> None:
+        nonlocal interrupted
+        interrupted = signum
+
+    def terminate(process: subprocess.Popen[str]) -> None:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def follow(process: subprocess.Popen[str], log: IO[str], events: IO[str]) -> int:
+        lines: queue.Queue[str | None] = queue.Queue()
         assert process.stdout is not None
         reader = threading.Thread(target=_pump, args=(process.stdout, lines), daemon=True)
         reader.start()
         pending_event = ""
         finished = False
-        try:
-            while not finished:
+        while not interrupted:
+            # Always check plugin events and heartbeats, even under continuous output.
+            for index in range(_MAX_LINES_PER_POLL):
+                if interrupted:
+                    break
                 try:
-                    line = lines.get(timeout=_POLL_SECONDS)
+                    line = lines.get(timeout=_POLL_SECONDS if index == 0 else 0)
                 except queue.Empty:
-                    line = ""
-                while line is not None:
-                    if line:
-                        log.write(line)
-                        if echo is not None:
-                            echo.write(line)
-                        tracker.progress.feed_line(line)
-                    try:
-                        line = lines.get_nowait()
-                    except queue.Empty:
-                        break
-                else:
+                    break
+                if line is None:
                     finished = True
-                pending_event += events.read()
-                *complete, pending_event = pending_event.split("\n")
-                for raw in complete:
-                    tracker.progress.feed_plugin_event(raw)
-                log.flush()
-                report(tracker.snapshot())
-            exit_code = process.wait()
+                    break
+                log.write(line)
+                if echo is not None:
+                    echo.write(line)
+                tracker.progress.feed_line(line)
+            exited = finished and process.poll() is not None
+            pending_event += events.read()
+            *complete, pending_event = pending_event.split("\n")
+            for raw in complete:
+                tracker.progress.feed_plugin_event(raw)
+            log.flush()
+            report(tracker.snapshot())
+            if exited:
+                break
+        return 128 + interrupted if interrupted else process.wait()
+
+    exit_code = 1
+    with ExitStack() as handlers:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+                # Under ``nohup`` SIGHUP is already ignored; keep it that way.
+                if sig is not None and signal.getsignal(sig) is not signal.SIG_IGN:
+                    previous = signal.signal(sig, stop)
+                    handlers.callback(signal.signal, sig, previous)
+        try:
+            report(tracker.snapshot())
+            with (
+                log_path.open("w", encoding="utf-8") as log,
+                events_path.open("r", encoding="utf-8") as events,
+            ):
+                if banner:
+                    log.write(banner + "\n")
+                try:
+                    process = subprocess.Popen(
+                        list(command),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        stdin=subprocess.DEVNULL,
+                        text=True,
+                        errors="replace",
+                        bufsize=1,
+                        env=plugin_environment(dict(os.environ), events_path),
+                    )
+                except OSError as exc:
+                    log.write(f"omnigent ci run: cannot start {command[0]!r}: {exc}\n")
+                    exit_code = 127
+                else:
+                    try:
+                        exit_code = follow(process, log, events)
+                    finally:
+                        terminate(process)
         except KeyboardInterrupt:
-            process.terminate()
-            try:
-                exit_code = process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                exit_code = process.wait()
-            exit_code = 130
-    run = tracker.snapshot(status=final_status(exit_code, tracker.progress), exit_code=exit_code)
-    report(run, force=True)
-    if notify_agent and post is not None:
-        post("message", wake_message(run))
+            interrupted = signal.SIGINT
+        finally:
+            if interrupted:
+                exit_code = 128 + interrupted
+            run = tracker.snapshot(
+                status="cancelled" if interrupted else final_status(exit_code, tracker.progress),
+                exit_code=exit_code,
+            )
+            report(run, force=True)
+            if notify_agent and post is not None:
+                post("message", wake_message(run))
     return exit_code, run
 
 
