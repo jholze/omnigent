@@ -12,9 +12,10 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Callable
+from typing import Literal
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
@@ -28,11 +29,18 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores.bot_push_store import BotPushStore, PushAccount
-from omnigent.stores.chat_store import AccountStatus, ChatAgentAccount, ChatStore
+from omnigent.stores.chat_store import (
+    AccountStatus,
+    AgentAccountLimits,
+    ChatAgentAccount,
+    ChatStore,
+)
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
 _PROJECT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
+# Same names as ``mcp_tool_meta.MCP_PRESETS``.
+McpPreset = Literal["lead", "observer", "admin"]
 CallerResolver = Callable[[Request], str]
 AuditAttrs = Callable[..., None]
 
@@ -45,16 +53,26 @@ class AgentAccountBody(BaseModel):
     webhook_url: str | None = None
     # Allowed project ids. Omitted or null is unscoped; an empty list is 400.
     project_ids: list[str] | None = None
+    # MCP role preset. Omitted or null keeps the full tool catalog.
+    mcp_preset: McpPreset | None = None
 
 
 class AgentAccountScopeBody(BaseModel):
-    """``PATCH /v1/agent-accounts/{id}``.
+    """``PATCH /v1/agent-accounts/{id}``. Pass at least one field.
 
-    ``project_ids`` is required. A list scopes the account; an explicit
-    ``null`` removes the scope; an empty list is 400.
+    An omitted field keeps its value. ``project_ids``: a list scopes the
+    account; an explicit ``null`` removes the scope; an empty list is 400.
+    ``mcp_preset``: a role preset, or ``null`` for the full tool catalog.
     """
 
-    project_ids: list[str] | None
+    project_ids: list[str] | None = None
+    mcp_preset: McpPreset | None = None
+
+    @model_validator(mode="after")
+    def _require_a_field(self) -> AgentAccountScopeBody:
+        if not self.model_fields_set:
+            raise ValueError("pass project_ids or mcp_preset")
+        return self
 
 
 class AgentAccountResponse(BaseModel):
@@ -69,6 +87,8 @@ class AgentAccountResponse(BaseModel):
     secret_version: int
     # Allowed project ids, or null when the account is unscoped.
     project_ids: list[str] | None = None
+    # MCP role preset, or null when the account sees the full tool catalog.
+    mcp_preset: str | None = None
 
 
 class AgentAccountCreatedResponse(BaseModel):
@@ -148,6 +168,7 @@ def _agent_account_response(account: ChatAgentAccount) -> AgentAccountResponse:
         token_prefix=account.token_prefix,
         secret_version=account.secret_version,
         project_ids=list(account.project_ids) if account.project_ids is not None else None,
+        mcp_preset=account.mcp_preset,
     )
 
 
@@ -237,6 +258,7 @@ def register_agent_account_routes(
             handle,
             webhook_url=webhook,
             project_ids=project_ids,
+            mcp_preset=body.mcp_preset,
         )
         if result.status is AccountStatus.HANDLE_TAKEN:
             raise OmnigentError("handle already exists", code=ErrorCode.CONFLICT)
@@ -303,18 +325,24 @@ def register_agent_account_routes(
     async def update_agent_account_scope(
         request: Request, account_id: str, body: AgentAccountScopeBody
     ) -> AgentAccountResponse:
-        """Replace the project allow-list (FR-111). Every refusal leaves it unchanged.
+        """Replace the project allow-list (FR-111), the MCP role preset, or both.
+
+        Every refusal leaves the account unchanged. An omitted field keeps its value.
 
         ``[]`` is 400. A project the caller does not own is 404. ``null``
         returns the account to unscoped owner rights.
         """
         caller = resolve_caller(request)
         _require_human(caller)
-        project_ids = _validate_project_ids(body.project_ids)
+        limits: AgentAccountLimits = {}
+        if "project_ids" in body.model_fields_set:
+            limits["project_ids"] = _validate_project_ids(body.project_ids)
+        if "mcp_preset" in body.model_fields_set:
+            limits["mcp_preset"] = body.mcp_preset
         if not _PROJECT_ID_RE.fullmatch(account_id):
             raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
         result = await asyncio.to_thread(
-            chat_store.set_agent_account_projects, account_id, caller, project_ids
+            chat_store.update_agent_account_limits, account_id, caller, **limits
         )
         if result.status is AccountStatus.NOT_FOUND:
             raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
@@ -324,12 +352,20 @@ def register_agent_account_routes(
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if result.account is None:
             raise OmnigentError("agent account was not updated", code=ErrorCode.INTERNAL_ERROR)
-        _audit_account(
-            "chat.agent_account.scope",
-            account_id=result.account.id,
-            owner_id=caller,
-            outcome="scoped" if project_ids is not None else "unscoped",
-        )
+        if "project_ids" in limits:
+            _audit_account(
+                "chat.agent_account.scope",
+                account_id=result.account.id,
+                owner_id=caller,
+                outcome="scoped" if limits["project_ids"] is not None else "unscoped",
+            )
+        if "mcp_preset" in limits:
+            _audit_account(
+                "chat.agent_account.mcp_preset",
+                account_id=result.account.id,
+                owner_id=caller,
+                outcome=limits["mcp_preset"] or "cleared",
+            )
         return _agent_account_response(result.account)
 
     async def _revoke(caller: str, account_id: str) -> None:

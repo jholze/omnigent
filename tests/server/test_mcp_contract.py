@@ -119,7 +119,7 @@ def _assert_contract(tools: list[dict[str, Any]]) -> None:
             assert isinstance(annotations[key], bool), (name, key)
         if annotations["readOnlyHint"]:
             assert annotations["destructiveHint"] is False, name
-        assert len(tool["description"]) <= 250, (name, len(tool["description"]))
+        assert len(tool["description"]) <= 240, (name, len(tool["description"]))
         schema = tool["inputSchema"]
         assert "anyOf" not in schema and "oneOf" not in schema, name
         assert schema["additionalProperties"] is False, name

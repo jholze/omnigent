@@ -157,6 +157,58 @@ are subject to the same restriction for the requested action. Use
 `admin`, `automations`, `onboarding`, `chat`, or `bot_push` to narrow the
 catalog and allowed calls further. These options preserve caller permissions.
 
+### Toolset profiles and role presets
+
+Every client pays for `tools/list` in its context before the first message. Pick
+the smallest catalog that covers the job. There are two ways, and they can be
+combined: a tool must pass both.
+
+**Profiles in the URL.** Opt-in, chosen by the client. A client can change its
+URL, so this saves tokens but is not a restriction.
+
+| Consumer | URL | Tools | Bytes | ~Tokens | Saved |
+| --- | --- | --- | --- | --- | --- |
+| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 20,225 | 5,056 | 62 % |
+| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,098 | 5,024 | 62 % |
+| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,495 | 4,873 | 63 % |
+| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,315 | 2,328 | 82 % |
+| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,285 | 2,571 | 81 % |
+| Full admin (default) | `/mcp` | 67 | 53,065 | 13,266 | - |
+
+**Role presets on the token.** The owner binds a preset to an agent account, and
+the server enforces it for every request with that `ogc_` token. The bot connects
+to plain `/mcp`.
+
+| Preset | Allows | Tools | Bytes | ~Tokens | Saved |
+| --- | --- | --- | --- | --- | --- |
+| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 34,509 | 8,627 | 35 % |
+| `observer` | Every read tool, no write tool | 35 | 20,272 | 5,068 | 62 % |
+| `admin` | The full catalog of an agent account | 65 | 51,832 | 12,958 | 2 % |
+
+Sizes are the compact JSON of the tool list with all features on and protocol
+`2025-11-25`; tokens are bytes divided by 4. `tests/server/test_mcp_tool_budget.py`
+fails when a catalog grows past its limit.
+
+```bash
+# New account. The admin CLI takes --mcp-preset lead.
+curl -X POST https://<server>/v1/agent-accounts \
+  -H "Authorization: Bearer <human-token>" -H "Content-Type: application/json" \
+  -d '{"handle":"lead-bot","display_name":"Lead","mcp_preset":"lead"}'
+
+# Existing account. null removes the preset; project_ids stays as it is.
+curl -X PATCH https://<server>/v1/agent-accounts/<account-id> \
+  -H "Authorization: Bearer <human-token>" -H "Content-Type: application/json" \
+  -d '{"mcp_preset":"observer"}'
+```
+
+* An account without a preset, and every human token, keeps the full catalog.
+* A change applies to the next request. Rotating the token keeps the preset. Only the owner can change it, never the bot.
+* A refused call does nothing and returns `toolset_not_enabled` (`lead`, or a tool outside `?toolsets=`) or `read_only_mode` (`observer`, or a write under `?read_only=true`). The message says what to change. The old mixed-action names follow the same rules.
+* The token also works on `/v1/chat/*`. There an `observer` can only read, and a `lead` cannot use the bot-push write routes under `/v1/chat/agent-accounts`. The answer is `403 out_of_scope`.
+* An `observer` cannot submit onboarding answers. Finish onboarding first, then set the preset.
+* A preset limits the tools of the token, not what a session does. A `lead` can still start a session whose agent writes files or runs commands. Use project scope and approval policies for that.
+* An unknown stored value permits nothing.
+
 `confirm` must be the boolean `true`. Omitting it is a dry-run. A non-boolean
 value, including the string `"true"` and the number `1`, is refused with
 `invalid_arguments` (see below), not silently treated as a dry-run.

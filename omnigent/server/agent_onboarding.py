@@ -932,7 +932,7 @@ def onboarding_tool_definitions() -> list[dict[str, Any]]:
     """Tool descriptors added to ``tools/list`` when onboarding is enabled."""
     confirm = {
         "type": "boolean",
-        "description": "Perform the change. Default false returns a dry run and writes nothing.",
+        "description": "true performs the change; false (default) only previews it.",
     }
     account = {"type": "string", "description": "Agent account handle or id."}
     project = {"type": "string", "description": "Project id in the account scope."}
@@ -957,8 +957,8 @@ def onboarding_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "onboarding_start",
-            "Open onboarding for an account and project. Idempotent. Orchestrator or owner. "
-            "Dry-run unless confirm is true.",
+            "Open onboarding for an account and project; repeating it is safe. Orchestrator or "
+            "owner only. Dry-run unless confirm is true.",
             {
                 "account": account,
                 "project_id": project,
@@ -970,9 +970,9 @@ def onboarding_tool_definitions() -> list[dict[str, Any]]:
         ),
         _tool(
             "onboarding_submit_answers",
-            "Submit questionnaire answers for the caller's own account; a secret in "
-            "answers is rejected. Optional callback_url (https) receives bot pushes; "
-            "the first one returns the signing secret once. Dry-run unless confirm is true.",
+            "Submit the caller's own questionnaire answers; a secret in them is rejected. "
+            "Optional callback_url (https) receives bot pushes; the first one returns the "
+            "signing secret once. Dry-run unless confirm is true.",
             {
                 "project_id": project,
                 "guide_hash": {"type": "string"},

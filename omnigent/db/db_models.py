@@ -3407,6 +3407,8 @@ class SqlChatAgentAccount(OmnigentBase):
     revoked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # JSON list of allowed project ids. NULL is unscoped; an empty list denies all.
     project_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # MCP role preset (lead, observer, admin). NULL is the full catalog.
+    mcp_preset: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Bot push (ADR-0012): target type, encrypted Bearer value, JSON event list
     # (NULL is all events), and the signing-secret derivation versions.
     callback_type: Mapped[str | None] = mapped_column(String(32), nullable=True)

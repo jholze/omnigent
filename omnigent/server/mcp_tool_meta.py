@@ -126,6 +126,18 @@ OPEN_WORLD_TOOLS = _names(
 # Never allowed for an agent token, so not advertised to one.
 AGENT_HIDDEN_TOOLS = frozenset({"onboarding_approve", "bot_push_rotate_secret"})
 
+# Role presets an owner can bind to an agent account (``mcp_preset``). ``admin`` is
+# the full agent catalog; ``observer`` is every read tool.
+MCP_PRESETS = ("lead", "observer", "admin")
+
+# Writes a lead may use. Every other write is refused, including new ones.
+_LEAD_WRITES = _names(
+    "create_session send_message interrupt_turn stop_session answer_elicitation "
+    "manage_session_write session_github_write session_comments_write "
+    "chat_post chat_open_dm chat_mark_read onboarding_submit_answers"
+)
+LEAD_TOOLS = (READ_ONLY_TOOLS - {"policy_read"}) | _LEAD_WRITES
+
 # Old mixed-action tool names kept as hidden aliases for backward compatibility.
 # These are not advertised in tools/list but tools/call still routes them.
 MIXED_ALIASES = frozenset(
@@ -343,6 +355,33 @@ def catalog_order(name: str) -> tuple[int, str]:
 def is_read_only(name: str) -> bool:
     """Whether calling *name* can never change state."""
     return name in READ_ONLY_TOOLS
+
+
+def preset_allows(preset: str | None, name: str) -> bool:
+    """Whether role *preset* permits the canonical tool *name*.
+
+    ``None`` is an account without a preset. An unknown value permits nothing.
+    """
+    if preset is None or preset == "admin":
+        return True
+    if preset == "observer":
+        return name in READ_ONLY_TOOLS
+    return preset == "lead" and name in LEAD_TOOLS
+
+
+def preset_allows_chat_route(preset: str | None, method: str, path: str) -> bool:
+    """Whether role *preset* permits a direct ``/v1/chat`` request.
+
+    The token also works there, so the same limits hold: an observer only
+    reads, and a lead may not use the bot-push account routes to write.
+    """
+    if preset is None or preset == "admin":
+        return True
+    if preset not in MCP_PRESETS:
+        return False
+    if method in ("GET", "HEAD"):
+        return True
+    return preset == "lead" and not path.startswith("/v1/chat/agent-accounts")
 
 
 def alias_canonical(

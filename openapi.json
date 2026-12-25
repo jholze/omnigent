@@ -69,6 +69,22 @@
             "title": "Handle",
             "type": "string"
           },
+          "mcp_preset": {
+            "anyOf": [
+              {
+                "enum": [
+                  "lead",
+                  "observer",
+                  "admin"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Preset"
+          },
           "project_ids": {
             "anyOf": [
               {
@@ -140,6 +156,17 @@
             "title": "Id",
             "type": "string"
           },
+          "mcp_preset": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Preset"
+          },
           "owner_id": {
             "title": "Owner Id",
             "type": "string"
@@ -208,8 +235,24 @@
         "type": "object"
       },
       "AgentAccountScopeBody": {
-        "description": "`PATCH /v1/agent-accounts/{id}`.\n\n`project_ids` is required. A list scopes the account; an explicit\n`null` removes the scope; an empty list is 400.",
+        "description": "`PATCH /v1/agent-accounts/{id}`. Pass at least one field.\n\nAn omitted field keeps its value. `project_ids`: a list scopes the\naccount; an explicit `null` removes the scope; an empty list is 400.\n`mcp_preset`: a role preset, or `null` for the full tool catalog.",
         "properties": {
+          "mcp_preset": {
+            "anyOf": [
+              {
+                "enum": [
+                  "lead",
+                  "observer",
+                  "admin"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Preset"
+          },
           "project_ids": {
             "anyOf": [
               {
@@ -225,9 +268,6 @@
             "title": "Project Ids"
           }
         },
-        "required": [
-          "project_ids"
-        ],
         "title": "AgentAccountScopeBody",
         "type": "object"
       },
@@ -20908,7 +20948,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111). Every refusal leaves it unchanged.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
+        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
         "operationId": "update_agent_account_scope_v1_agent_accounts__account_id__patch",
         "parameters": [
           {
@@ -21901,7 +21941,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111). Every refusal leaves it unchanged.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
+        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
         "operationId": "update_agent_account_scope_v1_chat_agent_accounts__account_id__patch",
         "parameters": [
           {
