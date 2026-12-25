@@ -159,6 +159,7 @@ _AGENT_SCOPE_SELECT = (
     "chat_agent_accounts.secret_version, chat_agent_accounts.webhook_url, "
     "chat_agent_accounts.created_at, chat_agent_accounts.last_seen_at, "
     "chat_agent_accounts.revoked_at, chat_agent_accounts.project_ids, "
+    "chat_agent_accounts.mcp_preset, "
     "chat_agent_accounts.callback_type, chat_agent_accounts.callback_auth, "
     "chat_agent_accounts.push_events, chat_agent_accounts.push_secret_version, "
     "chat_agent_accounts.push_secret_previous_version, "
