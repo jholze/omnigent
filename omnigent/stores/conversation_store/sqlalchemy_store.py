@@ -7058,6 +7058,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
+        effort_mirrored: bool = False,
     ) -> ConversationUpdateResult | None:
         """
         Update mutable fields on a conversation.
@@ -7148,8 +7149,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             elif reasoning_effort is not None:
                 reasoning_effort_changed = overrides["reasoning_effort"] != reasoning_effort
                 overrides["reasoning_effort"] = reasoning_effort
-                # An explicit write takes the effort over from Smart Routing.
-                overrides["reasoning_effort_source"] = None
+                # An explicit write takes the effort over from Smart Routing; a
+                # terminal reporting the routed one back does not.
+                if reasoning_effort_changed or not effort_mirrored:
+                    overrides["reasoning_effort_source"] = None
                 overrides_changed = True
             if _unset_model_override:
                 model_override_changed = overrides["model_override"] is not None
@@ -7494,15 +7497,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             overrides = _decode_session_overrides(row.session_overrides)
             changed = False
             for key, (expected, original) in settings.items():
-                if overrides.get(key) == expected and expected != original:
+                if overrides.get(key) != expected:
+                    continue
+                if expected != original:
                     overrides[key] = original
-                    if key == "reasoning_effort":
-                        overrides["reasoning_effort_source"] = (
-                            EFFORT_SOURCE_SMART_ROUTING
-                            if previous.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING
-                            else None
-                        )
                     changed = True
+                if key == "reasoning_effort":
+                    # A refused write of the same value still took the source over.
+                    source = (
+                        EFFORT_SOURCE_SMART_ROUTING
+                        if previous.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING
+                        else None
+                    )
+                    changed = changed or overrides["reasoning_effort_source"] != source
+                    overrides["reasoning_effort_source"] = source
             if changed:
                 row.session_overrides = _encode_session_overrides(overrides)
                 row.updated_at = now_epoch()

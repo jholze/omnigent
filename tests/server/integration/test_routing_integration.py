@@ -1476,6 +1476,7 @@ async def _dispatch_native_turn(
     *,
     model: str,
     routing_client: Any = None,  # type: ignore[explicit-any]
+    extra_data: dict[str, Any] | None = None,  # type: ignore[explicit-any]
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Send one web message into a native pane with the router returning *model*.
 
@@ -1484,6 +1485,7 @@ async def _dispatch_native_turn(
     :param model: Model the fake router picks for this turn.
     :param routing_client: Routing-client double to use, so a caller can read
         back what was offered. ``None`` builds one returning *model*.
+    :param extra_data: More fields of the message's data block.
     :returns: The last routing-decision item's data and the forwarded bodies.
     """
     forwarded: list[dict[str, Any]] = []
@@ -1502,7 +1504,11 @@ async def _dispatch_native_turn(
     )
     body = SessionEventInput(
         type="message",
-        data={"role": "user", "content": [{"type": "input_text", "text": "refactor auth"}]},
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "refactor auth"}],
+            **(extra_data or {}),
+        },
     )
     async with httpx.AsyncClient(
         base_url="http://runner.test", transport=httpx.MockTransport(_handler)
@@ -2313,6 +2319,40 @@ async def test_an_auto_harness_outage_leaves_the_route_once_label_unclaimed(
     assert routed.labels.get(ROUTING_DECISION_LABEL_KEY)
 
 
+def _effort_router(effort: str) -> FakeRoutingClient:
+    return FakeRoutingClient(
+        RoutingResult(
+            model=ROUTED_MODEL, rationale="r", harness="claude_code", reasoning_effort=effort
+        )
+    )
+
+
+async def _claude_pane(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, name: str
+) -> tuple[Any, SqlAlchemyConversationStore]:
+    """A claude-native child pane on a server with effort routing on."""
+    from omnigent.runtime.routing_settings import RoutingSettings
+
+    # ``_dispatch_native_turn`` builds its caps with the default settings.
+    monkeypatch.setattr(
+        "omnigent.server.smart_routing.routing_settings",
+        lambda *_: RoutingSettings(effort_routing=True),
+    )
+    child, conv_store = await _native_child(
+        client,
+        db_uri,
+        agent_name=name,
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    # The pane's picker lists the routed model, so later turns can switch to it.
+    monkeypatch.setitem(
+        orchestration_module._model_options_cache,
+        child.id,
+        [{"id": "opus", "model": ROUTED_MODEL}],
+    )
+    return child, conv_store
+
+
 @pytest.mark.parametrize("explicit", [None, "low"])
 async def test_native_pane_gets_the_routed_effort_with_the_message(
     client: httpx.AsyncClient,
@@ -2320,32 +2360,73 @@ async def test_native_pane_gets_the_routed_effort_with_the_message(
     monkeypatch: pytest.MonkeyPatch,
     explicit: str | None,
 ) -> None:
-    from omnigent.runtime.routing_settings import RoutingSettings
-
-    child, conv_store = await _native_child(
-        client,
-        db_uri,
-        agent_name=f"effort-{explicit}",
-        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
-    )
+    child, conv_store = await _claude_pane(client, db_uri, monkeypatch, f"effort-{explicit}")
     if explicit is not None:
         child = conv_store.update_conversation(child.id, reasoning_effort=explicit)
-    # ``_dispatch_native_turn`` builds its caps with the default settings.
-    monkeypatch.setattr(
-        "omnigent.server.smart_routing.routing_settings",
-        lambda *_: RoutingSettings(effort_routing=True),
-    )
-    router = FakeRoutingClient(
-        RoutingResult(
-            model=ROUTED_MODEL, rationale="r", harness="claude_code", reasoning_effort="high"
-        )
-    )
     decision, forwards = await _dispatch_native_turn(
-        child, conv_store, model=ROUTED_MODEL, routing_client=router
+        child, conv_store, model=ROUTED_MODEL, routing_client=_effort_router("high")
     )
     # An explicit effort is already the pane's own, so nothing is typed.
     assert [f.get("reasoning") for f in forwards] == [
-        None if explicit else {"effort": "high", "routed": "true"}
+        None if explicit else {"effort": "high", "routed": "true", "changed": "true"}
     ]
     expected = ("low", "caller") if explicit else ("high", "smart_routing")
     assert (decision.reasoning_effort, decision.reasoning_effort_source) == expected
+
+
+async def test_a_mirrored_routed_effort_stays_routed_and_can_change_again(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The typed ``/effort`` comes back from the transcript as a session update."""
+    from omnigent.harnesses.claude_native import forwarder
+    from omnigent.harnesses.claude_native.bridge import ClaudeTranscriptItem
+
+    child, conv_store = await _claude_pane(client, db_uri, monkeypatch, "effort-mirror")
+
+    async def turn(effort: str) -> dict[str, Any]:
+        """Route one message, then mirror the effort the pane was told to take."""
+        _decision, forwards = await _dispatch_native_turn(
+            conv_store.get_conversation(child.id),
+            conv_store,
+            model=ROUTED_MODEL,
+            routing_client=_effort_router(effort),
+        )
+        return forwards[-1]["reasoning"]
+
+    async def mirror(effort: str) -> tuple[str | None, str | None]:
+        item = ClaudeTranscriptItem(
+            source_id=f"{effort}:0:slash_command",
+            item_type="slash_command",
+            data={"agent": "claude", "kind": "command", "name": "effort", "arguments": effort},
+            response_id="resp_1",
+        )
+        await forwarder._maybe_sync_effort_from_slash_command(
+            client, session_id=child.id, item=item
+        )
+        stored = conv_store.get_conversation(child.id)
+        return stored.reasoning_effort, stored.reasoning_effort_source
+
+    assert (await turn("high"))["effort"] == "high"
+    assert await mirror("high") == ("high", "smart_routing")
+    # Unchanged pick: the pane already has it.
+    assert await turn("high") == {"effort": "high", "routed": "true"}
+    assert await turn("low") == {"effort": "low", "routed": "true", "changed": "true"}
+    assert await mirror("low") == ("low", "smart_routing")
+    # A level the person picks in the terminal is theirs.
+    assert await mirror("medium") == ("medium", "caller")
+
+
+async def test_routing_leaves_the_pane_alone_when_the_message_names_an_effort(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child, conv_store = await _claude_pane(client, db_uri, monkeypatch, "effort-message")
+    decision, forwards = await _dispatch_native_turn(
+        child,
+        conv_store,
+        model=ROUTED_MODEL,
+        routing_client=_effort_router("high"),
+        extra_data={"reasoning": {"effort": "low"}},
+    )
+    assert "routed" not in (forwards[-1].get("reasoning") or {})
+    assert decision.reasoning_effort is None
+    assert conv_store.get_conversation(child.id).reasoning_effort is None

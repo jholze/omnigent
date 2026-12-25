@@ -1863,7 +1863,10 @@ class OpenAIAgentsSDKExecutor(Executor):
                 extra = dict(base_config.extra)
                 if extra.get("reasoning_effort"):
                     extra["reasoning_effort"] = fallback.fit_effort(
-                        extra["reasoning_effort"], harness="openai-agents", model=alternate_model
+                        extra["reasoning_effort"],
+                        harness="openai-agents",
+                        model=alternate_model,
+                        routed=extra.get("reasoning_effort_routed") is True,
                     )
                 turn_config = replace(base_config, model=alternate_model, extra=extra)
             async with contextlib.aclosing(

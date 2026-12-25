@@ -3876,7 +3876,12 @@ async def test_routes_carry_a_fitted_effort_only_while_enabled(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("params", "expected"),
-    [({"reasoning_effort": "low"}, "low"), ({"reasoning_effort": 3}, None), (None, None)],
+    [
+        ({"reasoning_effort": "low"}, "low"),
+        ({"reasoning_effort": 3}, None),
+        ({"score": float("nan")}, None),
+        (None, None),
+    ],
 )
 async def test_external_router_may_send_an_effort_in_params(
     params: dict[str, object] | None, expected: str | None
@@ -3890,7 +3895,7 @@ async def test_external_router_may_send_an_effort_in_params(
         selection["params"] = params
 
     def handler(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"route_selection": [selection]})
+        return httpx.Response(200, content=json.dumps({"route_selection": [selection]}))
 
     client = ExternalRoutingClient(base_url="https://host/v1", router_name="task_v0")
     with _patch_httpx(httpx.MockTransport(handler)):

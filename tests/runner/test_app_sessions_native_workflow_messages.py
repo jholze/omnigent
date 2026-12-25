@@ -1324,9 +1324,13 @@ async def test_forwarded_reasoning_effort_reaches_the_harness() -> None:
         assert hc.posted_bodies, "harness never received the second turn"
         assert hc.posted_bodies[0].get("reasoning") == {"effort": "low"}
 
-        # ``reasoning_cleared`` skips the remembered effort; a routed mark is kept.
+        # ``reasoning_cleared`` skips the remembered effort for the turn or for
+        # good; a routed mark is kept.
         for fields, expected in (
-            ({"reasoning_cleared": True}, None),
+            ({"reasoning_cleared": "turn"}, None),
+            ({}, {"effort": "low"}),
+            ({"reasoning_cleared": "session"}, None),
+            ({}, None),
             (
                 {"reasoning": {"effort": "high", "routed": "true"}},
                 {"effort": "high", "routed": "true"},

@@ -1383,7 +1383,8 @@ async def test_routed_effort_applies_only_without_an_explicit_one(
         await client.patch(f"/v1/sessions/{sid}", json={"reasoning_effort": explicit})
     await _send(client, sid)
     expected = (explicit, "caller") if explicit else ("high", "smart_routing")
-    assert captured["body"]["reasoning"] == {"effort": expected[0]}
+    routed = {} if explicit else {"routed": "true"}
+    assert captured["body"]["reasoning"] == {"effort": expected[0], **routed}
     snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
     listed = (await client.get("/v1/sessions")).json()["data"]
     row = next(item for item in listed if item["id"] == sid)
@@ -1426,7 +1427,7 @@ async def test_a_turn_only_effort_is_not_stored_and_a_dropped_one_is_cleared(
     verdict: dict[str, Any] = {"quota_filtered": True, "reasoning_effort": "high"}
     sid = await _routed_session(client, monkeypatch, verdict)
     await _send(client, sid)
-    assert captured["body"]["reasoning"] == {"effort": "high"}
+    assert captured["body"]["reasoning"] == {"effort": "high", "routed": "true"}
     assert (await client.get(f"/v1/sessions/{sid}")).json()["reasoning_effort"] is None
 
     from omnigent.runtime import get_conversation_store
@@ -1442,7 +1443,7 @@ async def test_a_turn_only_effort_is_not_stored_and_a_dropped_one_is_cleared(
     await _send(client, sid)
     # The runner is told to forget it: it would reuse a remembered effort.
     assert "reasoning" not in captured["body"]
-    assert captured["body"]["reasoning_cleared"] is True
+    assert captured["body"]["reasoning_cleared"] == "session"
     assert (await client.get(f"/v1/sessions/{sid}")).json()["reasoning_effort"] is None
 
 
@@ -1494,7 +1495,8 @@ async def test_turn_only_failover_refits_the_effort(
     await _send(client, sid)
     assert captured["body"]["model_override"] == "medium-model"
     assert captured["body"].get("reasoning") == forwarded
-    assert ("reasoning_cleared" in captured["body"]) is (forwarded is None)
+    # Only this turn drops it, so the runner must keep what it remembers.
+    assert captured["body"].get("reasoning_cleared") == ("turn" if forwarded is None else None)
     assert (await client.get(f"/v1/sessions/{sid}")).json()["reasoning_effort"] == "high"
     (decision,) = await _fallback_decisions(client, sid)
     assert decision.get("reasoning_effort") == (forwarded or {}).get("effort")

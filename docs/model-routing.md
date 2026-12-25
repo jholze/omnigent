@@ -85,7 +85,8 @@ the server starts.
   learned pick and a router that names no effort leave the default in place.
 - **What is kept.** An effort from the caller always wins: on create, by
   `PATCH`, in the composer, over MCP, in the message itself, from the agent
-  spec, or in the terminal's launch arguments. Clearing it (`default`) allows
+  spec, in the terminal (`/effort`), or in its launch arguments. A native
+  terminal does not read the effort of a message; routing then picks none. Clearing it (`default`) allows
   routing to pick again the next time the session is routed. A session whose
   model is already pinned is not routed again.
 - **What is applied.** The pick is fitted to the harness and model: an alias

@@ -2433,3 +2433,10 @@ async def test_run_turn_types_only_a_routed_effort_before_the_message(
         assert events == [TurnComplete(response=None)]
     # The unchanged effort is not typed again for the second message.
     assert calls == [*typed, "one", "two"]
+
+    # Set or cleared elsewhere in between, the same effort has to be typed again.
+    calls.clear()
+    config = ExecutorConfig(extra={**extra, "reasoning_effort_changed": True})
+    messages = [{"role": "user", "content": "three"}]
+    _ = [event async for event in executor.run_turn(messages, [], "", config)]
+    assert calls == [*typed, "three"]

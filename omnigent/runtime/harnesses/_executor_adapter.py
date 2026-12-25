@@ -294,8 +294,9 @@ class ExecutorAdapter(HarnessApp):
             effort = request.reasoning.get("effort")
             if effort:
                 extra["reasoning_effort"] = effort
-                if request.reasoning.get("routed") == "true":
-                    extra["reasoning_effort_routed"] = True
+                for mark in ("routed", "changed"):
+                    if request.reasoning.get(mark) == "true":
+                        extra[f"reasoning_effort_{mark}"] = True
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
         # FR-005 Only executors with a fallback plan read the shared health snapshot.

@@ -206,15 +206,15 @@ async def test_inactive_plan_is_identical(monkeypatch, block):
 # AC-001, AC-005 A primary the server knows is exhausted gets no request at all.
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("caps", "effort", "sent"),
+    ("caps", "effort", "sent", "routed"),
     [
-        (None, None, None),
-        (None, "max", "xhigh"),
-        ({"small": {"fallback": "medium", "unsupported": ["high"]}}, "high", "medium"),
-        ({"small": {"unsupported": ["high"]}}, "high", None),
+        (None, None, None, False),
+        (None, "max", "xhigh", True),
+        ({"small": {"fallback": "medium", "unsupported": ["high"]}}, "high", "medium", False),
+        ({"small": {"unsupported": ["high"]}}, "high", None, False),
     ],
 )
-async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch, caps, effort, sent):
+async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch, caps, effort, sent, routed):
     from omnigent.inner.executor import ExecutorConfig, FallbackDecision, TurnComplete
     from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
     from omnigent.runtime.workflow import _configure_sdk_fallback
@@ -275,6 +275,7 @@ async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch, caps, eff
                 ExecutorConfig(
                     extra={"provider_health": health}
                     | ({"reasoning_effort": effort} if effort else {})
+                    | ({"reasoning_effort_routed": True} if routed else {})
                 ),
             )
         ]
@@ -286,5 +287,7 @@ async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch, caps, eff
         # The effort is refitted to the fallback model, and recorded when it changed.
         assert efforts == [sent]
         assert decision.get("reasoning_effort") == sent
+        source = "smart_routing" if routed else "caller"
+        assert decision.get("reasoning_effort_source") == (source if sent else None)
     finally:
         await executor.close()

@@ -1865,11 +1865,15 @@ class ConversationStore(ABC):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
+        effort_mirrored: bool = False,
     ) -> ConversationUpdateResult | None:
         """Update a conversation and report requested model-setting changes.
 
         ``label_updates`` merges labels atomically with model and effort
         settings; omitted labels remain unchanged.
+
+        ``effort_mirrored`` marks an effort a terminal reports back: resending
+        the stored value then keeps who chose it.
 
         The returned change flags describe only the explicitly requested
         ``reasoning_effort`` and ``model_override`` updates. A request that

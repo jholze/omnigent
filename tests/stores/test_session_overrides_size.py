@@ -86,3 +86,31 @@ def test_refused_effort_update_restores_the_routed_source(
         "low",
         "smart_routing",
     )
+
+
+def test_a_mirrored_effort_keeps_the_source_only_while_unchanged(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    conv = store.create_conversation(reasoning_effort="high", reasoning_effort_routed=True)
+    for effort, mirrored, source in (
+        ("high", True, "smart_routing"),
+        ("low", True, "caller"),
+        ("low", True, "caller"),
+    ):
+        result = store.update_conversation_with_changes(
+            conv.id, reasoning_effort=effort, effort_mirrored=mirrored
+        )
+        assert result.conversation.reasoning_effort_source == source
+
+
+def test_a_refused_resend_of_the_routed_effort_restores_its_source(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    previous = store.create_conversation(reasoning_effort="high", reasoning_effort_routed=True)
+    attempted = store.update_conversation(previous.id, reasoning_effort="high")
+    assert attempted.reasoning_effort_source == "caller"
+    store.restore_session_settings_if_matches(previous.id, previous=previous, attempted=attempted)
+    restored = store.get_conversation(previous.id)
+    assert restored.reasoning_effort_source == "smart_routing"

@@ -8816,6 +8816,9 @@ def _build_native_terminal_message_event(
     # an effort the runner merely remembers never does.
     if routed_effort is not None:
         event["reasoning"] = {"effort": routed_effort, "routed": "true"}
+        if routed_effort != conv.reasoning_effort:
+            # The pane's effort was set or cleared since its last routed one.
+            event["reasoning"]["changed"] = "true"
     return event
 
 
@@ -9517,6 +9520,13 @@ def _effort_with_message(conv: Conversation, message_effort: str | None) -> str 
     return message_effort
 
 
+def _effort_named_in(data: Mapping[str, Any]) -> str | None:
+    """The effort a message names for its own turn, if any."""
+    reasoning = data.get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    return effort if isinstance(effort, str) and effort else None
+
+
 async def _settle_routed_effort(
     session_id: str,
     conv: Conversation,
@@ -9857,12 +9867,7 @@ async def _forward_event_to_runner(
         except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
             _logger.warning("Quota pre-check tenant unavailable for session=%s", session_id)
     # The effort this turn is forwarded with; routing and failover may change it.
-    _message_reasoning = forwarded_data.get("reasoning")
-    _message_effort = (
-        _message_reasoning.get("effort") if isinstance(_message_reasoning, dict) else None
-    )
-    if not isinstance(_message_effort, str) or not _message_effort:
-        _message_effort = None
+    _message_effort = _effort_named_in(forwarded_data)
     _turn_effort = _effort_with_message(conv, _message_effort)
     if conv.harness_override == "auto" and body.type == "message":
         from omnigent.server.smart_routing import (
@@ -10179,6 +10184,18 @@ async def _forward_event_to_runner(
     # Forward the persisted create-time effort on every downward event, like
     # model_override above. Safe and idempotent: the runner reads the body as a
     # raw dict (extra keys ignored) and the value never changes after create.
+    _settled_verdict = _auto_card_verdict or _verdict or {}
+    _turn_effort_source = _settled_verdict.get("reasoning_effort_source") or (
+        conv.reasoning_effort_source
+        if _message_effort is None or _turn_effort != _message_effort
+        else EFFORT_SOURCE_CALLER
+    )
+    # Routing dropped the stored effort for good, not for this turn only.
+    _stored_effort_dropped = (
+        conv.reasoning_effort is not None
+        and _turn_effort is None
+        and not _settled_verdict.get("quota_filtered")
+    )
     if _precheck.model_override is not None and _turn_effort is not None:
         # The fallback model may not take the effort the session was set to.
         _fallback_effort = clamp_effort_to_target(
@@ -10201,20 +10218,20 @@ async def _forward_event_to_runner(
                     _verdict_with_effort(
                         _precheck.card[1],
                         _fallback_effort,
-                        EFFORT_SOURCE_CALLER
-                        if _message_effort is not None
-                        else conv.reasoning_effort_source or EFFORT_SOURCE_SMART_ROUTING,
+                        _turn_effort_source,
                     ),
                 )
     if _turn_effort is not None:
         # The message's own block is forwarded as sent unless its effort changed.
         if _message_effort is None or _turn_effort != _message_effort:
             runner_body["reasoning"] = {"effort": _turn_effort}
+            if _turn_effort_source == EFFORT_SOURCE_SMART_ROUTING:
+                runner_body["reasoning"]["routed"] = "true"
     elif conv.reasoning_effort is not None or _message_effort is not None:
         # The runner would otherwise reuse the effort it remembers. A separate
         # key, because an older runner would hand any effort value to the harness.
         runner_body.pop("reasoning", None)
-        runner_body["reasoning_cleared"] = True
+        runner_body["reasoning_cleared"] = "session" if _stored_effort_dropped else "turn"
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -11054,7 +11071,11 @@ async def _dispatch_session_event_to_runner_impl(
                         )
                     # Another pane has no way to take an effort mid-session, so
                     # none is recorded for it.
-                    if _native_verdict is not None and _harness in _ROUTED_EFFORT_PANES:
+                    if _native_verdict is not None and _effort_named_in(body.data) is not None:
+                        # The pane does not read the message's effort, but routing
+                        # must not put another one in its place.
+                        _native_verdict = _verdict_with_effort(_native_verdict, None, None)
+                    elif _native_verdict is not None and _harness in _ROUTED_EFFORT_PANES:
                         if (
                             "reasoning_effort" not in _native_verdict
                             and conv.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING

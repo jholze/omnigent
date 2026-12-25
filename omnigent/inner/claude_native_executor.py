@@ -483,6 +483,9 @@ class ClaudeNativeExecutor(Executor):
         # custom slot; anything else is ignored and the pane keeps its model.
         wanted_model_arg = self._model_command_arg(wanted_model)
         routed_effort = _routed_effort(config)
+        if config is not None and config.extra.get("reasoning_effort_changed") is True:
+            # Something else set the pane's effort since this process typed one.
+            self._applied_effort = None
         try:
             with telemetry.span("claude_native.inject"):
                 hold_deadline: float | None = None

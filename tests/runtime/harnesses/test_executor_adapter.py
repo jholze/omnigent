@@ -2789,9 +2789,10 @@ async def test_executor_adapter_builds_config_from_request() -> None:
     assert captured["model"] is None
 
     # An effort Smart Routing picked for this message is marked as such.
-    request.reasoning = {"effort": "medium", "routed": "true"}
+    request.reasoning = {"effort": "medium", "routed": "true", "changed": "true"}
     await adapter.run_turn(request, ctx)
     assert captured["extra"]["reasoning_effort_routed"] is True
+    assert captured["extra"]["reasoning_effort_changed"] is True
 
 
 @pytest.mark.asyncio

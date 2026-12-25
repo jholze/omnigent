@@ -2107,7 +2107,8 @@ class ExternalRoutingClient:
             return None
         selected = out.route_selection[0].route_option
         # Router-specific extras travel in ``params``; most routers send none.
-        effort = json_format.MessageToDict(out.route_selection[0].params).get("reasoning_effort")
+        # An absent or non-string value reads as empty.
+        effort = out.route_selection[0].params.fields["reasoning_effort"].string_value
         if not selected.model:
             self.last_error = "router returned an empty model"
             return None
@@ -2115,7 +2116,7 @@ class ExternalRoutingClient:
             RoutePick(
                 model=selected.model,
                 harness=selected.harness or None,
-                reasoning_effort=effort if isinstance(effort, str) else None,
+                reasoning_effort=effort or None,
             ),
             harnesses,
             available_models,
