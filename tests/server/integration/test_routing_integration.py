@@ -1432,17 +1432,20 @@ async def _native_child(
     db_uri: str,
     *,
     agent_name: str,
+    executor: dict[str, Any] | None = None,  # type: ignore[explicit-any]
 ) -> tuple[Any, SqlAlchemyConversationStore]:
     """Create a claude-native sub-agent under a Smart Routing parent.
 
     :param client: Test HTTP client.
     :param db_uri: Store URI for the conversation store.
     :param agent_name: Agent name to create the parent session with.
+    :param executor: Executor block of the agent's spec, e.g. to name the pane's
+        own harness.
     :returns: The child conversation row and the store it lives in.
     """
     from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
 
-    agent = await create_test_agent(client, name=agent_name)
+    agent = await create_test_agent(client, name=agent_name, executor=executor)
     parent = await client.post(
         "/v1/sessions",
         json={"agent_id": agent["id"], "cost_control_mode_override": "on"},
@@ -2308,3 +2311,41 @@ async def test_an_auto_harness_outage_leaves_the_route_once_label_unclaimed(
     assert routed is not None
     assert routed.model_override == GPT_MODEL
     assert routed.labels.get(ROUTING_DECISION_LABEL_KEY)
+
+
+@pytest.mark.parametrize("explicit", [None, "low"])
+async def test_native_pane_gets_the_routed_effort_with_the_message(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    explicit: str | None,
+) -> None:
+    from omnigent.runtime.routing_settings import RoutingSettings
+
+    child, conv_store = await _native_child(
+        client,
+        db_uri,
+        agent_name=f"effort-{explicit}",
+        executor={"type": "omnigent", "config": {"harness": "claude-native"}},
+    )
+    if explicit is not None:
+        child = conv_store.update_conversation(child.id, reasoning_effort=explicit)
+    # ``_dispatch_native_turn`` builds its caps with the default settings.
+    monkeypatch.setattr(
+        "omnigent.server.smart_routing.routing_settings",
+        lambda *_: RoutingSettings(effort_routing=True),
+    )
+    router = FakeRoutingClient(
+        RoutingResult(
+            model=ROUTED_MODEL, rationale="r", harness="claude_code", reasoning_effort="high"
+        )
+    )
+    decision, forwards = await _dispatch_native_turn(
+        child, conv_store, model=ROUTED_MODEL, routing_client=router
+    )
+    # An explicit effort is already the pane's own, so nothing is typed.
+    assert [f.get("reasoning") for f in forwards] == [
+        None if explicit else {"effort": "high", "routed": "true"}
+    ]
+    expected = ("low", "caller") if explicit else ("high", "smart_routing")
+    assert (decision.reasoning_effort, decision.reasoning_effort_source) == expected

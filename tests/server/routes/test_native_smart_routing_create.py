@@ -2522,3 +2522,49 @@ def test_routed_spelling_types_a_managed_picker_row_verbatim() -> None:
         )
     finally:
         _orchestration._model_options_cache.pop("conv_managed", None)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "extra", "expected"),
+    [
+        (True, {}, ("high", "smart_routing")),
+        (True, {"reasoning_effort": "low"}, ("low", "caller")),
+        (True, {"terminal_launch_args": ["--effort", "low"]}, (None, None)),
+        (False, {}, (None, None)),
+    ],
+)
+@pytest.mark.parametrize("auto", [True, False])
+async def test_native_create_takes_the_routed_effort_only_when_open(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    auto: bool,
+    enabled: bool,
+    extra: dict[str, Any],
+    expected: tuple[str | None, str | None],
+) -> None:
+    from omnigent.runtime.routing_settings import RoutingSettings
+
+    wrappers = await _native_wrappers(client, db_uri)
+    router = FakeRoutingClient(
+        RoutingResult(
+            model=CLAUDE_MODEL, rationale="r", harness="claude-native", reasoning_effort="high"
+        )
+    )
+    caps = _caps_with(router, oss=False)
+    caps.routing_settings = RoutingSettings(effort_routing=enabled)
+    body = {
+        "agent_id": wrappers["claude-native"],
+        "cost_control_mode_override": "on",
+        "smart_routing_message": ROUTING_MESSAGE,
+        **({"harness_override": "auto"} if auto else {}),
+        **extra,
+    }
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        created = await client.post("/v1/sessions", json=body)
+    assert created.status_code == 201, created.text
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
+    assert conv is not None and conv.model_override == CLAUDE_MODEL
+    assert (conv.reasoning_effort, conv.reasoning_effort_source) == expected
+    (decision,) = _routing_decision_items(db_uri, conv.id)
+    recorded = (decision.get("reasoning_effort"), decision.get("reasoning_effort_source"))
+    assert recorded == expected

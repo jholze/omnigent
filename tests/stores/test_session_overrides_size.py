@@ -38,3 +38,51 @@ def test_decoding_no_stored_overrides_returns_a_new_all_unset_dict(raw: str | No
     assert list(first.items()) == [(key, None) for key in _SESSION_OVERRIDE_KEYS]
     first["model_override"] = "changed"
     assert decode_session_overrides(raw)["model_override"] is None
+
+
+def test_routed_effort_yields_to_an_explicit_one(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    conv = store.create_conversation()
+    assert conv.reasoning_effort_source is None
+    assert store.set_routed_reasoning_effort(conv.id, "low") == ("low", "smart_routing")
+    assert store.set_routed_reasoning_effort(conv.id, "high") == ("high", "smart_routing")
+    # The same value set explicitly takes it over, and routing leaves it alone.
+    updated = store.update_conversation(conv.id, reasoning_effort="high")
+    assert updated.reasoning_effort_source == "caller"
+    assert store.set_routed_reasoning_effort(conv.id, "low") == ("high", "caller")
+    # Clearing hands the choice back.
+    store.update_conversation(conv.id, _unset_reasoning_effort=True)
+    assert store.set_routed_reasoning_effort(conv.id, "low") == ("low", "smart_routing")
+    assert store.set_routed_reasoning_effort(conv.id, None) == (None, None)
+    assert store.set_routed_reasoning_effort("0" * 32, "low") is None
+
+
+def test_effort_source_follows_create_and_fork(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    routed = store.create_conversation(reasoning_effort="low", reasoning_effort_routed=True)
+    explicit = store.create_conversation(reasoning_effort="low")
+    assert routed.reasoning_effort_source == "smart_routing"
+    assert explicit.reasoning_effort_source == "caller"
+    assert store.fork_conversation(routed.id).reasoning_effort_source == "smart_routing"
+    pinned = store.fork_conversation(
+        routed.id, override_reasoning_effort="high", override_reasoning_effort_set=True
+    )
+    assert (pinned.reasoning_effort, pinned.reasoning_effort_source) == ("high", "caller")
+
+
+def test_refused_effort_update_restores_the_routed_source(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    previous = store.create_conversation(reasoning_effort="low", reasoning_effort_routed=True)
+    attempted = store.update_conversation(previous.id, reasoning_effort="high")
+    store.restore_session_settings_if_matches(previous.id, previous=previous, attempted=attempted)
+    restored = store.get_conversation(previous.id)
+    assert (restored.reasoning_effort, restored.reasoning_effort_source) == (
+        "low",
+        "smart_routing",
+    )
