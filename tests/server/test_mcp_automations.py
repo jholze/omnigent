@@ -766,7 +766,9 @@ async def test_run_now_is_limited_per_project_of_the_automation(
     _ok(await _call(client, "automation_run_now", first))
     error = _fail(await _call(client, "automation_run_now", same_project))
     assert error["code"] == "rate_limited"
-    assert "in this project" in error["hint"]
+    assert "per project" in error["hint"]
+    missing = {"automation_id": "f" * 32, "confirm": True}
+    assert _fail(await _call(client, "automation_run_now", missing))["http_status"] == 404
     _ok(await _call(client, "automation_run_now", other_project))
 
 

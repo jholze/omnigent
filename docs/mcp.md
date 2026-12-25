@@ -168,12 +168,12 @@ URL, so this saves tokens but is not a restriction.
 
 | Consumer | URL | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 20,296 | 5,074 | 62 % |
-| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,169 | 5,042 | 62 % |
-| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,566 | 4,891 | 63 % |
-| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 82 % |
+| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 20,975 | 5,243 | 61 % |
+| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,169 | 5,042 | 63 % |
+| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,566 | 4,891 | 64 % |
+| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 83 % |
 | Smallest useful set | `/mcp?toolsets=core` | 14 | 10,356 | 2,589 | 81 % |
-| Full admin (default) | `/mcp` | 67 | 53,136 | 13,284 | - |
+| Full admin (default) | `/mcp` | 67 | 53,815 | 13,453 | - |
 
 **Role presets on the token.** The owner binds a preset to an agent account, and
 the server enforces it for every request with that `ogc_` token. The bot connects
@@ -181,9 +181,9 @@ to plain `/mcp`.
 
 | Preset | Allows | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 34,580 | 8,645 | 35 % |
-| `observer` | Every read tool, no write tool | 35 | 20,301 | 5,075 | 62 % |
-| `admin` | The full catalog of an agent account | 65 | 51,903 | 12,975 | 2 % |
+| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,259 | 8,814 | 34 % |
+| `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 62 % |
+| `admin` | The full catalog of an agent account | 65 | 52,582 | 13,145 | 2 % |
 
 Sizes are the compact JSON of the tool list with all features on and protocol
 `2025-11-25`; tokens are bytes divided by 4. `tests/server/test_mcp_tool_budget.py`
@@ -286,8 +286,9 @@ counts as the tool it stands for.
 * The token of an agent account is the account, so rotating it does not reset a window.
   Two connectors of one person are separate when they send different `Authorization`
   headers. Without that header, all callers signed in as the same person share a window.
-* The project is that of the root session, the `project_id` (or parent) of
-  `create_session`, or the automation's project. Work outside any project shares one
+* The project is that of the root session, for `create_session` that of the parent's root
+  session or else the `project_id`, or the automation's project. Every spelling of an id
+  counts as the same id. Work outside any project shares one
   window per token.
 * The windows live in the server process and are empty after a restart. The window of 120
   requests per agent account and the chat post limit apply in addition.
@@ -298,10 +299,10 @@ header, and the audit row records `error_code=rate_limited`:
 ```json
 {
   "code": "rate_limited",
-  "message": "create_session is limited to 10 confirmed calls per 60 seconds for this token in this project.",
+  "message": "create_session is limited to 10 confirmed calls per 60 seconds for this token, counted per project.",
   "retryable": true,
   "retry_after_seconds": 42,
-  "hint": "Wait 42 seconds, then retry this create_session call once. The limit counts only this token in this project."
+  "hint": "Wait 42 seconds, then retry this create_session call once. The limit is for this token, counted per project."
 }
 ```
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import jsonschema
 import pytest
 
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
@@ -74,6 +75,9 @@ async def test_ac_092a_tools_call_over_the_limit_is_a_tool_error(
     assert error["retryable"] is True
     assert error["retry_after_seconds"] == error["retry_after_s"]
     assert f"Wait {error['retry_after_s']} seconds" in error["hint"]
+    listed = await rpc(chat_client, "tools/list", user=JENS, protocol="2025-06-18")
+    schemas = {tool["name"]: tool.get("outputSchema") for tool in listed.json()["result"]["tools"]}
+    jsonschema.validate(result["structuredContent"], schemas["chat_post"])
     read = await chat_client.get(
         f"/v1/chat/channels/{billing}/messages", headers=headers_for(JENS)
     )

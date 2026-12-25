@@ -245,6 +245,52 @@ async def test_projects_and_sessions_of_one_token_are_separate(
     assert not _refused(await _call(chat_client, "create_session", in_b, token))
 
 
+async def test_another_spelling_of_an_id_is_the_same_budget(
+    chat_client: httpx.AsyncClient,
+    db_uri: str,
+    backend: _Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_LIMIT_SEND_MESSAGE_RPM", "1")
+    monkeypatch.setenv("OMNIGENT_MCP_LIMIT_CREATE_SESSION_RPM", "1")
+
+    def spellings(value: str) -> list[str]:
+        return [
+            value.upper(),
+            f"{value[:8]}-{value[8:]}",
+            f"conv_{value}",
+            f"{value[:31]}-{value[31:]}",
+        ]
+
+    session_id = _session(db_uri, _PROJECT_A)
+    for tool, key, value, rest in (
+        ("create_session", "project_id", _PROJECT_A, {"agent_name": "x"}),
+        ("send_message", "session_id", session_id, {"text": "hi"}),
+        ("send_message", "session_id", "f" * 32, {"text": "hi"}),
+    ):
+        assert not _refused(await _call(chat_client, tool, {**rest, key: value}))
+        for other in spellings(value):
+            assert _refused(await _call(chat_client, tool, {**rest, key: other})), other
+
+
+async def test_a_refusal_does_not_tell_whether_a_session_exists(
+    chat_client: httpx.AsyncClient,
+    db_uri: str,
+    backend: _Backend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_LIMIT_SEND_MESSAGE_RPM", "1")
+    token = await _bot(chat_client, "bot-a")
+    messages = set()
+    for session_id in (_session(db_uri, _PROJECT_A), _session(db_uri), "f" * 32):
+        send = {"session_id": session_id, "text": "hi"}
+        assert not _refused(await _call(chat_client, "send_message", send, token))
+        refused = await _call(chat_client, "send_message", send, token)
+        assert _refused(refused)
+        messages.add(refused["structuredContent"]["message"])
+    assert len(messages) == 1
+
+
 async def test_two_connectors_of_one_person_are_separate(
     chat_client: httpx.AsyncClient, backend: _Backend, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -295,7 +341,7 @@ async def test_waiting_sends_are_capped_per_token_and_project(
         error = refused["structuredContent"]
         assert error["retryable"] is True
         assert error["retry_after_seconds"] == limits.WAIT_SLOT_RETRY_SECONDS
-        assert "send_message" in error["hint"] and "in this project" in error["hint"]
+        assert "send_message" in error["hint"] and "per project" in error["hint"]
         assert not _refused(await send(in_a[2], first, wait=False))
 
         # Another project and another token keep their own slots.

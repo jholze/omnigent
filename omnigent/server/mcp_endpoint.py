@@ -69,6 +69,7 @@ from omnigent.server.mcp_untrusted import encode_json, untrusted_text, untrusted
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.util.uuid import normalize_uuid
 from omnigent.version import VERSION
 
 _logger = logging.getLogger(__name__)
@@ -1244,30 +1245,45 @@ def _token_key(request: Request, auth_provider: AuthProvider | None) -> str:
     return f"{user_id}\n{hashlib.sha256(credential.encode()).hexdigest()}"
 
 
+_BUDGET_SCOPE_TEXT = {
+    "create_session": ", counted per project",
+    "automation_run_now": ", counted per project",
+    "send_message": ", counted per project and session",
+    "session_workspace_write": ", counted per project and session",
+    "session_github_write": ", counted per project and session",
+    "bot_push_retry": "",
+}
+
+
 async def _budget_target(
     request: Request,
     auth_provider: AuthProvider | None,
     tool: str,
     args: Mapping[str, Any],
 ) -> tuple[str | None, str | None]:
-    """The session and project a limited call acts on, where it has them."""
+    """The session and project a limited call acts on, where it has them.
+
+    Ids are normalized, so another spelling of one id is not another budget.
+    An automation the caller cannot read fails here as the run itself would.
+    """
     from omnigent.server.agent_onboarding import session_and_root_project
+    from omnigent.server.mcp_extensions import _automation_path
 
     if tool == "create_session":
-        project_id = args.get("project_id")
-        if isinstance(project_id, str) and project_id.strip():
-            return None, project_id.strip()
         parent = args.get("parent_session_id")
-        return None, (await asyncio.to_thread(session_and_root_project, parent))[1]
+        _parent_id, inherited = await asyncio.to_thread(session_and_root_project, parent)
+        project_id = args.get("project_id")
+        named = normalize_uuid(project_id.strip()) if isinstance(project_id, str) else None
+        return None, inherited or named
     if tool == "automation_run_now":
-        automation_id = args.get("automation_id")
-        if isinstance(automation_id, str) and automation_id:
-            path = f"/v1/scheduled-tasks/{quote(automation_id, safe='')}"
-            with contextlib.suppress(ToolFailure):
-                task = await _Api(request, auth_provider).call("GET", path)
-                return None, task.get("project_id") if isinstance(task, dict) else None
-        return None, None
-    return await asyncio.to_thread(session_and_root_project, args.get("session_id"))
+        if not _automations_enabled(request):
+            return None, None
+        task = await _Api(request, auth_provider).call("GET", _automation_path(args))
+        return None, task.get("project_id") if isinstance(task, dict) else None
+    session_id = args.get("session_id")
+    stored_id, project_id = await asyncio.to_thread(session_and_root_project, session_id)
+    named = normalize_uuid(session_id) if isinstance(session_id, str) else None
+    return stored_id or named, project_id
 
 
 @contextlib.asynccontextmanager
@@ -1294,19 +1310,20 @@ async def _tool_budget(
         return
     session_id, project_id = await _budget_target(request, auth_provider, tool, args)
     token_scope = f"{_token_key(request, auth_provider)}\n{project_id or ''}"
-    where = "this token in this project" if project_id else "this token outside any project"
     with hold_wait_slot(token_scope) if waits else contextlib.nullcontext(True) as acquired:
         if not acquired:
             raise _budget_refusal(
                 request,
-                f"{tool} with wait: true is limited to {max_waits} calls at once for {where}.",
-                where,
+                f"{tool} with wait: true is limited to {max_waits} calls at once for this token, "
+                "counted per project.",
+                "this token, counted per project",
                 WAIT_SLOT_RETRY_SECONDS,
                 f"retry this {tool} call, or send it without wait and poll get_session_items",
             )
         retry_after = consume_mcp_tool(tool, f"{token_scope}\n{session_id or ''}")
         if retry_after is not None:
-            scope = f"{where}, per session" if session_id else where
+            # Fixed text: it must not tell whether a foreign session exists.
+            scope = "this token" + _BUDGET_SCOPE_TEXT[tool]
             raise _budget_refusal(
                 request,
                 f"{tool} is limited to {limit} confirmed calls per 60 seconds for {scope}.",
@@ -1325,7 +1342,7 @@ def _budget_refusal(
         message,
         code=ErrorCode.RATE_LIMITED,
         retry_after_seconds=seconds,
-        hint=f"Wait {seconds} seconds, then {action}. The limit counts only {scope}.",
+        hint=f"Wait {seconds} seconds, then {action}. The limit is for {scope}.",
     )
 
 
