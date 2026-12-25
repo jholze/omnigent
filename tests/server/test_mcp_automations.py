@@ -748,6 +748,30 @@ async def test_ac_aut_023_run_now_on_paused_task_returns_202_payload_and_records
     assert [run["id"] for run in runs] == [payload["run_id"]]
 
 
+async def test_run_now_is_limited_per_project_of_the_automation(
+    client: httpx.AsyncClient, agent_id: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_LIMIT_AUTOMATION_RUN_RPM", "1")
+    projects = SqlAlchemyProjectStore(db_uri)
+    tasks = []
+    for name, owner_project in (("a1", "a"), ("a2", "a"), ("b1", "b")):
+        project_id = owner_project * 32
+        if projects.get(project_id, user_id=JENS) is None:
+            projects.create(project_id, owner_project, JENS)
+        tasks.append(await _rest_create(client, agent_id, name=name, project_id=project_id))
+    first, same_project, other_project = (
+        {"automation_id": task["id"], "confirm": True} for task in tasks
+    )
+
+    _ok(await _call(client, "automation_run_now", first))
+    error = _fail(await _call(client, "automation_run_now", same_project))
+    assert error["code"] == "rate_limited"
+    assert "per project" in error["hint"]
+    missing = {"automation_id": "f" * 32, "confirm": True}
+    assert _fail(await _call(client, "automation_run_now", missing))["http_status"] == 404
+    _ok(await _call(client, "automation_run_now", other_project))
+
+
 async def test_ac_aut_023_run_now_session_is_new_top_level_with_the_tasks_agent(
     db_uri: str,
 ) -> None:

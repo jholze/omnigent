@@ -1117,26 +1117,31 @@ def _gate_conversation_store() -> Any | None:
         return None
 
 
-def _session_root_project_id(session_id: object) -> str | None:
-    """Return the project of *session_id*'s root session, as ``session_in_scope`` reads it."""
+def session_and_root_project(session_id: object) -> tuple[str | None, str | None]:
+    """Return the stored id of *session_id* and its root session's project.
+
+    The project is read as ``session_in_scope`` reads it.
+    """
     from omnigent.server.agent_project_scope import _root_conversation
 
     session_text = _text(session_id)
     if session_text is None:
-        return None
+        return None, None
     store = _gate_conversation_store()
     if store is None:
-        return None
+        return None, None
     try:
         conversation = store.get_conversation(session_text)
         root = None if conversation is None else _root_conversation(store, conversation)
     except Exception:  # noqa: BLE001 — a lookup failure stays fail-closed
-        _logger.info("onboarding gate could not read the session project")
-        return None
+        _logger.info("could not read the project of a session")
+        return None, None
     project_id = getattr(root, "project_id", None)
-    if isinstance(project_id, str) and project_id:
-        return project_id
-    return None
+    return getattr(conversation, "id", None), project_id or None
+
+
+def _session_root_project_id(session_id: object) -> str | None:
+    return session_and_root_project(session_id)[1]
 
 
 def reject_blocked_write(

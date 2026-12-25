@@ -3,7 +3,8 @@
 Agent accounts share one 120-request window across ``/mcp`` and
 ``/v1/chat/*``. An in-process call from ``/mcp`` into ``/v1/chat`` is not
 counted again. Posts have a separate 30-per-minute window per principal
-and channel. Limits are per process.
+and channel. Expensive MCP tools have their own windows and a cap on waiting
+sends, keyed by the caller's scope. Limits are per process.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ import math
 import os
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 _WINDOW_SECONDS = 60.0
 _DEFAULT_AGENT_RPM = 120
@@ -20,6 +23,20 @@ _AGENT_RPM_ENV = "OMNIGENT_AGENT_MCP_RPM"
 _POST_RPM_ENV = "OMNIGENT_AGENT_CHAT_POST_RPM"
 _QUOTA_ENV = "OMNIGENT_BOT_SESSION_QUOTA"
 _QUOTA_WINDOW_US = 24 * 60 * 60 * 1_000_000
+_MAX_WAITS_ENV = "OMNIGENT_MCP_MAX_CONCURRENT_WAITS"
+_DEFAULT_MAX_WAITS = 8
+# When a waiting turn ends is unknown, so a refused wait gets a fixed pause.
+WAIT_SLOT_RETRY_SECONDS = 10
+
+# Confirmed calls per minute and scope: tool -> (environment variable, default).
+MCP_TOOL_LIMITS: dict[str, tuple[str, int]] = {
+    "create_session": ("OMNIGENT_MCP_LIMIT_CREATE_SESSION_RPM", 10),
+    "send_message": ("OMNIGENT_MCP_LIMIT_SEND_MESSAGE_RPM", 30),
+    "automation_run_now": ("OMNIGENT_MCP_LIMIT_AUTOMATION_RUN_RPM", 10),
+    "session_workspace_write": ("OMNIGENT_MCP_LIMIT_SESSION_WORKSPACE_WRITE_RPM", 20),
+    "session_github_write": ("OMNIGENT_MCP_LIMIT_SESSION_GITHUB_WRITE_RPM", 20),
+    "bot_push_retry": ("OMNIGENT_MCP_LIMIT_BOT_PUSH_RETRY_RPM", 20),
+}
 
 
 def _positive_int_env(name: str, default: int) -> int:
@@ -27,6 +44,25 @@ def _positive_int_env(name: str, default: int) -> int:
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
     return default
+
+
+def _limit_env(name: str, default: int) -> int | None:
+    """Read a limit live. ``0`` means no limit; anything unreadable keeps *default*."""
+    raw = os.environ.get(name, "").strip()
+    if not (raw.isascii() and raw.isdigit()):
+        return default
+    return int(raw) or None
+
+
+def mcp_tool_limit(tool: str) -> int | None:
+    """Confirmed calls of *tool* per scope per minute, or ``None`` when not limited."""
+    configured = MCP_TOOL_LIMITS.get(tool)
+    return None if configured is None else _limit_env(*configured)
+
+
+def max_concurrent_waits() -> int | None:
+    """Simultaneous ``send_message`` waits per scope, or ``None`` when not capped."""
+    return _limit_env(_MAX_WAITS_ENV, _DEFAULT_MAX_WAITS)
 
 
 def agent_requests_per_minute() -> int:
@@ -44,6 +80,7 @@ class _SlidingWindow:
 
     def __init__(self) -> None:
         self._hits: dict[str, list[float]] = {}
+        self._next_sweep = 0.0
         self._lock = threading.Lock()
 
     def consume(self, key: str, *, limit: int, now: float, window: float) -> int | None:
@@ -54,6 +91,10 @@ class _SlidingWindow:
         """
         cutoff = now - window
         with self._lock:
+            if now >= self._next_sweep:
+                # Drop idle keys, so one-off scopes do not pile up in memory.
+                self._hits = {k: v for k, v in self._hits.items() if v and v[-1] > cutoff}
+                self._next_sweep = now + window
             hits = [stamp for stamp in self._hits.get(key, ()) if stamp > cutoff]
             if len(hits) >= limit:
                 self._hits[key] = hits
@@ -68,10 +109,44 @@ class _SlidingWindow:
         """Drop every key. Tests use this so windows do not leak across cases."""
         with self._lock:
             self._hits.clear()
+            self._next_sweep = 0.0
+
+
+class _WaitSlots:
+    """Counts calls in flight per key."""
+
+    def __init__(self) -> None:
+        self._active: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    @contextmanager
+    def hold(self, key: str, *, limit: int) -> Iterator[bool]:
+        """Hold one slot for the block. Yields ``False`` when *key* has none left."""
+        with self._lock:
+            active = self._active.get(key, 0)
+            acquired = active < limit
+            if acquired:
+                self._active[key] = active + 1
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                with self._lock:
+                    left = self._active.get(key, 0) - 1
+                    if left > 0:
+                        self._active[key] = left
+                    else:
+                        self._active.pop(key, None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._active.clear()
 
 
 _agent_window = _SlidingWindow()
 _post_window = _SlidingWindow()
+_tool_window = _SlidingWindow()
+_wait_slots = _WaitSlots()
 _quota_lock = threading.Lock()
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by agent-account UUID
 _mcp_session_starts: dict[str, list[int]] = {}
@@ -149,9 +224,38 @@ def consume_channel_post(
     )
 
 
+def consume_mcp_tool(tool: str, scope: str, *, now: float | None = None) -> int | None:
+    """Consume one confirmed call of *tool* in *scope*.
+
+    :returns: ``None`` when the call is allowed, otherwise retry-after seconds.
+    """
+    limit = mcp_tool_limit(tool)
+    if limit is None:
+        return None
+    return _tool_window.consume(
+        f"{tool}\n{scope}",
+        limit=limit,
+        now=time.time() if now is None else now,
+        window=_WINDOW_SECONDS,
+    )
+
+
+@contextmanager
+def hold_wait_slot(scope: str) -> Iterator[bool]:
+    """Hold one waiting-send slot of *scope*; yields ``False`` when the cap is reached."""
+    limit = max_concurrent_waits()
+    if limit is None:
+        yield True
+        return
+    with _wait_slots.hold(scope, limit=limit) as acquired:
+        yield acquired
+
+
 def reset_chat_rate_limits() -> None:
     """Forget recorded hits. Test-only."""
     _agent_window.clear()
     _post_window.clear()
+    _tool_window.clear()
+    _wait_slots.clear()
     with _quota_lock:
         _mcp_session_starts.clear()

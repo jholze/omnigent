@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import math
 import os
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -39,6 +40,14 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.agent_account_tokens import consume_mcp_request
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.chat_access import principal_kind
+from omnigent.server.chat_rate_limit import (
+    MCP_TOOL_LIMITS,
+    WAIT_SLOT_RETRY_SECONDS,
+    consume_mcp_tool,
+    hold_wait_slot,
+    max_concurrent_waits,
+    mcp_tool_limit,
+)
 from omnigent.server.event_retry import retry_same_key
 from omnigent.server.feature_flags import Feature
 from omnigent.server.mcp_tool_meta import (
@@ -60,6 +69,7 @@ from omnigent.server.mcp_untrusted import encode_json, untrusted_text, untrusted
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.util.uuid import normalize_uuid
 from omnigent.version import VERSION
 
 _logger = logging.getLogger(__name__)
@@ -89,6 +99,7 @@ class ToolFailure(Exception):
 
     :param code: Stable machine code such as ``rate_limited`` or ``bot_streak_limit``.
     :param retry_after_seconds: Hint copied into ``structuredContent`` when set.
+    :param hint: What to do next, for a ``rate_limited`` failure.
     """
 
     def __init__(
@@ -98,11 +109,13 @@ class ToolFailure(Exception):
         code: str | None = None,
         http_status: int | None = None,
         retry_after_seconds: int | None = None,
+        hint: str | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.http_status = http_status
         self.retry_after_seconds = retry_after_seconds
+        self.hint = hint
 
 
 class _RpcFailure(Exception):
@@ -992,12 +1005,23 @@ async def _guard_agent_call(
     return None
 
 
+def _retry_guidance(retry_after_seconds: int | None, hint: str | None) -> dict[str, Any]:
+    """The fields every ``rate_limited`` tool error carries, so a bot backs off."""
+    seconds = retry_after_seconds or 60
+    return {
+        "retryable": True,
+        "retry_after_seconds": seconds,
+        "hint": hint or f"Wait {seconds} seconds, then retry the same call once.",
+    }
+
+
 def _tool_error(
     message: str,
     *,
     code: str | None = None,
     http_status: int | None = None,
     retry_after_seconds: int | None = None,
+    hint: str | None = None,
 ) -> dict[str, Any]:
     """Tool error with optional structured ``code``, REST status, and retry hint."""
     structured: dict[str, Any] | None = None
@@ -1007,6 +1031,9 @@ def _tool_error(
             structured["http_status"] = http_status
         if retry_after_seconds is not None:
             structured["retry_after_seconds"] = retry_after_seconds
+        if code == ErrorCode.RATE_LIMITED:
+            structured.update(_retry_guidance(retry_after_seconds, hint))
+            message = f"{message} {structured['hint']}"
     return _tool_result(message, is_error=True, structured=structured)
 
 
@@ -1068,6 +1095,9 @@ def _chat_failure_result(
     error: dict[str, Any] = {"code": code, "http_status": http_status, "message": message}
     if retry_after_s is not None:
         error["retry_after_s"] = retry_after_s
+    if code == ErrorCode.RATE_LIMITED:
+        error.update(_retry_guidance(retry_after_s, None))
+        message = f"{message}. {error['hint']}"
     structured = {"error": error} if _structured_output(version) else None
     return _tool_result(f"{code}: {message}", is_error=True, structured=structured)
 
@@ -1206,6 +1236,116 @@ def validate_tool_arguments(
             )
 
 
+def _token_key(request: Request, auth_provider: AuthProvider | None) -> str:
+    """Identify the calling token. People's connectors differ by credential, bots by account."""
+    user_id = _caller_id(request, auth_provider) or "local"
+    credential = request.headers.get("authorization")
+    if principal_kind(user_id) == "agent_account" or not credential:
+        return user_id
+    return f"{user_id}\n{hashlib.sha256(credential.encode()).hexdigest()}"
+
+
+_BUDGET_SCOPE_TEXT = {
+    "create_session": ", counted per project",
+    "automation_run_now": ", counted per project",
+    "send_message": ", counted per project and session",
+    "session_workspace_write": ", counted per project and session",
+    "session_github_write": ", counted per project and session",
+    "bot_push_retry": "",
+}
+
+
+async def _budget_target(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    tool: str,
+    args: Mapping[str, Any],
+) -> tuple[str | None, str | None]:
+    """The session and project a limited call acts on, where it has them.
+
+    Ids are normalized, so another spelling of one id is not another budget.
+    An automation the caller cannot read fails here as the run itself would.
+    """
+    from omnigent.server.agent_onboarding import session_and_root_project
+    from omnigent.server.mcp_extensions import _automation_path
+
+    if tool == "create_session":
+        parent = args.get("parent_session_id")
+        _parent_id, inherited = await asyncio.to_thread(session_and_root_project, parent)
+        project_id = args.get("project_id")
+        named = normalize_uuid(project_id.strip()) if isinstance(project_id, str) else None
+        return None, inherited or named
+    if tool == "automation_run_now":
+        if not _automations_enabled(request):
+            return None, None
+        task = await _Api(request, auth_provider).call("GET", _automation_path(args))
+        return None, task.get("project_id") if isinstance(task, dict) else None
+    session_id = args.get("session_id")
+    stored_id, project_id = await asyncio.to_thread(session_and_root_project, session_id)
+    named = normalize_uuid(session_id) if isinstance(session_id, str) else None
+    return stored_id or named, project_id
+
+
+@contextlib.asynccontextmanager
+async def _tool_budget(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    tool: str,
+    args: Mapping[str, Any],
+) -> AsyncIterator[None]:
+    """Hold the call to its per-tool limits; dry runs and other tools pass untouched.
+
+    The window is keyed by token, project and session, the waiting sends by
+    token and project, so callers never use up each other's budget.
+    """
+    limit = mcp_tool_limit(tool)
+    waits = tool == "send_message" and args.get("wait") is True
+    max_waits = max_concurrent_waits() if waits else None
+    if (
+        tool not in MCP_TOOL_LIMITS
+        or args.get("confirm") is not True
+        or (limit is None and max_waits is None)
+    ):
+        yield
+        return
+    session_id, project_id = await _budget_target(request, auth_provider, tool, args)
+    token_scope = f"{_token_key(request, auth_provider)}\n{project_id or ''}"
+    with hold_wait_slot(token_scope) if waits else contextlib.nullcontext(True) as acquired:
+        if not acquired:
+            raise _budget_refusal(
+                request,
+                f"{tool} with wait: true is limited to {max_waits} calls at once for this token, "
+                "counted per project.",
+                "this token, counted per project",
+                WAIT_SLOT_RETRY_SECONDS,
+                f"retry this {tool} call, or send it without wait and poll get_session_items",
+            )
+        retry_after = consume_mcp_tool(tool, f"{token_scope}\n{session_id or ''}")
+        if retry_after is not None:
+            # Fixed text: it must not tell whether a foreign session exists.
+            scope = "this token" + _BUDGET_SCOPE_TEXT[tool]
+            raise _budget_refusal(
+                request,
+                f"{tool} is limited to {limit} confirmed calls per 60 seconds for {scope}.",
+                scope,
+                retry_after,
+                f"retry this {tool} call once",
+            )
+        yield
+
+
+def _budget_refusal(
+    request: Request, message: str, scope: str, seconds: int, action: str
+) -> ToolFailure:
+    request.state.mcp_retry_after = seconds
+    return ToolFailure(
+        message,
+        code=ErrorCode.RATE_LIMITED,
+        retry_after_seconds=seconds,
+        hint=f"Wait {seconds} seconds, then {action}. The limit is for {scope}.",
+    )
+
+
 async def _perform_call(
     request: Request,
     auth_provider: AuthProvider | None,
@@ -1271,7 +1411,8 @@ async def _perform_call(
                 raise refusal
             validate_tool_arguments(name, args, dispatchable=dispatchable)
             reject_blocked_write(request, auth_provider, name, args)
-            data = await _call_tool(request, auth_provider, name, args)
+            async with _tool_budget(request, auth_provider, scope_name, args):
+                data = await _call_tool(request, auth_provider, name, args)
         except ToolFailure as exc:
             code = exc.code or ("validation_error" if name in CHAT_TOOL_NAMES else None)
             outcome, error_code = "error", code
@@ -1291,9 +1432,13 @@ async def _perform_call(
                     code=exc.code or (f"http_{status}" if status else "error"),
                     http_status=status,
                     retry_after_seconds=exc.retry_after_seconds,
+                    hint=exc.hint,
                 )
             return _tool_error(
-                str(exc), code=exc.code, retry_after_seconds=exc.retry_after_seconds
+                str(exc),
+                code=exc.code,
+                retry_after_seconds=exc.retry_after_seconds,
+                hint=exc.hint,
             )
         if name in CHAT_TOOL_NAMES and isinstance(data, dict):
             result = _chat_success_result(name, data, version)
@@ -1509,6 +1654,8 @@ class _Api:
             note_bot_session_start(account_id, at_us=now_epoch_us())
         if response.status_code >= 400:
             code, retry_after, detail = _error_details(text, response.headers.get("retry-after"))
+            if code is None and response.status_code == 429:
+                code = ErrorCode.RATE_LIMITED
             if detail is None:
                 # Raw bodies (proxy HTML, plain-text stacks) can carry internals;
                 # they stay in the server log, never in the tool result.
