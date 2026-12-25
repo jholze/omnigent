@@ -47,6 +47,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.chat_testkit import result_json
 from tests.server.conftest import _app_client
 from tests.server.helpers import create_test_agent
 
@@ -69,7 +70,7 @@ def _tool_text(response: httpx.Response) -> Any:
     assert "error" not in payload, payload
     result = payload["result"]
     assert result.get("isError") is not True, result
-    return json.loads(result["content"][0]["text"])
+    return result_json(result)
 
 
 def _composer_labels(path: str) -> dict[str, str]:

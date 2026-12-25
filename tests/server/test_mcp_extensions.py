@@ -32,6 +32,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.chat_testkit import result_json
 from tests.server.conftest import _app_client
 from tests.server.helpers import create_test_agent
 from tests.server.test_mcp_endpoint import _rpc_body, _sync_app, _tool_text
@@ -166,9 +167,10 @@ def _record_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any]]
         body: Any = _UNSET,
         *,
         timeout: float = 30.0,
+        raw: bool = False,
     ) -> Any:
         seen.append((method, path, None if body is _UNSET else body))
-        return await original(self, method, path, body, timeout=timeout)
+        return await original(self, method, path, body, timeout=timeout, raw=raw)
 
     original_transport = _Api._transport_request
 
@@ -226,7 +228,7 @@ def _assert_upstream(
         assert expected is not None, (method, path)
         assert text == expected, text
         return
-    parsed = json.loads(text)
+    parsed = result_json(result)
     assert isinstance(parsed, dict | list | str)
 
 

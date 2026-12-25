@@ -6,9 +6,11 @@ the test asks for one. Rate-limit windows are cleared for each client.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -243,19 +245,21 @@ def tool_result(response: httpx.Response) -> dict:
     return payload["result"]
 
 
+def result_json(result: dict) -> Any:
+    """Decode a tool result's text block, unwrapping its untrusted fence if it has one."""
+    text = result["content"][0]["text"]
+    for tag in ("untrusted_chat_content", "untrusted_content"):
+        start, end = f"<{tag}>", f"</{tag}>"
+        if text.endswith(end):
+            return json.loads(text[text.index(start) + len(start) : -len(end)])
+    return json.loads(text)
+
+
 def tool_payload(response: httpx.Response) -> dict:
     """Return the tool's structured object, unwrapping the untrusted text."""
-    import json
-
     result = tool_result(response)
     assert result.get("isError") is not True, result
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
         return structured
-    text = result["content"][0]["text"]
-    marker = "<untrusted_chat_content>"
-    if marker in text:
-        start = text.index(marker) + len(marker)
-        end = text.rindex("</untrusted_chat_content>")
-        return json.loads(text[start:end])
-    return json.loads(text)
+    return result_json(result)
