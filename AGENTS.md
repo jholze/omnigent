@@ -250,6 +250,8 @@ human, such as concrete manual behavior checks, rather than only listing unit
 test commands. Don't leave the user guessing how to confirm the work — tell
 them exactly what to do.
 
+Before you hand a task back, check a behavior change yourself with the smallest directly relevant non-browser local check, and say what you ran and what it showed. Then give the user the manual steps below. Do not use a browser, Playwright, screenshots, or recordings unless the user explicitly asked for browser verification in the current task. Small, reversible UI styling changes stay exempt, as described under "Stay focused and keep verification proportional". If the user explicitly asked to stop or skip checks, follow that request. Otherwise, if a check fails, fix the cause and do not skip or loosen it. This self-check does not replace the required commit and push hooks, CI, or an independent review.
+
 For web UI changes, give the user these commands to run themselves, from the
 checkout or worktree that has the change:
 
