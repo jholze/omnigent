@@ -230,7 +230,11 @@ from omnigent.stores.session_journal_store import (
     fork_journal_entry_id,
     reserve_fork_journal,
 )
-from omnigent.util.reasoning_effort import EFFORT_SOURCE_CALLER, EFFORT_SOURCE_SMART_ROUTING
+from omnigent.util.reasoning_effort import (
+    EFFORT_SOURCE_CALLER,
+    EFFORT_SOURCE_DEFAULT,
+    EFFORT_SOURCE_SMART_ROUTING,
+)
 from omnigent.util.session_lifecycle import title_without_closed_marker
 
 _logger = logging.getLogger(__name__)
@@ -434,6 +438,11 @@ def _effort_source(overrides: dict[str, str | None]) -> str | None:
     if overrides["reasoning_effort"] is None:
         return None
     return overrides["reasoning_effort_source"] or EFFORT_SOURCE_CALLER
+
+
+def _effort_marker(effort: str | None, source: str | None) -> str | None:
+    """The stored marker for *source*; an explicit choice is stored without one."""
+    return source if effort is not None and source != EFFORT_SOURCE_CALLER else None
 
 
 def _to_conversation(
@@ -1821,7 +1830,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
-        reasoning_effort_routed: bool = False,
+        reasoning_effort_source: str | None = None,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -1898,10 +1907,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         encoded_overrides = _encode_session_overrides(
             {
                 "reasoning_effort": reasoning_effort,
-                "reasoning_effort_source": (
-                    EFFORT_SOURCE_SMART_ROUTING
-                    if reasoning_effort is not None and reasoning_effort_routed
-                    else None
+                "reasoning_effort_source": _effort_marker(
+                    reasoning_effort, reasoning_effort_source
                 ),
                 "model_override": model_override,
                 "cost_control_mode_override": cost_control_mode_override,
@@ -7058,7 +7065,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
-        effort_mirrored: bool = False,
+        effort_report: str | None = None,
     ) -> ConversationUpdateResult | None:
         """
         Update mutable fields on a conversation.
@@ -7150,8 +7157,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 reasoning_effort_changed = overrides["reasoning_effort"] != reasoning_effort
                 overrides["reasoning_effort"] = reasoning_effort
                 # An explicit write takes the effort over from Smart Routing; a
-                # terminal reporting the routed one back does not.
-                if reasoning_effort_changed or not effort_mirrored:
+                # terminal reporting what it was given does not.
+                if effort_report == "applied":
+                    if original_overrides["reasoning_effort"] is None:
+                        overrides["reasoning_effort_source"] = EFFORT_SOURCE_DEFAULT
+                elif reasoning_effort_changed or effort_report is None:
                     overrides["reasoning_effort_source"] = None
                 overrides_changed = True
             if _unset_model_override:
@@ -7451,7 +7461,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             if row is None:
                 return None
             overrides = _decode_session_overrides(row.session_overrides)
-            if _effort_source(overrides) != EFFORT_SOURCE_CALLER:
+            source = _effort_source(overrides)
+            # Without a pick, a terminal's own default stays on record.
+            keep = effort is None and source == EFFORT_SOURCE_DEFAULT
+            if source != EFFORT_SOURCE_CALLER and not keep:
                 overrides["reasoning_effort"] = effort
                 overrides["reasoning_effort_source"] = (
                     EFFORT_SOURCE_SMART_ROUTING if effort is not None else None
@@ -7504,11 +7517,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     changed = True
                 if key == "reasoning_effort":
                     # A refused write of the same value still took the source over.
-                    source = (
-                        EFFORT_SOURCE_SMART_ROUTING
-                        if previous.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING
-                        else None
-                    )
+                    source = _effort_marker(original, previous.reasoning_effort_source)
                     changed = changed or overrides["reasoning_effort_source"] != source
                     overrides["reasoning_effort_source"] = source
             if changed:

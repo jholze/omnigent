@@ -63,7 +63,9 @@ def test_effort_source_follows_create_and_fork(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     store = conversation_store
-    routed = store.create_conversation(reasoning_effort="low", reasoning_effort_routed=True)
+    routed = store.create_conversation(
+        reasoning_effort="low", reasoning_effort_source="smart_routing"
+    )
     explicit = store.create_conversation(reasoning_effort="low")
     assert routed.reasoning_effort_source == "smart_routing"
     assert explicit.reasoning_effort_source == "caller"
@@ -78,7 +80,9 @@ def test_refused_effort_update_restores_the_routed_source(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     store = conversation_store
-    previous = store.create_conversation(reasoning_effort="low", reasoning_effort_routed=True)
+    previous = store.create_conversation(
+        reasoning_effort="low", reasoning_effort_source="smart_routing"
+    )
     attempted = store.update_conversation(previous.id, reasoning_effort="high")
     store.restore_session_settings_if_matches(previous.id, previous=previous, attempted=attempted)
     restored = store.get_conversation(previous.id)
@@ -88,18 +92,22 @@ def test_refused_effort_update_restores_the_routed_source(
     )
 
 
-def test_a_mirrored_effort_keeps_the_source_only_while_unchanged(
+def test_a_reported_effort_keeps_the_source_unless_chosen_in_the_terminal(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     store = conversation_store
-    conv = store.create_conversation(reasoning_effort="high", reasoning_effort_routed=True)
-    for effort, mirrored, source in (
-        ("high", True, "smart_routing"),
-        ("low", True, "caller"),
-        ("low", True, "caller"),
+    conv = store.create_conversation(
+        reasoning_effort="high", reasoning_effort_source="smart_routing"
+    )
+    for effort, report, source in (
+        ("high", "observed", "smart_routing"),
+        # Fitted to the model by Omnigent: still the router's pick.
+        ("medium", "applied", "smart_routing"),
+        ("low", "observed", "caller"),
+        ("medium", "applied", "caller"),
     ):
         result = store.update_conversation_with_changes(
-            conv.id, reasoning_effort=effort, effort_mirrored=mirrored
+            conv.id, reasoning_effort=effort, effort_report=report
         )
         assert result.conversation.reasoning_effort_source == source
 
@@ -108,9 +116,25 @@ def test_a_refused_resend_of_the_routed_effort_restores_its_source(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
     store = conversation_store
-    previous = store.create_conversation(reasoning_effort="high", reasoning_effort_routed=True)
+    previous = store.create_conversation(
+        reasoning_effort="high", reasoning_effort_source="smart_routing"
+    )
     attempted = store.update_conversation(previous.id, reasoning_effort="high")
     assert attempted.reasoning_effort_source == "caller"
     store.restore_session_settings_if_matches(previous.id, previous=previous, attempted=attempted)
     restored = store.get_conversation(previous.id)
     assert restored.reasoning_effort_source == "smart_routing"
+
+
+def test_a_terminal_default_is_nobodys_choice(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    conv = store.create_conversation()
+    store.update_conversation_with_changes(
+        conv.id, reasoning_effort="medium", effort_report="applied"
+    )
+    assert store.get_conversation(conv.id).reasoning_effort_source == "default"
+    # Without a pick it stays on record; a pick replaces it.
+    assert store.set_routed_reasoning_effort(conv.id, None) == ("medium", "default")
+    assert store.set_routed_reasoning_effort(conv.id, "high") == ("high", "smart_routing")

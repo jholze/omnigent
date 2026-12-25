@@ -54,6 +54,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_home_config_effort,
     read_codex_home_config_model,
     read_unmirrored_codex_settings,
+    record_applied_codex_effort,
     record_certificate_failure,
     write_policy_hook_config,
 )
@@ -3161,6 +3162,10 @@ class CodexNativeAppServer:
                                 ),
                             )
                         self._disable_policy_hook(f"Codex policy hook could not be trusted: {exc}")
+                # The level the terminal opens at; a different one is the user's.
+                record_applied_codex_effort(
+                    self.bridge_dir, read_codex_home_config_effort(self.codex_home)
+                )
             finally:
                 try:
                     await startup_client.close()
@@ -5911,6 +5916,8 @@ async def apply_codex_thread_effort(
         applied_effort = await resolve_codex_effort_for_model(
             client, effort, model, transport=transport
         )
+        if bridge_dir is not None and applied_effort is not None:
+            await asyncio.to_thread(record_applied_codex_effort, bridge_dir, applied_effort)
         await asyncio.wait_for(
             client.request(
                 "thread/settings/update",

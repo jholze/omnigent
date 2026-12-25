@@ -1033,7 +1033,7 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
-        reasoning_effort_routed: bool = False,
+        reasoning_effort_source: str | None = None,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -1099,8 +1099,9 @@ class ConversationStore(ABC):
         :param side_chat_parent_id: The session whose Workspace rail lists this
             conversation as a side chat, e.g. ``"conv_abc123"``; ``None`` for
             anything else.
-        :param reasoning_effort_routed: Whether Smart Routing chose
-            ``reasoning_effort``, rather than the caller or the agent spec.
+        :param reasoning_effort_source: Who chose ``reasoning_effort``:
+            ``"smart_routing"``, ``"default"``, or ``None`` / ``"caller"`` for
+            an explicit one.
         :returns: The newly created :class:`Conversation`.
         :raises NameAlreadyExistsError: If
             ``parent_conversation_id`` is not ``None`` and a
@@ -1865,15 +1866,17 @@ class ConversationStore(ABC):
         archived: bool | None = None,
         reported_model: str | None = None,
         label_updates: dict[str, str] | None = None,
-        effort_mirrored: bool = False,
+        effort_report: str | None = None,
     ) -> ConversationUpdateResult | None:
         """Update a conversation and report requested model-setting changes.
 
         ``label_updates`` merges labels atomically with model and effort
         settings; omitted labels remain unchanged.
 
-        ``effort_mirrored`` marks an effort a terminal reports back: resending
-        the stored value then keeps who chose it.
+        ``effort_report`` marks an effort a terminal reports. ``"observed"``
+        keeps who chose it while the value is unchanged. ``"applied"`` is a level
+        Omnigent itself put there, e.g. one fitted to the model: nobody chose it
+        in the terminal, so the source stays, or is ``"default"`` without one.
 
         The returned change flags describe only the explicitly requested
         ``reasoning_effort`` and ``model_override`` updates. A request that

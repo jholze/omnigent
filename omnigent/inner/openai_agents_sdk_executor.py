@@ -1327,6 +1327,7 @@ class OpenAIAgentsSDKExecutor(Executor):
 
     #: Reads the server's ``provider_health`` snapshot from ``config.extra`` (FR-005).
     accepts_provider_health = True
+    accepts_effort_marks = True
 
     def __init__(
         self,

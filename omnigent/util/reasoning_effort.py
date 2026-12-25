@@ -12,9 +12,11 @@ EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ult
 EFFORT_VALUES = frozenset(EFFORT_ORDER)
 EFFORT_CLEAR_VALUES = frozenset({"default", "off", "reset"})
 
-#: Who chose a session's effort: Smart Routing, or anything explicit.
+#: Who chose a session's effort: Smart Routing, anything explicit, or nobody
+#: (a terminal reported the level it runs at by default).
 EFFORT_SOURCE_SMART_ROUTING = "smart_routing"
 EFFORT_SOURCE_CALLER = "caller"
+EFFORT_SOURCE_DEFAULT = "default"
 
 # Fold a value to a canonical one, but only where the target ladder lacks it:
 # ``validate_effort`` applies an alias only when the raw value is unsupported

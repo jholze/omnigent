@@ -95,7 +95,13 @@ the server starts.
   fails the turn.
 - **What is recorded.** `routing_decision` items, `GET /v1/sessions`,
   `GET /v1/sessions/{id}`, and MCP `get_session` / `list_sessions` carry
-  `reasoning_effort_source`: `smart_routing`, or `caller` for everything else.
+  `reasoning_effort_source`: `smart_routing` when routing chose it, `default`
+  when a Codex terminal reported the level it runs at and nobody chose one, and
+  `caller` for everything else. Routing may replace a `default`.
+
+When a Claude Code terminal reports the level that is already routed, it counts
+as routed, also if someone typed the same `/effort` by hand. Set it in Omnigent
+to pin it.
 
 On a running Claude Code or Codex terminal the effort is applied together with
 the message. Other native terminals take it only when the session is created

@@ -2768,8 +2768,8 @@ class SessionResponse(BaseModel):
     host_online: bool | None = None
     host_resumable: bool = False
     reasoning_effort: str | None = None
-    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it
-    #: was set explicitly. Absent while no effort is set.
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
     reasoning_effort_source: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -4247,8 +4247,8 @@ class SessionListItem(BaseModel):
     runner_online: bool | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
-    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it
-    #: was set explicitly. Absent while no effort is set.
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
     reasoning_effort_source: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

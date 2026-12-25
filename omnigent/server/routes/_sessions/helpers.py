@@ -3317,6 +3317,8 @@ async def _persist_external_reasoning_effort_change(
         ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.
     :param body: External effort-change event body.
+        ``data.chosen_in_terminal: false`` marks a level Omnigent applied or the
+        terminal defaults to, which is nobody's choice.
     :param conversation_store: Store used to update ``reasoning_effort``.
     :returns: None.
     """
@@ -3326,10 +3328,11 @@ async def _persist_external_reasoning_effort_change(
         _note_settings_write(session_id, {"reasoning_effort": effort})
         return
     await asyncio.to_thread(
-        conversation_store.update_conversation,
+        conversation_store.update_conversation_with_changes,
         session_id,
         reasoning_effort=effort,
         _unset_reasoning_effort=effort is None,
+        effort_report=("applied" if body.data.get("chosen_in_terminal") is False else "observed"),
     )
     _note_settings_write(session_id, {"reasoning_effort": effort})
     event = SessionReasoningEffortEvent(
@@ -5034,6 +5037,7 @@ async def _create_and_publish_codex_child(
                 else None
             ),
             reasoning_effort=parent_conv.reasoning_effort if side_chat else None,
+            reasoning_effort_source=parent_conv.reasoning_effort_source if side_chat else None,
             # Lists the /side fork in its parent's Workspace rail on every device.
             side_chat_parent_id=parent_conv.id if side_chat else None,
         )

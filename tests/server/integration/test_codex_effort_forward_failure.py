@@ -175,6 +175,11 @@ async def test_successful_update_mirrors_unchanged_native_effort_without_notific
 
     assert response.status_code == 200, response.text
     assert response.json()["reasoning_effort"] == applied
+    # A reset resolves to the model's level, which is nobody's choice, so Smart
+    # Routing may pick again.
+    source = "default" if requested == "default" else "caller"
+    stored = session.store.get_conversation(session.session_id)
+    assert stored.reasoning_effort_source == source
     assert session.remembered_efforts[session.session_id] == applied
     assert bridge.read_codex_config_effort(session.bridge_dir) == applied
     assert session.codex.requests[-1] == (
@@ -391,6 +396,73 @@ async def test_forwarder_recovers_a_failed_immediate_effort_mirror(
     snapshot = await client.get(f"/v1/sessions/{session.session_id}")
     assert snapshot.json()["reasoning_effort"] == "low"
     assert attempts == 2
+
+
+async def test_a_routed_effort_codex_lowers_stays_routed_until_the_terminal_changes_it(
+    client: httpx.AsyncClient,
+    native_session: _NativeSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import codex_native_executor
+
+    session = native_session
+    session.codex.failure = None
+    session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
+    session.store.set_routed_reasoning_effort(session.session_id, "max")
+    monkeypatch.setattr(
+        codex_native_executor, "_request_codex_turn_start", AsyncMock(return_value=None)
+    )
+    observer = forwarder._CodexForwarderState()
+
+    async def report() -> tuple[str | None, str | None]:
+        """Mirror what the terminal runs at, as the forwarder does on each turn."""
+        forwarder._refresh_effort_from_config(session.bridge_dir, observer)
+        await forwarder._sync_reasoning_effort_change(
+            client,
+            session_id=session.session_id,
+            forwarder_state=observer,
+            bridge_dir=session.bridge_dir,
+        )
+        stored = session.store.get_conversation(session.session_id)
+        return stored.reasoning_effort, stored.reasoning_effort_source
+
+    # This model's catalog ends at xhigh.
+    state = bridge.read_bridge_state(session.bridge_dir)
+    await codex_native_executor._start_codex_turn(
+        session.codex,
+        bridge_dir=session.bridge_dir,
+        state=state,
+        input_items=[],
+        settings_overrides={"effort": "max"},
+    )
+    assert await report() == ("xhigh", "smart_routing")
+
+    # ``/model`` in the terminal rewrites the config; returning to the same level
+    # is a choice as well.
+    for chosen in ("low", "xhigh"):
+        assert bridge.write_codex_config_effort(session.bridge_dir, chosen)
+        assert await report() == (chosen, "caller")
+
+
+async def test_the_level_a_codex_terminal_opens_at_is_nobodys_choice(
+    client: httpx.AsyncClient, native_session: _NativeSession
+) -> None:
+    session = native_session
+    session.store.update_conversation(session.session_id, _unset_reasoning_effort=True)
+    bridge.record_applied_codex_effort(session.bridge_dir, "xhigh")
+    observer = forwarder._CodexForwarderState()
+    forwarder._refresh_effort_from_config(session.bridge_dir, observer)
+    await forwarder._sync_reasoning_effort_change(
+        client,
+        session_id=session.session_id,
+        forwarder_state=observer,
+        bridge_dir=session.bridge_dir,
+    )
+    snapshot = (await client.get(f"/v1/sessions/{session.session_id}")).json()
+    assert snapshot["reasoning_effort"] == "xhigh"
+    assert snapshot["reasoning_effort_source"] == "default"
+    routed = session.store.set_routed_reasoning_effort(session.session_id, "low")
+    assert routed == ("low", "smart_routing")
 
 
 @pytest.mark.parametrize("failure", ["missing_default", "timeout"])

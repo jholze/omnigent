@@ -306,7 +306,7 @@ class Conversation:
     session_usage: dict[str, Any] = field(default_factory=dict)
     session_todos: list[dict[str, Any]] = field(default_factory=list)
     reasoning_effort: str | None = None
-    #: ``"smart_routing"`` or ``"caller"``; ``None`` while no effort is set.
+    #: ``"smart_routing"``, ``"caller"`` or ``"default"``; ``None`` without an effort.
     reasoning_effort_source: str | None = None
     model_override: str | None = None
     inference_snapshot: dict[str, Any] | None = None

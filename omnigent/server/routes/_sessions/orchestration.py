@@ -16500,7 +16500,9 @@ async def _create_session_from_existing_agent(
                     cost_control_mode_override=cost_control_mode_override,
                     subagent_routing_override=subagent_routing_override,
                     harness_override=harness_override,
-                    reasoning_effort_routed=_effort_routed,
+                    reasoning_effort_source=(
+                        EFFORT_SOURCE_SMART_ROUTING if _effort_routed else None
+                    ),
                     **snapshot_kwargs,
                 )
             )

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -71,6 +72,8 @@ _EGRESS_CERTIFICATE_FILE = "egress_certificate_failure.json"
 # Applied model/effort that config.toml failed to record, for every reader of it.
 _UNMIRRORED_SETTINGS_FILE = "unmirrored_settings.json"
 _UNMIRRORED_SETTINGS_LOCK_FILE = "unmirrored_settings.lock"
+# Effort Omnigent last gave the thread, so its echo is not read as a user's pick.
+_APPLIED_EFFORT_FILE = "applied_effort.json"
 _STARTUP_TIMEOUT_MAX_BYTES = 256
 # Per-MCP-server startup state mirrored from Codex's
 # ``mcpServer/startupStatus/updated`` notifications. Written by the
@@ -641,6 +644,41 @@ def read_unmirrored_codex_settings(bridge_dir: Path) -> dict[str, str]:
     }
 
 
+def record_applied_codex_effort(bridge_dir: Path, effort: str | None) -> None:
+    """Note the effort Omnigent is about to give the thread; call before applying it.
+
+    The forwarder compares it with what Codex reports. Best-effort: without the
+    record the report reads as a choice made in the terminal.
+
+    :param bridge_dir: The session's native-Codex bridge directory.
+    :param effort: The level as sent to Codex, already fitted to the model, or
+        ``None`` to forget the last one.
+    """
+    try:
+        if effort is None:
+            (bridge_dir / _APPLIED_EFFORT_FILE).unlink(missing_ok=True)
+            return
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{_APPLIED_EFFORT_FILE}.", dir=str(bridge_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"effort": effort, "id": uuid.uuid4().hex}, handle)
+            os.replace(tmp_name, bridge_dir / _APPLIED_EFFORT_FILE)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+    except OSError:
+        _logger.warning("Could not record the applied Codex effort", exc_info=True)
+
+
+def read_applied_codex_effort(bridge_dir: Path) -> tuple[str, str] | None:
+    """Return ``(effort, record id)`` of the last effort Omnigent applied, if any."""
+    try:
+        record = json.loads((bridge_dir / _APPLIED_EFFORT_FILE).read_text(encoding="utf-8"))
+        return str(record["effort"]), str(record["id"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def codex_config_revision(bridge_dir: Path) -> tuple[int, int] | None:
     """Return the session ``config.toml``'s inode and mtime, or ``None`` when unreadable.
 
@@ -904,6 +942,7 @@ def write_codex_config_model(bridge_dir: Path, model: str) -> bool:
         if isinstance(effort, str):
             clamped = clamp_effort_for_model(effort, model)
             if clamped and clamped != effort:
+                record_applied_codex_effort(bridge_dir, clamped)
                 document["model_reasoning_effort"] = clamped
 
     return _upsert_top_level_config_key(

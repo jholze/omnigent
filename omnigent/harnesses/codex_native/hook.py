@@ -536,6 +536,7 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
         mirror_applied_codex_settings,
         read_codex_config_effort,
         read_unmirrored_codex_settings,
+        record_applied_codex_effort,
     )
     from omnigent.models.codex_model_vocabulary import codex_reachable_model_slug
     from omnigent.runner.turn_routing import SETTINGS_UPDATE_TIMEOUT_S
@@ -574,6 +575,7 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
             settings: dict[str, object] = {"threadId": state.thread_id, "model": slug}
             if effort is not None:
                 settings["effort"] = effort
+                record_applied_codex_effort(bridge_dir, effort)
             await client.request("thread/settings/update", settings)
             applied = slug
             applied_effort = effort
