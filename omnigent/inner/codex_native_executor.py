@@ -25,6 +25,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexAppServerResponseError,
     CodexMessage,
     CodexParams,
+    applying_codex_effort,
     client_for_transport,
     codex_resume_required_model_provider,
     codex_resume_unconfigured_model_provider,
@@ -653,7 +654,10 @@ async def _start_codex_turn(
     if settings_overrides:
         _require_codex_binding(bridge_dir, state)
         try:
-            async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+            async with (
+                applying_codex_effort(bridge_dir, settings_overrides.get("effort")),
+                asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS),
+            ):
                 await client.request(
                     "thread/settings/update",
                     {

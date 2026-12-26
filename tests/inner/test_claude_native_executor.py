@@ -2399,3 +2399,44 @@ async def test_run_turn_ignores_missing_tmux_during_exit_cleanup(
 
     assert isinstance(events[0], ExecutorError)
     assert events[0].message == "terminal exited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "typed"),
+    [
+        ({"reasoning_effort": "high", "reasoning_effort_routed": True}, ["/effort high"]),
+        ({"reasoning_effort": "bogus", "reasoning_effort_routed": True}, []),
+        # An effort the session merely remembers is never typed.
+        ({"reasoning_effort": "high"}, []),
+    ],
+)
+async def test_run_turn_types_only_a_routed_effort_before_the_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, extra: dict[str, object], typed: list[str]
+) -> None:
+    calls: list[str] = []
+
+    def fake_slash(_bridge: Path, *, command: str, **_kwargs: object) -> None:
+        calls.append(command)
+
+    def fake_message(_bridge: Path, *, content: str, **_kwargs: object) -> None:
+        calls.append(content)
+
+    monkeypatch.delenv(REQUEST_SESSION_ID_ENV_VAR, raising=False)
+    monkeypatch.setattr(claude_native_executor, "inject_slash_command", fake_slash)
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", fake_message)
+    executor = ClaudeNativeExecutor(tmp_path / "bridge")
+    for text in ("one", "two"):
+        messages = [{"role": "user", "content": text}]
+        config = ExecutorConfig(extra=dict(extra))
+        events = [event async for event in executor.run_turn(messages, [], "", config)]
+        assert events == [TurnComplete(response=None)]
+    # The unchanged effort is not typed again for the second message.
+    assert calls == [*typed, "one", "two"]
+
+    # Set or cleared elsewhere in between, the same effort has to be typed again.
+    calls.clear()
+    config = ExecutorConfig(extra={**extra, "reasoning_effort_changed": True})
+    messages = [{"role": "user", "content": "three"}]
+    _ = [event async for event in executor.run_turn(messages, [], "", config)]
+    assert calls == [*typed, "three"]

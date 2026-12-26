@@ -1342,3 +1342,161 @@ async def test_create_rejects_a_model_the_harness_catalog_does_not_list(
     assert (await client.get("/v1/sessions")).json()["data"] == before
     ok = await client.post("/v1/sessions", json={**body, "model_override": "gpt-b"})
     assert ok.status_code == 201, ok.text
+
+
+async def _routed_session(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: dict[str, Any],
+    *,
+    enabled: bool = True,
+) -> str:
+    """A pi session with Smart Routing on whose router returns *verdict*."""
+    from omnigent.runtime import get_caps
+    from omnigent.runtime.routing_settings import RoutingSettings
+    from omnigent.server import smart_routing
+
+    monkeypatch.setattr(get_caps(), "routing_settings", RoutingSettings(effort_routing=enabled))
+    sid = await _harness_session(client, "pi")
+    on = await client.patch(f"/v1/sessions/{sid}", json={"cost_control_mode_override": "on"})
+    assert on.status_code == 200, on.text
+
+    async def _route(*_: Any, **__: Any) -> tuple[str, dict[str, Any], None]:
+        return "small-model", {"model": "small-model", "rationale": "r", **verdict}, None
+
+    monkeypatch.setattr(smart_routing, "route_turn_or_decline", _route)
+    return sid
+
+
+async def _last_decision(client: httpx.AsyncClient, sid: str) -> dict[str, Any]:
+    items = (await client.get(f"/v1/sessions/{sid}/items", params={"limit": 100})).json()
+    return [item for item in items["data"] if item["type"] == "routing_decision"][-1]
+
+
+@pytest.mark.parametrize("explicit", [None, "low"])
+async def test_routed_effort_applies_only_without_an_explicit_one(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, explicit: str | None
+) -> None:
+    captured = _stub_catalog_runner(monkeypatch, ["small-model"])
+    sid = await _routed_session(client, monkeypatch, {"reasoning_effort": "high"})
+    if explicit is not None:
+        await client.patch(f"/v1/sessions/{sid}", json={"reasoning_effort": explicit})
+    await _send(client, sid)
+    expected = (explicit, "caller") if explicit else ("high", "smart_routing")
+    routed = {} if explicit else {"routed": "true"}
+    assert captured["body"]["reasoning"] == {"effort": expected[0], **routed}
+    snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
+    listed = (await client.get("/v1/sessions")).json()["data"]
+    row = next(item for item in listed if item["id"] == sid)
+    for record in (snapshot, row, await _last_decision(client, sid)):
+        assert (record["reasoning_effort"], record["reasoning_effort_source"]) == expected
+
+
+async def test_effort_named_by_the_message_wins_over_the_router(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _stub_catalog_runner(monkeypatch, ["small-model"])
+    sid = await _routed_session(client, monkeypatch, {"reasoning_effort": "high"})
+    content = [{"type": "input_text", "text": "hi"}]
+    data = {"role": "user", "content": content, "reasoning": {"effort": "low"}}
+    resp = await client.post(f"/v1/sessions/{sid}/events", json={"type": "message", "data": data})
+    assert resp.status_code == 202, resp.text
+    assert captured["body"]["reasoning"] == {"effort": "low"}
+    # It was for that message only.
+    assert (await client.get(f"/v1/sessions/{sid}")).json()["reasoning_effort"] is None
+    assert (await _last_decision(client, sid))["reasoning_effort_source"] == "caller"
+
+
+async def test_effort_routing_off_changes_nothing(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _stub_catalog_runner(monkeypatch, ["small-model"])
+    sid = await _routed_session(client, monkeypatch, {}, enabled=False)
+    await _send(client, sid)
+    assert captured["body"]["model_override"] == "small-model"
+    assert not {"reasoning", "reasoning_cleared"} & captured["body"].keys()
+    decision = await _last_decision(client, sid)
+    assert not {"reasoning_effort", "reasoning_effort_source"} & decision.keys()
+    assert "reasoning_effort_source" not in (await client.get(f"/v1/sessions/{sid}")).json()
+
+
+async def test_a_turn_only_effort_is_not_stored_and_a_dropped_one_is_cleared(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _stub_catalog_runner(monkeypatch, ["small-model"])
+    verdict: dict[str, Any] = {"quota_filtered": True, "reasoning_effort": "high"}
+    sid = await _routed_session(client, monkeypatch, verdict)
+    await _send(client, sid)
+    assert captured["body"]["reasoning"] == {"effort": "high", "routed": "true"}
+    assert (await client.get(f"/v1/sessions/{sid}")).json()["reasoning_effort"] is None
+
+    from omnigent.runtime import get_conversation_store
+
+    get_conversation_store().set_routed_reasoning_effort(sid, "high")
+
+    from omnigent.server import smart_routing
+
+    async def _no_effort(*_: Any, **__: Any) -> tuple[str, dict[str, Any], None]:
+        return "small-model", {"model": "small-model", "rationale": "r"}, None
+
+    monkeypatch.setattr(smart_routing, "route_turn_or_decline", _no_effort)
+    await _send(client, sid)
+    # The runner is told to forget it: it would reuse a remembered effort.
+    assert "reasoning" not in captured["body"]
+    assert captured["body"]["reasoning_cleared"] == "session"
+    assert (await client.get(f"/v1/sessions/{sid}")).json()["reasoning_effort"] is None
+
+
+async def test_a_failing_effort_write_does_not_fail_the_turn(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _stub_catalog_runner(monkeypatch, ["small-model"])
+    sid = await _routed_session(client, monkeypatch, {"reasoning_effort": "high"})
+
+    def _fail(*_: Any) -> None:
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store."
+        "SqlAlchemyConversationStore.set_routed_reasoning_effort",
+        _fail,
+    )
+    await _send(client, sid)
+    assert captured["body"]["model_override"] == "small-model"
+    assert "reasoning" not in captured["body"]
+
+
+@pytest.mark.parametrize(
+    ("caps", "forwarded"),
+    [
+        ({"fallback": {"medium-model": "medium"}}, {"effort": "medium"}),
+        ({"fallback": {}}, None),
+    ],
+)
+async def test_turn_only_failover_refits_the_effort(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caps: dict[str, Any],
+    forwarded: dict[str, str] | None,
+) -> None:
+    """The stored effort stays; only the turn on the fallback model changes."""
+    from omnigent.runtime import get_caps
+    from omnigent.runtime.routing_settings import RoutingSettings
+    from omnigent.util.reasoning_effort import ModelEffortCaps
+
+    unsupported = {"medium-model": frozenset({"high", "xhigh"})}
+    settings = RoutingSettings(model_effort_caps=ModelEffortCaps(unsupported=unsupported, **caps))
+    monkeypatch.setattr(get_caps(), "routing_settings", settings)
+    monitor = _install_monitor(monkeypatch)
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "pi", "small-model")
+    await client.patch(f"/v1/sessions/{sid}", json={"reasoning_effort": "high"})
+    _exhaust(monitor)
+    await _send(client, sid)
+    assert captured["body"]["model_override"] == "medium-model"
+    assert captured["body"].get("reasoning") == forwarded
+    # Only this turn drops it, so the runner must keep what it remembers.
+    assert captured["body"].get("reasoning_cleared") == ("turn" if forwarded is None else None)
+    assert (await client.get(f"/v1/sessions/{sid}")).json()["reasoning_effort"] == "high"
+    (decision,) = await _fallback_decisions(client, sid)
+    assert decision.get("reasoning_effort") == (forwarded or {}).get("effort")

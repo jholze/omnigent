@@ -52,6 +52,7 @@ from omnigent.harnesses.codex_native.bridge import (
     codex_home_for_bridge_dir,
     fail_pending_mcp_startup,
     pending_mcp_servers,
+    read_applied_codex_effort,
     read_bridge_state,
     read_certificate_failure,
     read_child_usage_baselines,
@@ -611,6 +612,8 @@ class _CodexForwarderState:
     :param posted_effort_known: Whether ``posted_effort`` has been mirrored at
         least once. Without this, the initial ``None`` default would be
         indistinguishable from "not yet posted".
+    :param superseded_effort_record: Id of the applied-effort record the user has
+        since moved off in the terminal, or ``None``.
     :param last_config_effort: The config.toml ``model_reasoning_effort`` as of
         the last ``_refresh_effort_from_config`` read, so the refresh can tell
         an unchanged file from a rewritten one (an unchanged file must not roll
@@ -758,6 +761,8 @@ class _CodexForwarderState:
     effort: str | None = None
     posted_effort: str | None = None
     posted_effort_known: bool = False
+    # Id of the applied-effort record a different effort has since replaced.
+    superseded_effort_record: str | None = None
     # The config.toml effort as of the last _refresh_effort_from_config read,
     # so the refresh can tell an unchanged file from a rewritten one.
     last_config_effort: str | None = None
@@ -3753,7 +3758,10 @@ async def _finish_subscription(
         # with, not a terminal change.
         if forwarder_state.last_config_effort is not None:
             await _sync_reasoning_effort_change(
-                ap_client, session_id=session_id, forwarder_state=forwarder_state
+                ap_client,
+                session_id=session_id,
+                forwarder_state=forwarder_state,
+                bridge_dir=bridge_dir,
             )
         await _sync_codex_approval_mode_change(
             ap_client, session_id=session_id, forwarder_state=forwarder_state
@@ -4740,11 +4748,31 @@ async def _sync_model_change(
         forwarder_state.posted_model = model
 
 
+def _is_applied_effort(bridge_dir: Path, forwarder_state: _CodexForwarderState) -> bool:
+    """Whether the current effort is the one Omnigent gave the thread last."""
+    record = read_applied_codex_effort(bridge_dir)
+    if record is None or record.record_id == forwarder_state.superseded_effort_record:
+        return False
+    if record.effort == forwarder_state.effort:
+        return True
+    if (
+        record.previous == forwarder_state.effort
+        and forwarder_state.posted_effort != record.effort
+    ):
+        # A late report of the level before; Codex has yet to reach the new one.
+        return True
+    # The user moved off it, so coming back to the same level is a choice too.
+    if forwarder_state.posted_effort_known:
+        forwarder_state.superseded_effort_record = record.record_id
+    return False
+
+
 async def _sync_reasoning_effort_change(
     client: httpx.AsyncClient,
     *,
     session_id: str,
     forwarder_state: _CodexForwarderState,
+    bridge_dir: Path | None = None,
 ) -> None:
     """
     Mirror Codex's active reasoning effort to Omnigent session metadata.
@@ -4753,16 +4781,21 @@ async def _sync_reasoning_effort_change(
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param forwarder_state: Mutable forwarder state carrying the current
         Codex effort and last-mirrored baseline.
+    :param bridge_dir: Bridge directory holding the effort Omnigent applied
+        last. A report of that one is marked as not chosen in the terminal.
     :returns: None.
     """
     effort = forwarder_state.effort
     if forwarder_state.posted_effort_known and effort == forwarder_state.posted_effort:
         return
+    data: _JsonObject = {"reasoning_effort": effort}
+    if bridge_dir is not None and _is_applied_effort(bridge_dir, forwarder_state):
+        data["chosen_in_terminal"] = False
     response = await _post_session_event(
         client,
         session_id,
         event_type=_EXTERNAL_REASONING_EFFORT_CHANGE_TYPE,
-        data={"reasoning_effort": effort},
+        data=data,
     )
     _log_failed_session_event_post(_EXTERNAL_REASONING_EFFORT_CHANGE_TYPE, response)
     if response is not None and response.status_code < 400:
@@ -5524,6 +5557,7 @@ async def _maybe_handle_turn_event(
                         client,
                         session_id=session_id,
                         forwarder_state=forwarder_state,
+                        bridge_dir=bridge_dir,
                     )
         return True
     if method in {"turn/completed", "turn/failed"}:
@@ -5555,7 +5589,10 @@ async def _maybe_handle_turn_event(
                 client, session_id=session_id, forwarder_state=forwarder_state
             )
             await _sync_reasoning_effort_change(
-                client, session_id=session_id, forwarder_state=forwarder_state
+                client,
+                session_id=session_id,
+                forwarder_state=forwarder_state,
+                bridge_dir=bridge_dir,
             )
             await _sync_codex_collaboration_mode_change(
                 client, session_id=session_id, forwarder_state=forwarder_state

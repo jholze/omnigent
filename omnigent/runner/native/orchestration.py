@@ -6924,7 +6924,7 @@ async def _apply_codex_launch_plan_mode(
         if not model:
             raise RuntimeError("no model is known for the thread")
         await apply_codex_thread_collaboration_mode(
-            codex_ws_url, thread_id, "plan", model=model, effort=effort
+            codex_ws_url, thread_id, "plan", model=model, effort=effort, bridge_dir=bridge_dir
         )
     except Exception as exc:
         # Never execute a queued implementation request after its Plan switch failed.

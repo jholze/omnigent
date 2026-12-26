@@ -462,7 +462,10 @@ Blank or omitted uses the agent's default.
 }
 ```
 
-`get_session` and `list_sessions` return `reasoning_effort` when the session has one.
+`get_session` and `list_sessions` return `reasoning_effort` when the session has one, and
+`reasoning_effort_source`: `smart_routing` when Smart Routing chose it
+([automatic reasoning effort](model-routing.md#automatic-reasoning-effort)), `default` when a
+Codex terminal reported its own default, otherwise `caller`.
 Action `fork` ignores the argument, as it does `model_override`; the fork keeps the
 source's effort.
 

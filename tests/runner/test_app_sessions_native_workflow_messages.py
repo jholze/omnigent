@@ -1321,8 +1321,40 @@ async def test_forwarded_reasoning_effort_reaches_the_harness() -> None:
                 break
             await asyncio.sleep(0.01)
 
-    assert hc.posted_bodies, "harness never received the second turn"
-    assert hc.posted_bodies[0].get("reasoning") == {"effort": "low"}
+        assert hc.posted_bodies, "harness never received the second turn"
+        assert hc.posted_bodies[0].get("reasoning") == {"effort": "low"}
+
+        # ``reasoning_cleared`` skips the remembered effort for the turn or for
+        # good; a routed mark is kept.
+        for fields, expected in (
+            ({"reasoning_cleared": "turn"}, None),
+            ({}, {"effort": "low"}),
+            ({"reasoning_cleared": "session"}, None),
+            ({}, None),
+            (
+                {"reasoning": {"effort": "high", "routed": "true"}},
+                {"effort": "high", "routed": "true"},
+            ),
+        ):
+            hc.posted_bodies.clear()
+            resp = await client.post(
+                f"/v1/sessions/{session}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "next"}],
+                    "harness": "pi",
+                    **fields,
+                },
+            )
+            assert resp.status_code == 202
+            for _ in range(200):
+                if hc.posted_bodies:
+                    break
+                await asyncio.sleep(0.01)
+            assert hc.posted_bodies, "harness never received the turn"
+            assert hc.posted_bodies[0].get("reasoning") == expected
 
 
 @pytest.mark.asyncio

@@ -306,6 +306,8 @@ class Conversation:
     session_usage: dict[str, Any] = field(default_factory=dict)
     session_todos: list[dict[str, Any]] = field(default_factory=list)
     reasoning_effort: str | None = None
+    #: ``"smart_routing"``, ``"caller"`` or ``"default"``; ``None`` without an effort.
+    reasoning_effort_source: str | None = None
     model_override: str | None = None
     inference_snapshot: dict[str, Any] | None = None
     reported_model: str | None = None
@@ -899,6 +901,13 @@ class RoutingDecisionData(BaseModel):
     would_switch_to: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # FR-006 The switch skipped a target known to be out of quota; it sent it no request.
     skipped_before_request: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    #: Effort the target runs at, and who chose it (``"smart_routing"`` or
+    #: ``"caller"``). Absent unless effort routing or a failover recorded it.
+    reasoning_effort: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reasoning_effort_source: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

@@ -493,6 +493,7 @@ from omnigent.server.schemas import (
     SessionListItem,
     SessionModelEvent,
     SessionPullRequestSummary,
+    SessionReasoningEffortEvent,
     SessionResponse,
     SessionStatusEvent,
     SessionUsageEvent,
@@ -570,6 +571,11 @@ from omnigent.telemetry.events import SessionCreatedEvent as _TelSessionCreatedE
 from omnigent.telemetry.events import TurnEndEvent as _TelTurnEndEvent
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
+from omnigent.util.reasoning_effort import (
+    EFFORT_SOURCE_CALLER,
+    EFFORT_SOURCE_SMART_ROUTING,
+    clamp_effort_to_target,
+)
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -1609,6 +1615,7 @@ def _build_session_list_item(
         runner_id=conv.runner_id,
         host_id=conv.host_id,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=conv.reasoning_effort_source,
         permission_level=level,
         owner=owner,
         external_session_id=conv.external_session_id,
@@ -2023,6 +2030,7 @@ def _build_session_response(
         host_online=host_online,
         host_resumable=host_resumable,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=conv.reasoning_effort_source,
         items=items,
         permission_level=permission_level,
         sub_agent_name=conv.sub_agent_name,
@@ -8733,6 +8741,8 @@ def _build_native_terminal_message_event(
     conv: Conversation,
     body: SessionEventInput,
     model_override: str | None = None,
+    routed_effort: str | None = None,
+    stored_effort: str | None = None,
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
 ) -> dict[str, Any]:
@@ -8748,6 +8758,10 @@ def _build_native_terminal_message_event(
         so the claude-native executor applies ``/model`` and injects the
         message under one lock (no separate racing ``model_change``
         event). ``None`` when routing did not pick a model.
+    :param routed_effort: Effort Smart Routing picked for this message, or
+        ``None`` to leave the pane's effort alone.
+    :param stored_effort: The session's stored effort, which a Codex message
+        carries so the runner does not reuse an older one it remembers.
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :returns: Harness ``MessageEvent`` body for the runner-local
@@ -8801,6 +8815,19 @@ def _build_native_terminal_message_event(
     # inject as ONE locked step, so the switch can't race the message.
     if model_override is not None:
         event["model_override"] = model_override
+    # ``routed`` tells the pane's executor to switch effort for this message;
+    # an effort the runner merely remembers never does.
+    if routed_effort is not None:
+        event["reasoning"] = {"effort": routed_effort, "routed": "true"}
+        if routed_effort != conv.reasoning_effort:
+            # The pane's effort was set or cleared since its last routed one.
+            event["reasoning"]["changed"] = "true"
+    elif stored_effort is not None and harness == "codex-native":
+        from omnigent.server.smart_routing import effort_routing_enabled
+
+        # A pick outlives the option, so a routed session keeps this while it is off.
+        if effort_routing_enabled() or conv.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING:
+            event["reasoning"] = {"effort": stored_effort}
     return event
 
 
@@ -8812,6 +8839,8 @@ async def _forward_native_terminal_message(
     file_store: FileStore | None = None,
     artifact_store: ArtifactStore | None = None,
     model_override: str | None = None,
+    routed_effort: str | None = None,
+    stored_effort: str | None = None,
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
@@ -8841,6 +8870,8 @@ async def _forward_native_terminal_message(
         in-band on the message so the executor applies ``/model`` and the
         inject under one lock (no separate racing ``model_change``).
         ``None`` when routing did not pick a model.
+    :param routed_effort: Effort Smart Routing picked for this message, carried
+        in-band the same way. ``None`` leaves the pane's effort alone.
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
@@ -8855,6 +8886,8 @@ async def _forward_native_terminal_message(
         conv,
         body,
         model_override=model_override,
+        routed_effort=routed_effort,
+        stored_effort=stored_effort,
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
@@ -9465,6 +9498,110 @@ def _publish_routed_model(session_id: str, model: str) -> None:
     session_stream.publish(session_id, event.model_dump())
 
 
+#: Native panes that take a routed effort in-band with the message.
+_ROUTED_EFFORT_PANES = frozenset({"claude-native", "codex-native"})
+
+
+def _launch_args_set_effort(args: list[str] | None) -> bool:
+    """Whether a terminal's own launch args already choose the effort."""
+    return any(
+        arg == "--effort" or arg.startswith("--effort=") or "model_reasoning_effort" in arg
+        for arg in args or ()
+    )
+
+
+def _verdict_with_effort(
+    verdict: dict[str, Any], effort: str | None, source: str | None
+) -> dict[str, Any]:
+    """Return *verdict* recording the effort in force, or none at all."""
+    settled = {
+        key: value
+        for key, value in verdict.items()
+        if key not in ("reasoning_effort", "reasoning_effort_source")
+    }
+    if effort is not None and source is not None:
+        settled.update(reasoning_effort=effort, reasoning_effort_source=source)
+    return settled
+
+
+def _effort_with_message(conv: Conversation, message_effort: str | None) -> str | None:
+    """The effort of a turn before routing: a stored explicit one, else the message's."""
+    if message_effort is None or conv.reasoning_effort_source == EFFORT_SOURCE_CALLER:
+        return conv.reasoning_effort
+    return message_effort
+
+
+def _effort_named_in(data: Mapping[str, Any]) -> str | None:
+    """The effort a message names for its own turn, if any."""
+    reasoning = data.get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    return effort if isinstance(effort, str) and effort else None
+
+
+async def _settle_routed_effort(
+    session_id: str,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    verdict: dict[str, Any],
+    *,
+    message_effort: str | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Apply a routing verdict's effort to a session whose caller set none.
+
+    :param session_id: Session/conversation identifier.
+    :param conv: The session row read at the start of the request.
+    :param conversation_store: Store holding the session's overrides.
+    :param verdict: The router's verdict for this turn.
+    :param message_effort: Effort the message itself names; it wins for this turn.
+    :returns: ``(effort, verdict)``: the effort this turn runs at, and the
+        verdict recording it with its source. Both unchanged while effort
+        routing is off.
+    """
+    from omnigent.server.smart_routing import effort_routing_enabled
+
+    if not effort_routing_enabled():
+        return conv.reasoning_effort, verdict
+    if message_effort is not None:
+        effort = _effort_with_message(conv, message_effort)
+        return effort, _verdict_with_effort(verdict, effort, EFFORT_SOURCE_CALLER)
+    if _launch_args_set_effort(conv.terminal_launch_args):
+        return conv.reasoning_effort, _verdict_with_effort(verdict, None, None)
+    pick = verdict.get("reasoning_effort")
+    try:
+        if verdict.get("quota_filtered"):
+            # The model is for this turn only, so its effort is too.
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            stored = (
+                (current.reasoning_effort, current.reasoning_effort_source) if current else None
+            )
+            if stored is None or stored[1] != EFFORT_SOURCE_CALLER:
+                stored = (pick, EFFORT_SOURCE_SMART_ROUTING)
+        else:
+            stored = await asyncio.to_thread(
+                conversation_store.set_routed_reasoning_effort, session_id, pick
+            )
+    except Exception:  # noqa: BLE001
+        # Fail open: the turn runs at the effort the session already had.
+        _logger.warning(
+            "smart_routing: failed to persist reasoning effort for session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        stored = (conv.reasoning_effort, conv.reasoning_effort_source)
+    effort, source = stored or (None, None)
+    if effort != conv.reasoning_effort and not verdict.get("quota_filtered"):
+        session_stream.publish(
+            session_id,
+            SessionReasoningEffortEvent(
+                type="session.reasoning_effort",
+                conversation_id=session_id,
+                reasoning_effort=effort,
+            ).model_dump(),
+        )
+    return effort, _verdict_with_effort(verdict, effort, source)
+
+
 def _runner_reject_detail(response: httpx.Response) -> str:
     """
     Describe a runner's refusal of a forwarded event, for the user-visible error.
@@ -9740,6 +9877,9 @@ async def _forward_event_to_runner(
             _precheck_tenant = await asyncio.to_thread(_quota_tenant, conversation_store, conv)
         except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
             _logger.warning("Quota pre-check tenant unavailable for session=%s", session_id)
+    # The effort this turn is forwarded with; routing and failover may change it.
+    _message_effort = _effort_named_in(forwarded_data)
+    _turn_effort = _effort_with_message(conv, _message_effort)
     if conv.harness_override == "auto" and body.type == "message":
         from omnigent.server.smart_routing import (
             _AUTO_ROUTING_HARNESSES,
@@ -9796,6 +9936,13 @@ async def _forward_event_to_runner(
                 )
             # Defer card emission until after input.consumed (see below).
             if _auto_model is not None and _auto_verdict is not None:
+                _turn_effort, _auto_verdict = await _settle_routed_effort(
+                    session_id,
+                    conv,
+                    conversation_store,
+                    _auto_verdict,
+                    message_effort=_message_effort,
+                )
                 _auto_card_model = _auto_model
                 _auto_card_verdict = _auto_verdict
             elif _auto_error is not None:
@@ -9946,6 +10093,14 @@ async def _forward_event_to_runner(
                         exc_info=True,
                         extra={"session_id": session_id},
                     )
+                if _routed_model is not None and _verdict is not None:
+                    _turn_effort, _verdict = await _settle_routed_effort(
+                        session_id,
+                        conv,
+                        conversation_store,
+                        _verdict,
+                        message_effort=_message_effort,
+                    )
                 if _routed_model is None and _route_err is not None:
                     # ``route_session_harness`` already fails open, so the spawn
                     # runs on whatever the orchestrator asked for — but the
@@ -10014,6 +10169,14 @@ async def _forward_event_to_runner(
                                 exc_info=True,
                                 extra={"session_id": session_id},
                             )
+                        if _verdict is not None:
+                            _turn_effort, _verdict = await _settle_routed_effort(
+                                session_id,
+                                conv,
+                                conversation_store,
+                                _verdict,
+                                message_effort=_message_effort,
+                            )
     # ────────────────────────────────────────────────────────────────
     # FR-004, FR-008, FR-021 Shared provider health for this turn.
     _precheck = (
@@ -10032,8 +10195,54 @@ async def _forward_event_to_runner(
     # Forward the persisted create-time effort on every downward event, like
     # model_override above. Safe and idempotent: the runner reads the body as a
     # raw dict (extra keys ignored) and the value never changes after create.
-    if conv.reasoning_effort is not None:
-        runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    _settled_verdict = _auto_card_verdict or _verdict or {}
+    _turn_effort_source = _settled_verdict.get("reasoning_effort_source") or (
+        conv.reasoning_effort_source
+        if _message_effort is None or _turn_effort != _message_effort
+        else EFFORT_SOURCE_CALLER
+    )
+    # Routing dropped the stored effort for good, not for this turn only.
+    _stored_effort_dropped = (
+        conv.reasoning_effort is not None
+        and _turn_effort is None
+        and not _settled_verdict.get("quota_filtered")
+    )
+    if _precheck.model_override is not None and _turn_effort is not None:
+        # The fallback model may not take the effort the session was set to.
+        _fallback_effort = clamp_effort_to_target(
+            _turn_effort,
+            harness=_routed_harness or _resolve_harness(conv),
+            model=_precheck.model_override,
+        )
+        if _fallback_effort != _turn_effort:
+            _logger.info(
+                "failover: reasoning effort %s -> %s for session=%s model=%s",
+                _turn_effort,
+                _fallback_effort or "model default",
+                session_id,
+                _precheck.model_override,
+            )
+            _turn_effort = _fallback_effort
+            if _fallback_effort is not None and _precheck.card is not None:
+                _precheck.card = (
+                    _precheck.card[0],
+                    _verdict_with_effort(
+                        _precheck.card[1],
+                        _fallback_effort,
+                        _turn_effort_source,
+                    ),
+                )
+    if _turn_effort is not None:
+        # The message's own block is forwarded as sent unless its effort changed.
+        if _message_effort is None or _turn_effort != _message_effort:
+            runner_body["reasoning"] = {"effort": _turn_effort}
+            if _turn_effort_source == EFFORT_SOURCE_SMART_ROUTING:
+                runner_body["reasoning"]["routed"] = "true"
+    elif conv.reasoning_effort is not None or _message_effort is not None:
+        # The runner would otherwise reuse the effort it remembers. A separate
+        # key, because an older runner would hand any effort value to the harness.
+        runner_body.pop("reasoning", None)
+        runner_body["reasoning_cleared"] = "session" if _stored_effort_dropped else "turn"
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
     # _routed_harness is non-None when the child routing path resolved one
@@ -10794,6 +11003,8 @@ async def _dispatch_session_event_to_runner_impl(
         # pane cannot take must not become ``model_override``, which would
         # disable routing for every later turn and misattribute usage.
         _native_applied_model: str | None = None
+        _native_effort: str | None = None
+        _native_stored_effort = conv.reasoning_effort
         if _native_routing_enabled and (
             conv.model_override is None or conv.parent_conversation_id is not None
         ):
@@ -10870,6 +11081,35 @@ async def _dispatch_session_event_to_runner_impl(
                             exc_info=True,
                             extra={"session_id": session_id},
                         )
+                    # Another pane has no way to take an effort mid-session, so
+                    # none is recorded for it.
+                    if _native_verdict is not None and _effort_named_in(body.data) is not None:
+                        # The pane does not read the message's effort, but routing
+                        # must not put another one in its place.
+                        _native_verdict = _verdict_with_effort(_native_verdict, None, None)
+                    elif _native_verdict is not None and _harness in _ROUTED_EFFORT_PANES:
+                        if (
+                            "reasoning_effort" not in _native_verdict
+                            and conv.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING
+                        ):
+                            # The pane still runs at the earlier pick.
+                            _native_verdict = {
+                                **_native_verdict,
+                                "reasoning_effort": clamp_effort_to_target(
+                                    conv.reasoning_effort,
+                                    harness=_harness,
+                                    model=_native_routed_model,
+                                ),
+                            }
+                        _settled_effort, _native_verdict = await _settle_routed_effort(
+                            session_id, conv, conversation_store, _native_verdict
+                        )
+                        _native_stored_effort = _settled_effort
+                        if (
+                            _native_verdict.get("reasoning_effort_source")
+                            == EFFORT_SOURCE_SMART_ROUTING
+                        ):
+                            _native_effort = _settled_effort
         # ────────────────────────────────────────────────────────────
         # Forward the message, carrying any routed model in-band. The
         # executor applies ``/model`` and injects the message as ONE step
@@ -10908,6 +11148,8 @@ async def _dispatch_session_event_to_runner_impl(
                 model_override=(
                     _native_routed_model if _native_applied_model is not None else None
                 ),
+                routed_effort=_native_effort,
+                stored_effort=_native_stored_effort,
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 name_sender=sender_context and native_harness == "claude-native",
@@ -16009,6 +16251,45 @@ async def _create_session_from_existing_agent(
                 reasoning_effort=spec_effort,
             )
 
+    # A create that routed the model takes the router's effort only when the
+    # request, the agent spec and the launch args all left it open.
+    _effort_routed = False
+    _create_verdict = _native_routing_verdict or _fixed_routing_verdict
+    if _create_verdict is not None:
+        from omnigent.server.smart_routing import effort_routing_enabled
+        from omnigent.stores.conversation_store.overrides import session_overrides_fit
+
+        if effort_routing_enabled():
+            _effort_source = EFFORT_SOURCE_CALLER
+            _routed_create_effort = _create_verdict.get("reasoning_effort")
+            if (
+                reasoning_effort is None
+                and _routed_create_effort is not None
+                and not _launch_args_set_effort(validated_launch_args)
+                # An effort that does not fit the stored overrides is dropped,
+                # never a reason to refuse the create.
+                and session_overrides_fit(
+                    {
+                        "reasoning_effort": _routed_create_effort,
+                        "reasoning_effort_source": EFFORT_SOURCE_SMART_ROUTING,
+                        "model_override": model_override,
+                        "cost_control_mode_override": cost_control_mode_override,
+                        "subagent_routing_override": subagent_routing_override,
+                        "harness_override": harness_override,
+                    }
+                )
+            ):
+                reasoning_effort = _routed_create_effort
+                _effort_source = EFFORT_SOURCE_SMART_ROUTING
+                _effort_routed = True
+            _create_verdict = _verdict_with_effort(
+                _create_verdict, reasoning_effort, _effort_source
+            )
+            if _native_routing_verdict is not None:
+                _native_routing_verdict = _create_verdict
+            else:
+                _fixed_routing_verdict = _create_verdict
+
     # Git worktree options (optional). Two modes on body.git:
     #  - create (default): make a worktree; it becomes the stored
     #    workspace and its branch is recorded.
@@ -16233,6 +16514,9 @@ async def _create_session_from_existing_agent(
                     cost_control_mode_override=cost_control_mode_override,
                     subagent_routing_override=subagent_routing_override,
                     harness_override=harness_override,
+                    reasoning_effort_source=(
+                        EFFORT_SOURCE_SMART_ROUTING if _effort_routed else None
+                    ),
                     **snapshot_kwargs,
                 )
             )

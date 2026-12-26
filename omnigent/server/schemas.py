@@ -2768,6 +2768,11 @@ class SessionResponse(BaseModel):
     host_online: bool | None = None
     host_resumable: bool = False
     reasoning_effort: str | None = None
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
+    reasoning_effort_source: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
     sub_agent_name: str | None = None
@@ -4242,6 +4247,11 @@ class SessionListItem(BaseModel):
     runner_online: bool | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
+    reasoning_effort_source: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     permission_level: int | None = None
     owner: str | None = None
     external_session_id: str | None = None

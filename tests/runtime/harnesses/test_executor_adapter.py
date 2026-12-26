@@ -2788,6 +2788,16 @@ async def test_executor_adapter_builds_config_from_request() -> None:
     assert captured["extra"] == {"reasoning_effort": "medium", "max_tokens": 65536}
     assert captured["model"] is None
 
+    # An effort Smart Routing picked for this message is marked as such, for
+    # executors that read the marks only.
+    request.reasoning = {"effort": "medium", "routed": "true", "changed": "true"}
+    await adapter.run_turn(request, ctx)
+    assert captured["extra"].keys() == {"reasoning_effort", "max_tokens"}
+    _CaptureExecutor.accepts_effort_marks = True
+    await adapter.run_turn(request, ctx)
+    assert captured["extra"]["reasoning_effort_routed"] is True
+    assert captured["extra"]["reasoning_effort_changed"] is True
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["complete", "cancelled", "error"])

@@ -20,6 +20,12 @@ from omnigent.server.model_availability import (
     classify_failure,
 )
 from omnigent.spec.types import RetryPolicy
+from omnigent.util.reasoning_effort import (
+    EFFORT_SOURCE_CALLER,
+    EFFORT_SOURCE_SMART_ROUTING,
+    ModelEffortCaps,
+    clamp_effort_to_target,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -40,6 +46,9 @@ class TurnFallback:
         self.registry = AvailabilityRegistry(plan.cooldown)
         self.effect_seen = False
         self.cancelled = False
+        # Fallback model -> the effort it runs at, where that differs from the turn's.
+        self.changed_efforts: dict[str, str] = {}
+        self.effort_source = EFFORT_SOURCE_CALLER
 
     def entries(self) -> list[Entry]:
         origin = Entry(
@@ -50,6 +59,29 @@ class TurnFallback:
     @staticmethod
     def target(entry: Entry) -> Target:
         return Target("session", entry.provider, entry.provider, entry.model, entry.quota_pool)
+
+    def fit_effort(
+        self, effort: object, *, harness: str, model: str, routed: bool = False
+    ) -> str | None:
+        """Fit the turn's effort to a fallback model; ``None`` leaves its default."""
+        self.effort_source = EFFORT_SOURCE_SMART_ROUTING if routed else EFFORT_SOURCE_CALLER
+        caps = None
+        if self.plan.effort_caps is not None:
+            caps = ModelEffortCaps(
+                fallback={
+                    name: cap.fallback
+                    for name, cap in self.plan.effort_caps.items()
+                    if cap.fallback is not None
+                },
+                unsupported={
+                    name: frozenset(cap.unsupported) for name, cap in self.plan.effort_caps.items()
+                },
+            )
+        fitted = clamp_effort_to_target(effort, harness=harness, model=model, caps=caps)
+        self.changed_efforts.pop(model, None)
+        if fitted is not None and fitted != effort:
+            self.changed_efforts[model] = fitted
+        return fitted
 
     # FR-005
     def sync(self, rows: object) -> None:
@@ -134,6 +166,9 @@ class TurnFallback:
             item["would_switch_to"] = target
         if skipped_before_request:
             item["skipped_before_request"] = True
+        if applied and destination and destination.model in self.changed_efforts:
+            item["reasoning_effort"] = self.changed_efforts[destination.model]
+            item["reasoning_effort_source"] = self.effort_source
         return FallbackDecision(item)
 
     def _retry_after(self, now: float) -> float | None:

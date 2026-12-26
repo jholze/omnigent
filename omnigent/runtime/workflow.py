@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import yaml
 
 if TYPE_CHECKING:
+    from omnigent.fallback import EffortCap
     from omnigent.inner.claude_model_access import ClaudeModelAccess
 
     # Lazy: PolicyEngine + PolicyResult are pulled in at runtime via
@@ -2398,6 +2399,23 @@ def _set_openai_agents_reasoning_item_id_policy_env(
     env["HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY"] = value
 
 
+def _fallback_effort_caps(config: dict[str, Any]) -> dict[str, EffortCap] | None:
+    """Read ``routing.effort_caps`` for a harness that switches models itself."""
+    from omnigent.fallback import EffortCap
+    from omnigent.server.smart_routing import parse_routing_tables
+
+    caps = parse_routing_tables(config.get("routing"))["model_effort_caps"]
+    if caps is None:
+        return None
+    return {
+        model: EffortCap(
+            fallback=caps.fallback.get(model),
+            unsupported=sorted(caps.unsupported.get(model, ())),
+        )
+        for model in {*caps.fallback, *caps.unsupported}
+    }
+
+
 def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     config = load_config()
     raw = config.get("fallback")
@@ -2435,6 +2453,7 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
             env[f"FALLBACK_{len(alternatives)}_{name}"] = value
     if not alternatives:
         return
+    effort_caps = _fallback_effort_caps(config)
     env["HARNESS_OPENAI_AGENTS_FALLBACK"] = TurnPlan(
         chain_id=chain_id,
         primary=primary,
@@ -2443,7 +2462,8 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
         cooldown=settings.cooldown,
         switches=settings.max_switches_per_turn,
         alternatives=alternatives,
-    ).model_dump_json()
+        effort_caps=effort_caps,
+    ).model_dump_json(exclude={"effort_caps"} if effort_caps is None else None)
 
 
 def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:

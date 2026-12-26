@@ -860,7 +860,13 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         )
 
     async def _fake_apply_collaboration_mode(
-        transport: str, loaded_thread_id: str, mode: str, *, model: str, effort: str | None
+        transport: str,
+        loaded_thread_id: str,
+        mode: str,
+        *,
+        model: str,
+        effort: str | None,
+        bridge_dir: Path,
     ) -> None:
         assert mode == "plan"
         plan_calls.append(
@@ -2044,7 +2050,12 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
     monkeypatch.setattr(codex_app_mod, "apply_codex_thread_collaboration_mode", apply_mode)
     await discover_kwargs["apply_plan_mode"]("thread_new")
     apply_mode.assert_awaited_once_with(
-        discover_kwargs["codex_ws_url"], "thread_new", "plan", model="gpt-5-default", effort=None
+        discover_kwargs["codex_ws_url"],
+        "thread_new",
+        "plan",
+        model="gpt-5-default",
+        effort=None,
+        bridge_dir=discover_kwargs["bridge_dir"],
     )
 
 
@@ -5267,7 +5278,12 @@ async def test_codex_discover_thread_and_forward_persists_workspace_as_bridge_cw
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
 
     apply_mode.assert_awaited_once_with(
-        "ws://127.0.0.1:1", thread_id, "plan", model="gpt-test", effort="high"
+        "ws://127.0.0.1:1",
+        thread_id,
+        "plan",
+        model="gpt-test",
+        effort="high",
+        bridge_dir=tmp_path,
     )
     if plan_rejected:
         assert codex_native_bridge.read_bridge_state(tmp_path) is None

@@ -1327,6 +1327,7 @@ class OpenAIAgentsSDKExecutor(Executor):
 
     #: Reads the server's ``provider_health`` snapshot from ``config.extra`` (FR-005).
     accepts_provider_health = True
+    accepts_effort_marks = True
 
     def __init__(
         self,
@@ -1858,9 +1859,17 @@ class OpenAIAgentsSDKExecutor(Executor):
                 worker._tool_executor = self._tool_executor
                 worker.fallback = fallback
                 worker._policy_evaluator = self._policy_evaluator
-                turn_config = replace(
-                    config or ExecutorConfig(), model=fallback.plan.alternatives[index - 1].model
-                )
+                base_config = config or ExecutorConfig()
+                alternate_model = fallback.plan.alternatives[index - 1].model
+                extra = dict(base_config.extra)
+                if extra.get("reasoning_effort"):
+                    extra["reasoning_effort"] = fallback.fit_effort(
+                        extra["reasoning_effort"],
+                        harness="openai-agents",
+                        model=alternate_model,
+                        routed=extra.get("reasoning_effort_routed") is True,
+                    )
+                turn_config = replace(base_config, model=alternate_model, extra=extra)
             async with contextlib.aclosing(
                 worker._attempt(messages, tools, system_prompt, turn_config)
             ) as events:

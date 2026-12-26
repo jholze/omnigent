@@ -14,11 +14,13 @@ import sys
 import tempfile
 import time
 import tomllib
+import uuid
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from omnigent.harnesses.codex_egress import CertificateFailure
 from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
@@ -71,6 +73,8 @@ _EGRESS_CERTIFICATE_FILE = "egress_certificate_failure.json"
 # Applied model/effort that config.toml failed to record, for every reader of it.
 _UNMIRRORED_SETTINGS_FILE = "unmirrored_settings.json"
 _UNMIRRORED_SETTINGS_LOCK_FILE = "unmirrored_settings.lock"
+# Effort Omnigent last gave the thread, so its echo is not read as a user's pick.
+_APPLIED_EFFORT_FILE = "applied_effort.json"
 _STARTUP_TIMEOUT_MAX_BYTES = 256
 # Per-MCP-server startup state mirrored from Codex's
 # ``mcpServer/startupStatus/updated`` notifications. Written by the
@@ -641,6 +645,68 @@ def read_unmirrored_codex_settings(bridge_dir: Path) -> dict[str, str]:
     }
 
 
+class AppliedCodexEffort(NamedTuple):
+    """The effort Omnigent last gave the thread.
+
+    :param effort: The level as sent to Codex, already fitted to the model.
+    :param record_id: Identifies this record, as levels repeat.
+    :param previous: The level given before it, which Codex may still report.
+    """
+
+    effort: str
+    record_id: str
+    previous: str | None = None
+
+
+def record_applied_codex_effort(bridge_dir: Path, effort: str | None) -> AppliedCodexEffort | None:
+    """Note the effort Omnigent is about to give the thread; call before applying it.
+
+    The forwarder compares it with what Codex reports. Best-effort: without the
+    record the report reads as a choice made in the terminal.
+
+    :param bridge_dir: The session's native-Codex bridge directory.
+    :param effort: The level as sent to Codex, or ``None`` to forget the last one.
+    :returns: The new record, or ``None`` without one.
+    """
+    if effort is None:
+        write_applied_codex_effort(bridge_dir, None)
+        return None
+    last = read_applied_codex_effort(bridge_dir)
+    record = AppliedCodexEffort(effort, uuid.uuid4().hex, last.effort if last else None)
+    return record if write_applied_codex_effort(bridge_dir, record) else None
+
+
+def write_applied_codex_effort(bridge_dir: Path, record: AppliedCodexEffort | None) -> bool:
+    """Replace the applied-effort record, or remove it; returns whether that worked."""
+    path = bridge_dir / _APPLIED_EFFORT_FILE
+    try:
+        if record is None:
+            path.unlink(missing_ok=True)
+            return True
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{_APPLIED_EFFORT_FILE}.", dir=str(bridge_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(record._asdict(), handle)
+            os.replace(tmp_name, path)
+        finally:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+    except OSError:
+        _logger.warning("Could not record the applied Codex effort", exc_info=True)
+        return False
+    return True
+
+
+def read_applied_codex_effort(bridge_dir: Path) -> AppliedCodexEffort | None:
+    """Return the last effort Omnigent applied, if one is on record."""
+    try:
+        return AppliedCodexEffort(
+            **json.loads((bridge_dir / _APPLIED_EFFORT_FILE).read_text(encoding="utf-8"))
+        )
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def codex_config_revision(bridge_dir: Path) -> tuple[int, int] | None:
     """Return the session ``config.toml``'s inode and mtime, or ``None`` when unreadable.
 
@@ -870,7 +936,7 @@ def read_codex_config_developer_instructions_from_home(codex_home: Path) -> str 
     return result.value
 
 
-def write_codex_config_model(bridge_dir: Path, model: str) -> bool:
+def write_codex_config_model(bridge_dir: Path, model: str, *, record_effort: bool = True) -> bool:
     """
     Upsert the top-level ``model`` key in this session's Codex ``config.toml``.
 
@@ -891,6 +957,8 @@ def write_codex_config_model(bridge_dir: Path, model: str) -> bool:
 
     :param bridge_dir: The session's native-Codex bridge directory.
     :param model: Model id to record, e.g. ``"gpt-5.6-luna"``.
+    :param record_effort: Whether a clamped effort is the level the thread now
+        runs at; ``False`` when the caller applied another one with the model.
     :returns: ``True`` when the file was updated.
     """
     from omnigent.util.reasoning_effort import clamp_effort_for_model
@@ -904,6 +972,8 @@ def write_codex_config_model(bridge_dir: Path, model: str) -> bool:
         if isinstance(effort, str):
             clamped = clamp_effort_for_model(effort, model)
             if clamped and clamped != effort:
+                if record_effort:
+                    record_applied_codex_effort(bridge_dir, clamped)
                 document["model_reasoning_effort"] = clamped
 
     return _upsert_top_level_config_key(
@@ -956,7 +1026,10 @@ def mirror_applied_codex_settings(bridge_dir: Path, applied: Mapping[str, str]) 
     :param applied: Applied values keyed ``"model"`` / ``"effort"``.
     :returns: The values whose write failed.
     """
-    writers = {"model": write_codex_config_model, "effort": write_codex_config_effort}
+    writers = {
+        "model": partial(write_codex_config_model, record_effort="effort" not in applied),
+        "effort": write_codex_config_effort,
+    }
     failed: dict[str, str] = {}
     # The runner, hook, and executor run in separate processes; one must not stamp
     # another's superseded record against the config revision it just wrote.

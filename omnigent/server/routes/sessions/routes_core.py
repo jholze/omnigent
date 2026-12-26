@@ -5957,6 +5957,7 @@ def register_core_routes(
             title=body.title,
             reasoning_effort=None if clear_effort else effort,
             _unset_reasoning_effort=clear_effort,
+            effort_report="observed" if body.silent else None,
             model_override=None if clear_model else model_override,
             _unset_model_override=clear_model,
             cost_control_mode_override=None if clear_cost_control else cost_control_mode_override,

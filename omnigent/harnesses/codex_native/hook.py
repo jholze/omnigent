@@ -529,6 +529,7 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
     import asyncio
 
     from omnigent.harnesses.codex_native.app_server import (
+        applying_codex_effort,
         clamp_codex_effort_for_model,
         client_for_transport,
     )
@@ -574,7 +575,8 @@ def _apply_thread_model(bridge_dir: Path, model: str) -> str | None:
             settings: dict[str, object] = {"threadId": state.thread_id, "model": slug}
             if effort is not None:
                 settings["effort"] = effort
-            await client.request("thread/settings/update", settings)
+            async with applying_codex_effort(bridge_dir, effort):
+                await client.request("thread/settings/update", settings)
             applied = slug
             applied_effort = effort
         finally:

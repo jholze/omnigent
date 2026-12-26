@@ -1952,6 +1952,7 @@ def _compact_session(item: Any) -> Any:
         "agent_name": item.get("agent_name"),
         "project_id": item.get("project_id"),
         "reasoning_effort": item.get("reasoning_effort"),
+        "reasoning_effort_source": item.get("reasoning_effort_source"),
         "working_directory": working_directory_from_labels(labels),
         "updated_at": item.get("updated_at"),
         "stalled": item.get("stalled", False),

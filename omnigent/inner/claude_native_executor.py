@@ -17,6 +17,7 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_DIR_ENV_VAR,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    EFFORT_DIALOG_HINT,
     MANAGED_SANDBOX_SIGN_IN_REMEDY,
     REQUEST_SESSION_ID_ENV_VAR,
     SWITCH_MODEL_DIALOG_HINT,
@@ -65,6 +66,7 @@ from omnigent.inner.native_attachments import (
     framework_notices,
 )
 from omnigent.models.claude_model_vocabulary import claude_model_command_arg, normalized_model_id
+from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
 _logger = logging.getLogger(__name__)
 
@@ -125,6 +127,8 @@ class ClaudeNativeExecutor(Executor):
         reads :data:`BRIDGE_DIR_ENV_VAR` from the harness spawn env.
     """
 
+    accepts_effort_marks = True
+
     def __init__(self, bridge_dir: Path | None = None) -> None:
         self._bridge_dir = bridge_dir or _bridge_dir_from_env()
         self._request_session_id = _request_session_id_from_env()
@@ -146,6 +150,9 @@ class ClaudeNativeExecutor(Executor):
         # ``/model`` when the model actually changes. Seeded lazily from the
         # spawn ``launch_model`` on the first turn (``None`` = not yet known).
         self._applied_model: str | None = None
+        # The routed effort this process already typed, so a retried delivery
+        # does not type it again.
+        self._applied_effort: str | None = None
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` because output is emitted by the transcript forwarder."""
@@ -197,8 +204,9 @@ class ClaudeNativeExecutor(Executor):
         notices: list[str],
         wanted_model: str | None,
         wanted_model_arg: str | None,
+        routed_effort: str | None = None,
     ) -> None:
-        """Apply a routed ``/model`` switch, then inject the message, in one lock hold."""
+        """Apply a routed ``/model`` and ``/effort``, then inject the message, in one lock hold."""
         async with self._inject_lock:
             self._require_active_session()
             context_path = self._bridge_dir / CLAUDE_FRAMEWORK_CONTEXT_FILE
@@ -221,6 +229,19 @@ class ClaudeNativeExecutor(Executor):
                 # Track the routed id, not the alias: the next turn's
                 # comparison is against what routing asked for.
                 self._applied_model = wanted_model
+            if routed_effort is not None and routed_effort != self._applied_effort:
+                # The session may have been cleared while ``/model`` ran.
+                self._require_active_session()
+                await self._inject(
+                    partial(
+                        inject_slash_command,
+                        self._bridge_dir,
+                        command=f"/effort {routed_effort}",
+                        auto_confirm=True,
+                        confirm_hint=EFFORT_DIALOG_HINT,
+                    )
+                )
+                self._applied_effort = routed_effort
             await self._inject_prompt(text, notices)
 
     async def _hold_message(self, refusal: RuntimeError, deadline: float) -> bool:
@@ -463,12 +484,18 @@ class ClaudeNativeExecutor(Executor):
         # ``/model`` only accepts this session's picker values, aliases, and
         # custom slot; anything else is ignored and the pane keeps its model.
         wanted_model_arg = self._model_command_arg(wanted_model)
+        routed_effort = _routed_effort(config)
+        if config is not None and config.extra.get("reasoning_effort_changed") is True:
+            # Something else set the pane's effort since this process typed one.
+            self._applied_effort = None
         try:
             with telemetry.span("claude_native.inject"):
                 hold_deadline: float | None = None
                 while True:
                     try:
-                        await self._inject_turn(text, notices, wanted_model, wanted_model_arg)
+                        await self._inject_turn(
+                            text, notices, wanted_model, wanted_model_arg, routed_effort
+                        )
                         break
                     except (
                         ClaudeUserPromptPending,
@@ -719,6 +746,22 @@ class ClaudeNativeExecutor(Executor):
         # The statusLine reports a display spelling ("Sonnet 5") where routing
         # names a catalog id, so compare normalized.
         return normalized_model_id(wanted_model) != normalized_model_id(self._applied_model)
+
+
+def _routed_effort(config: ExecutorConfig | None) -> str | None:
+    """
+    Return the effort Smart Routing picked for this message, if any.
+
+    An effort the session merely remembers is not marked routed and is never
+    typed: the pane already launched with it.
+
+    :param config: Per-turn executor config.
+    :returns: A value ``/effort`` accepts, or ``None``.
+    """
+    if config is None or config.extra.get("reasoning_effort_routed") is not True:
+        return None
+    effort = config.extra.get("reasoning_effort")
+    return effort if isinstance(effort, str) and effort in CLAUDE_EFFORTS else None
 
 
 def _bridge_dir_from_env() -> Path:

@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -203,7 +205,16 @@ async def test_inactive_plan_is_identical(monkeypatch, block):
 
 # AC-001, AC-005 A primary the server knows is exhausted gets no request at all.
 @pytest.mark.asyncio
-async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch):
+@pytest.mark.parametrize(
+    ("caps", "effort", "sent", "routed"),
+    [
+        (None, None, None, False),
+        (None, "max", "xhigh", True),
+        ({"small": {"fallback": "medium", "unsupported": ["high"]}}, "high", "medium", False),
+        ({"small": {"unsupported": ["high"]}}, "high", None, False),
+    ],
+)
+async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch, caps, effort, sent, routed):
     from omnigent.inner.executor import ExecutorConfig, FallbackDecision, TurnComplete
     from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
     from omnigent.runtime.workflow import _configure_sdk_fallback
@@ -223,6 +234,8 @@ async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch):
             for name in ["first", "reserve"]
         },
     }
+    if caps is not None:
+        config["routing"] = {"effort_caps": caps}
     monkeypatch.setattr("omnigent.runtime.workflow.load_config", lambda: config)
     env = {
         "HARNESS_OPENAI_AGENTS_MODEL": "small",
@@ -234,10 +247,12 @@ async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch):
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
     calls = []
+    efforts = []
     transport = httpx.ASGITransport(app=app)
 
     async def send(self, request):
         calls.append(request.url.host)
+        efforts.append((json.loads(request.content).get("reasoning") or {}).get("effort"))
         return await transport.handle_async_request(request)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
@@ -257,7 +272,11 @@ async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch):
                 [{"role": "user", "content": "hello"}],
                 [],
                 "",
-                ExecutorConfig(extra={"provider_health": health}),
+                ExecutorConfig(
+                    extra={"provider_health": health}
+                    | ({"reasoning_effort": effort} if effort else {})
+                    | ({"reasoning_effort_routed": True} if routed else {})
+                ),
             )
         ]
         assert calls == ["reserve.example"]
@@ -265,5 +284,10 @@ async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch):
         (decision,) = [event.item for event in events if isinstance(event, FallbackDecision)]
         assert decision["reason"] == "credit" and decision["skipped_before_request"]
         assert decision["would_switch_to"] == "reserve/small"
+        # The effort is refitted to the fallback model, and recorded when it changed.
+        assert efforts == [sent]
+        assert decision.get("reasoning_effort") == sent
+        source = "smart_routing" if routed else "caller"
+        assert decision.get("reasoning_effort_source") == (source if sent else None)
     finally:
         await executor.close()
