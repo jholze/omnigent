@@ -21,6 +21,7 @@ from omnigent.db.db_models import SqlChatAgentAccount, SqlProject
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
     MCP_PRESETS,
@@ -169,32 +170,44 @@ def _error(result: dict[str, Any]) -> tuple[str, str]:
 
 
 @pytest.mark.parametrize(
-    ("query", "preset", "max_tokens"),
+    ("query", "preset", "max_tokens", "max_with_schemas"),
     [
-        ("?toolsets=core", None, 2700),
-        ("?toolsets=core,chat", None, 5300),
-        ("?toolsets=core,workspace", None, 5300),
-        ("?toolsets=core,automations,bot_push", None, 5100),
-        ("?toolsets=core,workspace&read_only=true", None, 2450),
-        ("", "lead", 9050),
-        ("", "observer", 5350),
-        ("", "admin", 13600),
-        ("", None, 13900),
+        ("?toolsets=core", None, 2700, 4100),
+        ("?toolsets=core,chat", None, 5300, 6700),
+        ("?toolsets=core,workspace", None, 5300, 7050),
+        ("?toolsets=core,automations,bot_push", None, 5100, 7550),
+        ("?toolsets=core,workspace&read_only=true", None, 2450, 3800),
+        ("", "lead", 9050, 11500),
+        ("", "observer", 5350, 7300),
+        ("", "admin", 13600, 16400),
+        ("", None, 13900, 16800),
     ],
 )
 async def test_tools_list_stays_inside_its_token_budget(
-    world: _World, query: str, preset: str | None, max_tokens: int
+    world: _World, query: str, preset: str | None, max_tokens: int, max_with_schemas: int
 ) -> None:
-    """Raise a bound only on purpose, and update the table in ``docs/mcp.md`` with it."""
+    """Raise a bound only on purpose, and update the table in ``docs/mcp.md`` with it.
+
+    ``max_tokens`` covers what a client gives its model: names, descriptions, and
+    input schemas (``chat_*`` output schemas count here too). The schemas in
+    ``OUTPUT_SCHEMAS`` come on top, up to ``max_with_schemas``.
+    """
     token = None
     if preset is not None:
         _, token = await world.account("bot", mcp_preset=preset)
     tools = await world.tools(token=token, query=query)
 
-    size = _size(tools)
-    tokens = size // _CHARS_PER_TOKEN
     assert tools
-    assert tokens <= max_tokens, f"{len(tools)} tools, {size} bytes, ~{tokens} tokens"
+    base = [
+        {key: value for key, value in tool.items() if key != "outputSchema"}
+        if tool["name"] in OUTPUT_SCHEMAS
+        else tool
+        for tool in tools
+    ]
+    for catalog, limit in ((base, max_tokens), (tools, max_with_schemas)):
+        size = _size(catalog)
+        tokens = size // _CHARS_PER_TOKEN
+        assert tokens <= limit, f"{len(catalog)} tools, {size} bytes, ~{tokens} tokens"
 
 
 async def test_descriptions_are_short_and_writes_name_confirm(world: _World) -> None:

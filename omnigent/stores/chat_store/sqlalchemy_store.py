@@ -910,6 +910,22 @@ class SqlAlchemyChatStore(ChatStore):
             )
         return int(count or 0)
 
+    def oldest_session_starts_by(self, account_id: str, since_us: int, limit: int) -> list[int]:
+        """Read the oldest counted session starts. See the base class."""
+        with self._session("list_oldest_bot_session_starts") as session:
+            starts = session.scalars(
+                select(SqlChatThread.start_requested_at)
+                .where(
+                    SqlChatThread.workspace_id == current_workspace_id(),
+                    SqlChatThread.started_by_agent_account_id == account_id,
+                    SqlChatThread.session_id.is_not(None),
+                    SqlChatThread.start_requested_at >= since_us,
+                )
+                .order_by(SqlChatThread.start_requested_at)
+                .limit(limit)
+            )
+            return [stamp for stamp in starts if stamp is not None]
+
     def get_agent_account_by_principal(self, principal_id: str) -> ChatAgentAccount | None:
         """Return a live account. See the base class."""
         with self._session("get_chat_agent_account") as session:
