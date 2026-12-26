@@ -5362,6 +5362,13 @@ def register_core_routes(
             isinstance(model_override, str)
             and model_override.strip().lower() in EFFORT_CLEAR_VALUES
         )
+        strict_default: str | None = None
+        if clear_model and not body.silent and pre_write_conv is not None:
+            from omnigent.server.routes._sessions.orchestration import _strict_default_model
+
+            strict_default = await asyncio.to_thread(_strict_default_model, pre_write_conv)
+            if strict_default is not None:
+                model_override, clear_model = strict_default, False
         if model_override is not None and not clear_model:
             # Mirror the create path: the persisted value reaches a native
             # CLI as a ``--model`` argv element and the Codex provider
@@ -5969,7 +5976,9 @@ def register_core_routes(
             from omnigent.server.model_fallback import ROUTED_MODEL_LABEL
 
             # AC-17 A model picked by hand is a pin, even when routing chose it before.
-            if pre_write_conv is not None and pre_write_conv.labels.get(ROUTED_MODEL_LABEL):
+            if strict_default is not None:
+                label_updates[ROUTED_MODEL_LABEL] = strict_default
+            elif pre_write_conv is not None and pre_write_conv.labels.get(ROUTED_MODEL_LABEL):
                 label_updates[ROUTED_MODEL_LABEL] = ""
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
@@ -6821,7 +6830,10 @@ def register_core_routes(
 
         if get_caps().provider_monitor is not None:
             from omnigent.server.model_fallback import strict_fork_model
-            from omnigent.server.routes._sessions.orchestration import _harness_has_fallback_plan
+            from omnigent.server.routes._sessions.orchestration import (
+                _harness_has_fallback_plan,
+                _launch_provider,
+            )
 
             fork_harness = continuation_harness or await asyncio.to_thread(
                 _resolve_harness,
@@ -6841,6 +6853,11 @@ def register_core_routes(
                     picked_model,
                     override_model if model_override_set else inherited_model,
                     fork_harness,
+                    lambda: _launch_provider(
+                        base_agent.id,
+                        source.sub_agent_name if continue_source else None,
+                        fork_harness,
+                    ),
                 )
                 if strict_model is not None:
                     override_model, clear_override_model = strict_model, False

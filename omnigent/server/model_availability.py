@@ -356,9 +356,10 @@ class ProviderMonitor:
         self._store_lock = Lock()
         self._save_failed = False
         # The target each session currently probes for everyone (AC-3).
-        self._probes: dict[tuple[int, str], tuple[Target, float]] = {}
+        self._probes: dict[tuple[int, str], tuple[Target, float, bool]] = {}
         # The targets an executor reported to have left during a session's current turn.
         self._reported: OrderedDict[tuple[int, str], frozenset[str]] = OrderedDict()
+        self._moved: OrderedDict[tuple[int, str], str] = OrderedDict()
         #: Set by the app once scheduled tasks are available (AC-14).
         self.resumes: ResumeScheduler | None = None
         self.registry = AvailabilityRegistry(settings.cooldown)
@@ -481,7 +482,7 @@ class ProviderMonitor:
         if session_id is not None:
             # A turn that ended without a result must not answer for this one.
             self.finish_probe(session_id, now, answered=False)
-        for target in wanted:
+        for position, target in enumerate(wanted):
             health = self.registry.health(target)
             if health.state == "closed":
                 break
@@ -489,7 +490,11 @@ class ProviderMonitor:
                 probing = target
                 if session_id is not None:
                     with self._lock:
-                        self._probes[(current_workspace_id(), session_id)] = (target, now)
+                        self._probes[(current_workspace_id(), session_id)] = (
+                            target,
+                            now,
+                            position == 0,
+                        )
                 break
         rows = []
         for target in self.targets(tenant):
@@ -578,16 +583,21 @@ class ProviderMonitor:
     def finish_probe(self, session_id: str, now: float, *, answered: bool = True) -> None:
         """End the probe of *session_id*: close its breaker, or let the next turn probe.
 
-        A target the turn reported to have left was not answered by it, whatever *answered* says.
+        Only the target that served the turn counts: the one it moved to, else its first one.
         """
         with self._lock:
-            target, since = self._probes.pop((current_workspace_id(), session_id), (None, 0.0))
+            target, since, first = self._probes.pop(
+                (current_workspace_id(), session_id), (None, 0.0, False)
+            )
         if target is None:
             return
         health = self.registry.health(target)
         if health.state != "half_open" or health.last_probe != since:
             return
-        if answered and f"{target.provider}/{target.model}" not in self.reported(session_id):
+        name = f"{target.provider}/{target.model}"
+        moved = self.moved(session_id)
+        served = name == moved if moved else first and name not in self.reported(session_id)
+        if answered and served:
             self.registry.success(target, now)
         else:
             self.registry.release_probe(target)
@@ -600,6 +610,20 @@ class ProviderMonitor:
             while len(self._reported) > 4096:
                 self._reported.popitem(last=False)
 
+    def note_move(self, session_id: str, target: str) -> None:
+        """Remember that the running turn of *session_id* continues on ``"provider/model"``."""
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            self._moved.pop(key, None)
+            self._moved[key] = target
+            while len(self._moved) > 4096:
+                self._moved.popitem(last=False)
+
+    def moved(self, session_id: str) -> str | None:
+        """The target the running turn moved to, ``None`` while it is on its own."""
+        with self._lock:
+            return self._moved.get((current_workspace_id(), session_id))
+
     def reported(self, session_id: str, *, clear: bool = False) -> frozenset[str]:
         """The targets the running turn left; empty when its executor has no fallback plan."""
         key = (current_workspace_id(), session_id)
@@ -607,6 +631,7 @@ class ProviderMonitor:
             found = self._reported.get(key, frozenset())
             if clear:
                 self._reported.pop(key, None)
+                self._moved.pop(key, None)
         return found
 
     def forget_failed_target(self, session_id: str) -> None:

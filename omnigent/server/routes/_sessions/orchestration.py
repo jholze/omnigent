@@ -23,7 +23,6 @@ from collections.abc import (
     AsyncGenerator,
     Awaitable,
     Callable,
-    Collection,
     Iterable,
     Iterator,
     Mapping,
@@ -2130,6 +2129,12 @@ _WARNED_PRICING_LOOKUPS: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
 def _session_executor_spec(conv: Any) -> Any | None:
     """The executor block of the session's agent or sub-agent; raises on a broken bundle."""
+    spec = _session_spec(conv)
+    return spec.executor if spec is not None else None
+
+
+def _session_spec(conv: Any) -> Any | None:
+    """The spec of the session's agent or sub-agent; raises on a broken bundle."""
     from omnigent.runtime import get_agent_cache, get_agent_store
 
     # Bundle-resolution site: this reads the agent's CURRENT bundle, not the
@@ -2148,8 +2153,8 @@ def _session_executor_spec(conv: Any) -> Any | None:
     if conv.sub_agent_name:
         sub = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
         if sub is not None and sub is not loaded.spec:
-            return sub.executor
-    return loaded.spec.executor
+            return sub
+    return loaded.spec
 
 
 def _resolve_session_provider_entry(
@@ -12188,7 +12193,11 @@ def _observe_result(
         model_fallback.drop_pending_resume(monitor, store, conv, time.time(), done=True)
     usage = response.get("usage")
     provider, launch_model = _session_launch_target(conv)
-    model = (usage.get("model") if isinstance(usage, dict) else None) or launch_model
+    model = usage.get("model") if isinstance(usage, dict) else None
+    moved_to, _, moved_model = (monitor.moved(session_id) or "").partition("/")
+    if moved_model and model in (None, moved_model):
+        provider, model = moved_to, moved_model
+    model = model or launch_model or conv.reported_model
     if not isinstance(model, str) or not model:
         return None
     provider = provider or _chain_provider(monitor, conv, model)
@@ -12225,10 +12234,16 @@ def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
     """``(provider, model)`` the session runs on when a turn names neither.
 
     Follows the launch order of the executor: a named provider or the family default of the
-    configuration, and the agent's model or that provider's default model.
+    configuration, and the agent's model or that provider's default model. Only a terminal
+    keeps the model it last reported; every other turn starts on the session's own.
     """
+    from omnigent.harness_aliases import is_native_harness
+
     entry = _resolve_session_provider_entry(conv)
-    model = conv.reported_model or conv.model_override or _resolve_llm_model(conv)
+    model = conv.model_override
+    if conv.reported_model and (model is None or conv.reported_model != model):
+        if is_native_harness(_native_pane_harness(conv)):
+            model = conv.reported_model
     if (entry is not None and model) or conv.agent_id is None:
         return entry.name if entry is not None else None, model
     from omnigent.harness_aliases import canonicalize_harness
@@ -12242,7 +12257,10 @@ def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
     harness = canonicalize_harness(_resolve_harness(conv) or "")
     family = harness_family(harness) if harness else None
     try:
-        executor = _session_executor_spec(conv)
+        spec = _session_spec(conv)
+        executor = spec.executor if spec is not None else None
+        if model is None and spec is not None and spec.llm is not None:
+            model = spec.llm.model
         if executor is None or harness is None or family is None:
             return entry.name if entry is not None else None, model or getattr(
                 executor, "model", None
@@ -12258,6 +12276,38 @@ def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
     except Exception:  # noqa: BLE001 — a broken bundle or config must not stop the turn
         _logger.debug("Could not resolve the launch target of %s", conv.id, exc_info=True)
     return entry.name if entry is not None else None, model
+
+
+def _launch_provider(
+    agent_id: str | None, sub_agent_name: str | None, harness: str | None
+) -> str | None:
+    """The provider a session of this agent will run on, before the session exists."""
+    planned = Conversation(
+        id="",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="",
+        agent_id=agent_id,
+        sub_agent_name=sub_agent_name,
+        harness_override=harness,
+    )
+    return _session_launch_target(planned)[0]
+
+
+def _strict_default_model(conv: Conversation) -> str | None:
+    """AC-6 The model a strict session returns to when its pick is cleared. Blocking.
+
+    ``None`` leaves the agent's default: without a strict chain, or for a harness that enters
+    the chain itself.
+    """
+    if get_caps().provider_monitor is None:
+        return None
+    harness = _native_pane_harness(conv)
+    if _harness_has_fallback_plan(harness):
+        return None
+    return model_fallback.strict_creation_model(
+        conv.labels, harness or "", lambda: _session_launch_target(conv)[0]
+    )
 
 
 def _chain_provider(monitor: ProviderMonitor, conv: Conversation, model: str) -> str | None:
@@ -12379,6 +12429,7 @@ async def _turn_only_failover(
     second case the turn is refused if the harness offers nothing from the chain (AC-6).
 
     :param runs_on: The session's provider, if known. Only the model can change here.
+    :param turn_model: ``None`` when nobody named one, which a strict chain never accepts.
     """
     from omnigent.models.model_override import harness_supports_model_override
 
@@ -12392,7 +12443,7 @@ async def _turn_only_failover(
             else None
         )
     )
-    model = turn_model or conv.model_override or conv.reported_model
+    model = turn_model
     if not harness_supports_model_override(harness) or not (model or directive.outside):
         return refused
     rows = [
@@ -12440,8 +12491,9 @@ async def _turn_only_failover(
         chosen = usable[0]
     if chosen is None:
         return refused
-    origin = f"{provider}/{model}" if provider else model or "default model"
+    origin = f"{provider}/{model}" if provider and model else model or "default model"
     destination = f"{chosen.provider}/{chosen.model}"
+    monitor.note_move(session_id, destination)
     return _QuotaPrecheck(
         model_override=chosen.model,
         card=(
@@ -12492,12 +12544,17 @@ async def _quota_precheck(
             )
         provider, launch_model = await asyncio.to_thread(_session_launch_target, conv)
         model = turn_model or conv.model_override
+        running = model or launch_model
+        if model is None and not _harness_has_fallback_plan(harness):
+            chain = model_fallback.session_chain(monitor.settings, conv.labels)
+            if chain is not None and chain.strict:
+                # AC-6 Never inherit a default: the turn gets a model from the chain by name.
+                running = None
         directive = await asyncio.to_thread(
             model_fallback.turn_directive,
             monitor,
             conv,
-            # A strict chain also binds a session that runs its agent's default model.
-            model=model or launch_model,
+            model=running,
             pinned=model,
             routed=routed,
             provider=provider,
@@ -12511,9 +12568,7 @@ async def _quota_precheck(
             snapshot = monitor.snapshot(
                 tenant,
                 now,
-                model_fallback.wanted_targets(
-                    monitor, tenant, directive, model or launch_model, provider
-                ),
+                model_fallback.wanted_targets(monitor, tenant, directive, running, provider),
                 session_id,
             )
             result.provider_health = snapshot
@@ -12523,7 +12578,7 @@ async def _quota_precheck(
                 conv,
                 runner_client,
                 snapshot,
-                model or launch_model,
+                running,
                 # Only a strict chain gets here without the pre-check; it reads no health then.
                 tenant or "",
                 now,
@@ -12642,6 +12697,9 @@ def _record_fallback_decision(
     source = item.get("from_target")
     if isinstance(source, str):
         monitor.note_report(session_id, source)
+    destination = item.get("would_switch_to")
+    if item.get("applied") is True and isinstance(destination, str):
+        monitor.note_move(session_id, destination)
     conv = store.get_conversation(session_id)
     if conv is None:
         return {}
@@ -12694,23 +12752,12 @@ async def _own_catalog_models(session_id: str, runner_client: httpx.AsyncClient)
     return {entry.id for entry in (catalog or {}).get("self", [])}
 
 
-def _may_wait_for_provider(session_id: str) -> bool:
-    """Whether the failed turn's end state can depend on the session's catalog."""
-    monitor = get_caps().provider_monitor
-    return (
-        monitor is not None
-        and monitor.precheck_enforced
-        and monitor.failed_target(session_id) is not None
-        and "wait" in (monitor.settings.exhausted.attended, monitor.settings.exhausted.unattended)
-    )
-
-
 def _settle_unplanned_failure(
-    store: ConversationStore, session_id: str, listed: Collection[str] = ()
+    store: ConversationStore, session_id: str
 ) -> tuple[str, dict[str, Any]] | None:
     """AC-14 The end-state card of an exhausted turn whose executor reported none.
 
-    :param listed: The models the session's own catalog offers.
+    Such a session cannot change its provider, so it waits for the target that failed.
     """
     monitor = get_caps().provider_monitor
     if monitor is not None and monitor.reported(session_id, clear=True):
@@ -12731,14 +12778,7 @@ def _settle_unplanned_failure(
         monitor.settings, conv.labels, model
     ) or model_fallback.routed_chain(monitor.settings, model, provider)
     chain_id = chain.chain_id if chain is not None else None
-    usable = (
-        [source]
-        if _harness_has_fallback_plan(_resolve_harness(conv))
-        else model_fallback.turn_only_targets(monitor, conv, source, listed)
-    )
-    end = model_fallback.settle(
-        monitor, store, conv, _resume_owner(store, conv), tenant, source, usable=usable
-    )
+    end = model_fallback.settle(monitor, store, conv, _resume_owner(store, conv), tenant, source)
     return model, {
         "router_source": "fallback",
         "source": "fallback",
@@ -13464,9 +13504,6 @@ async def _relay_runner_stream_once(
                                         _settle_unplanned_failure,
                                         conversation_store,
                                         session_id,
-                                        await _own_catalog_models(session_id, runner_client)
-                                        if _may_wait_for_provider(session_id)
-                                        else (),
                                     )
                                     if ended is not None:
                                         await _emit_server_routing_decision(
@@ -16149,7 +16186,12 @@ async def _create_session_from_existing_agent(
             and selected_harness != "auto"
             and not _harness_has_fallback_plan(selected_harness)
         ):
-            _strict_model = model_fallback.strict_creation_model(body.labels, selected_harness)
+            _strict_model = await asyncio.to_thread(
+                model_fallback.strict_creation_model,
+                body.labels,
+                selected_harness,
+                lambda: _launch_provider(agent.id, body.sub_agent_name, selected_harness),
+            )
 
     # The persisted override reaches a native CLI as a ``--model`` argv
     # element at terminal launch, so reject shell-/flag-shaped values

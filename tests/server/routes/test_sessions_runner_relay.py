@@ -12,7 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import TracebackType
 from typing import Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -5230,38 +5230,41 @@ async def test_exhausted_turn_is_stored_with_its_end_state(
     assert monitor.registry.health(monitor.targets("local")[0]).reason == "credit"
 
 
-# AC-14
-@pytest.mark.parametrize("listed", [["small"], ["small", "large"]])
+# AC-12, AC-14
+@pytest.mark.parametrize("reserve_model", ["small", "large"])
 @pytest.mark.asyncio
-async def test_unattended_turn_without_a_plan_waits_for_a_model_it_can_run(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, listed: list[str]
+async def test_unattended_turn_without_a_plan_waits_for_its_own_provider(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, reserve_model: str
 ) -> None:
     from omnigent.fallback import parse_fallback
     from omnigent.runtime import get_caps
     from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.model_fallback import PendingResume
     from omnigent.server.routes._sessions import orchestration
 
     chain = [
         {"provider": "primary", "model": "small"},
-        {"provider": "reserve", "model": "large"},
+        {"provider": "reserve", "model": reserve_model},
     ]
     monitor = ProviderMonitor(
         parse_fallback(
             {"enabled": True, "chains": {"economy": chain}}, {"primary": set(), "reserve": set()}
         )
     )
-    settled: list[Any] = []
-
-    def _settle(*args: Any, usable: list[str], **_: Any) -> dict[str, str]:
-        settled.append((args[5], usable))
-        return {"end_state": "ask"}
-
-    monkeypatch.setattr(orchestration.model_fallback, "settle", _settle)
+    monitor.resumes = Mock()
+    monitor.resumes.schedule.return_value = "task"
     monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
-    monkeypatch.setattr(orchestration, "_own_catalog_models", AsyncMock(return_value=set(listed)))
+    monkeypatch.setattr(
+        orchestration, "_session_launch_target", lambda _conv: ("primary", "small")
+    )
     store = SqlAlchemyConversationStore(db_uri)
+    parent = store.create_conversation()
     session_id = store.create_conversation(
-        model_override="small", harness_override="claude-sdk", model_fallback_override="on"
+        model_override="small",
+        harness_override="claude-sdk",
+        model_fallback_override="on",
+        parent_conversation_id=parent.id,
+        kind="sub_agent",
     ).id
     for number, message in enumerate(["HTTP 402", "connection reset"]):
         response = {"id": f"turn-{number}", "model": "small"}
@@ -5280,5 +5283,9 @@ async def test_unattended_turn_without_a_plan_waits_for_a_model_it_can_run(
             store,  # type: ignore[arg-type]
         )
     # The second failure says nothing about a provider, so it gets no end-state card.
-    expected = ["primary/small", *(["reserve/large"] if len(listed) == 2 else [])]
-    assert settled == [("primary/small", expected)]
+    (decision,) = store.list_items(session_id, type="routing_decision").data
+    assert decision.data.end_state == "wait" and decision.data.from_target == "primary/small"
+    pending = PendingResume.read(store.get_conversation(session_id).labels)
+    primary = monitor.target("local", "primary", "small")
+    assert pending.resume_at >= monitor.registry.health(primary).open_until
+    monitor.resumes.schedule.assert_called_once()

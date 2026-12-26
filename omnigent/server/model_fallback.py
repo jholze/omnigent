@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -82,7 +82,8 @@ class SessionChain:
     def refusal(self) -> str:
         return (
             f"The strict fallback chain {self.chain_id!r} of this session has no model that "
-            "this session can use. Choose a model from the chain or change the chain."
+            "this session can use. Choose a model from the chain, or use a session on one of "
+            "its providers."
         )
 
 
@@ -172,9 +173,12 @@ def creation_labels(labels: Mapping[str, str], routed_model: str | None) -> dict
 
 
 # AC-6
-def strict_creation_model(labels: Mapping[str, str], harness: str) -> str | None:
+def strict_creation_model(
+    labels: Mapping[str, str], harness: str, provider: Callable[[], str | None] | None = None
+) -> str | None:
     """The first model of the session's strict chain *harness* can start on, if it has one.
 
+    :param provider: Looks up the provider the session runs on; asked for a strict chain only.
     :raises OmnigentError: 400 when the harness can run no model of the chain.
     """
     monitor = _monitor()
@@ -186,12 +190,20 @@ def strict_creation_model(labels: Mapping[str, str], harness: str) -> str | None
     from omnigent.runner.subagent_routing import harness_family, model_in_family
 
     family = harness_family(harness)
+    runs_on = provider() if provider is not None else None
     fitting = next(
-        (entry.model for entry in chain.entries if model_in_family(family, entry.model)), None
+        (
+            entry.model
+            for entry in chain.entries
+            if model_in_family(family, entry.model) and runs_on in (None, entry.provider)
+        ),
+        None,
     )
     if fitting is None:
+        on = f" on provider {runs_on!r}" if runs_on else ""
         raise OmnigentError(
-            f"The strict fallback chain {chain.chain_id!r} has no model for harness {harness!r}",
+            f"The strict fallback chain {chain.chain_id!r} has no model for harness "
+            f"{harness!r}{on}",
             code=ErrorCode.INVALID_INPUT,
         )
     return fitting
@@ -210,7 +222,11 @@ def strict_refusal(
 
 
 def strict_fork_model(
-    labels: Mapping[str, str], picked: str | None, inherited: str | None, harness: str | None
+    labels: Mapping[str, str],
+    picked: str | None,
+    inherited: str | None,
+    harness: str | None,
+    provider: Callable[[], str | None] | None = None,
 ) -> str | None:
     """The chain model a fork of a strict session has to start on instead of *inherited*.
 
@@ -221,7 +237,7 @@ def strict_fork_model(
         return None
     if strict_refusal(labels, inherited) is None:
         return None
-    return strict_creation_model(labels, harness or "")
+    return strict_creation_model(labels, harness or "", provider)
 
 
 def require_strict_model(labels: Mapping[str, str], model: str) -> None:
@@ -296,7 +312,8 @@ def turn_directive(
         or (override != "off" and (routed or not manually_pinned(conv, pinned, parent))),
         chain_id=chain.chain_id if chain else None,
         strict=chain.strict if chain else False,
-        outside=bool(chain and chain.strict and not chain.lists(model, provider)),
+        # A strict chain never trusts a model nobody named, whatever its provider.
+        outside=bool(chain and chain.strict and not (model and chain.lists(model, provider))),
         providers=(
             allowed_providers(
                 settings, conv.project_id, agent or _agent_name(conv), conv.sub_agent_name
@@ -317,7 +334,9 @@ def following_entries(
         (
             index
             for index, entry in enumerate(entries)
-            if entry.model == model and provider in (None, entry.provider)
+            if not directive.outside
+            and entry.model == model
+            and provider in (None, entry.provider)
         ),
         None,
     )
@@ -341,8 +360,8 @@ def next_entries(
 ) -> tuple[str, list[Entry]]:
     """``(chain id, entries)`` a turn on this target may move to, in order.
 
-    :param runs_on: The provider of a session that can change only its model. A strict
-        chain then leaves it the entries of that provider.
+    :param runs_on: The provider of a session that can change only its model. The chain
+        then leaves it the entries of that provider.
     """
     if directive.chain_id is None:
         chain_id, entries = candidates(settings, provider or "", model)
@@ -358,7 +377,7 @@ def next_entries(
         entry
         for entry in entries
         if (directive.providers is None or entry.provider in directive.providers)
-        and (not directive.strict or runs_on in (None, entry.provider))
+        and runs_on in (None, entry.provider)
     ]
 
 
@@ -412,24 +431,6 @@ def unattended(conv: Conversation) -> bool:
         conv.labels.get(key)
         for key in (SCHEDULED_TASK_ORIGIN_LABEL_KEY, SCHEDULED_TASK_RUN_LABEL_KEY)
     )
-
-
-def turn_only_targets(
-    monitor: ProviderMonitor, conv: Conversation, target: str, listed: Collection[str]
-) -> list[str]:
-    """The targets the next turn of a session without a fallback plan can run on.
-
-    :param target: The ``"provider/model"`` it just failed on.
-    :param listed: The models its own catalog offers.
-    """
-    provider, _, model = target.partition("/")
-    directive = turn_directive(
-        monitor, conv, model=model, pinned=conv.model_override, routed=False, provider=provider
-    )
-    if directive is None or not directive.switch or not monitor.precheck_enforced:
-        return [target]
-    entries = next_entries(monitor.settings, directive, model, provider, runs_on=provider)[1]
-    return [target, *(f"{e.provider}/{e.model}" for e in entries if e.model in listed)]
 
 
 def end_state(

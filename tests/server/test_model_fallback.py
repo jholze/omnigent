@@ -108,6 +108,9 @@ def test_strict_chain_limits_the_model_of_a_new_session(monkeypatch):
     monkeypatch.setattr(model_fallback, "_monitor", lambda: _monitor())
     labels = {PURPOSE_LABEL: "review"}
     assert model_fallback.strict_creation_model(labels, "pi") == "critic"
+    assert model_fallback.strict_creation_model(labels, "pi", lambda: "reserve") == "second-critic"
+    with pytest.raises(OmnigentError, match="on provider 'primary'"):
+        model_fallback.strict_creation_model(labels, "pi", lambda: "primary")
     with pytest.raises(OmnigentError, match="no model for harness"):
         model_fallback.strict_creation_model(labels, "claude-sdk")
     with pytest.raises(OmnigentError, match="not in the strict fallback chain"):
@@ -222,6 +225,23 @@ def test_a_turn_that_left_the_probed_target_does_not_close_it():
     monitor.note_report("first", "primary/small")
     monitor.finish_probe("first", expired + 1)
     assert monitor.registry.health(primary).state == "open"
+
+
+# AC-3
+@pytest.mark.parametrize(("moved", "state"), [("reserve/large", "closed"), ("judge/x", "open")])
+def test_only_the_target_that_served_the_turn_recovers(moved, state):
+    monitor = _monitor()
+    _fail(monitor, "primary/small", "auth")
+    _fail(monitor, "reserve/large", attempt="b")
+    primary = monitor.target("owner", "primary", "small")
+    reserve = monitor.target("owner", "reserve", "large")
+    expired = monitor.registry.health(reserve).open_until + 1
+    monitor.snapshot("owner", expired, [primary, reserve], "first")
+    monitor.note_report("first", "primary/small")
+    # A target in between that the executor skipped is not named in any report.
+    monitor.note_move("first", moved)
+    monitor.finish_probe("first", expired + 1)
+    assert monitor.registry.health(reserve).state == state
 
 
 # AC-3
@@ -441,20 +461,26 @@ def test_wait_counts_only_targets_the_session_can_use(stores, usable):
     assert earliest <= resume_at <= earliest + 90
 
 
-# AC-10, AC-14
-@pytest.mark.parametrize(
-    ("overrides", "listed", "reserve"),
-    [
-        ({}, {"small", "large"}, True),
-        ({}, {"small"}, False),
-        ({"max_switches_per_turn": 0}, {"small", "large"}, False),
-        ({"precheck": {"enabled": False}}, {"small", "large"}, False),
-    ],
-)
-def test_next_turn_without_a_plan_can_use_what_its_catalog_lists(overrides, listed, reserve):
-    monitor = _monitor(**overrides)
-    targets = model_fallback.turn_only_targets(monitor, _conv(), "primary/small", listed)
-    assert targets == ["primary/small", *(["reserve/large"] if reserve else [])]
+# AC-10, AC-13
+def test_a_session_that_changes_only_its_model_moves_within_its_provider():
+    chain = [
+        {"provider": "primary", "model": "small"},
+        {"provider": "reserve", "model": "small"},
+        {"provider": "primary", "model": "medium"},
+    ]
+    monitor = _monitor(chains={"economy": chain}, purposes={})
+    directive = model_fallback.turn_directive(
+        monitor, _conv({CHAIN_LABEL: "economy"}), model="small", routed=True, provider="primary"
+    )
+
+    def targets(runs_on):
+        entries = model_fallback.next_entries(
+            monitor.settings, directive, "small", "primary", runs_on=runs_on
+        )[1]
+        return [f"{entry.provider}/{entry.model}" for entry in entries]
+
+    assert targets("primary") == ["primary/medium"]
+    assert targets(None) == ["reserve/small", "primary/medium"]
 
 
 # AC-6

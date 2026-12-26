@@ -1490,7 +1490,29 @@ async def test_fork_and_manual_pick_follow_the_chain_rules(
     assert picked.status_code == 200, picked.text
     assert not store.get_conversation(sid).labels.get(ROUTED_MODEL_LABEL)
     reset = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "default"})
-    assert reset.status_code == 200 and reset.json()["model_override"] is None, reset.text
+    assert reset.status_code == 200, reset.text
+    # The default of a strict session is its chain's first model, not the agent's.
+    assert reset.json()["model_override"] == "medium-model"
+    assert store.get_conversation(sid).labels[ROUTED_MODEL_LABEL] == "medium-model"
+
+
+# AC-6
+async def test_strict_turn_never_inherits_a_default_model(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model reported for an earlier turn does not make the agent's default acceptable."""
+    from omnigent.runtime import _globals
+
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "claude-sdk", None, None)
+    store = _globals._conversation_store
+    assert store is not None
+    store.update_conversation(sid, reported_model="medium-model")
+    store.set_labels(sid, {"omnigent.fallback.purpose": "review"})
+    _install_review(monkeypatch)
+    for _ in range(2):
+        await _send(client, sid)
+        assert captured["body"]["model_override"] == "medium-model"
 
 
 # AC-14
