@@ -56,7 +56,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     import httpx
 
     from omnigent.entities.conversation import RoutingDecisionData
+    from omnigent.server.model_fallback import ChainModels
 
 _logger = logging.getLogger(__name__)
 
@@ -693,7 +694,7 @@ async def resolve_subagent_route(
     allow_static_fallback: bool = True,
     persist: Callable[[RoutingDecisionData], Awaitable[None]] | None = None,
     quota_tenant: str | None = None,
-    chain_models: Collection[str] | None = None,
+    chain_models: ChainModels | None = None,
 ) -> SubagentRouteDecision:
     """Decide what happens to one native-subagent spawn.
 
@@ -758,7 +759,7 @@ async def _decide(
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
     quota_tenant: str | None = None,
-    chain_models: Collection[str] | None = None,
+    chain_models: ChainModels | None = None,
 ) -> SubagentRouteDecision:
     if req.fork:
         return SubagentRouteDecision(
@@ -799,9 +800,11 @@ async def _decide(
     if not candidates:
         return _unavailable_decision(f"no candidate models for harness {req.harness}")
     if quota_tenant is not None or chain_models is not None:
-        from omnigent.server.smart_routing import _quota_eligible
+        from omnigent.server.smart_routing import STRICT_CHAIN_UNROUTED, _quota_eligible
 
         candidates, _ = _quota_eligible(candidates, quota_tenant, chain_models)
+        if not candidates:
+            return _unavailable_decision(STRICT_CHAIN_UNROUTED)
 
     # An explicit ``requested_model`` never short-circuits this call: the
     # router's pick is the verdict, and the ask only decides how the rationale

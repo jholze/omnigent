@@ -9880,7 +9880,7 @@ async def _forward_event_to_runner(
     _auto_harness: str | None = None
     # Shared provider-health tenant; ``None`` while the quota pre-check is off.
     _precheck_tenant: str | None = None
-    _chain_models: frozenset[str] | None = None
+    _chain_models: model_fallback.ChainModels | None = None
     if body.type == "message" and get_caps().provider_monitor is not None:
         try:
             _precheck_tenant = await asyncio.to_thread(
@@ -10201,7 +10201,7 @@ async def _forward_event_to_runner(
             runner_client,
             _precheck_tenant,
             effective_runner_override,
-            harness=_routed_harness or _resolve_harness(conv),
+            harness=_routed_harness,
             # Routing chose this turn's model, unless its pick was not applied.
             routed=(
                 (_auto_card_model is not None and not _auto_route_failed)
@@ -11046,9 +11046,12 @@ async def _dispatch_session_event_to_runner_impl(
         ) or _native_parent_routing_on
         _native_tenant: str | None = None
         if queues_message and get_caps().provider_monitor is not None:
-            _native_tenant = await asyncio.to_thread(
-                _begin_fallback_turn, conversation_store, conv
-            )
+            try:
+                _native_tenant = await asyncio.to_thread(
+                    _begin_fallback_turn, conversation_store, conv
+                )
+            except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
+                _logger.warning("Quota pre-check tenant unavailable for session=%s", session_id)
         _native_routed_model: str | None = None
         _native_verdict: dict[str, Any] | None = None
         # Set when nothing was routed — the call failed, or the family rule
@@ -11171,6 +11174,35 @@ async def _dispatch_session_event_to_runner_impl(
                             == EFFORT_SOURCE_SMART_ROUTING
                         ):
                             _native_effort = _settled_effort
+        # AC-6 No later check exists for a pane, so a model outside a strict chain stops here.
+        _native_refusal = model_fallback.strict_refusal(
+            conv.labels,
+            (_native_routed_model if _native_applied_model is not None else None)
+            or conv.model_override
+            or conv.reported_model,
+        )
+        if _native_refusal is not None:
+            if pending_id is not None:
+                pending_inputs.resolve(session_id, pending_id)
+            await _emit_strict_refusal(session_id, conv, conversation_store, _native_refusal)
+            if startup_input is not None:
+                raise OmnigentError(_native_refusal, code=ErrorCode.CONFLICT)
+            item_id = await _persist_native_terminal_failure(
+                session_id,
+                conv,
+                body,
+                conversation_store,
+                ErrorData(
+                    source="execution",
+                    code="strict_chain_unavailable",
+                    message=_native_refusal,
+                ),
+                runner_router,
+                created_by=created_by,
+            )
+            return _SessionEventDispatchResult(
+                item_id=item_id, pending_id=None, accepted=False, rejected=_native_refusal
+            )
         # ────────────────────────────────────────────────────────────
         # Forward the message, carrying any routed model in-band. The
         # executor applies ``/model`` and injects the message as ONE step
@@ -12100,6 +12132,10 @@ def _observe_provider_result(
     try:
         return _observe_result(monitor, store, session_id, attempt, event)
     finally:
+        if event.get("type") != "response.completed":
+            monitor.finish_probe(session_id, time.time(), answered=False)
+        if event.get("type") != "response.failed":
+            monitor.reported(session_id, clear=True)
         monitor.save()
 
 
@@ -12118,7 +12154,8 @@ def _observe_result(
         return None
     reason = None
     retry_after = 0.0
-    left: tuple[str, str] | None = None
+    # What an executor with a fallback plan reported is more exact than the guess below.
+    left = monitor.reported(session_id)
     if event.get("type") == "response.failed":
         error = response.get("error") or event.get("error")
         if not isinstance(error, dict):
@@ -12139,7 +12176,6 @@ def _observe_result(
     elif event.get("type") != "response.completed":
         return None
     else:
-        left = monitor.failed_target(session_id)
         monitor.forget_failed_target(session_id)
         monitor.finish_probe(session_id, time.time())
     conv = store.get_conversation(session_id)
@@ -12158,7 +12194,7 @@ def _observe_result(
     owner = (
         store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
     )
-    if left == (owner, f"{provider}/{model}"):
+    if reason is None and f"{provider}/{model}" in left:
         # Another provider answered this turn; the one it left has not recovered.
         return None
     if reason is not None:
@@ -12171,6 +12207,8 @@ def _observe_result(
             replace=False,
             retry_after=retry_after,
         )
+        if left:
+            return None
     return monitor.observe(
         Target(owner, provider, provider, model),
         attempt,
@@ -12222,10 +12260,12 @@ def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
 def _chain_provider(monitor: ProviderMonitor, conv: Conversation, model: str) -> str | None:
     """The one provider the chains name for *model*, when the agent itself names none.
 
-    An executor with a fallback plan reports its own targets, so it needs no guess.
+    An ACP agent is its own provider, named by its slug.
     """
-    if _harness_has_fallback_plan(_resolve_harness(conv)):
-        return None
+    harness = _resolve_harness(conv)
+    if _harness_has_fallback_plan(harness):
+        slug = (harness or "").removeprefix("acp:")
+        return slug if monitor.target("", slug, model) is not None else None
     providers = {
         entry.provider
         for chain in monitor.chains.values()
@@ -12343,11 +12383,10 @@ async def _turn_only_failover(
         return _QuotaPrecheck()
     refused = _QuotaPrecheck(
         refusal=(
-            f"The strict fallback chain {directive.chain_id!r} of this session has no model that "
-            "this session can use. Choose a model from the chain or change the chain."
+            model_fallback.SessionChain(directive.chain_id or "", True, ()).refusal()
+            if directive.outside
+            else None
         )
-        if directive.outside
-        else None
     )
     model = turn_model or conv.model_override or conv.reported_model
     if not harness_supports_model_override(harness) or not (model or directive.outside):
@@ -12442,9 +12481,9 @@ async def _quota_precheck(
     monitor = get_caps().provider_monitor
     if monitor is None:
         return _QuotaPrecheck()
-    harness = harness or _resolve_harness(conv)
     directive: TurnDirective | None = None
     try:
+        harness = harness or await asyncio.to_thread(_resolve_harness, conv)
         now = time.time()
         if monitor.settings.mode == "observe":
             if tenant is None:
@@ -12454,7 +12493,8 @@ async def _quota_precheck(
             )
         provider, launch_model = await asyncio.to_thread(_session_launch_target, conv)
         model = turn_model or conv.model_override
-        directive = model_fallback.turn_directive(
+        directive = await asyncio.to_thread(
+            model_fallback.turn_directive,
             monitor,
             conv,
             # A strict chain also binds a session that runs its agent's default model.
@@ -12502,10 +12542,38 @@ async def _quota_precheck(
             exc_info=True,
             extra={"session_id": session_id},
         )
+        # AC-6 Unless the turn is known to run inside its strict chain, it must not run.
+        chain = model_fallback.session_chain(monitor.settings, conv.labels)
+        inside = directive is not None and not directive.outside
         return _QuotaPrecheck(
             # Without a decision an executor with a plan must not leave its target.
-            directive=directive.model_dump() if directive is not None else {"switch": False}
+            directive=directive.model_dump() if directive is not None else {"switch": False},
+            refusal=(
+                chain.refusal()
+                if chain and chain.strict and not inside and monitor.settings.mode == "enforce"
+                else None
+            ),
         )
+
+
+async def _emit_strict_refusal(
+    session_id: str, conv: Conversation, conversation_store: ConversationStore, refusal: str
+) -> None:
+    """Show on a routing card that a strict chain stopped the turn before any request."""
+    await _emit_server_routing_decision(
+        session_id,
+        conversation_store,
+        conv.model_override or conv.reported_model or "unavailable",
+        {
+            "router_source": "fallback",
+            "source": "fallback",
+            "applied": False,
+            "reason": "strict_chain",
+            "chain_id": conv.labels.get(model_fallback.CHAIN_LABEL),
+            "end_state": "stop",
+            "rationale": refusal,
+        },
+    )
 
 
 async def _stop_refused_turn(
@@ -12517,21 +12585,7 @@ async def _stop_refused_turn(
 ) -> NoReturn:
     """End a stored message whose strict chain offers no usable model, without a request."""
     assert precheck.refusal is not None
-    chain_id = (precheck.directive or {}).get("chain_id")
-    await _emit_server_routing_decision(
-        session_id,
-        conversation_store,
-        conv.model_override or conv.reported_model or "unavailable",
-        {
-            "router_source": "fallback",
-            "source": "fallback",
-            "applied": False,
-            "reason": "strict_chain",
-            "chain_id": chain_id,
-            "end_state": "stop",
-            "rationale": precheck.refusal,
-        },
-    )
+    await _emit_strict_refusal(session_id, conv, conversation_store, precheck.refusal)
     error = ErrorDetail(code="strict_chain_unavailable", message=precheck.refusal)
     await _persist_session_status_error_labels(
         session_id,
@@ -12556,13 +12610,15 @@ def _record_fallback_decision(
     monitor = get_caps().provider_monitor
     if monitor is None or item.get("router_source") != "fallback":
         return {}
+    source = item.get("from_target")
+    if isinstance(source, str):
+        monitor.note_report(session_id, source)
     conv = store.get_conversation(session_id)
     if conv is None:
         return {}
     monitor.load()
     tenant = _fallback_tenant(store, conv)
     now = time.time()
-    source = item.get("from_target")
     monitor.record_decision(tenant, item, now)
     monitor.save()
     if (
@@ -12573,6 +12629,9 @@ def _record_fallback_decision(
         monitor.note_failed_target(session_id, tenant, source, now)
     if item.get("applied") is not False or not isinstance(source, str):
         return {}
+    if item.get("reason") == "strict_chain":
+        # AC-14 The chain itself is unusable; no provider recovers by waiting.
+        return model_fallback.give_up(conv)
     if item.get("would_switch_to") and not model_fallback.unattended(conv):
         # The turn stopped after side effects; the next message uses the named target.
         return {}
@@ -12587,8 +12646,10 @@ def _resume_owner(store: ConversationStore, conv: Conversation) -> str | None:
 def _settle_unplanned_failure(
     store: ConversationStore, session_id: str
 ) -> tuple[str, dict[str, Any]] | None:
-    """AC-14 The end-state card of an exhausted turn whose harness has no fallback plan."""
+    """AC-14 The end-state card of an exhausted turn whose executor reported none."""
     monitor = get_caps().provider_monitor
+    if monitor is not None and monitor.reported(session_id, clear=True):
+        return None
     noted = monitor.failed_target(session_id) if monitor is not None else None
     conv = store.get_conversation(session_id) if noted is not None else None
     if monitor is None or noted is None or conv is None or monitor.settings.mode != "enforce":
@@ -12596,7 +12657,7 @@ def _settle_unplanned_failure(
     tenant, source = noted
     provider, _, model = source.partition("/")
     target = monitor.target(tenant, provider, model)
-    if target is None or _harness_has_fallback_plan(_resolve_harness(conv)):
+    if target is None:
         return None
     reason = monitor.registry.health(target).reason
     if reason is None:
@@ -17225,6 +17286,28 @@ async def _create_session_from_existing_agent(
     return response, conv, body
 
 
+def _bundle_chain_metadata(
+    metadata: SessionCreateMetadata, harness: str | None, inference_model: str | None
+) -> SessionCreateMetadata:
+    """AC-6, AC-7 Bind an uploaded agent's session to its chain, like a JSON create does."""
+    if PURPOSE_LABEL not in (metadata.labels or {}):
+        return metadata
+    labels = dict(metadata.labels)
+    if get_caps().provider_monitor is None:
+        labels.pop(PURPOSE_LABEL)
+        return metadata.model_copy(update={"labels": labels})
+    strict_model: str | None = None
+    named = inference_model or metadata.model_override
+    if named is not None:
+        model_fallback.require_strict_model(labels, named)
+    elif harness is not None and not _harness_has_fallback_plan(harness):
+        strict_model = model_fallback.strict_creation_model(labels, harness)
+    labels.update(model_fallback.creation_labels(labels, strict_model))
+    return metadata.model_copy(
+        update={"labels": labels, "model_override": metadata.model_override or strict_model}
+    )
+
+
 def _create_session_from_bundle(
     conversation_store: ConversationStore,
     artifact_store: ArtifactStore,
@@ -17305,6 +17388,8 @@ def _create_session_from_bundle(
             reasoning_effort=spec.executor.reasoning_effort,
         )
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
+
+    metadata = _bundle_chain_metadata(metadata, _spec_harness(spec), inference_model)
 
     from omnigent.factory.role_launch import role_requires_approval
 

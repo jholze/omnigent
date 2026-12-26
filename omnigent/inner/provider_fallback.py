@@ -421,10 +421,13 @@ class TurnFallback:
                     )
                     origin, reason_label, skipped, last_entry = entry, reason, False, entry
                     causes.append(failure.message)
-                    if self.effect_seen and self.plan.switches and not last:
-                        self._defer = index
-                        yield self.decision(entry, entries[indices[position + 1]], reason, False)
                     if self.effect_seen:
+                        following = None
+                        if self.plan.switches and not last:
+                            self._defer = index
+                            following = entries[indices[position + 1]]
+                        # AC-14 The server decides how a turn without a next target ends.
+                        yield self.decision(entry, following, reason, False)
                         yield replace(
                             failure,
                             retryable=False,

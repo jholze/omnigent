@@ -374,6 +374,26 @@ async def test_every_known_exhausted_target_is_skipped():
     assert _decisions(events)[0]["reason"] == "credit"
 
 
+# AC-14
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [True, False])
+async def test_failure_after_output_is_reported_with_or_without_a_next_target(last):
+    from omnigent.inner.executor import ExecutorError, TextChunk
+    from omnigent.inner.provider_fallback import TurnFallback
+
+    async def attempt(index):
+        if index == int(last):
+            yield TextChunk(text="partial")
+        yield ExecutorError(message="HTTP 402 Insufficient Balance")
+
+    fallback = TurnFallback(_plan(alternatives=[{"provider": "reserve", "model": "large"}]))
+    events = [event async for event in fallback.run(attempt)]
+    decision = _decisions(events)[-1]
+    assert isinstance(events[-1], ExecutorError) and not decision["applied"]
+    assert decision["from_target"] == ("reserve/large" if last else "primary/small")
+    assert decision.get("would_switch_to") == (None if last else "reserve/large")
+
+
 # AC-009, AC-011, AC-019 (executor side)
 @pytest.mark.asyncio
 async def test_exhausted_chain_sends_one_request_and_names_the_last_target(monkeypatch):

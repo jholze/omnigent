@@ -8,7 +8,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from threading import Lock
@@ -202,13 +202,19 @@ class AvailabilityRegistry:
             for target, health in rows:
                 self._rows.setdefault(target, health)
 
-    def take_changes(self) -> list[tuple[Target, Health | None]]:
-        """Rows to store; ``None`` means the row is gone."""
+    def take_changes(self, workspace: int) -> list[tuple[Target, Health | None]]:
+        """Rows of *workspace* to store; ``None`` means the row is gone."""
         with self._lock:
-            changed, self._changed = self._changed, set()
+            changed = {target for target in self._changed if target.workspace == workspace}
+            self._changed -= changed
             return [
                 (key, replace(self._rows[key]) if key in self._rows else None) for key in changed
             ]
+
+    def keep_changes(self, targets: Iterable[Target]) -> None:
+        """Store these rows with the next save, because this one failed."""
+        with self._lock:
+            self._changed.update(targets)
 
     def _effective(self, target: Target) -> Health:
         row = self._rows.get(target, Health())
@@ -349,7 +355,9 @@ class ProviderMonitor:
         self._loaded: set[int] = set()
         self._store_lock = Lock()
         # The target each session currently probes for everyone (AC-3).
-        self._probes: dict[tuple[int, str], Target] = {}
+        self._probes: dict[tuple[int, str], tuple[Target, float]] = {}
+        # The targets an executor reported to have left during a session's current turn.
+        self._reported: OrderedDict[tuple[int, str], frozenset[str]] = OrderedDict()
         #: Set by the app once scheduled tasks are available (AC-14).
         self.resumes: ResumeScheduler | None = None
         self.registry = AvailabilityRegistry(settings.cooldown)
@@ -390,10 +398,9 @@ class ProviderMonitor:
 
     def save(self) -> None:
         """Store what changed since the last call. Blocking."""
-        changes = self.registry.take_changes()
+        changes = self.registry.take_changes(current_workspace_id())
         if self._store is None or not changes:
             return
-        workspace = current_workspace_id()
 
         def key(target: Target) -> dict[str, Any]:
             return {k: v for k, v in asdict(target).items() if k != "workspace"}
@@ -409,11 +416,11 @@ class ProviderMonitor:
                             else None,
                         )
                         for target, health in changes
-                        if target.workspace == workspace
                     ],
                     int(time.time()),
                 )
         except Exception:
+            self.registry.keep_changes(target for target, _ in changes)
             logging.getLogger(__name__).warning("Provider health was not stored", exc_info=True)
 
     def available_at(self, tenant: str, provider: str, model: str, now: float) -> float | None:
@@ -463,6 +470,9 @@ class ProviderMonitor:
         :param session_id: The session whose finished turn ends that probe.
         """
         probing: Target | None = None
+        if session_id is not None:
+            # A turn that ended without a result must not answer for this one.
+            self.finish_probe(session_id, now, answered=False)
         for target in wanted:
             health = self.registry.health(target)
             if health.state == "closed":
@@ -471,7 +481,7 @@ class ProviderMonitor:
                 probing = target
                 if session_id is not None:
                     with self._lock:
-                        self._probes[(current_workspace_id(), session_id)] = target
+                        self._probes[(current_workspace_id(), session_id)] = (target, now)
                 break
         rows = []
         for target in self.targets(tenant):
@@ -557,12 +567,36 @@ class ProviderMonitor:
         return (noted[0], noted[1]) if noted is not None else None
 
     # AC-3
-    def finish_probe(self, session_id: str, now: float) -> None:
-        """Close the breaker a finished turn of *session_id* was probing."""
+    def finish_probe(self, session_id: str, now: float, *, answered: bool = True) -> None:
+        """End the probe of *session_id*: close its breaker, or let the next turn probe."""
         with self._lock:
-            target = self._probes.pop((current_workspace_id(), session_id), None)
-        if target is not None and self.registry.health(target).state == "half_open":
+            target, since = self._probes.pop((current_workspace_id(), session_id), (None, 0.0))
+        if target is None:
+            return
+        health = self.registry.health(target)
+        if health.state != "half_open" or health.last_probe != since:
+            return
+        if answered:
             self.registry.success(target, now)
+        else:
+            self.registry.release_probe(target)
+
+    def note_report(self, session_id: str, target: str) -> None:
+        """Remember that the running turn of *session_id* left ``"provider/model"``."""
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            self._reported[key] = self._reported.pop(key, frozenset()) | {target}
+            while len(self._reported) > 4096:
+                self._reported.popitem(last=False)
+
+    def reported(self, session_id: str, *, clear: bool = False) -> frozenset[str]:
+        """The targets the running turn left; empty when its executor has no fallback plan."""
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            found = self._reported.get(key, frozenset())
+            if clear:
+                self._reported.pop(key, None)
+        return found
 
     def forget_failed_target(self, session_id: str) -> None:
         with self._lock:

@@ -11,7 +11,7 @@ import pytest
 from omnigent.errors import OmnigentError
 from omnigent.fallback import PURPOSE_LABEL, parse_fallback
 from omnigent.server import model_fallback
-from omnigent.server.model_availability import PROBE_LEASE_S, ProviderMonitor
+from omnigent.server.model_availability import PROBE_LEASE_S, ProviderMonitor, Target
 from omnigent.server.model_fallback import (
     CHAIN_LABEL,
     ROUTED_MODEL_LABEL,
@@ -54,6 +54,7 @@ def _conv(labels=None, override=None, **fields):
         "labels": labels or {},
         "model_fallback_override": override,
         "project_id": None,
+        "agent_id": None,
         "sub_agent_name": None,
         "parent_conversation_id": None,
         "model_override": None,
@@ -161,6 +162,26 @@ def test_allowlists_of_project_and_agent_intersect():
     assert free.providers is None
 
 
+# AC-16
+@pytest.mark.parametrize("sender_names_agent", [True, False])
+def test_allowlist_covers_sub_agents_and_turns_without_an_agent_name(
+    monkeypatch, sender_names_agent
+):
+    monitor = _monitor(
+        provider_allowlist={"lead": ["primary", "reserve"], "helper": ["primary", "judge"]}
+    )
+    agents = SimpleNamespace(get=lambda agent_id: SimpleNamespace(name="lead"))
+    monkeypatch.setattr("omnigent.runtime.get_agent_store", lambda: agents)
+    directive = model_fallback.turn_directive(
+        monitor,
+        _conv(agent_id="agent_1", sub_agent_name="helper"),
+        model="small",
+        routed=True,
+        agent="lead" if sender_names_agent else None,
+    )
+    assert directive.providers == ["primary"]
+
+
 # AC-1, AC-20
 def test_observe_mode_decides_nothing():
     monitor = _monitor(mode="observe")
@@ -180,8 +201,26 @@ def test_only_one_session_probes_a_recovering_target():
     # A probe whose turn never reported frees the target after its lease.
     later = expired + PROBE_LEASE_S + 1
     assert monitor.snapshot("owner", later, [primary], "second") == []
+    # The first session's turn ends late; its probe is no longer the current one.
+    monitor.finish_probe("first", later)
+    assert monitor.registry.health(primary).state == "half_open"
     monitor.finish_probe("second", later)
     assert monitor.registry.health(primary).state == "closed"
+
+
+# AC-3
+def test_interrupted_probe_does_not_answer_for_the_next_turn():
+    monitor = _monitor()
+    _fail(monitor, "primary/small")
+    primary = monitor.target("owner", "primary", "small")
+    reserve = monitor.target("owner", "reserve", "large")
+    expired = monitor.registry.health(primary).open_until + 1
+    assert monitor.snapshot("owner", expired, [primary], "first") == []
+    # The turn was interrupted. The session's next one runs on the reserve.
+    monitor.snapshot("owner", expired + 1, [reserve], "first")
+    monitor.finish_probe("first", expired + 2)
+    assert monitor.registry.health(primary).state == "open"
+    assert monitor.snapshot("owner", expired + 3, [primary], "second") == []
 
 
 # AC-3
@@ -232,6 +271,35 @@ def test_unavailable_store_keeps_health_in_memory(caplog):
     monitor.save()
     assert monitor.registry.health(monitor.target("owner", "primary", "small")).state == "open"
     assert "unavailable" in caplog.text and "not stored" in caplog.text
+
+
+# AC-18
+def test_save_keeps_what_it_did_not_store(monkeypatch):
+    class Flaky:
+        def __init__(self):
+            self.saved, self.broken = [], True
+
+        def load(self):
+            return []
+
+        def save(self, rows, now):
+            if self.broken:
+                raise OSError("no database")
+            self.saved += [key["provider"] for key, _health in rows]
+
+    store = Flaky()
+    monitor = _monitor(store)
+    _fail(monitor, "primary/small")
+    monkeypatch.setattr("omnigent.server.model_availability.current_workspace_id", lambda: 7)
+    judge = Target("owner", "judge", "judge", "critic", workspace=7)
+    assert monitor.registry.failure(judge, "b", "credit", 1000.0)
+    monitor.save()
+    store.broken = False
+    monitor.save()
+    assert store.saved == ["judge"]
+    monkeypatch.undo()
+    monitor.save()
+    assert store.saved == ["judge", "primary"]
 
 
 class _Stores:
@@ -335,6 +403,41 @@ def test_attended_session_always_ends_in_a_named_state(
 
 
 # AC-14
+def test_a_target_outside_a_strict_chain_is_not_waited_for(stores):
+    monitor = _monitor(chains={"economy": CONFIG["chains"]["economy"]}, purposes={})
+    monitor.resumes = stores.resumes()
+    root = stores.conversations.create_conversation(agent_id=stores.agent.id)
+    child = stores.conversations.create_conversation(
+        agent_id=stores.agent.id, parent_conversation_id=root.id, kind="sub_agent"
+    )
+    child.labels.update({CHAIN_LABEL: "review", STRICT_LABEL: "true"})
+    assert _settle(monitor, stores, child, time.time()) == {"end_state": "stop"}
+    assert stores.events == []
+
+
+# AC-6
+def test_fork_starts_inside_the_strict_chain(monkeypatch):
+    monkeypatch.setattr(model_fallback, "_monitor", lambda: _monitor())
+    labels = {PURPOSE_LABEL: "review"}
+    fork = model_fallback.strict_fork_model
+    assert fork(labels, None, "critic", "pi") is None
+    assert fork(labels, None, "small", "pi") == "critic"
+    assert fork(labels, None, None, "pi") == "critic"
+    assert fork(labels, "second-critic", None, "pi") is None
+    assert fork({}, "small", None, "pi") is None
+    with pytest.raises(OmnigentError, match="not in the strict fallback chain"):
+        fork(labels, "small", "critic", "pi")
+
+
+# AC-14
+def test_fork_does_not_take_over_a_pending_resume(stores):
+    source = stores.conversations.create_conversation(agent_id=stores.agent.id)
+    stores.conversations.set_labels(source.id, {WAIT_LABEL: "task|100|40", CHAIN_LABEL: "review"})
+    fork = stores.conversations.fork_conversation(source.id, title="copy")
+    assert WAIT_LABEL not in fork.labels and fork.labels[CHAIN_LABEL] == "review"
+
+
+# AC-14
 def test_finished_turn_clears_a_wait_but_the_resume_itself_keeps_its_start(stores):
     monitor = _monitor()
     monitor.resumes = stores.resumes()
@@ -361,7 +464,10 @@ def test_routing_candidates_stay_in_the_chain(monkeypatch):
     # All blocked: the last request stays inside the chain.
     _fail(monitor, "reserve/second-critic", now=time.time())
     assert _quota_eligible(offered, "owner", chain)[0] == {"pi": ["critic", "second-critic"]}
-    assert _quota_eligible({"codex": ["large"]}, None, chain) == ({"codex": ["large"]}, False)
+    # Outside: a strict chain leaves nothing to route, any other chain leaves the offer alone.
+    assert _quota_eligible({"codex": ["large"]}, "owner", chain) == ({}, False)
+    economy = model_fallback.chain_models({CHAIN_LABEL: "economy"})
+    assert _quota_eligible({"codex": ["critic"]}, None, economy) == ({"codex": ["critic"]}, False)
     assert model_fallback.chain_models({}) is None
 
 

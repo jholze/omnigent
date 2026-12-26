@@ -5167,26 +5167,35 @@ async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> Non
 
 
 # AC-14
-@pytest.mark.parametrize("source", ["executor", "harness-without-plan"])
+@pytest.mark.parametrize(
+    ("source", "harness"),
+    [
+        ("executor", "claude-sdk"),
+        ("failure", "claude-sdk"),
+        # An ACP session can have no plan of its own, for example on the last chain entry.
+        ("failure", "jcode"),
+        ("both", "jcode"),
+    ],
+)
 @pytest.mark.asyncio
 async def test_exhausted_turn_is_stored_with_its_end_state(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, source: str
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, source: str, harness: str
 ) -> None:
     from omnigent.fallback import parse_fallback
     from omnigent.runtime import get_caps
     from omnigent.server.model_availability import ProviderMonitor
     from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
 
-    chain = [{"provider": "primary", "model": "small"}]
+    provider = "jcode" if harness == "jcode" else "primary"
+    chain = [{"provider": provider, "model": "small"}]
     monitor = ProviderMonitor(
-        parse_fallback({"enabled": True, "chains": {"economy": chain}}, {"primary": set()})
+        parse_fallback({"enabled": True, "chains": {"economy": chain}}, {provider: set()})
     )
     monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
     store = SqlAlchemyConversationStore(db_uri)
-    session_id = store.create_conversation(
-        model_override="small", harness_override="claude-sdk"
-    ).id
-    if source == "executor":
+    session_id = store.create_conversation(model_override="small", harness_override=harness).id
+    events: list[dict[str, Any]] = []
+    if source != "failure":
         item = {
             "type": "routing_decision",
             "router_source": "fallback",
@@ -5195,15 +5204,16 @@ async def test_exhausted_turn_is_stored_with_its_end_state(
             "model": "small",
             "reason": "credit",
             "chain_id": "economy",
-            "from_target": "primary/small",
+            "from_target": f"{provider}/small",
             "rationale": "no provider left",
         }
-        events: list[dict[str, Any]] = [{"type": "response.output_item.done", "item": item}]
-    else:
+        events += [{"type": "response.output_item.done", "item": item}]
+    if source != "executor":
         response = {"id": "turn-1", "model": "small"}
         failed = {**response, "error": {"code": "runner_error", "message": "HTTP 402"}}
         events = [
             {"type": "response.in_progress", "response": response},
+            *events,
             {"type": "response.failed", "response": failed},
         ]
     release = asyncio.Event()
@@ -5215,5 +5225,5 @@ async def test_exhausted_turn_is_stored_with_its_end_state(
     )
     (decision,) = store.list_items(session_id, type="routing_decision").data
     assert decision.data.end_state == "ask" and not decision.data.applied
-    assert decision.data.from_target == "primary/small"
+    assert decision.data.from_target == f"{provider}/small"
     assert monitor.registry.health(monitor.targets("local")[0]).reason == "credit"

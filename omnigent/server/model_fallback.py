@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.fallback import (
@@ -25,6 +25,7 @@ from omnigent.fallback import (
     chain_entries,
 )
 from omnigent.stores.conversation_store import (
+    FALLBACK_WAIT_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
@@ -41,7 +42,7 @@ STRICT_LABEL = "omnigent.fallback.strict"
 #: Server-owned: the model routing pinned, so a later manual pick is told apart.
 ROUTED_MODEL_LABEL = "omnigent.fallback.routed_model"
 #: Server-owned: a pending resume, ``"<task id>|<resume at>|<waiting since>"``.
-WAIT_LABEL = "omnigent.fallback.wait"
+WAIT_LABEL = FALLBACK_WAIT_LABEL_KEY
 SERVER_LABELS = frozenset({CHAIN_LABEL, STRICT_LABEL, ROUTED_MODEL_LABEL, WAIT_LABEL})
 
 EndState = Literal["wait", "ask", "stop"]
@@ -71,6 +72,12 @@ class SessionChain:
 
     def labels(self) -> dict[str, str]:
         return {CHAIN_LABEL: self.chain_id, STRICT_LABEL: "true" if self.strict else "false"}
+
+    def refusal(self) -> str:
+        return (
+            f"The strict fallback chain {self.chain_id!r} of this session has no model that "
+            "this session can use. Choose a model from the chain or change the chain."
+        )
 
 
 def _chain(settings: Fallback, chain_id: str, *, strict: bool = False) -> SessionChain:
@@ -113,13 +120,23 @@ def routed_chain(
 
 
 # AC-8
-def chain_models(labels: Mapping[str, str]) -> frozenset[str] | None:
+class ChainModels(NamedTuple):
+    """What a session's chain leaves routing to choose from."""
+
+    models: frozenset[str]
+    #: Routing must decline rather than offer a model the chain does not list.
+    strict: bool
+
+
+def chain_models(labels: Mapping[str, str]) -> ChainModels | None:
     """The models routing may offer a session with a chain; ``None`` leaves them all."""
     monitor = _monitor()
     if monitor is None or monitor.settings.mode != "enforce":
         return None
     chain = session_chain(monitor.settings, labels)
-    return frozenset(entry.model for entry in chain.entries) if chain else None
+    if chain is None:
+        return None
+    return ChainModels(frozenset(entry.model for entry in chain.entries), chain.strict)
 
 
 # AC-7
@@ -174,6 +191,30 @@ def strict_creation_model(labels: Mapping[str, str], harness: str) -> str | None
     return fitting
 
 
+def strict_refusal(labels: Mapping[str, str], model: str | None) -> str | None:
+    """Why a session may not run *model*: its strict chain does not list it."""
+    monitor = _monitor()
+    if monitor is None or monitor.settings.mode != "enforce":
+        return None
+    chain = session_chain(monitor.settings, labels)
+    return chain.refusal() if chain and chain.strict and not chain.lists(model) else None
+
+
+def strict_fork_model(
+    labels: Mapping[str, str], picked: str | None, inherited: str | None, harness: str | None
+) -> str | None:
+    """The chain model a fork of a strict session has to start on instead of *inherited*.
+
+    :raises OmnigentError: 400 when *picked* or every chain model is unusable.
+    """
+    if picked is not None:
+        require_strict_model(labels, picked)
+        return None
+    if strict_refusal(labels, inherited) is None:
+        return None
+    return strict_creation_model(labels, harness or "")
+
+
 def require_strict_model(labels: Mapping[str, str], model: str) -> None:
     """Refuse a model that the session's strict chain does not list."""
     monitor = _monitor()
@@ -200,16 +241,22 @@ def manually_pinned(conv: Conversation, model: str | None, parent: Conversation 
 
 
 # AC-16
-def allowed_providers(
-    settings: Fallback, project_id: str | None, agent: str | None
-) -> list[str] | None:
-    """The allowlists of the project and the agent combined; ``None`` when neither has one."""
+def allowed_providers(settings: Fallback, *names: str | None) -> list[str] | None:
+    """The allowlists of a project, agent and sub-agent combined; ``None`` when none has one."""
     lists = [
-        set(settings.provider_allowlist[key])
-        for key in (project_id, agent)
-        if key and key in settings.provider_allowlist
+        set(settings.provider_allowlist[name])
+        for name in names
+        if name and name in settings.provider_allowlist
     ]
     return sorted(set.intersection(*lists)) if lists else None
+
+
+def _agent_name(conv: Conversation) -> str | None:
+    """The name of the session's agent, for turns whose sender does not name it. Blocking."""
+    from omnigent.runtime import get_agent_store
+
+    agent = get_agent_store().get(conv.agent_id) if conv.agent_id else None
+    return agent.name if agent is not None else None
 
 
 def turn_directive(
@@ -228,6 +275,7 @@ def turn_directive(
     :param model: The model this turn runs, or ``None`` when it is not known.
     :param pinned: The model the session or message names, ``None`` for the agent's default.
     :param routed: Whether routing chose *model* for this very turn.
+    :param agent: The agent's name, looked up when an allowlist needs it.
     """
     settings = monitor.settings
     if settings.mode != "enforce":
@@ -240,7 +288,13 @@ def turn_directive(
         chain_id=chain.chain_id if chain else None,
         strict=chain.strict if chain else False,
         outside=bool(chain and chain.strict and not chain.lists(model, provider)),
-        providers=allowed_providers(settings, conv.project_id, agent or conv.sub_agent_name),
+        providers=(
+            allowed_providers(
+                settings, conv.project_id, agent or _agent_name(conv), conv.sub_agent_name
+            )
+            if settings.provider_allowlist
+            else None
+        ),
     )
 
 
@@ -330,11 +384,15 @@ def end_state(
     action = settings.unattended if away else settings.attended
     if action != "wait":
         return action, None
-    give_up: EndState = "stop" if away else "ask"
+    otherwise: EndState = "stop" if away else "ask"
     provider, _, model = target.partition("/")
-    available = [monitor.available_at(tenant, provider, model, now)]
     directive = turn_directive(
-        monitor, conv, model=model, pinned=conv.model_override, routed=False
+        monitor, conv, model=model, pinned=conv.model_override, routed=False, provider=provider
+    )
+    available = (
+        []
+        if directive is not None and directive.outside
+        else [monitor.available_at(tenant, provider, model, now)]
     )
     if directive is not None and directive.switch:
         chain = session_chain(monitor.settings, conv.labels, model) or routed_chain(
@@ -347,13 +405,13 @@ def end_state(
         ]
     known = [at for at in available if at is not None]
     if not known:
-        return give_up, None
+        return otherwise, None
     pending = PendingResume.read(conv.labels)
     since = pending.since if pending is not None else now
     # The scheduler works in whole minutes; leave it time to pick the task up.
     resume_at = math.ceil((max(min(known), now) + 30) / 60) * 60
     if resume_at > since + settings.max_wait_s:
-        return give_up, None
+        return otherwise, None
     return "wait", resume_at
 
 
@@ -423,6 +481,11 @@ class ResumeScheduler:
         self._store.delete(task_id)
 
 
+def give_up(conv: Conversation) -> dict[str, str]:
+    """The end of a turn that waiting cannot help, such as an unusable strict chain."""
+    return {"end_state": "stop" if unattended(conv) else "ask"}
+
+
 def settle(
     monitor: ProviderMonitor,
     store: Any,
@@ -460,7 +523,7 @@ def settle(
             }
         except Exception:
             _logger.warning("Could not schedule a resume for session=%s", conv.id, exc_info=True)
-            state = "stop" if unattended(conv) else "ask"
+            return give_up(conv)
     return {"end_state": state}
 
 
