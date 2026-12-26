@@ -488,6 +488,7 @@ def test_an_answer_from_another_chain_model_closes_no_breaker():
         # The agent was configured anew since the label was written.
         ("other", "alias|small", "large", ("other", True)),
         ("other", None, "unlisted", ("other", True)),
+        (None, "|small|send", "large", ("small", True)),
     ],
 )
 def test_default_model_ignores_reports_of_turns_with_a_named_model(
@@ -497,6 +498,23 @@ def test_default_model_ignores_reports_of_turns_with_a_named_model(
     conv = _conv(labels)
     conv.reported_model = reported
     assert model_fallback.default_model(_monitor(), conv, configured) == expected
+
+
+# AC-3
+def test_a_turn_names_the_default_only_after_another_model_ran():
+    left = model_fallback.left_default_label
+    key = model_fallback.DEFAULT_MODEL_LABEL
+    assert left(None, None, "small") == {key: "|small|send"}
+    assert left("|small", None, None) == {key: "|small|send"}
+    # A configured model comes back by itself.
+    assert left(None, "alias", "small") == {key: "alias|small"}
+    for known in ("|small|send", "alias|small", "", None):
+        assert left(known, None, None) == {}
+    assert model_fallback.default_model_label(None, "new", "|small|send") == {key: "|new|send"}
+    send = model_fallback.default_to_send
+    assert send({key: "|small|send"}, None) == "small"
+    assert send({key: "|small"}, None) is None and send({}, None) is None
+    assert send({key: "|small|send"}, "configured") is None
 
 
 # AC-6

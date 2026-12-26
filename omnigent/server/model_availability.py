@@ -30,6 +30,28 @@ QUOTA_REASONS: frozenset[str] = frozenset({"credit", "usage_limit", "rate_limit"
 SWITCH_REASONS: frozenset[str] = QUOTA_REASONS | {"auth", "endpoint_disabled"}
 
 
+# AC-3
+@dataclass(frozen=True)
+class TurnRecord:
+    """What a turn runs on, fixed when it starts: a later pick or message changes nothing."""
+
+    provider: str | None
+    model: str | None
+    #: The model the agent configures, before any pick.
+    configured: str | None = None
+    #: Whether somebody picked or routed the model.
+    named: bool = False
+    #: Whether *model* is known, not just taken from an earlier turn's report.
+    certain: bool = True
+    #: ``"provider/model"`` the server sent the turn to instead, and the target it left.
+    moved: str = ""
+    origin: str = ""
+
+
+#: A session's :class:`TurnRecord`, the targets its turn left, and its ``(move, origin)``.
+TurnState = tuple[TurnRecord | None, frozenset[str], tuple[str, str] | None]
+
+
 # AC-2
 def classify_failure(
     message: str, *, status: int | None = None, code: str = "native_turn_error"
@@ -360,8 +382,9 @@ class ProviderMonitor:
         # The targets an executor reported to have left during a session's current turn.
         self._reported: OrderedDict[tuple[int, str], frozenset[str]] = OrderedDict()
         self._moved: OrderedDict[tuple[int, str], tuple[str, str]] = OrderedDict()
-        # The model each running turn was sent with, ``""`` when nobody named one.
-        self._sent: OrderedDict[tuple[int, str], str] = OrderedDict()
+        # What each running turn runs on, and the message its runner holds for the next one.
+        self._turns: OrderedDict[tuple[int, str], TurnRecord] = OrderedDict()
+        self._queued: OrderedDict[tuple[int, str], TurnRecord] = OrderedDict()
         #: Set by the app once scheduled tasks are available (AC-14).
         self.resumes: ResumeScheduler | None = None
         self.registry = AvailabilityRegistry(settings.cooldown)
@@ -631,7 +654,7 @@ class ProviderMonitor:
     def note_move(self, session_id: str, target: str, origin: str = "") -> None:
         """Remember that the running turn of *session_id* continues on ``"provider/model"``.
 
-        :param origin: The target it was sent away from before any request.
+        :param origin: The target the server sent it away from before any request.
         """
         key = (current_workspace_id(), session_id)
         with self._lock:
@@ -640,23 +663,75 @@ class ProviderMonitor:
             while len(self._moved) > 4096:
                 self._moved.popitem(last=False)
 
-    def start_turn(self, session_id: str, sent: str | None) -> None:
-        """Forget what an earlier turn reported, for example one lost with its runner.
+    def start_turn(self, session_id: str, turn: TurnRecord | None) -> TurnState:
+        """Record the turn that starts now and forget all of an earlier one.
 
-        :param sent: The model named for this turn, ``""`` for none, ``None`` if unknown.
+        :param turn: ``None`` if the server cannot tell what it runs on.
+        :returns: What was recorded before, for :meth:`queue_turn`.
         """
-        self.reported(session_id, clear=True)
-        if sent is None:
-            return
+        key = (current_workspace_id(), session_id)
         with self._lock:
-            self._sent[(current_workspace_id(), session_id)] = sent
-            while len(self._sent) > 4096:
-                self._sent.popitem(last=False)
+            before = (
+                self._turns.pop(key, None),
+                self._reported.pop(key, frozenset()),
+                self._moved.pop(key, None),
+            )
+            self._queued.pop(key, None)
+            self._install(key, turn)
+        return before
 
-    def sent_model(self, session_id: str) -> str | None:
-        """The model the running turn was sent with, see :meth:`start_turn`."""
+    def queue_turn(
+        self, session_id: str, turn: TurnRecord | None, running: TurnState | None = None
+    ) -> None:
+        """Keep *turn* for later: the runner holds its message until the running turn ends.
+
+        The runner sends all held messages as one turn with the settings of the last one.
+
+        :param running: The state of the running turn, if *turn* was recorded over it.
+        """
+        key = (current_workspace_id(), session_id)
         with self._lock:
-            return self._sent.get((current_workspace_id(), session_id))
+            if running is not None:
+                self._turns.pop(key, None)
+                self._moved.pop(key, None)
+                before, reported, moved = running
+                if before is not None:
+                    self._turns[key] = before
+                if reported:
+                    self._reported[key] = reported
+                if moved is not None:
+                    self._moved[key] = moved
+            self._queued.pop(key, None)
+            if turn is not None:
+                self._queued[key] = turn
+                while len(self._queued) > 4096:
+                    self._queued.popitem(last=False)
+
+    def end_turn(self, session_id: str) -> frozenset[str]:
+        """Forget the ended turn; a held message now runs. Returns the targets it left."""
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            left = self._reported.pop(key, frozenset())
+            self._moved.pop(key, None)
+            self._turns.pop(key, None)
+            self._install(key, self._queued.pop(key, None))
+        return left
+
+    def _install(self, key: tuple[int, str], turn: TurnRecord | None) -> None:
+        """Make *turn* the running one. Call with the lock held."""
+        if turn is None:
+            return
+        self._turns[key] = turn
+        if turn.moved:
+            self._moved[key] = (turn.moved, turn.origin)
+        for records in (self._turns, self._moved):
+            while len(records) > 4096:
+                records.popitem(last=False)
+
+    def turn(self, session_id: str) -> TurnRecord | None:
+        """What the running turn runs on, see :meth:`start_turn`."""
+        with self._lock:
+            return self._turns.get((current_workspace_id(), session_id))
 
     def moved(self, session_id: str) -> str | None:
         """The target the running turn moved to, ``None`` while it is on its own."""
@@ -670,16 +745,10 @@ class ProviderMonitor:
             noted = self._moved.get((current_workspace_id(), session_id))
         return (noted[1] or None) if noted is not None else None
 
-    def reported(self, session_id: str, *, clear: bool = False) -> frozenset[str]:
+    def reported(self, session_id: str) -> frozenset[str]:
         """The targets the running turn left; empty when its executor has no fallback plan."""
-        key = (current_workspace_id(), session_id)
         with self._lock:
-            found = self._reported.get(key, frozenset())
-            if clear:
-                self._reported.pop(key, None)
-                self._moved.pop(key, None)
-                self._sent.pop(key, None)
-        return found
+            return self._reported.get((current_workspace_id(), session_id), frozenset())
 
     def forget_failed_target(self, session_id: str) -> None:
         with self._lock:

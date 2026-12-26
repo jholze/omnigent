@@ -42,7 +42,8 @@ STRICT_LABEL = "omnigent.fallback.strict"
 #: Server-owned: the model routing pinned, so a later manual pick is told apart.
 ROUTED_MODEL_LABEL = "omnigent.fallback.routed_model"
 #: Server-owned: the model a turn runs on when nobody names one, ``"<configured>|<reported>"``.
-#: Empty while only turns with a named model have reported one.
+#: Empty while only turns with a named model have reported one. A third field ``send`` means
+#: that the harness process may be on another model, so a turn must name this one.
 DEFAULT_MODEL_LABEL = "omnigent.fallback.default_model"
 #: Server-owned: a pending resume, ``"<task id>|<resume at>|<waiting since>"``.
 WAIT_LABEL = FALLBACK_WAIT_LABEL_KEY
@@ -78,16 +79,56 @@ def default_model(
     if label is None:
         learned, certain = conv.reported_model, False
     else:
-        named, _, learned = label.partition("|")
+        named, learned, _ = _label_fields(label)
         learned, certain = (learned if named == (configured or "") else None), True
     if learned and (configured is None or learned in in_chains):
         return learned, certain
     return configured, True
 
 
-def default_model_label(configured: str | None, reported: str) -> dict[str, str]:
-    """The label that stores what a turn without a named model ran on."""
-    return {DEFAULT_MODEL_LABEL: f"{configured or ''}|{reported}"}
+def _label_fields(label: str) -> tuple[str, str, bool]:
+    """``(configured, reported, send)`` of a default model label."""
+    configured, _, rest = label.partition("|")
+    reported, _, send = rest.partition("|")
+    return configured, reported, send == "send"
+
+
+def default_model_label(
+    configured: str | None, reported: str, known: str | None = None
+) -> dict[str, str]:
+    """The label that stores what a turn without a named model ran on.
+
+    :param known: The label so far; the mark that the model must be sent is kept.
+    """
+    send = "|send" if known and _label_fields(known)[2] else ""
+    return {DEFAULT_MODEL_LABEL: f"{configured or ''}|{reported}{send}"}
+
+
+def left_default_label(
+    known: str | None, configured: str | None, running: str | None
+) -> dict[str, str]:
+    """What to store when a turn leaves the session's default model; empty for no change.
+
+    A harness process keeps the last model it was given, so an agent that configures none
+    returns to its default only if later turns name it.
+
+    :param running: The default the turn leaves, ``None`` when it was not on it.
+    """
+    if not known and running is not None and running != configured:
+        return {
+            DEFAULT_MODEL_LABEL: f"{configured or ''}|{running}{'' if configured else '|send'}"
+        }
+    if known:
+        named, reported, send = _label_fields(known)
+        if not named and reported and not send:
+            return {DEFAULT_MODEL_LABEL: f"|{reported}|send"}
+    return {}
+
+
+def default_to_send(labels: Mapping[str, str], configured: str | None) -> str | None:
+    """The default model a turn must name because the harness process may be on another."""
+    named, reported, send = _label_fields(labels.get(DEFAULT_MODEL_LABEL) or "")
+    return reported if send and not named and configured is None else None
 
 
 # AC-6, AC-7

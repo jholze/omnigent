@@ -594,7 +594,12 @@ if TYPE_CHECKING:
     from omnigent.factory.session_ids import SessionIdCodec
     from omnigent.fallback import Entry, TurnDirective
     from omnigent.server.host_session_recovery import HostSessionRecoverer
-    from omnigent.server.model_availability import ProviderMonitor, SwitchPreview
+    from omnigent.server.model_availability import (
+        ProviderMonitor,
+        SwitchPreview,
+        TurnRecord,
+        TurnState,
+    )
     from omnigent.session_recovery import SessionRecovery
 
 
@@ -10370,6 +10375,7 @@ async def _forward_event_to_runner(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        _place_turn_record(session_id, _precheck, _forward_resp)
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
         _publish_input_consumed(session_id, persisted_items[0])
@@ -12135,13 +12141,16 @@ def _observe_provider_result(
     if monitor is None:
         return None
     monitor.load()
+    preview = None
     try:
-        return _observe_result(monitor, store, session_id, attempt, event)
+        preview = _observe_result(monitor, store, session_id, attempt, event)
+        return preview
     finally:
         if event.get("type") != "response.completed":
             monitor.finish_probe(session_id, time.time(), answered=False)
-        if event.get("type") != "response.failed":
-            monitor.reported(session_id, clear=True)
+        # Without a preview the end state of a failed turn is settled next.
+        if event.get("type") != "response.failed" or preview is not None:
+            monitor.end_turn(session_id)
         monitor.save()
 
 
@@ -12194,22 +12203,25 @@ def _observe_result(
         return None
     if reason is None:
         model_fallback.drop_pending_resume(monitor, store, conv, time.time(), done=True)
-    provider, launch_model = _session_launch_target(conv)
-    sent = monitor.sent_model(session_id)
+    turn = monitor.turn(session_id)
     moved_to, _, moved_model = (monitor.moved(session_id) or "").partition("/")
-    if reason is None and model:
-        _learn_default_model(store, conv, launch_model, model, sent, bool(moved_model or left))
+    if reason is None and model and turn is not None:
+        _learn_default_model(store, conv, turn, model, bool(moved_model or left))
     in_chains = {target.model for target in monitor.targets("")}
     if moved_model and (model == moved_model or model not in in_chains):
         # The harness may report the switched model under a name that no chain lists.
         provider, model = moved_to, moved_model
-    if model is None:
-        model = sent or conv.model_override
-    if model is None:
-        model, certain = model_fallback.default_model(monitor, conv, launch_model)
-        if not certain and provider is None:
+    else:
+        turn = turn or _unrecorded_turn(monitor, conv)
+        provider = turn.provider
+        if model is None and not turn.certain and provider is None:
             # Neither half of the target is known, so no breaker may open for it.
             return None
+        if model is None or (
+            # The harness may report its own model under a name that no chain lists.
+            turn.certain and turn.model in in_chains and model not in in_chains
+        ):
+            model = turn.model
     if not model:
         return None
     provider = provider or _chain_provider(monitor, conv, model)
@@ -12247,23 +12259,49 @@ def _observe_result(
     )
 
 
+def _unrecorded_turn(monitor: ProviderMonitor, conv: Conversation) -> TurnRecord:
+    """What a turn without a record most likely ran on: a terminal's, or one before a restart."""
+    from omnigent.server.model_availability import TurnRecord
+
+    provider, model = _session_launch_target(conv)
+    if conv.model_override:
+        return TurnRecord(provider, model, named=True)
+    model, certain = model_fallback.default_model(monitor, conv, model)
+    return TurnRecord(provider, model, certain=certain)
+
+
+def _place_turn_record(session_id: str, precheck: _QuotaPrecheck, response: Any) -> None:
+    """Keep the record of a message its runner holds back until the running turn ends."""
+    monitor = get_caps().provider_monitor
+    if monitor is None or not precheck.recorded:
+        return
+    try:
+        answer = response.json()
+        status = answer.get("status") if isinstance(answer, dict) else None
+    except (AttributeError, ValueError):
+        status = None
+    held = status == "buffered" if isinstance(status, str) else precheck.mid_turn
+    if held:
+        monitor.queue_turn(session_id, precheck.turn, precheck.replaced)
+    elif precheck.mid_turn:
+        # The turn that looked active had ended, so this message starts one.
+        monitor.start_turn(session_id, precheck.turn)
+
+
 def _learn_default_model(
     store: ConversationStore,
     conv: Conversation,
-    configured: str | None,
+    turn: TurnRecord,
     reported: str,
-    sent: str | None,
     switched: bool,
 ) -> None:
     """Store the model a turn without a named model ran on, for turns that report none."""
     known = conv.labels.get(model_fallback.DEFAULT_MODEL_LABEL)
-    if switched or sent:
+    if switched or turn.named:
         # From now on ``reported_model`` names the model of this turn only.
         label = {model_fallback.DEFAULT_MODEL_LABEL: ""} if known is None else {}
-    elif sent is None:
-        return
     else:
-        label = model_fallback.default_model_label(configured, reported)
+        label = model_fallback.default_model_label(turn.configured, reported, known)
     if label and label[model_fallback.DEFAULT_MODEL_LABEL] != known:
         store.set_labels(conv.id, label)
 
@@ -12453,6 +12491,12 @@ class _QuotaPrecheck:
     directive: dict[str, Any] | None = None
     #: Why no request may be sent; set when a strict chain has nothing this harness runs.
     refusal: str | None = None
+    #: What the turn runs on, ``None`` for a terminal; valid once ``recorded``.
+    turn: TurnRecord | None = None
+    recorded: bool = False
+    #: Whether a turn was running when the message came, or else what its record replaced.
+    mid_turn: bool = False
+    replaced: TurnState | None = None
 
 
 def _observe_precheck_card(
@@ -12487,6 +12531,7 @@ async def _turn_only_failover(
     harness: str | None,
     directive: TurnDirective,
     runs_on: str | None,
+    mid_turn: bool,
 ) -> _QuotaPrecheck:
     """FR-021 Run this turn on the next chain entry the session's own catalog lists.
 
@@ -12495,6 +12540,7 @@ async def _turn_only_failover(
 
     :param runs_on: The session's provider, if known. Only the model can change here.
     :param turn_model: ``None`` when nobody named one, which a strict chain never accepts.
+    :param mid_turn: The message waits for a running turn, so it claims no probe yet.
     """
     from omnigent.models.model_override import harness_supports_model_override
 
@@ -12557,7 +12603,11 @@ async def _turn_only_failover(
         if listed_target is not None and monitor.registry.health(listed_target).blocks(now):
             return False
         target = monitor.target(tenant, serving(entry), entry.model)
-        return target is None or monitor.claim(target, session_id, now)
+        if target is None:
+            return True
+        if mid_turn:
+            return not monitor.registry.health(target).blocks(now)
+        return monitor.claim(target, session_id, now)
 
     chosen = next((entry for entry in usable if available(entry)), None)
     if chosen is None and directive.outside and usable:
@@ -12567,7 +12617,6 @@ async def _turn_only_failover(
         return refused
     origin = f"{provider}/{model}" if provider and model else model or "default model"
     destination = f"{serving(chosen)}/{chosen.model}"
-    monitor.note_move(session_id, destination, origin)
     return _QuotaPrecheck(
         model_override=chosen.model,
         card=(
@@ -12605,32 +12654,46 @@ async def _quota_precheck(
     The one exception is a strict chain this session cannot use, see ``refusal``.
     """
     from omnigent.harness_aliases import is_native_harness
+    from omnigent.models.model_override import harness_supports_model_override
+    from omnigent.server.model_availability import TurnRecord
 
     monitor = get_caps().provider_monitor
     if monitor is None:
         return _QuotaPrecheck()
     directive: TurnDirective | None = None
+    result = _QuotaPrecheck()
     try:
         harness = harness or await asyncio.to_thread(_resolve_harness, conv)
         now = time.time()
         model = turn_model or conv.model_override
-        if _session_active_response_cache.get(session_id) is None:
-            # A terminal can run another model than the one named for it.
-            monitor.start_turn(session_id, None if is_native_harness(harness) else model or "")
-        if monitor.settings.mode == "observe":
-            if tenant is None:
-                return _QuotaPrecheck()
-            return _QuotaPrecheck(
-                card=await asyncio.to_thread(_observe_precheck_card, conv, tenant, now)
-            )
         provider, launch_model = await asyncio.to_thread(_session_launch_target, conv)
+        default, certain = model_fallback.default_model(monitor, conv, launch_model)
+        turn = TurnRecord(
+            provider,
+            model or default,
+            configured=launch_model,
+            named=model is not None,
+            certain=model is not None or certain,
+        )
+        result = _QuotaPrecheck(
+            # A terminal can run another model than the one named for it.
+            turn=None if is_native_harness(harness) else turn,
+            recorded=True,
+            mid_turn=_session_active_response_cache.get(session_id) is not None,
+        )
+        if not result.mid_turn:
+            result.replaced = monitor.start_turn(session_id, result.turn)
+        if monitor.settings.mode == "observe":
+            if tenant is not None:
+                result.card = await asyncio.to_thread(_observe_precheck_card, conv, tenant, now)
+            return result
         planned = _harness_has_fallback_plan(harness)
         chain = model_fallback.session_chain(monitor.settings, conv.labels)
         if chain is not None and chain.strict:
             # AC-6 Never inherit a default: the turn gets a model from the chain by name.
             running = model or (launch_model if planned else None)
         else:
-            running = model or model_fallback.default_model(monitor, conv, launch_model)[0]
+            running = model or default
         directive = await asyncio.to_thread(
             model_fallback.turn_directive,
             monitor,
@@ -12643,7 +12706,7 @@ async def _quota_precheck(
             agent=agent,
         )
         assert directive is not None
-        result = _QuotaPrecheck(directive=directive.model_dump())
+        result.directive = directive.model_dump()
         snapshot: list[dict[str, Any]] = []
         if tenant is not None:
             own_provider = provider
@@ -12665,8 +12728,8 @@ async def _quota_precheck(
                 tenant,
                 now,
                 # Without a plan the server picks the alternative and claims its probe then.
-                wanted if planned else wanted[: own is not None],
-                session_id,
+                () if result.mid_turn else wanted if planned else wanted[: own is not None],
+                None if result.mid_turn else session_id,
                 own,
             )
             result.provider_health = snapshot
@@ -12683,23 +12746,28 @@ async def _quota_precheck(
                 harness,
                 directive,
                 provider,
+                result.mid_turn,
             )
-            if (
-                switched.model_override is not None
-                and model is None
-                and running is not None
-                and running != launch_model
-                and not conv.labels.get(model_fallback.DEFAULT_MODEL_LABEL)
-            ):
-                # This turn will report the switched model, so keep the session's own.
-                await asyncio.to_thread(
-                    store.set_labels,
-                    session_id,
-                    model_fallback.default_model_label(launch_model, running),
-                )
             result.model_override = switched.model_override
             result.card = switched.card
             result.refusal = switched.refusal
+        if result.turn is None or result.refusal is not None:
+            return result
+        if not planned and harness_supports_model_override(harness):
+            if model is None and result.model_override is None:
+                result.model_override = model_fallback.default_to_send(conv.labels, launch_model)
+            elif label := model_fallback.left_default_label(
+                conv.labels.get(model_fallback.DEFAULT_MODEL_LABEL),
+                launch_model,
+                running if model is None else None,
+            ):
+                # This turn reports another model, so keep the session's own.
+                await asyncio.to_thread(store.set_labels, session_id, label)
+        if result.card is not None:
+            moved, origin = result.card[1]["would_switch_to"], result.card[1]["from_target"]
+            result.turn = dataclasses.replace(result.turn, moved=moved, origin=origin)
+            if not result.mid_turn:
+                monitor.note_move(session_id, moved, origin)
         return result
     except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
         _logger.warning(
@@ -12711,7 +12779,11 @@ async def _quota_precheck(
         # AC-6 Unless the turn is known to run inside its strict chain, it must not run.
         chain = model_fallback.session_chain(monitor.settings, conv.labels)
         inside = directive is not None and not directive.outside
-        return _QuotaPrecheck(
+        return dataclasses.replace(
+            result,
+            provider_health=None,
+            model_override=None,
+            card=None,
             # Without a decision an executor with a plan must not leave its target.
             directive=directive.model_dump() if directive is not None else {"switch": False},
             refusal=(
@@ -12871,7 +12943,7 @@ def _settle_unplanned_failure(
     Such a session cannot change its provider, so it waits for the target that failed.
     """
     monitor = get_caps().provider_monitor
-    if monitor is not None and monitor.reported(session_id, clear=True):
+    if monitor is not None and monitor.end_turn(session_id):
         return None
     noted = monitor.failed_target(session_id) if monitor is not None else None
     conv = store.get_conversation(session_id) if noted is not None else None
