@@ -500,6 +500,11 @@ class ChatStore(ABC):
         ...
 
     @abstractmethod
+    def oldest_session_starts_by(self, account_id: str, since_us: int, limit: int) -> list[int]:
+        """Start times of the *limit* oldest sessions :meth:`count_sessions_started_by` counts."""
+        ...
+
+    @abstractmethod
     def get_agent_account_by_principal(self, principal_id: str) -> ChatAgentAccount | None:
         """Return the live account for *principal_id*, or ``None`` when revoked."""
         ...

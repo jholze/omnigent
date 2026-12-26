@@ -13,7 +13,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 _WINDOW_SECONDS = 60.0
@@ -194,6 +194,34 @@ def bot_session_quota_exceeded(account_id: str, persisted: int, *, now_us: int) 
         return False
     since = quota_window_start_us(now_us)
     return persisted + mcp_session_starts_since(account_id, since) >= limit
+
+
+def seconds_until_bot_session(
+    account_id: str,
+    oldest_persisted: Callable[[int], list[int]] | None,
+    persisted: int,
+    *,
+    now_us: int,
+) -> int:
+    """Seconds until a refused *account_id* may start a session again.
+
+    :param oldest_persisted: Reads the start times of up to that many oldest
+        counted chat-thread sessions in the window, or ``None`` without a store.
+    :param persisted: How many of those the window holds.
+    """
+    limit = bot_session_quota() or 1
+    since = quota_window_start_us(now_us)
+    with _quota_lock:
+        starts = [stamp for stamp in _mcp_session_starts.get(account_id, ()) if stamp >= since]
+    # This many starts have to leave the window before one more fits.
+    leaving = max(persisted + len(starts) - limit + 1, 1)
+    if persisted and oldest_persisted is not None:
+        starts += oldest_persisted(leaving)
+    starts.sort()
+    if not starts:
+        return _QUOTA_WINDOW_US // 1_000_000
+    freed_at = starts[min(leaving, len(starts)) - 1] + _QUOTA_WINDOW_US
+    return max(math.ceil((freed_at - now_us) / 1_000_000), 1)
 
 
 def consume_agent_request(principal_id: str, *, now: float | None = None) -> int | None:

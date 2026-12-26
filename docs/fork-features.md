@@ -107,6 +107,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 | `OMNIGENT_MCP_LIMIT_SEND_MESSAGE_RPM` | Confirmed `send_message` calls per minute, per token, project and session | `30` |
 | `OMNIGENT_MCP_LIMIT_SESSION_WORKSPACE_WRITE_RPM`, `OMNIGENT_MCP_LIMIT_SESSION_GITHUB_WRITE_RPM`, `OMNIGENT_MCP_LIMIT_BOT_PUSH_RETRY_RPM` | Confirmed calls of these tools per minute | `20` |
 | `OMNIGENT_MCP_MAX_CONCURRENT_WAITS` | Simultaneous `send_message` calls with `wait: true`, per token and project | `8` |
+| `OMNIGENT_MCP_READ_HEAVY_OUTPUT` | What `get_session_items` and `session_workspace_read` (`read`, `diff`) send on protocol `2025-06-18` and newer: `text`, `compact` (structured result, short text), or `full` (both) | `text` |
 | `OMNIGENT_BOT_SESSION_QUOTA` | Sessions per agent account per 24 h | (none) |
 | `OMNIGENT_BOT_PUSH_ALLOW_LOCALHOST` | Bot push to localhost (testing only) | `0` |
 | `OMNIGENT_MANAGER_WEBHOOK_SECRET` | Manager webhook signing key | (required to enable) |
