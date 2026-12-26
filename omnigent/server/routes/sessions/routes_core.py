@@ -5366,7 +5366,14 @@ def register_core_routes(
         if clear_model and not body.silent and pre_write_conv is not None:
             from omnigent.server.routes._sessions.orchestration import _strict_default_model
 
-            strict_default = await asyncio.to_thread(_strict_default_model, pre_write_conv)
+            routing_mode = (
+                body.cost_control_mode_override
+                if "cost_control_mode_override" in body.model_fields_set
+                else pre_write_conv.cost_control_mode_override
+            )
+            strict_default = await asyncio.to_thread(
+                _strict_default_model, pre_write_conv, routing_mode == "on"
+            )
             if strict_default is not None:
                 model_override, clear_model = strict_default, False
         if model_override is not None and not clear_model:

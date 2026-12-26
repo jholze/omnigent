@@ -359,7 +359,7 @@ class ProviderMonitor:
         self._probes: dict[tuple[int, str], tuple[Target, float, bool]] = {}
         # The targets an executor reported to have left during a session's current turn.
         self._reported: OrderedDict[tuple[int, str], frozenset[str]] = OrderedDict()
-        self._moved: OrderedDict[tuple[int, str], str] = OrderedDict()
+        self._moved: OrderedDict[tuple[int, str], tuple[str, str]] = OrderedDict()
         #: Set by the app once scheduled tasks are available (AC-14).
         self.resumes: ResumeScheduler | None = None
         self.registry = AvailabilityRegistry(settings.cooldown)
@@ -619,19 +619,33 @@ class ProviderMonitor:
             while len(self._reported) > 4096:
                 self._reported.popitem(last=False)
 
-    def note_move(self, session_id: str, target: str) -> None:
-        """Remember that the running turn of *session_id* continues on ``"provider/model"``."""
+    def note_move(self, session_id: str, target: str, origin: str = "") -> None:
+        """Remember that the running turn of *session_id* continues on ``"provider/model"``.
+
+        :param origin: The target it was sent away from before any request.
+        """
         key = (current_workspace_id(), session_id)
         with self._lock:
             self._moved.pop(key, None)
-            self._moved[key] = target
+            self._moved[key] = (target, origin)
             while len(self._moved) > 4096:
                 self._moved.popitem(last=False)
+
+    def start_turn(self, session_id: str) -> None:
+        """Forget what an earlier turn reported, for example one lost with its runner."""
+        self.reported(session_id, clear=True)
 
     def moved(self, session_id: str) -> str | None:
         """The target the running turn moved to, ``None`` while it is on its own."""
         with self._lock:
-            return self._moved.get((current_workspace_id(), session_id))
+            noted = self._moved.get((current_workspace_id(), session_id))
+        return noted[0] if noted is not None else None
+
+    def moved_from(self, session_id: str) -> str | None:
+        """The target the server kept the running turn away from, if it did."""
+        with self._lock:
+            noted = self._moved.get((current_workspace_id(), session_id))
+        return (noted[1] or None) if noted is not None else None
 
     def reported(self, session_id: str, *, clear: bool = False) -> frozenset[str]:
         """The targets the running turn left; empty when its executor has no fallback plan."""

@@ -12201,11 +12201,19 @@ def _observe_result(
     if not isinstance(model, str) or not model:
         return None
     provider = provider or _chain_provider(monitor, conv, model)
+    if provider is None and moved_model:
+        # The harness reports the switched model under a name that no chain lists.
+        provider, model = moved_to, moved_model
     if provider is None:
         return None
     owner = (
         store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
     )
+    origin = monitor.moved_from(session_id)
+    if reason is not None and origin and monitor.target(owner, provider, model) is None:
+        # No chain lists the switched model at this provider; the turn waits for its own target.
+        monitor.note_failed_target(session_id, owner, origin, time.time(), retry_after=retry_after)
+        return None
     if reason is None and f"{provider}/{model}" in left:
         # Another provider answered this turn; the one it left has not recovered.
         return None
@@ -12317,15 +12325,17 @@ def _launch_provider(
     return _session_launch_target(planned)[0]
 
 
-def _strict_default_model(conv: Conversation) -> str | None:
+def _strict_default_model(conv: Conversation, routed: bool) -> str | None:
     """AC-6 The model a strict terminal returns to when its pick is cleared. Blocking.
 
     ``None`` clears the pick: without a strict chain, for a session that Smart Routing serves,
     and for any other harness, whose next turn gets a chain model by name.
+
+    :param routed: Whether Smart Routing picks the session's models from now on.
     """
     from omnigent.harness_aliases import is_native_harness
 
-    if get_caps().provider_monitor is None or conv.cost_control_mode_override == "on":
+    if get_caps().provider_monitor is None or routed:
         return None
     harness = _native_pane_harness(conv)
     if harness is None or not is_native_harness(harness):
@@ -12508,8 +12518,15 @@ async def _turn_only_failover(
         and _routed_turn_model_spelling(session_id, conv, entry.model) is not None
     ]
 
+    def serving(entry: Entry) -> str:
+        """The provider the turn really runs on: the session keeps its own."""
+        return runs_on or entry.provider
+
     def available(entry: Entry) -> bool:
-        target = monitor.target(tenant, entry.provider, entry.model)
+        listed_target = monitor.target(tenant, entry.provider, entry.model)
+        if listed_target is not None and monitor.registry.health(listed_target).blocks(now):
+            return False
+        target = monitor.target(tenant, serving(entry), entry.model)
         return target is None or monitor.claim(target, session_id, now)
 
     chosen = next((entry for entry in usable if available(entry)), None)
@@ -12519,8 +12536,8 @@ async def _turn_only_failover(
     if chosen is None:
         return refused
     origin = f"{provider}/{model}" if provider and model else model or "default model"
-    destination = f"{chosen.provider}/{chosen.model}"
-    monitor.note_move(session_id, destination)
+    destination = f"{serving(chosen)}/{chosen.model}"
+    monitor.note_move(session_id, destination, origin)
     return _QuotaPrecheck(
         model_override=chosen.model,
         card=(
@@ -12578,6 +12595,10 @@ async def _quota_precheck(
             running = model or (launch_model if planned else None)
         else:
             running = model or launch_model or conv.reported_model
+            in_chains = {target.model for target in monitor.targets("")}
+            if model is None and running not in in_chains and conv.reported_model in in_chains:
+                # The agent names an alias; the harness reported the model behind it.
+                running = conv.reported_model
         directive = await asyncio.to_thread(
             model_fallback.turn_directive,
             monitor,
@@ -12593,9 +12614,22 @@ async def _quota_precheck(
         result = _QuotaPrecheck(directive=directive.model_dump())
         snapshot: list[dict[str, Any]] = []
         if tenant is not None:
-            wanted = model_fallback.wanted_targets(monitor, tenant, directive, running, provider)
+            if _session_active_response_cache.get(session_id) is None:
+                monitor.start_turn(session_id)
+            own_provider = provider
+            if own_provider is None and running is not None:
+                own_provider = await asyncio.to_thread(_chain_provider, monitor, conv, running)
+            wanted = model_fallback.wanted_targets(
+                monitor, tenant, directive, running, own_provider
+            )
             own = next(
-                (t for t in wanted[:1] if t.model == running and not directive.outside), None
+                (
+                    target
+                    for target in wanted[:1]
+                    if not directive.outside
+                    and (target.provider, target.model) == (own_provider, running)
+                ),
+                None,
             )
             snapshot = monitor.snapshot(
                 tenant,

@@ -1204,7 +1204,7 @@ async def test_turn_only_failover_for_a_harness_without_a_plan(
 
 # AC-10, AC-028
 @pytest.mark.parametrize("harness", ["claude-sdk", "codex", "pi"])
-@pytest.mark.parametrize("source", ["picked", "configured", "reported"])
+@pytest.mark.parametrize("source", ["picked", "configured", "reported", "alias"])
 async def test_turn_only_failover_needs_no_stored_chain_or_named_model(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, harness: str, source: str
 ) -> None:
@@ -1215,9 +1215,9 @@ async def test_turn_only_failover_needs_no_stored_chain_or_named_model(
     monitor = _install_monitor(monkeypatch)
     captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
     sid = await _harness_session(client, harness, "small-model" if source == "picked" else None)
-    launch = ("primary", None if source == "reported" else "small-model")
+    launch = ("primary", {"reported": None, "alias": "small"}.get(source, "small-model"))
     monkeypatch.setattr(orchestration, "_session_launch_target", lambda _conv: launch)
-    if source == "reported":
+    if source in ("reported", "alias"):
         assert _globals._conversation_store is not None
         _globals._conversation_store.update_conversation(sid, reported_model="small-model")
     _exhaust(monitor)
@@ -1225,6 +1225,99 @@ async def test_turn_only_failover_needs_no_stored_chain_or_named_model(
     assert captured["body"]["model_override"] == "medium-model"
     (decision,) = await _fallback_decisions(client, sid)
     assert decision["from_target"] == "primary/small-model" and decision["applied"]
+
+
+# AC-3, AC-13, AC-14
+@pytest.mark.parametrize("message", ["HTTP 401", "HTTP 402", None])
+@pytest.mark.parametrize("usage", [None, {"model": "medium-model"}, {"model": "medium-dated"}])
+@pytest.mark.parametrize("provider", ["primary", None])
+async def test_switched_turn_counts_for_the_provider_it_ran_on(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str | None,
+    provider: str | None,
+    usage: dict[str, str] | None,
+) -> None:
+    """A session that keeps its provider says nothing about the one the chain names."""
+    import time
+
+    from omnigent.runtime import _globals
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions import orchestration
+
+    monitor = _install_monitor(monkeypatch)
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "claude-sdk", "small-model")
+    launch = (provider, "small-model")
+    monkeypatch.setattr(orchestration, "_session_launch_target", lambda _conv: launch)
+    reserve = monitor.target(RESERVED_USER_LOCAL, "reserve", "medium-model")
+    # The reserve recovers: only a turn that ran on it may close its breaker.
+    assert monitor.registry.failure(reserve, "earlier", "credit", time.time() - 10**6)
+    _exhaust(monitor)
+    await _send(client, sid)
+    assert captured["body"]["model_override"] == "medium-model"
+    (decision,) = await _fallback_decisions(client, sid)
+    served = f"{provider or 'reserve'}/medium-model"
+    assert decision["would_switch_to"] == served
+    store = _globals._conversation_store
+    assert store is not None
+    error = {"error": {"code": "runner_error", "message": message}}
+    event = {
+        "type": "response.failed" if message else "response.completed",
+        "response": {"id": "turn", "usage": usage, **(error if message else {})},
+    }
+    orchestration._observe_provider_result(store, sid, "turn", event)
+    health = monitor.registry.health(reserve)
+    if provider is not None:
+        assert (health.state, health.reason) == ("open", "credit")
+        assert health.open_until is not None and health.open_until < time.time()
+    elif message is None:
+        assert health.state == "closed"
+    else:
+        assert health.state == "open" and health.last_failure > time.time() - 60
+    if message is None:
+        return
+    settled = orchestration._settle_unplanned_failure(store, sid)
+    assert settled is not None
+    own = "primary/small-model" if provider else "reserve/medium-model"
+    assert settled[1]["from_target"] == own and settled[1]["end_state"] == "ask"
+
+
+# AC-3
+async def test_a_lost_turn_does_not_answer_for_the_next_one(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monitor = _install_monitor(monkeypatch)
+    _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "pi", "small-model")
+    # The runner was lost, so no terminal event cleared the move.
+    monitor.note_move(sid, "reserve/medium-model")
+    await _send(client, sid)
+    assert monitor.moved(sid) is None
+
+
+# AC-3
+async def test_an_unknown_provider_closes_no_breaker(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from omnigent.runtime import _globals
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions import orchestration
+
+    chain = [{"provider": name, "model": "small-model"} for name in ("primary", "reserve")]
+    monitor = _install_monitor(monkeypatch, chains={"economy": chain})
+    _stub_catalog_runner(monkeypatch, ["small-model"])
+    sid = await _harness_session(client, "pi", "small-model")
+    primary = monitor.target(RESERVED_USER_LOCAL, "primary", "small-model")
+    assert monitor.registry.failure(primary, "earlier", "credit", time.time() - 10**6)
+    await _send(client, sid)
+    event = {"type": "response.completed", "response": {"id": "turn"}}
+    store = _globals._conversation_store
+    assert store is not None
+    orchestration._observe_provider_result(store, sid, "turn", event)
+    assert monitor.registry.health(primary).state == "open"
 
 
 # AC-10, AC-13
@@ -1585,8 +1678,6 @@ async def test_strict_terminal_returns_to_its_chain_when_the_pick_is_cleared(
     assert store is not None
     sid = created.json()["id"]
     store.set_labels(sid, {"omnigent.fallback.purpose": "review"})
-    if routed:
-        store.update_conversation(sid, cost_control_mode_override="on")
     claude = {"strict": True, "entries": [{"provider": "reserve", "model": "claude-opus-4-8"}]}
     _install_monitor(monkeypatch, chains={"review": claude}, purposes={"review": "review"})
     monkeypatch.setattr(
@@ -1594,7 +1685,12 @@ async def test_strict_terminal_returns_to_its_chain_when_the_pick_is_cleared(
         lambda _conv: ("reserve", "small-model"),
     )
     expected = None if routed else "claude-opus-4-8"
-    assert _strict_default_model(store.get_conversation(sid)) == expected
+    assert _strict_default_model(store.get_conversation(sid), routed) == expected
+    # The web UI turns routing on and clears the pick in one request.
+    body = {"cost_control_mode_override": "on" if routed else None, "model_override": "default"}
+    patched = await client.patch(f"/v1/sessions/{sid}", json={**body, "silent": False})
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["model_override"] == expected
 
 
 # AC-6
