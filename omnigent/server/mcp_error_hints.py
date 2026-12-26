@@ -37,7 +37,10 @@ _NOUN_ARGUMENTS = {
     "extension": ("extension_id",),
     "file": ("file_id",),
 }
-_NOT_FOUND = re.compile(r"(\w+) not found", re.IGNORECASE)
+# Anchored: a path, an environment, or a two-word noun in the message is not one of these.
+_NOT_FOUND = re.compile(r"(?:scheduled )?(\w+) not found\b", re.IGNORECASE)
+# What the server answers for an id that is not a valid id at all.
+_MALFORMED_ID = "Not found."
 _RETRYABLE = {
     "invalid_arguments": True,
     "not_found": True,
@@ -90,11 +93,14 @@ def recovery(
 
 
 def _not_found_hint(message: str, args: Mapping[str, Any]) -> str | None:
-    named = _NOT_FOUND.search(message)
-    # A message without a noun ("Not found.") can be about any id that was passed.
-    candidates = _NOUN_ARGUMENTS.get(named[1].lower(), ()) if named else tuple(_ID_SOURCES)
-    passed = [name for name in candidates if args.get(name)]
-    if not passed:
+    if message == _MALFORMED_ID:
+        passed = [name for name in args if name.endswith(("_id", "_ids")) and args[name]]
+    elif named := _NOT_FOUND.match(message):
+        passed = [name for name in _NOUN_ARGUMENTS.get(named[1].lower(), ()) if args.get(name)]
+    else:
+        return None
+    # An id without a known source could be the wrong one, so naming the others would mislead.
+    if not passed or any(name not in _ID_SOURCES for name in passed):
         return None
     checks = " and ".join(f"{name} against {_ID_SOURCES[name]}" for name in passed)
     return f"Check {checks}, then call again with a valid value."

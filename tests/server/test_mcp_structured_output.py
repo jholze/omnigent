@@ -23,7 +23,8 @@ from omnigent.server.chat_rate_limit import (
     reset_chat_rate_limits,
     seconds_until_bot_session,
 )
-from omnigent.server.mcp_endpoint import tool_definitions
+from omnigent.server.mcp_endpoint import ToolFailure, tool_definitions
+from omnigent.server.mcp_error_hints import recovery
 from omnigent.server.mcp_extensions import automation_tool_definitions, bot_push_tool_definitions
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_tool_meta import TOOLSET_BY_TOOL
@@ -450,6 +451,24 @@ async def test_read_heavy_results_are_doubled_only_on_request(
         ("send_message", {"session_id": "s"}, "invalid_arguments", ["text", "string"]),
         ("project_read", {"action": "x"}, "invalid_arguments", ["action", "get, order, usage"]),
         ("get_extension", {"extension_id": "x"}, "not_found", ["extension_id", "list_extensions"]),
+        (
+            "create_session",
+            {"agent_id": "a", "message": ""},
+            "invalid_arguments",
+            ["Set message to a non-empty string"],
+        ),
+        (
+            "list_sessions",
+            {"project": "Alpha", "project_id": _UNKNOWN_ID},
+            "invalid_arguments",
+            ["Pass only project_id or project"],
+        ),
+        (
+            "create_session",
+            {"agent_name": "a", "name": "b"},
+            "invalid_arguments",
+            ["Pass only agent_id or agent_name"],
+        ),
     ],
 )
 async def test_a_fixable_call_names_the_argument_and_where_to_look(
@@ -471,6 +490,56 @@ async def test_a_missing_file_does_not_blame_the_session(mcp_client: httpx.Async
     error = await _error(mcp_client, "session_files_read", missing)
     assert "file_id" in error["hint"]
     assert "session_id" not in error["hint"]
+
+
+@pytest.mark.parametrize(
+    ("message", "arguments", "named"),
+    [
+        ("Session not found", {"session_id": "s", "path": "p"}, ["session_id"]),
+        ("Agent not found: 'x'", {"agent_id": "x", "host_id": "h"}, ["agent_id"]),
+        ("Scheduled task not found", {"automation_id": "a"}, ["automation_id"]),
+        ("Not found.", {"session_id": "s", "file_id": "f"}, ["session_id", "file_id"]),
+        # The id is right and something else is missing, or it is unclear which id is wrong.
+        ("Path 'missing.txt' not found", {"session_id": "s", "path": "missing.txt"}, None),
+        ("Path 'session not found' not found", {"session_id": "s", "path": "p"}, None),
+        (
+            "Path 'a.md' is not in the changed-files registry for this session",
+            {"session_id": "s", "path": "a.md"},
+            None,
+        ),
+        ("path does not exist", {"host_id": "h", "path": "/x"}, None),
+        ("Environment 'e' not found", {"session_id": "s", "environment_id": "e"}, None),
+        ("session agent not found", {"session_id": "s"}, None),
+        ("Policy not found", {"session_id": "s", "policy_id": "p"}, None),
+        ("Not found.", {"session_id": "s", "comment_id": "c"}, None),
+        ("Not found.", {"session_id": "s", "comment_ids": ["c"]}, None),
+        ("Not Found", {"session_id": "s"}, None),
+        ("Agent not found: 'x'", {"session_id": "s"}, None),
+    ],
+)
+def test_a_not_found_hint_names_only_the_id_that_is_wrong(
+    message: str, arguments: dict[str, Any], named: list[str] | None
+) -> None:
+    advice = recovery(
+        code="not_found", http_status=404, message=message, next_step=None, args=arguments
+    )
+    if named is None:
+        assert advice is None
+        return
+    assert advice is not None and advice.retryable is True
+    assert [name for name in arguments if name in advice.hint] == named
+
+
+async def test_a_missing_path_sends_no_hint(
+    chat_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def missing(*_args: Any) -> Any:
+        raise ToolFailure("Path 'missing.txt' not found", code="not_found", http_status=404)
+
+    monkeypatch.setattr(mcp_endpoint, "_call_tool", missing)
+    call = {"session_id": "s1", "action": "read", "path": "missing.txt"}
+    error = await _error(chat_client, "session_workspace_read", call)
+    assert error == {"code": "not_found", "message": "Path 'missing.txt' not found"}
 
 
 async def test_an_automation_error_keeps_its_code_and_gains_a_hint(
@@ -548,6 +617,11 @@ async def test_a_chat_error_keeps_its_code_and_gains_a_hint(
     wrong = await _error(chat_client, "chat_read", {"channel": general, "limit": 0})
     assert wrong["code"] == "validation_error"
     assert "integer from 1 to 100" in wrong["hint"]
+    empty = await _error(chat_client, "chat_post", {"channel": general, "body": ""})
+    assert (empty["message"], empty["hint"]) == (
+        "text is required",
+        "Set body to a non-empty string.",
+    )
 
 
 @pytest.mark.parametrize("protocol", _LEGACY)

@@ -365,7 +365,7 @@ async def _read(api: _Api, args: dict[str, Any]) -> dict[str, Any]:
 
 async def _post(api: _Api, args: dict[str, Any]) -> dict[str, Any]:
     channel_id = await _resolve_channel(api, args)
-    body_text = _require_text(args.get("body"))
+    body_text = _require_text(args.get("body"), "body")
     client_id = _optional_str(args.get("client_id"), "client_id") or uuid.uuid4().hex
     body: dict[str, Any] = {"body": body_text, "client_id": client_id}
     thread_root_id = _optional_str(args.get("thread_root_id"), "thread_root_id")

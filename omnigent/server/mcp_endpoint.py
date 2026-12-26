@@ -1974,9 +1974,10 @@ def _require_id(value: str, name: str) -> str:
     return value
 
 
-def _require_text(value: Any) -> str:
+def _require_text(value: Any, name: str = "text") -> str:
     if not isinstance(value, str) or not value:
-        raise InvalidArgument("text is required", "text")
+        # The message says "text" for every argument, as older clients know it.
+        raise InvalidArgument("text is required", name)
     return value
 
 
@@ -2292,7 +2293,11 @@ async def _project_query(api: _Api, args: Mapping[str, Any]) -> str | None:
     project = _optional_str(args.get("project"), "project")
     project_id = _optional_str(args.get("project_id"), "project_id")
     if project is not None and project_id is not None and project != project_id:
-        raise InvalidArgument("project and project_id disagree", "project")
+        raise InvalidArgument(
+            "project and project_id disagree",
+            "project",
+            fix="Pass only project_id or project, not both.",
+        )
     chosen = project_id if project_id is not None else project
     if chosen is None or chosen == "":
         return chosen
@@ -2313,7 +2318,11 @@ def _named_agent(args: Mapping[str, Any]) -> str | None:
     agent_name = _blank_to_none(_optional_str(args.get("agent_name"), "agent_name"))
     name = _blank_to_none(_optional_str(args.get("name"), "name"))
     if agent_name and name and agent_name != name:
-        raise InvalidArgument(f"agent_name and name disagree. {_AGENT_FIELD_HINT}.", "agent_name")
+        raise InvalidArgument(
+            f"agent_name and name disagree. {_AGENT_FIELD_HINT}.",
+            "agent_name",
+            fix="Pass only agent_id or agent_name.",
+        )
     return agent_name or name
 
 
@@ -2414,7 +2423,7 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         parent_session_id = _require_id(parent_session_id, "parent_session_id")
     message = args.get("message")
     if message is not None:
-        message = _require_text(message)
+        message = _require_text(message, "message")
     if host_type == "managed" and host_id:
         raise InvalidArgument(
             "host_id must be omitted when host_type is managed",

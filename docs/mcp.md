@@ -271,7 +271,8 @@ wrong argument that is a changed call, not the same one again.
 
 * `chat_*` tools and `bot_session_quota` keep these fields under `error`, and `chat_*` and
   `automation_*` tools keep their codes for a wrong argument (`validation_error`, `error`).
-* An error without a certain next step has no hint.
+* An error without a certain next step has no hint, for example a path that does not exist in
+  a valid session or host.
 * Older protocols get the same errors as before, without the new fields.
 
 A watched turn (`send_message` / `answer_elicitation` with `wait: true`)
