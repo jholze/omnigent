@@ -506,6 +506,7 @@ def _to_conversation(
         reported_model=overrides["reported_model"],
         cost_control_mode_override=overrides["cost_control_mode_override"],
         subagent_routing_override=overrides["subagent_routing_override"],
+        model_fallback_override=overrides["model_fallback_override"],
         harness_override=overrides["harness_override"],
         # Stored as ``"on"`` / absent; surfaced as a plain bool on the entity.
         share_workspace_files=overrides["share_workspace_files"] == "on",
@@ -1831,6 +1832,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
         reasoning_effort_source: str | None = None,
+        model_fallback_override: str | None = None,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -1913,6 +1915,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "model_override": model_override,
                 "cost_control_mode_override": cost_control_mode_override,
                 "subagent_routing_override": subagent_routing_override,
+                "model_fallback_override": model_fallback_override,
                 "harness_override": harness_override,
             }
         )
@@ -7058,6 +7061,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         _unset_cost_control_mode_override: bool = False,
         subagent_routing_override: str | None = None,
         _unset_subagent_routing_override: bool = False,
+        model_fallback_override: str | None = None,
+        _unset_model_fallback_override: bool = False,
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,
@@ -7095,6 +7100,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param _unset_subagent_routing_override: When ``True``, clear
             ``subagent_routing_override`` to ``None``, which reads as
             Default (the switch is two-state; nothing is inherited).
+        :param model_fallback_override: Per-session provider failover
+            switch, ``"on"`` or ``"off"``. ``None`` leaves unchanged.
+        :param _unset_model_fallback_override: When ``True``, clear
+            ``model_fallback_override`` to ``None`` (the default rule).
         :param harness_override: Per-session brain-harness override,
             e.g. ``"pi"``. ``None`` leaves unchanged.
         :param _unset_harness_override: When ``True``, clear
@@ -7186,6 +7195,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 overrides_changed = True
             elif subagent_routing_override is not None:
                 overrides["subagent_routing_override"] = subagent_routing_override
+                overrides_changed = True
+            if _unset_model_fallback_override:
+                overrides["model_fallback_override"] = None
+                overrides_changed = True
+            elif model_fallback_override is not None:
+                overrides["model_fallback_override"] = model_fallback_override
                 overrides_changed = True
             if _unset_harness_override:
                 overrides["harness_override"] = None
@@ -7315,6 +7330,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         _unset_cost_control_mode_override: bool = False,
         subagent_routing_override: str | None = None,
         _unset_subagent_routing_override: bool = False,
+        model_fallback_override: str | None = None,
+        _unset_model_fallback_override: bool = False,
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,
@@ -7334,6 +7351,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             _unset_cost_control_mode_override=_unset_cost_control_mode_override,
             subagent_routing_override=subagent_routing_override,
             _unset_subagent_routing_override=_unset_subagent_routing_override,
+            model_fallback_override=model_fallback_override,
+            _unset_model_fallback_override=_unset_model_fallback_override,
             harness_override=harness_override,
             _unset_harness_override=_unset_harness_override,
             share_workspace_files=share_workspace_files,
@@ -9669,6 +9688,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             for key in (
                                 "cost_control_mode_override",
                                 "subagent_routing_override",
+                                "model_fallback_override",
                                 "share_workspace_files",
                             )
                         }

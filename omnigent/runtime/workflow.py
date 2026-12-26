@@ -2421,7 +2421,15 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     raw = config.get("fallback")
     if not isinstance(raw, dict) or raw.get("enabled") is not True:
         return
-    from omnigent.fallback import Fallback, TurnPlan, candidates, primary_pool
+    from omnigent.fallback import (
+        Fallback,
+        TurnPlan,
+        candidates,
+        extra_targets,
+        plan_chains,
+        primary_pool,
+        target_window,
+    )
     from omnigent.onboarding.provider_config import load_providers
 
     settings = Fallback.model_validate(raw)
@@ -2432,11 +2440,13 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     model = env["HARNESS_OPENAI_AGENTS_MODEL"]
     # AC-1, AC-9
     chain_id, entries = candidates(settings, primary, model)
-    if not entries:
+    targets = [*entries, *extra_targets(settings, primary, model, entries)]
+    if not targets:
         return
     catalog = load_providers(config)
     alternatives = []
-    for entry in entries:
+    default = 0
+    for position, entry in enumerate(targets):
         provider = catalog.get(entry.provider)
         if not provider or provider.kind not in ("key", "gateway", "local"):
             continue
@@ -2448,7 +2458,8 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
             continue
         binding = {"HARNESS_OPENAI_AGENTS_MODEL": entry.model}
         _apply_provider_to_openai_agents(binding, family)
-        alternatives.append(entry)
+        alternatives.append(entry.model_copy(update={"context_window": target_window(entry)}))
+        default += position < len(entries)
         for name, value in binding.items():
             env[f"FALLBACK_{len(alternatives)}_{name}"] = value
     if not alternatives:
@@ -2461,7 +2472,12 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
         quota_pool=primary_pool(settings, primary, model),
         cooldown=settings.cooldown,
         switches=settings.max_switches_per_turn,
+        max_attempts=settings.max_attempts_per_turn,
+        retry_window_s=settings.retry_window_s,
         alternatives=alternatives,
+        default=default,
+        chains=plan_chains(settings, primary),
+        needs_directive=bool(settings.provider_allowlist),
         effort_caps=effort_caps,
     ).model_dump_json(exclude={"effort_caps"} if effort_caps is None else None)
 

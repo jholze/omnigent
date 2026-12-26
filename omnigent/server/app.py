@@ -3564,6 +3564,28 @@ def create_app(
                 )
             app_inst.state.scheduled_task_scheduler = None
 
+            from omnigent.runtime import get_caps
+
+            provider_monitor = get_caps().provider_monitor
+            if provider_monitor is not None:
+                # Turns that wait for a provider continue as one-time scheduled tasks.
+                from omnigent.server.model_fallback import ResumeScheduler
+
+                loop = asyncio.get_running_loop()
+
+                def tell_scheduler(method: str, subject: object) -> None:
+                    # Only the in-process scheduler keeps timers; the other one polls.
+                    if isinstance(scheduled_task_scheduler, ScheduledTaskScheduler):
+                        loop.call_soon_threadsafe(
+                            getattr(scheduled_task_scheduler, method), subject
+                        )
+
+                provider_monitor.resumes = ResumeScheduler(
+                    scheduled_task_store,
+                    on_created=partial(tell_scheduler, "add"),
+                    on_cancelled=partial(tell_scheduler, "remove"),
+                )
+
             async def start_scheduled_tasks() -> None:
                 assert scheduled_task_scheduler is not None
                 try:

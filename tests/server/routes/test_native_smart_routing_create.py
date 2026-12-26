@@ -588,6 +588,34 @@ async def test_create_falls_back_to_a_native_cli_when_routing_is_unavailable(
     assert conv.labels.get(AUTO_HARNESS_LABEL_KEY) == "1"
 
 
+# AC-6
+async def test_failed_routing_still_starts_on_the_strict_chain(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.server.model_availability import ProviderMonitor
+
+    wrappers = await _native_wrappers(client, db_uri)
+    chain = {"strict": True, "entries": [{"provider": "reserve", "model": CLAUDE_MODEL}]}
+    settings = parse_fallback(
+        {"enabled": True, "purposes": {"review": "review"}, "chains": {"review": chain}},
+        {"reserve": set()},
+    )
+    caps = _caps_with(None, oss=False)
+    caps.provider_monitor = ProviderMonitor(settings)
+    body = {
+        "agent_id": wrappers["claude-native"],
+        "harness_override": "auto",
+        "cost_control_mode_override": "on",
+        "smart_routing_message": ROUTING_MESSAGE,
+        "labels": {"omnigent.fallback.purpose": "review"},
+    }
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        created = await client.post("/v1/sessions", json=body)
+    assert created.status_code == 201, created.text
+    assert created.json()["model_override"] == CLAUDE_MODEL
+
+
 async def test_smart_routing_session_keeps_cross_harness_subagents(
     client: httpx.AsyncClient,
     db_uri: str,
@@ -1309,7 +1337,7 @@ async def test_auto_routing_is_refused_when_no_router_can_serve_an_off_gateway_a
     """Only fatal with no built-in judge: nothing is left to answer with."""
     from omnigent.server.routes._sessions.orchestration import _resolve_native_smart_routing
 
-    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE, labels={})
     routing_client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="sized task"))
     with patch("omnigent.runtime._globals._caps", new=_caps_with(routing_client, oss=False)):
         agent_name, model, verdict, error = await _resolve_native_smart_routing(
@@ -1347,7 +1375,7 @@ async def test_auto_routing_falls_back_to_the_built_in_judge_off_the_gateway(
 ) -> None:
     from omnigent.server.routes._sessions import orchestration
 
-    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE, labels={})
     routing_client = FakeRoutingClient(
         RoutingResult(model="gpt-5-5", rationale="narrow change", harness="codex-native")
     )
@@ -1381,7 +1409,7 @@ async def test_auto_routing_declines_off_the_gateway_when_the_host_answers_nothi
     """
     from omnigent.server.routes._sessions import orchestration
 
-    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE, labels={})
     routing_client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="sized task"))
     with patch("omnigent.runtime._globals._caps", new=_caps_with(routing_client, oss=True)):
         agent_name, model, verdict, error = await orchestration._resolve_native_smart_routing(
@@ -1400,7 +1428,7 @@ async def test_auto_routing_declines_off_the_gateway_when_the_host_answers_nothi
 async def test_auto_routing_still_runs_when_the_host_reports_no_gateway_map() -> None:
     from omnigent.server.routes._sessions.orchestration import _resolve_native_smart_routing
 
-    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE, labels={})
     routing_client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="narrow change"))
     # An external router is what puts both panes on the menu; unknown gateway
     # backing must not take it away.
@@ -1425,7 +1453,7 @@ async def test_a_judge_only_deployment_keeps_the_default_pane_and_routes_its_mod
     """
     from omnigent.server.routes._sessions.orchestration import _resolve_native_smart_routing
 
-    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE, labels={})
     judge = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="sized task"))
     with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)):
         agent_name, model, verdict, error = await _resolve_native_smart_routing(
@@ -1448,7 +1476,7 @@ async def test_a_judge_only_create_pins_nothing_when_the_pick_is_out_of_family()
     """One pane on offer means any pick resolves onto it — so check the family."""
     from omnigent.server.routes._sessions.orchestration import _resolve_native_smart_routing
 
-    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE)
+    body = SimpleNamespace(host_id="host_1", smart_routing_message=ROUTING_MESSAGE, labels={})
     judge = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="narrow change"))
     with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)):
         agent_name, model, verdict, error = await _resolve_native_smart_routing(

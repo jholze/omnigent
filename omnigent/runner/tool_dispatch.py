@@ -41,6 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
+from omnigent.fallback import PURPOSE_LABEL
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
 from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
 from omnigent.util.json_serialization import json_dumps_transport_safe
@@ -268,6 +269,7 @@ _SUBAGENT_POLICY_STATUSES = frozenset({"completed", "failed"})
 _SUBAGENT_INBOX_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _SUBAGENT_POLICY_FAILURE_OUTPUT = "[Result suppressed by policy: policy evaluation failed]"
 _SESSION_WRAPPER_LABEL_KEY = "omnigent.wrapper"
+_PURPOSE_MAX_CHARS = 64
 # Read budget for runner→server message-send POSTs that are gated at the
 # recipient's REQUEST phase, which can PARK behind a human-approval ASK gate
 # (e.g. session_cost_budget) for the deciding policy's ``ask_timeout``. Held at
@@ -3246,12 +3248,18 @@ async def _execute_subagent_tool(
         # Create child session on the server (no initial items —
         # those go via a separate POST so the server forwards them
         # to the runner and triggers a turn).
+        labels = {_subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: work_id}
+        # AC-7 The server maps a configured purpose to its fallback chain.
+        spawn_args = args.get("args")
+        purpose = spawn_args.get("purpose") if isinstance(spawn_args, dict) else None
+        if isinstance(purpose, str) and purpose.strip():
+            labels[PURPOSE_LABEL] = purpose.strip()[:_PURPOSE_MAX_CHARS]
         create_body: _JsonObject = {
             "agent_id": parent_agent_id,
             "parent_session_id": conversation_id,
             "title": f"{sub_agent_name}:{session_name}",
             "sub_agent_name": sub_agent_name,
-            "labels": {_subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: work_id},
+            "labels": labels,
         }
         inherited_bindings = await _parent_spawn_bindings(server_client, conversation_id)
         source_inherited = dict(inherited_bindings)

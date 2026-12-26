@@ -1830,6 +1830,12 @@ class OpenAIAgentsSDKExecutor(Executor):
     ) -> AsyncGenerator[ExecutorEvent]:
         fallback = self.fallback
         if fallback is None or self.build_alternate is None:
+            from omnigent.inner.provider_fallback import strict_chain_error
+
+            refused = strict_chain_error(config.extra if config else None)
+            if refused is not None:
+                yield refused
+                return
             async with contextlib.aclosing(
                 self._attempt(messages, tools, system_prompt, config)
             ) as events:
@@ -1877,7 +1883,13 @@ class OpenAIAgentsSDKExecutor(Executor):
                     yield event
 
         # FR-005
-        fallback.sync_turn(config.extra if config else None)
+        fallback.begin_turn(
+            config.extra if config else None,
+            model=config.model if config else None,
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        )
         async with contextlib.aclosing(fallback.run(attempt)) as events:
             async for event in events:
                 yield event

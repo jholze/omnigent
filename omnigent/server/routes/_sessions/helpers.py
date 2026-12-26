@@ -10240,6 +10240,8 @@ async def _emit_server_routing_decision(
             "from_target",
             "would_switch_to",
             "skipped_before_request",
+            "end_state",
+            "resume_at",
         ):
             item_data[key] = verdict.get(key)
     if agent is not None:
@@ -11978,6 +11980,22 @@ def _validated_subagent_routing_override(value: str | None) -> str | None:
     )
 
 
+def _validated_model_fallback_override(value: str | None) -> str | None:
+    """
+    Validate a caller-supplied per-session provider failover switch.
+
+    :param value: ``"on"``, ``"off"``, or ``None`` when unset or cleared.
+    :returns: The value unchanged when valid.
+    :raises OmnigentError: 400 (``invalid_input``) for anything else.
+    """
+    if value in (None, "on", "off"):
+        return value
+    raise OmnigentError(
+        f"invalid model_fallback_override: {value!r} (expected 'on', 'off', or null to clear)",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
 def _parse_session_create_metadata(metadata: str) -> SessionCreateMetadata:
     """
     Parse the JSON metadata part from bundled session creation.
@@ -12622,6 +12640,15 @@ def _reject_server_reserved_label_seed(
                 raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
             # Native /clear copies its predecessor's snapshot labels.
             del labels[key]
+    from omnigent.server.model_fallback import SERVER_LABELS
+
+    for key in SERVER_LABELS & labels.keys():
+        if not at_creation:
+            raise OmnigentError(
+                "Fallback state labels are server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # A copied session gets its chain from its own purpose or routing.
+        del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -14775,6 +14802,7 @@ __all__ = [
     "_validated_cost_control_mode_override",
     "_validated_harness_override",
     "_validated_harness_override_executor_type",
+    "_validated_model_fallback_override",
     "_validated_spec_smart_routing_harness",
     "_validated_subagent_routing_override",
     "_wait_for_managed_runner_tunnel",

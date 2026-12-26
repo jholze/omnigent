@@ -1171,7 +1171,7 @@ describe("RoutingDecisionCard — session-level auto-routing", () => {
           model="compact"
           applied={false}
           rationale="economy · credit · reserve/compact → no provider left"
-          routing={{ routerSource: "fallback", reason: "credit" }}
+          routing={{ routerSource: "fallback", reason: "credit", endState: "ask" }}
         />
       </>,
     );
@@ -1181,6 +1181,9 @@ describe("RoutingDecisionCard — session-level auto-routing", () => {
     expect(skipped).toHaveTextContent("· applied");
     expect(exhausted).toHaveTextContent("No provider left · credit");
     expect(exhausted).not.toHaveTextContent("advisory");
+    // AC-14
+    expect(exhausted).toHaveTextContent("Choose another model");
+    expect(skipped).not.toHaveTextContent("Choose another model");
   });
 
   it("shows agent name as row label when mirrored into parent session", () => {

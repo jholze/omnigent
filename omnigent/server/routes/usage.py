@@ -22,7 +22,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_harness_impl,
     _resolve_llm_model,
 )
-from omnigent.server.schemas import DailyCost, SessionUsage, UsageReport
+from omnigent.server.schemas import DailyCost, ModelAvailability, SessionUsage, UsageReport
 from omnigent.stores import ConversationStore
 
 # The daily rollup floor for an "all-time" sum: earlier than any real row, so
@@ -231,6 +231,37 @@ def _build_usage_report(
     )
 
 
+# AC-15
+def _provider_health(tenant: str) -> list[dict[str, str | int | float | None]]:
+    """Every fallback target of *tenant* with its breaker; empty while fallback is disabled."""
+    monitor = get_caps().provider_monitor
+    if monitor is None:
+        return []
+    monitor.load()
+    targets = monitor.targets(tenant)
+    # FR-017 A quota pool reported low by its harness is listed even outside a chain.
+    workspace = current_workspace_id()
+    targets += [
+        target
+        for target, health in monitor.registry.rows()
+        if target.tenant == tenant
+        and target.workspace == workspace
+        and not target.model
+        and health.low_until is not None
+        and target not in targets
+    ]
+    return [
+        dict(
+            provider=target.provider,
+            connection=target.connection,
+            model=target.model,
+            quota_pool=target.quota_pool,
+            **asdict(monitor.registry.health(target)),
+        )
+        for target in targets
+    ]
+
+
 def create_usage_router(
     conversation_store: ConversationStore,
     *,
@@ -271,32 +302,22 @@ def create_usage_router(
             include_page_details=flags.enabled(Feature.USAGE_PAGE),
         )
 
-        monitor = get_caps().provider_monitor
-        if monitor is not None:
-            tenant = user_id or RESERVED_USER_LOCAL
-            targets = monitor.targets(tenant)
-            # FR-017 A quota pool reported low by its harness is listed even outside a chain.
-            workspace = current_workspace_id()
-            targets += [
-                target
-                for target, health in monitor.registry.rows()
-                if target.tenant == tenant
-                and target.workspace == workspace
-                and not target.model
-                and health.low_until is not None
-                and target not in targets
-            ]
-            report.provider_health = [
-                dict(
-                    provider=target.provider,
-                    connection=target.connection,
-                    model=target.model,
-                    quota_pool=target.quota_pool,
-                    **asdict(monitor.registry.health(target)),
-                )
-                for target in targets
-            ]
+        report.provider_health = await asyncio.to_thread(
+            _provider_health, user_id or RESERVED_USER_LOCAL
+        )
         return report
+
+    # AC-15
+    @router.get("/model-availability", response_model=ModelAvailability)
+    async def get_model_availability(request: Request) -> ModelAvailability:
+        """List the health of every provider and model the caller's fallback chains use."""
+        tenant = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        monitor = get_caps().provider_monitor
+        return ModelAvailability(
+            enabled=monitor is not None,
+            mode=monitor.settings.mode if monitor is not None else None,
+            targets=await asyncio.to_thread(_provider_health, tenant),
+        )
 
     # AC-15
     @router.post("/model-availability/reset")
@@ -305,6 +326,7 @@ def create_usage_router(
         monitor = get_caps().provider_monitor
         if monitor is not None:
             # FR-017 Executors pick the reset up at their next turn via the health snapshot.
+            await asyncio.to_thread(monitor.load)
             workspace = current_workspace_id()
             rows = [target for target, _health in monitor.registry.rows()]
             for target in [*monitor.targets(tenant), *rows]:
@@ -315,6 +337,7 @@ def create_usage_router(
                     and target.model == model
                 ):
                     monitor.registry.reset(target)
+                    await asyncio.to_thread(monitor.save)
                     return True
         return False
 

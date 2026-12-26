@@ -6,15 +6,15 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 from typing import Any
 
-from omnigent.fallback import Entry, TurnPlan
+from omnigent.fallback import Chain, Entry, TurnDirective, TurnPlan
 from omnigent.inner.executor import ExecutorError, ExecutorEvent, FallbackDecision, TurnComplete
 from omnigent.server.model_availability import (
-    QUOTA_REASONS,
+    SWITCH_REASONS,
     AvailabilityRegistry,
     Target,
     classify_failure,
@@ -31,6 +31,36 @@ _logger = logging.getLogger(__name__)
 
 #: A local failure this recent survives a snapshot that does not list it yet (R-7).
 _LOCAL_FAILURE_GRACE_S = 5.0
+#: Rough English-text ratio; only keeps a turn off a window it clearly exceeds.
+_CHARS_PER_TOKEN = 4
+STRICT_CHAIN_ERROR = "The strict fallback chain of this session has no usable provider."
+
+
+def _text_length(message: Mapping[str, Any]) -> int:
+    """Characters of a message's text; images and files are not counted."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return len(content)
+    if not isinstance(content, list):
+        return 0
+    return sum(
+        len(block["text"])
+        for block in content
+        if isinstance(block, dict) and isinstance(block.get("text"), str)
+    )
+
+
+# AC-6
+def strict_chain_error(extra: object) -> ExecutorError | None:
+    """Refuse a turn outside of its strict chain, for an executor without a plan."""
+    raw = extra.get("fallback") if isinstance(extra, dict) else None
+    if not isinstance(raw, dict) or raw.get("outside") is not True:
+        return None
+    return ExecutorError(
+        message=STRICT_CHAIN_ERROR,
+        retryable=False,
+        preserve_session=True,
+    )
 
 
 # AC-9
@@ -49,12 +79,97 @@ class TurnFallback:
         # Fallback model -> the effort it runs at, where that differs from the turn's.
         self.changed_efforts: dict[str, str] = {}
         self.effort_source = EFFORT_SOURCE_CALLER
+        self.directive: TurnDirective | None = None
+        # The model this turn starts on, when the request names one.
+        self.turn_model: str | None = None
+        self._has_tools = False
+        self._context_tokens = 0
 
     def entries(self) -> list[Entry]:
         origin = Entry(
-            provider=self.plan.primary, model=self.plan.model, quota_pool=self.plan.quota_pool
+            provider=self.plan.primary,
+            model=self.turn_model or self.plan.model,
+            quota_pool=self.plan.quota_pool,
         )
         return [origin, *self.plan.alternatives]
+
+    # AC-16
+    def begin_turn(
+        self,
+        extra: object,
+        *,
+        model: str | None = None,
+        messages: Sequence[Mapping[str, Any]] = (),
+        tools: Sequence[object] = (),
+        system_prompt: str = "",
+    ) -> None:
+        """Take over the turn's directive, health snapshot and what a target must support."""
+        self.turn_model = model
+        self._has_tools = bool(tools)
+        text = len(system_prompt) + sum(_text_length(message) for message in messages)
+        self._context_tokens = text // _CHARS_PER_TOKEN
+        raw = extra.get("fallback") if isinstance(extra, dict) else None
+        try:
+            self.directive = None if raw is None else TurnDirective.model_validate(raw)
+        except ValueError:
+            # Without a readable decision nothing may leave the session's own target.
+            _logger.warning("Ignoring unusable fallback directive; switching is off this turn")
+            self.directive = TurnDirective(switch=False)
+        self.sync_turn(extra)
+
+    def _supported(self, entry: Entry) -> bool:
+        if self._has_tools and not entry.tools:
+            return False
+        return entry.context_window is None or self._context_tokens < entry.context_window
+
+    # AC-6, AC-7, AC-16, AC-17
+    def _order(self, entries: list[Entry]) -> list[int]:
+        """Indices into *entries* this turn may use, in order; empty means none is allowed."""
+        directive = self.directive
+        legacy = self.plan.default if self.plan.default is not None else len(entries) - 1
+        chain: Chain | None = None
+        if directive is None:
+            switch = not self.plan.needs_directive
+            order = list(range(legacy + 1))
+        else:
+            switch = directive.switch
+            chain = self.plan.chains.get(directive.chain_id or "")
+            strict = directive.strict or (chain is not None and chain.strict)
+            if directive.chain_id is None:
+                order = list(range(legacy + 1))
+            elif chain is None:
+                order = [] if strict else [0]
+            else:
+                start = next(
+                    (i for i, e in enumerate(chain.entries) if e.same_target(entries[0])), None
+                )
+                later = chain.entries if start is None else chain.entries[start + 1 :]
+                bound = [
+                    index
+                    for entry in later
+                    for index in range(1, len(entries))
+                    if entries[index].same_target(entry)
+                ]
+                # A target outside its chain may only be used when the chain is not strict.
+                order = bound if strict and start is None else [0, *bound]
+        allowed = directive.providers if directive is not None else None
+        kept: list[int] = []
+        seen: set[str] = set()
+        for index in order:
+            entry = entries[index]
+            if index and (
+                entry.provider in seen
+                or index in self._invalid
+                or (allowed is not None and entry.provider not in allowed)
+                or not self._supported(entry)
+            ):
+                continue
+            seen.add(entry.provider)
+            kept.append(index)
+        return kept if switch and self.plan.switches else kept[:1]
+
+    def _usable(self, entries: list[Entry]) -> list[Entry]:
+        return [entries[index] for index in self._order(entries)]
 
     @staticmethod
     def target(entry: Entry) -> Target:
@@ -110,19 +225,28 @@ class TurnFallback:
                             and row.get("quota_pool") == entry.quota_pool
                         )
                     )
-                    and row.get("reason") in QUOTA_REASONS
-                    and isinstance(row.get("open_for_s"), (int, float))
-                    and row["open_for_s"] > 0
+                    and row.get("reason") in SWITCH_REASONS
+                    and (
+                        # An explicit ``None`` blocks the target until it is reset.
+                        row.get("open_for_s", 0) is None
+                        or (
+                            isinstance(row.get("open_for_s"), (int, float))
+                            and row["open_for_s"] > 0
+                        )
+                    )
                 ),
                 None,
             )
             if match is not None:
-                self.registry.seed(target, match["reason"], now + float(match["open_for_s"]))
+                open_for = match["open_for_s"]
+                self.registry.seed(
+                    target, match["reason"], None if open_for is None else now + float(open_for)
+                )
                 continue
             health = self.registry.health(target)
             if (
                 health.state != "closed"
-                and health.reason in QUOTA_REASONS
+                and health.reason in SWITCH_REASONS
                 and (
                     health.last_failure is None
                     or now - health.last_failure > _LOCAL_FAILURE_GRACE_S
@@ -145,7 +269,12 @@ class TurnFallback:
         reason: str,
         applied: bool,
         skipped_before_request: bool = False,
+        usable: Sequence[Entry] = (),
     ) -> FallbackDecision:
+        """The card of one failover step.
+
+        :param usable: For a turn that ends: every target the next one can run on (AC-14).
+        """
         source = f"{origin.provider}/{origin.model}"
         target = f"{destination.provider}/{destination.model}" if destination else None
         rationale = f"{self.plan.chain_id} · {reason} · {source} → {target or 'no provider left'}"
@@ -164,6 +293,8 @@ class TurnFallback:
         }
         if target is not None:
             item["would_switch_to"] = target
+        if usable:
+            item["usable_targets"] = [f"{entry.provider}/{entry.model}" for entry in usable]
         if skipped_before_request:
             item["skipped_before_request"] = True
         if applied and destination and destination.model in self.changed_efforts:
@@ -197,23 +328,31 @@ class TurnFallback:
         causes = []
         deferred, self._defer = self._defer, None
         # AC-3, AC-9 The launch environment cannot repair a missing binding mid-session.
-        indices = [index for index in range(len(entries)) if index not in self._invalid]
-        if not self.plan.switches:
-            indices = [0]
+        indices = self._order(entries)
+        # AC-6 Leaving a target its strict chain does not list is no failover.
+        entering = bool(indices) and indices[0] != 0
+        if entering:
+            reason_label = "strict_chain"
+        if deferred is not None and deferred in indices[:-1]:
+            indices = indices[indices.index(deferred) + 1 :]
+        attempts = 0
+        deadline = time.monotonic() + self.plan.retry_window_s
         for position, index in enumerate(indices):
             entry = entries[index]
+            last = position == len(indices) - 1
             if self.cancelled:
                 return
-            if deferred is not None and index <= deferred < indices[-1]:
-                continue
-            if index and switches >= self.plan.switches:
+            if index and not entering and switches >= self.plan.switches:
+                break
+            # AC-12
+            if attempts and (attempts >= self.plan.max_attempts or time.monotonic() >= deadline):
                 break
             target = self.target(entry)
             registry = self.registry
             # AC-3 Never suppress the last possible request.
             health = registry.health(target)
             if (
-                index < indices[-1]
+                not last
                 and self.plan.switches
                 and health.state != "closed"
                 and not registry.reserve_probe(target, time.monotonic())
@@ -227,11 +366,12 @@ class TurnFallback:
             try:
                 for retry in range(2):
                     failure = None
+                    attempts += 1
                     async with aclosing(attempt(index)) as events:
                         async for event in events:
                             if announce:
-                                switches += 1
-                                announce = False
+                                switches += not entering
+                                announce = entering = False
                                 yield self.decision(origin, entry, reason_label, True, skipped)
                             if isinstance(event, ExecutorError):
                                 failure = event
@@ -263,6 +403,8 @@ class TurnFallback:
                         (transport or reason == "rate_limit")
                         and not retry
                         and not self.effect_seen
+                        and attempts < self.plan.max_attempts
+                        and time.monotonic() < deadline
                         and "denied by policy" not in failure.message.lower()
                     ):
                         delay = max(hint, policy.compute_backoff_delay(1))
@@ -274,7 +416,8 @@ class TurnFallback:
                             if not self.effect_seen:
                                 continue
                     if transport or (
-                        reason not in ("credit", "rate_limit", "usage_limit")
+                        reason is None
+                        or reason not in SWITCH_REASONS
                         or "denied by policy" in failure.message.lower()
                     ):
                         yield failure
@@ -288,10 +431,15 @@ class TurnFallback:
                     )
                     origin, reason_label, skipped, last_entry = entry, reason, False, entry
                     causes.append(failure.message)
-                    if self.effect_seen and self.plan.switches and index < indices[-1]:
-                        self._defer = index
-                        yield self.decision(entry, entries[indices[position + 1]], reason, False)
                     if self.effect_seen:
+                        following = None
+                        if self.plan.switches and not last:
+                            self._defer = index
+                            following = entries[indices[position + 1]]
+                        # AC-14 The server decides how a turn without a next target ends.
+                        yield self.decision(
+                            entry, following, reason, False, usable=self._usable(entries)
+                        )
                         yield replace(
                             failure,
                             retryable=False,
@@ -308,7 +456,9 @@ class TurnFallback:
         if last_failure:
             # FR-019 Name the last failed target so the server learns it too.
             if last_entry is not None:
-                yield self.decision(last_entry, None, reason_label, False)
+                yield self.decision(
+                    last_entry, None, reason_label, False, usable=self._usable(entries)
+                )
             retry_after = self._retry_after(time.monotonic())
             yield replace(
                 last_failure,
@@ -317,6 +467,14 @@ class TurnFallback:
                 retryable=False,
                 preserve_session=True,
                 retry_after=retry_after if retry_after is not None else last_failure.retry_after,
+            )
+        elif 0 not in self._order(entries):
+            # AC-6 Fail closed: a strict chain never falls back to the session's own target.
+            yield self.decision(origin, None, "strict_chain", False)
+            yield ExecutorError(
+                message=STRICT_CHAIN_ERROR,
+                retryable=False,
+                preserve_session=True,
             )
         else:
             # AC-3 All attempted alternates failed before dispatch. Try the primary once.

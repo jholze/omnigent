@@ -80,7 +80,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 
 | Feature | What it adds | Flag / Env / CLI | Reference |
 |---|---|---|---|
-| Model routing | Built-in judge from the server `llm:` block, learned router from labelled outcomes, quota pre-check, and fallback chains | `llm:`, `fallback:`, `omnigent claude --smart-routing`, `omnigent codex --smart-routing`, `python -m omnigent.routing.replay` | [docs/model-routing.md](model-routing.md) |
+| Model routing | Built-in judge from the server `llm:` block, learned router from labelled outcomes, quota pre-check, and fallback chains with strict purposes, wait/ask/stop end states and stored provider health | `llm:`, `fallback:`, `model_fallback_override`, `omnigent model-availability`, `omnigent claude --smart-routing`, `omnigent codex --smart-routing`, `python -m omnigent.routing.replay` | [docs/model-routing.md](model-routing.md) |
 
 ### Agents and process docs (fork-local)
 

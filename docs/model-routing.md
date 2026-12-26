@@ -234,6 +234,14 @@ The call returns true when a matching row for the caller was cleared.
 Executors drop their copy on the next turn, because the snapshot no longer
 lists it.
 
+`GET /v1/model-availability` returns the same rows with `enabled` and
+`mode`, and works without the Usage page. On the command line:
+
+```bash
+omnigent model-availability
+omnigent model-availability --reset <provider>/<model>
+```
+
 Breaker cooldowns, before any `Retry-After` extension:
 
 | Reason | Open for |
@@ -242,11 +250,12 @@ Breaker cooldowns, before any `Retry-After` extension:
 | `usage_limit` | `s` (18000s) |
 | `credit` | The shorter of `s` (86400s) and `probe_every_s` (900s), so 900s. After it expires the next eligible turn probes |
 
-`401` and `403` are classified as `auth`. The chain does not advance, and
-no cooldown is started. `budget` is not stored.
+`auth` (`401`, `403`) and `endpoint_disabled` stay open until a reset, or
+until the server restarts with a changed provider configuration. `budget`
+is not stored.
 
-The registry is an in-memory map on the server process. Restarting the
-server clears it. Each executor also keeps its own breaker; see
+The registry is stored in the database and survives a server restart. Each
+executor also keeps its own breaker; see
 [Provider failover](design/provider-failover.md).
 
 ## Fallback chains
@@ -255,8 +264,11 @@ Fallback is off unless `fallback.enabled` is true. Put the same block on
 the server and the runner. `mode` is `observe` or `enforce`; `enforce` is
 the default and is what switches. `observe` records an advisory decision
 and leaves the target in place. `max_switches_per_turn` defaults to 2.
-Zero disables switching. A non-empty `fallback.provider_allowlist` disables
-chain switching as well.
+Zero disables switching. A model picked by hand is not switched unless the
+session has `model_fallback_override: on`. `fallback.provider_allowlist`
+limits which providers a project or agent may switch to. Purposes, strict
+chains and what happens when no provider is left are described in
+[Provider failover](design/provider-failover.md).
 
 A chain is a name mapped to a list of `{provider, model}` entries, or to
 an object with `entries`. Optional `quota_pool` marks entries that share
@@ -274,9 +286,8 @@ one entry. Two matches disable switching for that target. The destinations
 are the later entries with a different provider, in order, up to
 `max_switches_per_turn`.
 
-The chain advances on `credit`, `usage_limit`, and `rate_limit`. A `401`
-or `403` is classified as `auth`: the attempt stops on that entry and the
-error is returned. Transport errors and `5xx` responses retry once on the
+The chain advances on `credit`, `usage_limit`, `rate_limit`, `auth` and
+`endpoint_disabled`. Transport errors and `5xx` responses retry once on the
 same target and then surface; they do not advance. The retry timing is in
 [Provider failover](design/provider-failover.md).
 
@@ -304,6 +315,5 @@ fallback:
 ```
 
 A session currently on `deepseek` / `deepseek-chat` matches `economy`.
-Credit, a usage limit, or a rate limit moves the turn to
-`ollama` / `qwen2.5:14b`, then to `qwen` / `qwen-plus`. An authentication
-failure stays on `deepseek` and returns the error.
+Credit, a usage limit, a rate limit or an authentication failure moves the
+turn to `ollama` / `qwen2.5:14b`, then to `qwen` / `qwen-plus`.

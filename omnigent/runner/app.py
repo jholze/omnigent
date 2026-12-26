@@ -7441,6 +7441,9 @@ def create_runner_app(
         _provider_health = msg_body.get("provider_health")
         if isinstance(_provider_health, list):
             harness_body["provider_health"] = _provider_health
+        _fallback = msg_body.get("fallback")
+        if isinstance(_fallback, dict):
+            harness_body["fallback"] = _fallback
         # The web's stable id for this message: stamped on the turn's failure
         # so the server can settle exactly this queued entry, not the oldest.
         _stable_id = msg_body.get("stable_id")
