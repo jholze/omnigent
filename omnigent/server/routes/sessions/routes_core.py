@@ -5385,7 +5385,7 @@ def register_core_routes(
             conv_for_model = pre_write_conv
             if conv_for_model is None:
                 raise _session_not_found()
-            if model_override is not None and not body.silent:
+            if not clear_model and not body.silent:
                 # AC-6 A picked model must stay inside the session's strict chain.
                 from omnigent.server.model_fallback import require_strict_model
 

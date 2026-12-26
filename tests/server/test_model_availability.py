@@ -392,6 +392,31 @@ async def test_failure_after_output_is_reported_with_or_without_a_next_target(la
     assert isinstance(events[-1], ExecutorError) and not decision["applied"]
     assert decision["from_target"] == ("reserve/large" if last else "primary/small")
     assert decision.get("would_switch_to") == (None if last else "reserve/large")
+    assert decision["usable_targets"] == ["primary/small", "reserve/large"]
+
+
+# AC-12, AC-14
+@pytest.mark.asyncio
+async def test_end_of_the_chain_names_only_usable_targets():
+    from omnigent.inner.executor import ExecutorError
+    from omnigent.inner.provider_fallback import InvalidBinding, TurnFallback
+
+    async def attempt(index):
+        if index == 1:
+            raise InvalidBinding
+        yield ExecutorError(message="HTTP 402 Insufficient Balance")
+
+    fallback = TurnFallback(
+        _plan(
+            alternatives=[
+                {"provider": "middle", "model": "medium"},
+                {"provider": "reserve", "model": "large", "tools": False},
+            ]
+        )
+    )
+    fallback.begin_turn({}, tools=[{"name": "read"}])
+    events = [event async for event in fallback.run(attempt)]
+    assert _decisions(events)[-1]["usable_targets"] == ["primary/small"]
 
 
 # AC-009, AC-011, AC-019 (executor side)

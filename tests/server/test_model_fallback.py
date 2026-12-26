@@ -113,6 +113,9 @@ def test_strict_chain_limits_the_model_of_a_new_session(monkeypatch):
     with pytest.raises(OmnigentError, match="not in the strict fallback chain"):
         model_fallback.require_strict_model(labels, "small")
     model_fallback.require_strict_model(labels, "critic")
+    assert model_fallback.strict_refusal(labels, "critic[1m]", "judge") is None
+    assert model_fallback.strict_refusal(labels, "critic", "reserve") is not None
+    assert model_fallback.strict_refusal(labels, None, "judge") is not None
     model_fallback.require_strict_model({}, "small")
     assert model_fallback.strict_creation_model({}, "claude-sdk") is None
 
@@ -209,6 +212,19 @@ def test_only_one_session_probes_a_recovering_target():
 
 
 # AC-3
+def test_a_turn_that_left_the_probed_target_does_not_close_it():
+    monitor = _monitor()
+    _fail(monitor, "primary/small")
+    primary = monitor.target("owner", "primary", "small")
+    expired = monitor.registry.health(primary).open_until + 1
+    assert monitor.snapshot("owner", expired, [primary], "first") == []
+    # The executor skipped the primary; the reserve answered.
+    monitor.note_report("first", "primary/small")
+    monitor.finish_probe("first", expired + 1)
+    assert monitor.registry.health(primary).state == "open"
+
+
+# AC-3
 def test_interrupted_probe_does_not_answer_for_the_next_turn():
     monitor = _monitor()
     _fail(monitor, "primary/small")
@@ -269,8 +285,9 @@ def test_unavailable_store_keeps_health_in_memory(caplog):
     monitor.load()
     _fail(monitor, "primary/small")
     monitor.save()
+    monitor.save()
     assert monitor.registry.health(monitor.target("owner", "primary", "small")).state == "open"
-    assert "unavailable" in caplog.text and "not stored" in caplog.text
+    assert "unavailable" in caplog.text and caplog.text.count("not stored") == 1
 
 
 # AC-18
@@ -400,6 +417,61 @@ def test_attended_session_always_ends_in_a_named_state(
     end = _settle(monitor, stores, conv, now)
     assert end["end_state"] == expected
     assert ("resume_at" in end) is (expected == "wait")
+
+
+# AC-12, AC-14
+@pytest.mark.parametrize("usable", [None, ["primary/small"], ["primary/small", "reserve/large"]])
+def test_wait_counts_only_targets_the_session_can_use(stores, usable):
+    now = float(int(time.time()))
+    monitor = _monitor()
+    monitor.resumes = stores.resumes()
+    root = stores.conversations.create_conversation(agent_id=stores.agent.id)
+    child = stores.conversations.create_conversation(
+        agent_id=stores.agent.id, parent_conversation_id=root.id, kind="sub_agent"
+    )
+    _fail(monitor, "primary/small", now=now)
+    model_fallback.settle(
+        monitor, stores.conversations, child, None, "owner", "primary/small", now, usable
+    )
+    child = stores.conversations.get_conversation(child.id)
+    resume_at = model_fallback.PendingResume.read(child.labels).resume_at
+    open_until = monitor.registry.health(monitor.target("owner", "primary", "small")).open_until
+    # The healthy reserve shortens the wait only for a session that can run on it.
+    earliest = now if usable and len(usable) == 2 else open_until
+    assert earliest <= resume_at <= earliest + 90
+
+
+# AC-10, AC-14
+@pytest.mark.parametrize(
+    ("overrides", "listed", "reserve"),
+    [
+        ({}, {"small", "large"}, True),
+        ({}, {"small"}, False),
+        ({"max_switches_per_turn": 0}, {"small", "large"}, False),
+        ({"precheck": {"enabled": False}}, {"small", "large"}, False),
+    ],
+)
+def test_next_turn_without_a_plan_can_use_what_its_catalog_lists(overrides, listed, reserve):
+    monitor = _monitor(**overrides)
+    targets = model_fallback.turn_only_targets(monitor, _conv(), "primary/small", listed)
+    assert targets == ["primary/small", *(["reserve/large"] if reserve else [])]
+
+
+# AC-6
+def test_a_strict_session_that_changes_only_its_model_keeps_its_provider():
+    monitor = _monitor()
+    directive = model_fallback.turn_directive(
+        monitor, _conv({PURPOSE_LABEL: "review"}), model="critic", routed=False, provider="reserve"
+    )
+    assert directive.outside
+    following = model_fallback.next_entries
+
+    def models(runs_on):
+        entries = following(monitor.settings, directive, "critic", runs_on, runs_on=runs_on)[1]
+        return [entry.model for entry in entries]
+
+    assert models("reserve") == ["second-critic"]
+    assert models("primary") == []
 
 
 # AC-14

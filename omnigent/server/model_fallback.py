@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
@@ -64,9 +64,15 @@ class SessionChain:
     entries: tuple[Entry, ...]
 
     def lists(self, model: str | None, provider: str | None = None) -> bool:
-        """Whether the chain has this target; an unknown part matches any entry."""
+        """Whether the chain has this target; an unknown part matches any entry.
+
+        Spellings of one model match, such as ``claude-opus-4-8[1m]`` and ``claude-opus-4-8``.
+        """
+        from omnigent.server.smart_routing import _bare_id
+
+        bare = _bare_id(model) if model is not None else None
         return (model is not None or provider is not None) and any(
-            model in (None, entry.model) and provider in (None, entry.provider)
+            bare in (None, _bare_id(entry.model)) and provider in (None, entry.provider)
             for entry in self.entries
         )
 
@@ -191,13 +197,16 @@ def strict_creation_model(labels: Mapping[str, str], harness: str) -> str | None
     return fitting
 
 
-def strict_refusal(labels: Mapping[str, str], model: str | None) -> str | None:
-    """Why a session may not run *model*: its strict chain does not list it."""
+def strict_refusal(
+    labels: Mapping[str, str], model: str | None, provider: str | None = None
+) -> str | None:
+    """Why a session may not run *model* on *provider*: its strict chain does not list it."""
     monitor = _monitor()
     if monitor is None or monitor.settings.mode != "enforce":
         return None
     chain = session_chain(monitor.settings, labels)
-    return chain.refusal() if chain and chain.strict and not chain.lists(model) else None
+    outside = chain and chain.strict and not (model and chain.lists(model, provider))
+    return chain.refusal() if chain and outside else None
 
 
 def strict_fork_model(
@@ -322,6 +331,37 @@ def following_entries(
     ]
 
 
+def next_entries(
+    settings: Fallback,
+    directive: TurnDirective,
+    model: str | None,
+    provider: str | None,
+    *,
+    runs_on: str | None = None,
+) -> tuple[str, list[Entry]]:
+    """``(chain id, entries)`` a turn on this target may move to, in order.
+
+    :param runs_on: The provider of a session that can change only its model. A strict
+        chain then leaves it the entries of that provider.
+    """
+    if directive.chain_id is None:
+        chain_id, entries = candidates(settings, provider or "", model)
+    else:
+        chain_id = directive.chain_id
+        # Entering a strict chain is no switch, so the switch limit does not apply.
+        entries = (
+            following_entries(settings, directive, model, provider)
+            if settings.max_switches_per_turn or directive.outside
+            else []
+        )
+    return chain_id, [
+        entry
+        for entry in entries
+        if (directive.providers is None or entry.provider in directive.providers)
+        and (not directive.strict or runs_on in (None, entry.provider))
+    ]
+
+
 # AC-3
 def wanted_targets(
     monitor: ProviderMonitor,
@@ -339,10 +379,9 @@ def wanted_targets(
     ][:1]
     if not directive.switch:
         return own
-    if directive.chain_id is not None:
-        rest = following_entries(settings, directive, model, provider)
-    else:
-        rest = candidates(settings, own[0].provider, model)[1] if own else []
+    if directive.chain_id is None and own:
+        provider = own[0].provider
+    rest = next_entries(settings, directive, model, provider)[1]
     targets = (monitor.target(tenant, entry.provider, entry.model) for entry in rest)
     return ([] if directive.outside else own) + [t for t in targets if t is not None]
 
@@ -375,34 +414,46 @@ def unattended(conv: Conversation) -> bool:
     )
 
 
+def turn_only_targets(
+    monitor: ProviderMonitor, conv: Conversation, target: str, listed: Collection[str]
+) -> list[str]:
+    """The targets the next turn of a session without a fallback plan can run on.
+
+    :param target: The ``"provider/model"`` it just failed on.
+    :param listed: The models its own catalog offers.
+    """
+    provider, _, model = target.partition("/")
+    directive = turn_directive(
+        monitor, conv, model=model, pinned=conv.model_override, routed=False, provider=provider
+    )
+    if directive is None or not directive.switch or not monitor.precheck_enforced:
+        return [target]
+    entries = next_entries(monitor.settings, directive, model, provider, runs_on=provider)[1]
+    return [target, *(f"{e.provider}/{e.model}" for e in entries if e.model in listed)]
+
+
 def end_state(
-    monitor: ProviderMonitor, conv: Conversation, tenant: str, target: str, now: float
+    monitor: ProviderMonitor,
+    conv: Conversation,
+    tenant: str,
+    usable: Sequence[str],
+    now: float,
 ) -> tuple[EndState, int | None]:
-    """How the turn ends, and when it resumes for ``"wait"`` (epoch seconds, whole minute)."""
+    """How the turn ends, and when it resumes for ``"wait"`` (epoch seconds, whole minute).
+
+    :param usable: The ``"provider/model"`` targets this very session can run on. Any other
+        entry of its chain may be healthy, but waiting for it would only repeat the failure.
+    """
     settings = monitor.settings.exhausted
     away = unattended(conv)
     action = settings.unattended if away else settings.attended
     if action != "wait":
         return action, None
     otherwise: EndState = "stop" if away else "ask"
-    provider, _, model = target.partition("/")
-    directive = turn_directive(
-        monitor, conv, model=model, pinned=conv.model_override, routed=False, provider=provider
-    )
     available = (
-        []
-        if directive is not None and directive.outside
-        else [monitor.available_at(tenant, provider, model, now)]
+        monitor.available_at(tenant, provider, model, now)
+        for provider, _, model in (name.partition("/") for name in usable)
     )
-    if directive is not None and directive.switch:
-        chain = session_chain(monitor.settings, conv.labels, model) or routed_chain(
-            monitor.settings, model, provider
-        )
-        available += [
-            monitor.available_at(tenant, entry.provider, entry.model, now)
-            for entry in (chain.entries if chain else ())
-            if directive.providers is None or entry.provider in directive.providers
-        ]
     known = [at for at in available if at is not None]
     if not known:
         return otherwise, None
@@ -494,10 +545,21 @@ def settle(
     tenant: str,
     target: str,
     now: float | None = None,
+    usable: Sequence[str] | None = None,
 ) -> dict[str, str]:
-    """End an exhausted turn: ``{"end_state": …}``, plus ``resume_at`` when it waits."""
+    """End an exhausted turn: ``{"end_state": …}``, plus ``resume_at`` when it waits.
+
+    :param usable: See :func:`end_state`; without it only *target* itself is waited for.
+    """
     now = time.time() if now is None else now
-    state, resume_at = end_state(monitor, conv, tenant, target, now)
+    provider, _, model = target.partition("/")
+    chain = session_chain(monitor.settings, conv.labels, model)
+    if chain is not None and chain.strict and not chain.lists(model, provider):
+        # A strict chain never returns to a target it does not list.
+        usable = [name for name in usable or () if name != target]
+    state, resume_at = end_state(
+        monitor, conv, tenant, [target] if usable is None else usable, now
+    )
     if state == "wait" and resume_at is not None:
         pending = PendingResume.read(conv.labels)
         session = (

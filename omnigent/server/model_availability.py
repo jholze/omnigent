@@ -354,6 +354,7 @@ class ProviderMonitor:
         self._fingerprint = fingerprint
         self._loaded: set[int] = set()
         self._store_lock = Lock()
+        self._save_failed = False
         # The target each session currently probes for everyone (AC-3).
         self._probes: dict[tuple[int, str], tuple[Target, float]] = {}
         # The targets an executor reported to have left during a session's current turn.
@@ -421,7 +422,14 @@ class ProviderMonitor:
                 )
         except Exception:
             self.registry.keep_changes(target for target, _ in changes)
-            logging.getLogger(__name__).warning("Provider health was not stored", exc_info=True)
+            # Every later save tries again; one warning per outage is enough.
+            if not self._save_failed:
+                logging.getLogger(__name__).warning(
+                    "Provider health was not stored", exc_info=True
+                )
+            self._save_failed = True
+        else:
+            self._save_failed = False
 
     def available_at(self, tenant: str, provider: str, model: str, now: float) -> float | None:
         """When this target may be tried again; ``None`` while it waits for a reset."""
@@ -568,7 +576,10 @@ class ProviderMonitor:
 
     # AC-3
     def finish_probe(self, session_id: str, now: float, *, answered: bool = True) -> None:
-        """End the probe of *session_id*: close its breaker, or let the next turn probe."""
+        """End the probe of *session_id*: close its breaker, or let the next turn probe.
+
+        A target the turn reported to have left was not answered by it, whatever *answered* says.
+        """
         with self._lock:
             target, since = self._probes.pop((current_workspace_id(), session_id), (None, 0.0))
         if target is None:
@@ -576,7 +587,7 @@ class ProviderMonitor:
         health = self.registry.health(target)
         if health.state != "half_open" or health.last_probe != since:
             return
-        if answered:
+        if answered and f"{target.provider}/{target.model}" not in self.reported(session_id):
             self.registry.success(target, now)
         else:
             self.registry.release_probe(target)

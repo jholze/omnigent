@@ -1333,11 +1333,36 @@ async def test_failed_decision_never_lets_a_strict_turn_run(
 
 
 # AC-6
-@pytest.mark.parametrize("model", ["small-model", "medium-model"])
+@pytest.mark.parametrize(
+    ("model", "reported", "provider", "accepted", "sent_model"),
+    [
+        ("small-model", None, None, False, None),
+        ("medium-model", None, None, True, None),
+        ("medium-model", "medium-model[1m]", None, True, None),
+        # A ``/model`` typed into the pane: the session's own pick goes with the message.
+        ("medium-model", "small-model", None, True, "medium-model"),
+        ("small-model", "medium-model", "reserve", True, None),
+        ("small-model", "other-model", None, False, None),
+        ("medium-model", None, "primary", False, None),
+    ],
+)
 async def test_native_message_stops_outside_a_strict_chain(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, model: str
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    reported: str | None,
+    provider: str | None,
+    accepted: bool,
+    sent_model: str | None,
 ) -> None:
+    from omnigent.runtime import _globals
     from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(
+        orchestration,
+        "_session_launch_target",
+        lambda conv: (provider, conv.reported_model or conv.model_override),
+    )
 
     outcome = orchestration._NativeTerminalEnsureOutcome(error=None)
     ready = AsyncMock(return_value=outcome)
@@ -1364,18 +1389,62 @@ async def test_native_message_stops_outside_a_strict_chain(
     sid = created.json()["id"]
     label = {"omnigent.fallback.purpose": "review"}
     await client.patch(f"/v1/sessions/{sid}", json={"labels": label})
+    if reported is not None:
+        assert _globals._conversation_store is not None
+        _globals._conversation_store.update_conversation(sid, reported_model=reported)
     _install_review(monkeypatch)
     message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
     sent = await client.post(
         f"/v1/sessions/{sid}/events", json={"type": "message", "data": message}
     )
-    if model == "medium-model":
+    if accepted:
         assert sent.status_code == 202, sent.text
         forward.assert_awaited_once()
+        assert forward.await_args.kwargs["model_override"] == sent_model
         return
     forward.assert_not_awaited()
     (decision,) = await _fallback_decisions(client, sid)
     assert decision["end_state"] == "stop" and decision["reason"] == "strict_chain"
+
+
+# AC-6, AC-13
+@pytest.mark.parametrize(
+    ("provider", "model"), [("primary", None), ("mirror", None), ("reserve", "medium-model")]
+)
+async def test_strict_turn_never_claims_another_provider(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str | None,
+) -> None:
+    """The harness can change only its model, so the chain must list the session's provider."""
+    from omnigent.server.routes._sessions import orchestration
+
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "claude-sdk", "small-model", None)
+    label = {"omnigent.fallback.purpose": "review"}
+    await client.patch(f"/v1/sessions/{sid}", json={"labels": label})
+    monkeypatch.setattr(
+        orchestration, "_session_launch_target", lambda _conv: (provider, "small-model")
+    )
+    entries = [{"provider": "primary", "model": "small-model-2"}, *_REVIEW["entries"]]
+    _install_monitor(
+        monkeypatch,
+        chains={"review": {"strict": True, "entries": entries}},
+        purposes={"review": "review"},
+    )
+    captured.clear()
+    message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    sent = await client.post(
+        f"/v1/sessions/{sid}/events", json={"type": "message", "data": message}
+    )
+    (decision,) = await _fallback_decisions(client, sid)
+    if model is None:
+        assert sent.status_code == 409 and "body" not in captured
+        assert decision["end_state"] == "stop"
+        return
+    assert sent.status_code == 202 and captured["body"]["model_override"] == model
+    assert decision["applied"] and decision["would_switch_to"] == f"{provider}/{model}"
 
 
 # AC-6, AC-7
@@ -1420,6 +1489,8 @@ async def test_fork_and_manual_pick_follow_the_chain_rules(
     picked = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "medium-model"})
     assert picked.status_code == 200, picked.text
     assert not store.get_conversation(sid).labels.get(ROUTED_MODEL_LABEL)
+    reset = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "default"})
+    assert reset.status_code == 200 and reset.json()["model_override"] is None, reset.text
 
 
 # AC-14

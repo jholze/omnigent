@@ -588,6 +588,34 @@ async def test_create_falls_back_to_a_native_cli_when_routing_is_unavailable(
     assert conv.labels.get(AUTO_HARNESS_LABEL_KEY) == "1"
 
 
+# AC-6
+async def test_failed_routing_still_starts_on_the_strict_chain(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.server.model_availability import ProviderMonitor
+
+    wrappers = await _native_wrappers(client, db_uri)
+    chain = {"strict": True, "entries": [{"provider": "reserve", "model": CLAUDE_MODEL}]}
+    settings = parse_fallback(
+        {"enabled": True, "purposes": {"review": "review"}, "chains": {"review": chain}},
+        {"reserve": set()},
+    )
+    caps = _caps_with(None, oss=False)
+    caps.provider_monitor = ProviderMonitor(settings)
+    body = {
+        "agent_id": wrappers["claude-native"],
+        "harness_override": "auto",
+        "cost_control_mode_override": "on",
+        "smart_routing_message": ROUTING_MESSAGE,
+        "labels": {"omnigent.fallback.purpose": "review"},
+    }
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        created = await client.post("/v1/sessions", json=body)
+    assert created.status_code == 201, created.text
+    assert created.json()["model_override"] == CLAUDE_MODEL
+
+
 async def test_smart_routing_session_keeps_cross_harness_subagents(
     client: httpx.AsyncClient,
     db_uri: str,

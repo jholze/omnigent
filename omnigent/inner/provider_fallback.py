@@ -168,6 +168,9 @@ class TurnFallback:
             kept.append(index)
         return kept if switch and self.plan.switches else kept[:1]
 
+    def _usable(self, entries: list[Entry]) -> list[Entry]:
+        return [entries[index] for index in self._order(entries)]
+
     @staticmethod
     def target(entry: Entry) -> Target:
         return Target("session", entry.provider, entry.provider, entry.model, entry.quota_pool)
@@ -266,7 +269,12 @@ class TurnFallback:
         reason: str,
         applied: bool,
         skipped_before_request: bool = False,
+        usable: Sequence[Entry] = (),
     ) -> FallbackDecision:
+        """The card of one failover step.
+
+        :param usable: For a turn that ends: every target the next one can run on (AC-14).
+        """
         source = f"{origin.provider}/{origin.model}"
         target = f"{destination.provider}/{destination.model}" if destination else None
         rationale = f"{self.plan.chain_id} · {reason} · {source} → {target or 'no provider left'}"
@@ -285,6 +293,8 @@ class TurnFallback:
         }
         if target is not None:
             item["would_switch_to"] = target
+        if usable:
+            item["usable_targets"] = [f"{entry.provider}/{entry.model}" for entry in usable]
         if skipped_before_request:
             item["skipped_before_request"] = True
         if applied and destination and destination.model in self.changed_efforts:
@@ -427,7 +437,9 @@ class TurnFallback:
                             self._defer = index
                             following = entries[indices[position + 1]]
                         # AC-14 The server decides how a turn without a next target ends.
-                        yield self.decision(entry, following, reason, False)
+                        yield self.decision(
+                            entry, following, reason, False, usable=self._usable(entries)
+                        )
                         yield replace(
                             failure,
                             retryable=False,
@@ -444,7 +456,9 @@ class TurnFallback:
         if last_failure:
             # FR-019 Name the last failed target so the server learns it too.
             if last_entry is not None:
-                yield self.decision(last_entry, None, reason_label, False)
+                yield self.decision(
+                    last_entry, None, reason_label, False, usable=self._usable(entries)
+                )
             retry_after = self._retry_after(time.monotonic())
             yield replace(
                 last_failure,
