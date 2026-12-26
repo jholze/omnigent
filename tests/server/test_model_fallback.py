@@ -201,12 +201,12 @@ def test_only_one_session_probes_a_recovering_target():
     _fail(monitor, "primary/small")
     primary = monitor.target("owner", "primary", "small")
     expired = monitor.registry.health(primary).open_until + 1
-    assert monitor.snapshot("owner", expired, [primary], "first") == []
-    (blocked,) = monitor.snapshot("owner", expired, [primary], "second")
+    assert monitor.snapshot("owner", expired, [primary], "first", primary) == []
+    (blocked,) = monitor.snapshot("owner", expired, [primary], "second", primary)
     assert blocked["model"] == "small" and blocked["open_for_s"] > 0
     # A probe whose turn never reported frees the target after its lease.
     later = expired + PROBE_LEASE_S + 1
-    assert monitor.snapshot("owner", later, [primary], "second") == []
+    assert monitor.snapshot("owner", later, [primary], "second", primary) == []
     # The first session's turn ends late; its probe is no longer the current one.
     monitor.finish_probe("first", later)
     assert monitor.registry.health(primary).state == "half_open"
@@ -220,7 +220,7 @@ def test_a_turn_that_left_the_probed_target_does_not_close_it():
     _fail(monitor, "primary/small")
     primary = monitor.target("owner", "primary", "small")
     expired = monitor.registry.health(primary).open_until + 1
-    assert monitor.snapshot("owner", expired, [primary], "first") == []
+    assert monitor.snapshot("owner", expired, [primary], "first", primary) == []
     # The executor skipped the primary; the reserve answered.
     monitor.note_report("first", "primary/small")
     monitor.finish_probe("first", expired + 1)
@@ -228,7 +228,9 @@ def test_a_turn_that_left_the_probed_target_does_not_close_it():
 
 
 # AC-3
-@pytest.mark.parametrize(("moved", "state"), [("reserve/large", "closed"), ("judge/x", "open")])
+@pytest.mark.parametrize(
+    ("moved", "state"), [("reserve/large", "closed"), ("judge/x", "open"), (None, "open")]
+)
 def test_only_the_target_that_served_the_turn_recovers(moved, state):
     monitor = _monitor()
     _fail(monitor, "primary/small", "auth")
@@ -236,10 +238,11 @@ def test_only_the_target_that_served_the_turn_recovers(moved, state):
     primary = monitor.target("owner", "primary", "small")
     reserve = monitor.target("owner", "reserve", "large")
     expired = monitor.registry.health(reserve).open_until + 1
-    monitor.snapshot("owner", expired, [primary, reserve], "first")
-    monitor.note_report("first", "primary/small")
+    monitor.snapshot("owner", expired, [primary, reserve], "first", primary)
     # A target in between that the executor skipped is not named in any report.
-    monitor.note_move("first", moved)
+    if moved is not None:
+        monitor.note_report("first", "primary/small")
+        monitor.note_move("first", moved)
     monitor.finish_probe("first", expired + 1)
     assert monitor.registry.health(reserve).state == state
 
@@ -251,12 +254,12 @@ def test_interrupted_probe_does_not_answer_for_the_next_turn():
     primary = monitor.target("owner", "primary", "small")
     reserve = monitor.target("owner", "reserve", "large")
     expired = monitor.registry.health(primary).open_until + 1
-    assert monitor.snapshot("owner", expired, [primary], "first") == []
+    assert monitor.snapshot("owner", expired, [primary], "first", primary) == []
     # The turn was interrupted. The session's next one runs on the reserve.
-    monitor.snapshot("owner", expired + 1, [reserve], "first")
+    monitor.snapshot("owner", expired + 1, [reserve], "first", reserve)
     monitor.finish_probe("first", expired + 2)
     assert monitor.registry.health(primary).state == "open"
-    assert monitor.snapshot("owner", expired + 3, [primary], "second") == []
+    assert monitor.snapshot("owner", expired + 3, [primary], "second", primary) == []
 
 
 # AC-3
@@ -264,7 +267,7 @@ def test_auth_failure_stays_open_until_reset():
     monitor = _monitor()
     _fail(monitor, "primary/small", "auth")
     primary = monitor.target("owner", "primary", "small")
-    (row,) = monitor.snapshot("owner", 10**9, [primary], "first")
+    (row,) = monitor.snapshot("owner", 10**9, [primary], "first", primary)
     assert row["reason"] == "auth" and row["open_for_s"] is None
     monitor.registry.reset(primary)
     assert monitor.snapshot("owner", 10**9) == []
@@ -459,28 +462,6 @@ def test_wait_counts_only_targets_the_session_can_use(stores, usable):
     # The healthy reserve shortens the wait only for a session that can run on it.
     earliest = now if usable and len(usable) == 2 else open_until
     assert earliest <= resume_at <= earliest + 90
-
-
-# AC-10, AC-13
-def test_a_session_that_changes_only_its_model_moves_within_its_provider():
-    chain = [
-        {"provider": "primary", "model": "small"},
-        {"provider": "reserve", "model": "small"},
-        {"provider": "primary", "model": "medium"},
-    ]
-    monitor = _monitor(chains={"economy": chain}, purposes={})
-    directive = model_fallback.turn_directive(
-        monitor, _conv({CHAIN_LABEL: "economy"}), model="small", routed=True, provider="primary"
-    )
-
-    def targets(runs_on):
-        entries = model_fallback.next_entries(
-            monitor.settings, directive, "small", "primary", runs_on=runs_on
-        )[1]
-        return [f"{entry.provider}/{entry.model}" for entry in entries]
-
-    assert targets("primary") == ["primary/medium"]
-    assert targets(None) == ["reserve/small", "primary/medium"]
 
 
 # AC-6

@@ -463,6 +463,20 @@ class ProviderMonitor:
             None,
         )
 
+    # AC-3
+    def claim(
+        self, target: Target, session_id: str | None, now: float, *, own: bool = False
+    ) -> bool:
+        """Whether a turn may use *target* now; claims its one probe when it is recovering."""
+        if self.registry.health(target).state == "closed":
+            return True
+        if not self.registry.reserve_probe(target, now, PROBE_LEASE_S):
+            return False
+        if session_id is not None:
+            with self._lock:
+                self._probes[(current_workspace_id(), session_id)] = (target, now, own)
+        return True
+
     # FR-004
     def snapshot(
         self,
@@ -470,6 +484,7 @@ class ProviderMonitor:
         now: float,
         wanted: Sequence[Target] = (),
         session_id: str | None = None,
+        own: Target | None = None,
     ) -> list[dict[str, Any]]:
         """Open, unexpired chain targets of *tenant*, with relative durations only.
 
@@ -477,24 +492,18 @@ class ProviderMonitor:
             probe of the first recovering target among them (AC-3); other turns see that
             target as blocked until the probe reports or its lease ends.
         :param session_id: The session whose finished turn ends that probe.
+        :param own: The target the turn runs on unless it reports a move.
         """
         probing: Target | None = None
         if session_id is not None:
             # A turn that ended without a result must not answer for this one.
             self.finish_probe(session_id, now, answered=False)
-        for position, target in enumerate(wanted):
+        for target in wanted:
             health = self.registry.health(target)
             if health.state == "closed":
                 break
-            if self.registry.reserve_probe(target, now, PROBE_LEASE_S):
+            if self.claim(target, session_id, now, own=target == own):
                 probing = target
-                if session_id is not None:
-                    with self._lock:
-                        self._probes[(current_workspace_id(), session_id)] = (
-                            target,
-                            now,
-                            position == 0,
-                        )
                 break
         rows = []
         for target in self.targets(tenant):
@@ -583,10 +592,10 @@ class ProviderMonitor:
     def finish_probe(self, session_id: str, now: float, *, answered: bool = True) -> None:
         """End the probe of *session_id*: close its breaker, or let the next turn probe.
 
-        Only the target that served the turn counts: the one it moved to, else its first one.
+        Only the target that served the turn counts: the one it moved to, else its own.
         """
         with self._lock:
-            target, since, first = self._probes.pop(
+            target, since, own = self._probes.pop(
                 (current_workspace_id(), session_id), (None, 0.0, False)
             )
         if target is None:
@@ -596,7 +605,7 @@ class ProviderMonitor:
             return
         name = f"{target.provider}/{target.model}"
         moved = self.moved(session_id)
-        served = name == moved if moved else first and name not in self.reported(session_id)
+        served = name == moved if moved else own and name not in self.reported(session_id)
         if answered and served:
             self.registry.success(target, now)
         else:

@@ -12230,6 +12230,38 @@ def _observe_result(
     )
 
 
+def _default_provider_entry(executor: Any, harness: str) -> Any | None:
+    """The configured provider of an executor that names no credentials itself."""
+    from omnigent.inference_config import load_runtime_inference_config, resolve_bound_provider
+    from omnigent.onboarding.provider_config import default_provider_for_harness, load_config
+
+    if executor.auth is not None or executor.profile:
+        return None
+    config = load_runtime_inference_config(load_config())
+    return resolve_bound_provider(
+        config, harness, allow_empty=True
+    ) or default_provider_for_harness(config, harness)
+
+
+def _spec_launch_provider(spec: AgentSpec, harness: str) -> str | None:
+    """The provider a session of an uploaded agent will run on, if the server can tell."""
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.onboarding.provider_config import harness_family
+    from omnigent.spec.types import ProviderAuth
+
+    if isinstance(spec.executor.auth, ProviderAuth):
+        return spec.executor.auth.name
+    canonical = canonicalize_harness(harness)
+    if canonical is None or harness_family(canonical) is None:
+        return None
+    try:
+        entry = _default_provider_entry(spec.executor, canonical)
+    except Exception:  # noqa: BLE001 — a broken config leaves the provider unknown
+        _logger.debug("Could not resolve the provider of an uploaded agent", exc_info=True)
+        return None
+    return entry.name if entry is not None else None
+
+
 def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
     """``(provider, model)`` the session runs on when a turn names neither.
 
@@ -12247,12 +12279,7 @@ def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
     if (entry is not None and model) or conv.agent_id is None:
         return entry.name if entry is not None else None, model
     from omnigent.harness_aliases import canonicalize_harness
-    from omnigent.inference_config import load_runtime_inference_config, resolve_bound_provider
-    from omnigent.onboarding.provider_config import (
-        default_provider_for_harness,
-        harness_family,
-        load_config,
-    )
+    from omnigent.onboarding.provider_config import harness_family
 
     harness = canonicalize_harness(_resolve_harness(conv) or "")
     family = harness_family(harness) if harness else None
@@ -12265,11 +12292,7 @@ def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
             return entry.name if entry is not None else None, model or getattr(
                 executor, "model", None
             )
-        if entry is None and executor.auth is None and not executor.profile:
-            config = load_runtime_inference_config(load_config())
-            entry = resolve_bound_provider(
-                config, harness, allow_empty=True
-            ) or default_provider_for_harness(config, harness)
+        entry = entry or _default_provider_entry(executor, harness)
         model = model or executor.model
         if model is None and entry is not None:
             model = entry.family_default_model(family)
@@ -12295,18 +12318,20 @@ def _launch_provider(
 
 
 def _strict_default_model(conv: Conversation) -> str | None:
-    """AC-6 The model a strict session returns to when its pick is cleared. Blocking.
+    """AC-6 The model a strict terminal returns to when its pick is cleared. Blocking.
 
-    ``None`` leaves the agent's default: without a strict chain, or for a harness that enters
-    the chain itself.
+    ``None`` clears the pick: without a strict chain, for a session that Smart Routing serves,
+    and for any other harness, whose next turn gets a chain model by name.
     """
-    if get_caps().provider_monitor is None:
+    from omnigent.harness_aliases import is_native_harness
+
+    if get_caps().provider_monitor is None or conv.cost_control_mode_override == "on":
         return None
     harness = _native_pane_harness(conv)
-    if _harness_has_fallback_plan(harness):
+    if harness is None or not is_native_harness(harness):
         return None
     return model_fallback.strict_creation_model(
-        conv.labels, harness or "", lambda: _session_launch_target(conv)[0]
+        conv.labels, harness, lambda: _session_launch_target(conv)[0]
     )
 
 
@@ -12478,14 +12503,16 @@ async def _turn_only_failover(
         entry
         for entry in entries
         if entry.model in listed
+        # The same model at another provider would run on this provider again.
+        and entry.model != model
         and _routed_turn_model_spelling(session_id, conv, entry.model) is not None
     ]
 
-    def blocked(entry: Entry) -> bool:
+    def available(entry: Entry) -> bool:
         target = monitor.target(tenant, entry.provider, entry.model)
-        return target is not None and monitor.registry.health(target).blocks(now)
+        return target is None or monitor.claim(target, session_id, now)
 
-    chosen = next((entry for entry in usable if not blocked(entry)), None)
+    chosen = next((entry for entry in usable if available(entry)), None)
     if chosen is None and directive.outside and usable:
         # All of the chain is exhausted: let the turn fail inside it, never outside.
         chosen = usable[0]
@@ -12544,12 +12571,13 @@ async def _quota_precheck(
             )
         provider, launch_model = await asyncio.to_thread(_session_launch_target, conv)
         model = turn_model or conv.model_override
-        running = model or launch_model
-        if model is None and not _harness_has_fallback_plan(harness):
-            chain = model_fallback.session_chain(monitor.settings, conv.labels)
-            if chain is not None and chain.strict:
-                # AC-6 Never inherit a default: the turn gets a model from the chain by name.
-                running = None
+        planned = _harness_has_fallback_plan(harness)
+        chain = model_fallback.session_chain(monitor.settings, conv.labels)
+        if chain is not None and chain.strict:
+            # AC-6 Never inherit a default: the turn gets a model from the chain by name.
+            running = model or (launch_model if planned else None)
+        else:
+            running = model or launch_model or conv.reported_model
         directive = await asyncio.to_thread(
             model_fallback.turn_directive,
             monitor,
@@ -12565,11 +12593,17 @@ async def _quota_precheck(
         result = _QuotaPrecheck(directive=directive.model_dump())
         snapshot: list[dict[str, Any]] = []
         if tenant is not None:
+            wanted = model_fallback.wanted_targets(monitor, tenant, directive, running, provider)
+            own = next(
+                (t for t in wanted[:1] if t.model == running and not directive.outside), None
+            )
             snapshot = monitor.snapshot(
                 tenant,
                 now,
-                model_fallback.wanted_targets(monitor, tenant, directive, running, provider),
+                # Without a plan the server picks the alternative and claims its probe then.
+                wanted if planned else wanted[: own is not None],
                 session_id,
+                own,
             )
             result.provider_health = snapshot
         if tenant is not None or directive.outside:
@@ -17411,7 +17445,7 @@ async def _create_session_from_existing_agent(
 
 
 def _bundle_chain_metadata(
-    metadata: SessionCreateMetadata, harness: str | None, inference_model: str | None
+    metadata: SessionCreateMetadata, spec: AgentSpec, inference_model: str | None
 ) -> SessionCreateMetadata:
     """AC-6, AC-7 Bind an uploaded agent's session to its chain, like a JSON create does."""
     if PURPOSE_LABEL not in (metadata.labels or {}):
@@ -17421,11 +17455,14 @@ def _bundle_chain_metadata(
         labels.pop(PURPOSE_LABEL)
         return metadata.model_copy(update={"labels": labels})
     strict_model: str | None = None
+    harness = _spec_harness(spec)
     named = inference_model or metadata.model_override
     if named is not None:
         model_fallback.require_strict_model(labels, named)
     elif harness is not None and not _harness_has_fallback_plan(harness):
-        strict_model = model_fallback.strict_creation_model(labels, harness)
+        strict_model = model_fallback.strict_creation_model(
+            labels, harness, lambda: _spec_launch_provider(spec, harness)
+        )
     labels.update(model_fallback.creation_labels(labels, strict_model))
     return metadata.model_copy(
         update={"labels": labels, "model_override": metadata.model_override or strict_model}
@@ -17513,7 +17550,7 @@ def _create_session_from_bundle(
         )
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
 
-    metadata = _bundle_chain_metadata(metadata, _spec_harness(spec), inference_model)
+    metadata = _bundle_chain_metadata(metadata, spec, inference_model)
 
     from omnigent.factory.role_launch import role_requires_approval
 

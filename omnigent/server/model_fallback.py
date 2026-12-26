@@ -360,8 +360,8 @@ def next_entries(
 ) -> tuple[str, list[Entry]]:
     """``(chain id, entries)`` a turn on this target may move to, in order.
 
-    :param runs_on: The provider of a session that can change only its model. The chain
-        then leaves it the entries of that provider.
+    :param runs_on: The provider of a session that can change only its model. A strict
+        chain then leaves it the entries of that provider.
     """
     if directive.chain_id is None:
         chain_id, entries = candidates(settings, provider or "", model)
@@ -377,7 +377,7 @@ def next_entries(
         entry
         for entry in entries
         if (directive.providers is None or entry.provider in directive.providers)
-        and runs_on in (None, entry.provider)
+        and (not directive.strict or runs_on in (None, entry.provider))
     ]
 
 
