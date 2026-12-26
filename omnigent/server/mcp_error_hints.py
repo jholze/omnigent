@@ -25,6 +25,8 @@ _ID_SOURCES = {
     "elicitation_id": "get_session",
     "file_id": "session_files_read",
     "event_id": "bot_push_deliveries",
+    "channel": "chat_list_channels",
+    "channel_id": "chat_list_channels",
 }
 # The arguments a "<noun> not found" message can be about.
 _NOUN_ARGUMENTS = {
@@ -36,6 +38,7 @@ _NOUN_ARGUMENTS = {
     "task": ("automation_id",),
     "extension": ("extension_id",),
     "file": ("file_id",),
+    "channel": ("channel", "channel_id"),
 }
 # Anchored: a path, an environment, or a two-word noun in the message is not one of these.
 _NOT_FOUND = re.compile(r"(?:scheduled )?(\w+) not found\b", re.IGNORECASE)
@@ -65,6 +68,11 @@ def set_argument(parameter: str, expected: str | None = None) -> str:
         source = _ID_SOURCES.get(parameter)
         expected = f"a value from {source}" if source else "a non-empty string"
     return f"Set {parameter} to {expected}."
+
+
+def id_format(parameter: str) -> str | None:
+    """What an id with invalid characters must look like, or ``None`` when a tool lists it."""
+    return None if parameter in _ID_SOURCES else "an id without spaces, slashes, ?, or #"
 
 
 def recovery(

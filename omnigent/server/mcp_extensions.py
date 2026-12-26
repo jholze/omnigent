@@ -1288,7 +1288,9 @@ async def _session_comments(api: _Api, args: dict[str, Any]) -> Any:
     if action == "send":
         comment_ids = _string_list(args.get("comment_ids"), "comment_ids")
         if not comment_ids:
-            raise InvalidArgument("comment_ids is required", "comment_ids")
+            raise InvalidArgument(
+                "comment_ids is required", "comment_ids", "a non-empty list of strings"
+            )
         body = {"comment_ids": comment_ids}
         instruction = _optional_str(args.get("instruction"), "instruction")
         if instruction:

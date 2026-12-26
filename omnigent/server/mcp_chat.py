@@ -16,6 +16,7 @@ from urllib.parse import quote
 from omnigent.server.chat_access import author_principal_type
 from omnigent.server.mcp_chat_schemas import output_schema
 from omnigent.server.mcp_endpoint import (
+    InvalidArgument,
     ToolFailure,
     _Api,
     _optional_int,
@@ -280,7 +281,7 @@ async def _resolve_channel(api: _Api, args: Mapping[str, Any]) -> str:
     if raw is None:
         raw = args.get("channel_id")
     if not isinstance(raw, str) or not raw.strip():
-        raise ToolFailure("channel is required", code="validation_error", http_status=422)
+        raise InvalidArgument("channel is required", "channel", code="validation_error")
     name = raw.strip()
     if name.startswith("#"):
         wanted = name[1:]
@@ -339,7 +340,9 @@ async def _read(api: _Api, args: dict[str, Any]) -> dict[str, Any]:
     channel_id = await _resolve_channel(api, args)
     tail = args.get("tail")
     if tail is not None and not isinstance(tail, bool):
-        raise ToolFailure("tail must be a boolean", code="validation_error", http_status=422)
+        raise InvalidArgument(
+            "tail must be a boolean", "tail", "true or false", code="validation_error"
+        )
     page = await api.call(
         "GET",
         _with_query(
@@ -392,8 +395,11 @@ async def _post(api: _Api, args: dict[str, Any]) -> dict[str, Any]:
 async def _open_dm(api: _Api, args: dict[str, Any]) -> dict[str, Any]:
     principals = args.get("principals")
     if not isinstance(principals, list) or not all(isinstance(item, str) for item in principals):
-        raise ToolFailure(
-            "principals must be an array of strings", code="validation_error", http_status=422
+        raise InvalidArgument(
+            "principals must be an array of strings",
+            "principals",
+            "a list of strings",
+            code="validation_error",
         )
     body = {"principals": principals}
     if not _confirmed(args):

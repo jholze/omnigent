@@ -458,6 +458,18 @@ async def test_read_heavy_results_are_doubled_only_on_request(
             ["Set message to a non-empty string"],
         ),
         (
+            "session_comments_write",
+            {"session_id": "s", "action": "send", "comment_ids": []},
+            "invalid_arguments",
+            ["Set comment_ids to a non-empty list of strings"],
+        ),
+        (
+            "session_comments_write",
+            {"session_id": "s", "action": "delete", "comment_id": "a/b"},
+            "invalid_arguments",
+            ["Set comment_id to an id without spaces, slashes"],
+        ),
+        (
             "list_sessions",
             {"project": "Alpha", "project_id": _UNKNOWN_ID},
             "invalid_arguments",
@@ -499,6 +511,7 @@ async def test_a_missing_file_does_not_blame_the_session(mcp_client: httpx.Async
         ("Agent not found: 'x'", {"agent_id": "x", "host_id": "h"}, ["agent_id"]),
         ("Scheduled task not found", {"automation_id": "a"}, ["automation_id"]),
         ("Not found.", {"session_id": "s", "file_id": "f"}, ["session_id", "file_id"]),
+        ("channel not found", {"channel": "#x"}, ["channel"]),
         # The id is right and something else is missing, or it is unclear which id is wrong.
         ("Path 'missing.txt' not found", {"session_id": "s", "path": "missing.txt"}, None),
         ("Path 'session not found' not found", {"session_id": "s", "path": "p"}, None),
@@ -606,6 +619,57 @@ async def test_a_preset_refusal_names_the_presets_that_would_do(
     error = await _error(chat_client, name, {"confirm": True}, token=created["token"])
     assert (error["code"], error["retryable"]) == (code, False)
     assert needs in error["hint"]
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "message", "hint"),
+    [
+        (
+            "chat_read",
+            {},
+            "channel is required",
+            "Set channel to a value from chat_list_channels.",
+        ),
+        (
+            "chat_read",
+            {"channel": "team chat"},
+            "channel contains invalid characters",
+            "Set channel to a value from chat_list_channels.",
+        ),
+        (
+            "chat_read",
+            {"channel": "c1", "tail": "yes"},
+            "tail must be a boolean",
+            "Set tail to true or false.",
+        ),
+        (
+            "chat_open_dm",
+            {"principals": "ada"},
+            "principals must be an array of strings",
+            "Set principals to a list of strings.",
+        ),
+    ],
+)
+async def test_a_wrong_chat_argument_has_a_hint(
+    chat_client: httpx.AsyncClient,
+    name: str,
+    arguments: dict[str, Any],
+    message: str,
+    hint: str,
+) -> None:
+    error = await _error(chat_client, name, arguments)
+    assert error == {
+        "code": "validation_error",
+        "http_status": 422,
+        "message": message,
+        "retryable": True,
+        "hint": hint,
+    }
+    legacy = tool_result(
+        await tools_call(chat_client, name, arguments, user=JENS, protocol="2025-03-26")
+    )
+    text = f"validation_error: {message}"
+    assert legacy == {"content": [{"type": "text", "text": text}], "isError": True}
 
 
 async def test_a_chat_error_keeps_its_code_and_gains_a_hint(

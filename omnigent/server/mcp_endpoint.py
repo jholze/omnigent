@@ -52,7 +52,7 @@ from omnigent.server.chat_rate_limit import (
 )
 from omnigent.server.event_retry import retry_same_key
 from omnigent.server.feature_flags import Feature
-from omnigent.server.mcp_error_hints import recovery, set_argument
+from omnigent.server.mcp_error_hints import id_format, recovery, set_argument
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
@@ -1970,7 +1970,7 @@ def _require_id(value: str, name: str) -> str:
     if not value:
         raise InvalidArgument(f"{name} is required", name)
     if value in {".", ".."} or any(char in value for char in " \t\r\n/?#\\"):
-        raise InvalidArgument(f"{name} contains invalid characters", name)
+        raise InvalidArgument(f"{name} contains invalid characters", name, id_format(name))
     return value
 
 
