@@ -7268,6 +7268,67 @@
         "title": "MessageResponse",
         "type": "object"
       },
+      "ModelAvailability": {
+        "description": "Provider failover health for `GET /v1/model-availability`.",
+        "properties": {
+          "enabled": {
+            "default": false,
+            "description": "Whether this server runs with `fallback.enabled`.",
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "observe",
+                  "enforce"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`\"observe\"` or `\"enforce\"`; `None` while disabled.",
+            "title": "Mode"
+          },
+          "object": {
+            "const": "model_availability",
+            "default": "model_availability",
+            "title": "Object",
+            "type": "string"
+          },
+          "targets": {
+            "description": "One row per provider and model: `state`, `reason`, `open_until`, `last_success`, `last_failure` and `last_probe` (epoch seconds).",
+            "items": {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "format": "int64",
+                    "type": "integer"
+                  },
+                  {
+                    "format": "double",
+                    "type": "number"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            "title": "Targets",
+            "type": "array"
+          }
+        },
+        "title": "ModelAvailability",
+        "type": "object"
+      },
       "ModelUsage": {
         "description": "Cumulative token/cost usage attributed to a single LLM model.\n\nOne value in the `usage_by_model` map on `SessionResponse` /\n`SessionUsageEvent`, keyed by the raw harness-reported model id\n(e.g. `\"claude-sonnet-4-6\"`, `\"databricks-gpt-5-5\"`). Counts are\nsummed over the session's subtree (itself + sub-agent descendants), so a\nparent folds in sub-agents that ran a different model. Token buckets\nmirror the flat per-session breakdown.",
         "properties": {
@@ -8452,6 +8513,18 @@
             "title": "Mcp Registry Services",
             "type": "array"
           },
+          "model_fallback_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model Fallback Override"
+          },
           "model_override": {
             "anyOf": [
               {
@@ -9429,6 +9502,22 @@
             "description": "Router decision identifier, e.g. `\"3f1c\u2026\"`. Correlates the transcript item with the routing telemetry event and the child-sessions API row. `None` for decisions made before decision ids existed.",
             "title": "Decision Id"
           },
+          "end_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "wait",
+                  "ask",
+                  "stop"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End State"
+          },
           "from_target": {
             "anyOf": [
               {
@@ -9506,6 +9595,17 @@
               }
             ],
             "title": "Reasoning Effort Source"
+          },
+          "resume_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resume At"
           },
           "router_source": {
             "anyOf": [
@@ -11867,6 +11967,18 @@
             "maxItems": 40,
             "title": "Mcp Registry Services",
             "type": "array"
+          },
+          "model_fallback_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model Fallback Override"
           },
           "model_override": {
             "anyOf": [
@@ -15616,6 +15728,18 @@
             ],
             "title": "Mcp Startup"
           },
+          "model_fallback_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-session provider failover switch: `\"on\"` allows a switch even on a manually chosen model, `\"off\"` never switches. Unset keeps manually chosen models and fails over otherwise. No effect while fallback is disabled.",
+            "title": "Model Fallback Override"
+          },
           "model_options": {
             "description": "Runner-owned model-picker options for native sessions. Claude supplies launch-time gateway aliases; Codex includes each model's supported reasoning efforts. Empty while unavailable.",
             "items": {
@@ -16193,6 +16317,22 @@
             ],
             "title": "Decision Id"
           },
+          "end_state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "wait",
+                  "ask",
+                  "stop"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End State"
+          },
           "from_target": {
             "anyOf": [
               {
@@ -16276,6 +16416,17 @@
             "description": "ID of the task/response that produced this item.",
             "title": "Response Id",
             "type": "string"
+          },
+          "resume_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resume At"
           },
           "router_source": {
             "anyOf": [
@@ -19329,6 +19480,18 @@
             ],
             "description": "Guardrails labels to upsert. Merges with existing labels; keys not present are left untouched.",
             "title": "Labels"
+          },
+          "model_fallback_override": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Per-session provider failover switch: `\"on\"` allows a switch even on a manually chosen model, `\"off\"` never switches. Unset keeps manually chosen models and fails over otherwise. No effect while fallback is disabled.",
+            "title": "Model Fallback Override"
           },
           "model_override": {
             "anyOf": [
@@ -25510,6 +25673,28 @@
         "summary": "Search Entries",
         "tags": [
           "memory"
+        ]
+      }
+    },
+    "/v1/model-availability": {
+      "get": {
+        "description": "List the health of every provider and model the caller's fallback chains use.",
+        "operationId": "get_model_availability_v1_model_availability_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelAvailability"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Model Availability",
+        "tags": [
+          "usage"
         ]
       }
     },

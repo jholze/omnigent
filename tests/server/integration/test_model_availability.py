@@ -291,3 +291,68 @@ async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch, caps, eff
         assert decision.get("reasoning_effort_source") == (source if sent else None)
     finally:
         await executor.close()
+
+
+# AC-11
+@pytest.mark.asyncio
+async def test_policy_is_checked_again_before_the_alternate_runs(monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.inner.executor import ExecutorError
+    from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
+    from omnigent.runtime.workflow import _configure_sdk_fallback
+
+    names = ["first", "reserve"]
+    config = {
+        "fallback": {
+            "enabled": True,
+            "chains": {"pool": [{"provider": name, "model": "small"} for name in names]},
+        },
+        "providers": {
+            name: {
+                "kind": "key",
+                "openai": {
+                    "base_url": f"https://{name}.example/v1",
+                    "api_key": "unused",
+                    "models": {"default": "small"},
+                },
+            }
+            for name in names
+        },
+    }
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", lambda: config)
+    env = {
+        "HARNESS_OPENAI_AGENTS_MODEL": "small",
+        "HARNESS_OPENAI_AGENTS_API_KEY": "unused",
+        "HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL": "https://first.example/v1",
+    }
+    _configure_sdk_fallback(env, "first")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
+    calls = []
+    transport = httpx.ASGITransport(app=app)
+
+    async def send(self, request):
+        calls.append(request.url.host)
+        return await transport.handle_async_request(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    async with httpx.AsyncClient(transport=transport, base_url="https://x.example") as client:
+        fault = {"error": "request rejected", "status_code": 402}
+        await client.post("/mock/configure", json={"key": "small", "responses": [fault]})
+    verdicts = iter(["POLICY_ACTION_ALLOW", "POLICY_ACTION_DENY"])
+
+    async def evaluate(phase, data):
+        return SimpleNamespace(action=next(verdicts), reason="not allowed there", data=None)
+
+    executor = _build_openai_agents_sdk_executor()
+    executor._policy_evaluator = evaluate
+    try:
+        messages = [{"role": "user", "content": "hello"}]
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert calls == ["first.example"]
+        assert isinstance(events[-1], ExecutorError)
+        assert "not allowed there" in events[-1].message
+    finally:
+        await executor.close()

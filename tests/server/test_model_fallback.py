@@ -1,0 +1,376 @@
+"""Failover decisions of the server: chains, pins, allowlists, end states, persistence."""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+
+from omnigent.errors import OmnigentError
+from omnigent.fallback import PURPOSE_LABEL, parse_fallback
+from omnigent.server import model_fallback
+from omnigent.server.model_availability import PROBE_LEASE_S, ProviderMonitor
+from omnigent.server.model_fallback import (
+    CHAIN_LABEL,
+    ROUTED_MODEL_LABEL,
+    STRICT_LABEL,
+    WAIT_LABEL,
+    ResumeScheduler,
+)
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.provider_health_store import ProviderHealthStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+CONFIG = {
+    "enabled": True,
+    "purposes": {"review": "review"},
+    "chains": {
+        "economy": [
+            {"provider": "primary", "model": "small"},
+            {"provider": "reserve", "model": "large"},
+        ],
+        "review": {
+            "strict": True,
+            "entries": [
+                {"provider": "judge", "model": "critic"},
+                {"provider": "reserve", "model": "second-critic"},
+            ],
+        },
+    },
+}
+CATALOG: dict[str, set[str]] = {name: set() for name in ("primary", "reserve", "judge")}
+
+
+def _monitor(store=None, fingerprint="", **overrides):
+    return ProviderMonitor(parse_fallback({**CONFIG, **overrides}, CATALOG), store, fingerprint)
+
+
+def _conv(labels=None, override=None, **fields):
+    defaults = {
+        "id": "conv_1",
+        "labels": labels or {},
+        "model_fallback_override": override,
+        "project_id": None,
+        "sub_agent_name": None,
+        "parent_conversation_id": None,
+        "model_override": None,
+        "title": None,
+    }
+    return SimpleNamespace(**{**defaults, **fields})
+
+
+def _fail(monitor, target, reason="credit", now=1000.0, attempt="a"):
+    item = {"router_source": "fallback", "reason": reason, "from_target": target}
+    assert monitor.record_decision("owner", {**item, "decision_id": attempt}, now)
+
+
+# AC-6, AC-7
+def test_purpose_names_a_strict_chain_that_survives_config_loss():
+    monitor = _monitor()
+    directive = model_fallback.turn_directive(
+        monitor, _conv({PURPOSE_LABEL: "review"}), model="small", routed=False
+    )
+    assert (directive.chain_id, directive.strict, directive.outside) == ("review", True, True)
+    # The label written at creation keeps the chain strict after it left the config.
+    gone = _monitor(purposes={}, chains={"economy": CONFIG["chains"]["economy"]})
+    labels = {CHAIN_LABEL: "review", STRICT_LABEL: "true"}
+    directive = model_fallback.turn_directive(gone, _conv(labels), model="critic", routed=False)
+    assert directive.strict and directive.outside
+    assert model_fallback.following_entries(gone.settings, directive, "critic", None) == []
+
+
+# AC-7
+def test_routed_model_records_its_only_chain(monkeypatch):
+    monitor = _monitor()
+    monkeypatch.setattr(model_fallback, "_monitor", lambda: monitor)
+    assert model_fallback.routed_labels({}, "small") == {
+        ROUTED_MODEL_LABEL: "small",
+        CHAIN_LABEL: "economy",
+        STRICT_LABEL: "false",
+    }
+    twice = _monitor(chains={**CONFIG["chains"], "other": CONFIG["chains"]["economy"]})
+    monkeypatch.setattr(model_fallback, "_monitor", lambda: twice)
+    assert model_fallback.routed_labels({}, "small") == {ROUTED_MODEL_LABEL: "small"}
+    # A chain recorded by routing ends once the session runs another model.
+    labels = {CHAIN_LABEL: "economy", STRICT_LABEL: "false"}
+    assert model_fallback.session_chain(monitor.settings, labels, "small") is not None
+    assert model_fallback.session_chain(monitor.settings, labels, "critic") is None
+    monkeypatch.setattr(model_fallback, "_monitor", lambda: None)
+    assert model_fallback.creation_labels({PURPOSE_LABEL: "review"}, "small") == {}
+
+
+# AC-6
+def test_strict_chain_limits_the_model_of_a_new_session(monkeypatch):
+    monkeypatch.setattr(model_fallback, "_monitor", lambda: _monitor())
+    labels = {PURPOSE_LABEL: "review"}
+    assert model_fallback.strict_creation_model(labels, "pi") == "critic"
+    with pytest.raises(OmnigentError, match="no model for harness"):
+        model_fallback.strict_creation_model(labels, "claude-sdk")
+    with pytest.raises(OmnigentError, match="not in the strict fallback chain"):
+        model_fallback.require_strict_model(labels, "small")
+    model_fallback.require_strict_model(labels, "critic")
+    model_fallback.require_strict_model({}, "small")
+    assert model_fallback.strict_creation_model({}, "claude-sdk") is None
+
+
+# AC-17
+@pytest.mark.parametrize(
+    ("override", "labels", "parent", "routed", "switch"),
+    [
+        (None, {}, None, False, False),
+        ("on", {}, None, False, True),
+        (None, {ROUTED_MODEL_LABEL: "small"}, None, False, True),
+        ("off", {ROUTED_MODEL_LABEL: "small"}, None, False, False),
+        ("off", {}, None, True, False),
+        (None, {ROUTED_MODEL_LABEL: "large"}, None, False, False),
+        (None, {}, {ROUTED_MODEL_LABEL: "small"}, False, True),
+        (None, {}, None, True, True),
+    ],
+)
+def test_manual_pin_never_switches_without_the_override(override, labels, parent, routed, switch):
+    directive = model_fallback.turn_directive(
+        _monitor(),
+        _conv(labels, override, model_override="small"),
+        model="small",
+        pinned="small",
+        routed=routed,
+        parent=_conv(parent) if parent is not None else None,
+    )
+    assert directive.switch is switch
+
+
+# AC-17
+def test_agent_default_model_may_switch():
+    directive = model_fallback.turn_directive(_monitor(), _conv(), model="small", routed=False)
+    assert directive.switch and directive.chain_id is None and not directive.outside
+
+
+# AC-16
+def test_allowlists_of_project_and_agent_intersect():
+    monitor = _monitor(
+        provider_allowlist={"proj": ["primary", "reserve"], "helper": ["reserve", "judge"]}
+    )
+    conv = _conv(project_id="proj")
+    alone = model_fallback.turn_directive(monitor, conv, model="small", routed=True)
+    both = model_fallback.turn_directive(monitor, conv, model="small", routed=True, agent="helper")
+    assert alone.providers == ["primary", "reserve"] and both.providers == ["reserve"]
+    free = model_fallback.turn_directive(monitor, _conv(), model="small", routed=True)
+    assert free.providers is None
+
+
+# AC-1, AC-20
+def test_observe_mode_decides_nothing():
+    monitor = _monitor(mode="observe")
+    conv = _conv({PURPOSE_LABEL: "review"})
+    assert model_fallback.turn_directive(monitor, conv, model="small", routed=False) is None
+
+
+# AC-3
+def test_only_one_session_probes_a_recovering_target():
+    monitor = _monitor()
+    _fail(monitor, "primary/small")
+    primary = monitor.target("owner", "primary", "small")
+    expired = monitor.registry.health(primary).open_until + 1
+    assert monitor.snapshot("owner", expired, [primary], "first") == []
+    (blocked,) = monitor.snapshot("owner", expired, [primary], "second")
+    assert blocked["model"] == "small" and blocked["open_for_s"] > 0
+    # A probe whose turn never reported frees the target after its lease.
+    later = expired + PROBE_LEASE_S + 1
+    assert monitor.snapshot("owner", later, [primary], "second") == []
+    monitor.finish_probe("second", later)
+    assert monitor.registry.health(primary).state == "closed"
+
+
+# AC-3
+def test_auth_failure_stays_open_until_reset():
+    monitor = _monitor()
+    _fail(monitor, "primary/small", "auth")
+    primary = monitor.target("owner", "primary", "small")
+    (row,) = monitor.snapshot("owner", 10**9, [primary], "first")
+    assert row["reason"] == "auth" and row["open_for_s"] is None
+    monitor.registry.reset(primary)
+    assert monitor.snapshot("owner", 10**9) == []
+
+
+# AC-18
+def test_health_survives_a_restart(db_uri):
+    store = ProviderHealthStore(db_uri)
+    first = _monitor(store, "config-1")
+    _fail(first, "primary/small", now=1000)
+    _fail(first, "judge/critic", "auth", now=1000)
+    first.save()
+    restarted = _monitor(ProviderHealthStore(db_uri), "config-1")
+    restarted.load()
+    for provider, model in (("primary", "small"), ("judge", "critic")):
+        target = first.target("owner", provider, model)
+        assert restarted.registry.health(target) == first.registry.health(target)
+    # A changed provider configuration ends an auth block, but not a cooldown.
+    changed = _monitor(ProviderHealthStore(db_uri), "config-2")
+    changed.load()
+    assert changed.registry.health(first.target("owner", "judge", "critic")).state == "closed"
+    assert changed.registry.health(first.target("owner", "primary", "small")).state == "open"
+    restarted.registry.reset(first.target("owner", "primary", "small"))
+    restarted.save()
+    assert [target["provider"] for target, _health in store.load()] == ["judge"]
+
+
+# AC-18
+def test_unavailable_store_keeps_health_in_memory(caplog):
+    class Broken:
+        def load(self):
+            raise OSError("no database")
+
+        def save(self, rows, now):
+            raise OSError("no database")
+
+    monitor = _monitor(Broken())
+    monitor.load()
+    _fail(monitor, "primary/small")
+    monitor.save()
+    assert monitor.registry.health(monitor.target("owner", "primary", "small")).state == "open"
+    assert "unavailable" in caplog.text and "not stored" in caplog.text
+
+
+class _Stores:
+    def __init__(self, db_uri):
+        self.agent = SqlAlchemyAgentStore(db_uri).create(uuid4().hex, "helper", "bundle")
+        self.conversations = SqlAlchemyConversationStore(db_uri)
+        self.tasks = SqlAlchemyScheduledTaskStore(db_uri)
+        self.events: list[tuple[str, str]] = []
+
+    def resumes(self):
+        return ResumeScheduler(
+            self.tasks,
+            lambda task: self.events.append(("add", task.id)),
+            lambda task_id: self.events.append(("remove", task_id)),
+        )
+
+
+@pytest.fixture
+def stores(db_uri):
+    return _Stores(db_uri)
+
+
+def _settle(monitor, stores, conv, now):
+    return model_fallback.settle(
+        monitor, stores.conversations, conv, None, "owner", "primary/small", now
+    )
+
+
+# AC-14, AC-18
+def test_unattended_session_waits_and_continues_at_the_root(stores):
+    now = float(int(time.time()))
+    monitor = _monitor(
+        chains={"economy": [{"provider": "primary", "model": "small"}]}, purposes={}
+    )
+    monitor.resumes = stores.resumes()
+    root = stores.conversations.create_conversation(agent_id=stores.agent.id, title="lead")
+    child = stores.conversations.create_conversation(
+        agent_id=stores.agent.id, parent_conversation_id=root.id, kind="sub_agent", title="worker"
+    )
+    _fail(monitor, "primary/small", now=now)
+    end = _settle(monitor, stores, child, now)
+    assert end["end_state"] == "wait"
+    child = stores.conversations.get_conversation(child.id)
+    pending = model_fallback.PendingResume.read(child.labels)
+    open_until = monitor.registry.health(monitor.target("owner", "primary", "small")).open_until
+    assert open_until <= pending.resume_at <= open_until + 90 and pending.resume_at % 60 == 0
+    task = stores.tasks.get(pending.task_id)
+    assert (task.session_id, task.session_mode, task.kind) == (root.id, "continue", "reminder")
+    assert child.id in task.prompt and "COUNT=1" in task.rrule
+    # The same failure reported twice schedules one resume.
+    assert _settle(monitor, stores, child, now) == end
+    assert stores.events == [("add", pending.task_id)]
+    # A message that arrives first takes the task away again.
+    model_fallback.drop_pending_resume(monitor, stores.conversations, child, now + 1)
+    assert stores.events[-1] == ("remove", pending.task_id)
+    assert not stores.conversations.get_conversation(child.id).labels.get(WAIT_LABEL)
+
+
+# AC-14
+def test_wait_ends_in_stop_after_the_maximum(stores):
+    now = float(int(time.time()))
+    monitor = _monitor(exhausted={"max_wait_s": 1800})
+    monitor.resumes = stores.resumes()
+    root = stores.conversations.create_conversation(agent_id=stores.agent.id)
+    child = stores.conversations.create_conversation(
+        agent_id=stores.agent.id, parent_conversation_id=root.id, kind="sub_agent"
+    )
+    child.labels[WAIT_LABEL] = f"task|{int(now) - 60}|{int(now) - 1700}"
+    for target in ("primary/small", "reserve/large"):
+        _fail(monitor, target, now=now)
+    assert _settle(monitor, stores, child, now) == {"end_state": "stop"}
+    assert stores.events == []
+
+
+# AC-14
+@pytest.mark.parametrize(
+    ("exhausted", "reason", "scheduler", "expected"),
+    [
+        ({}, "credit", True, "ask"),
+        ({"attended": "stop"}, "credit", True, "stop"),
+        ({"attended": "wait"}, "auth", True, "ask"),
+        ({"attended": "wait"}, "credit", False, "ask"),
+        ({"attended": "wait"}, "credit", True, "wait"),
+    ],
+)
+def test_attended_session_always_ends_in_a_named_state(
+    stores, exhausted, reason, scheduler, expected
+):
+    now = float(int(time.time()))
+    monitor = _monitor(
+        chains={"economy": [{"provider": "primary", "model": "small"}]},
+        purposes={},
+        exhausted=exhausted,
+    )
+    monitor.resumes = stores.resumes() if scheduler else None
+    conv = stores.conversations.create_conversation(agent_id=stores.agent.id)
+    _fail(monitor, "primary/small", reason, now=now)
+    end = _settle(monitor, stores, conv, now)
+    assert end["end_state"] == expected
+    assert ("resume_at" in end) is (expected == "wait")
+
+
+# AC-14
+def test_finished_turn_clears_a_wait_but_the_resume_itself_keeps_its_start(stores):
+    monitor = _monitor()
+    monitor.resumes = stores.resumes()
+    conv = stores.conversations.create_conversation(agent_id=stores.agent.id)
+    conv.labels[WAIT_LABEL] = "task|100|40"
+    model_fallback.drop_pending_resume(monitor, stores.conversations, conv, 100)
+    assert conv.labels[WAIT_LABEL] == "task|100|40"
+    model_fallback.drop_pending_resume(monitor, stores.conversations, conv, 130, done=True)
+    assert WAIT_LABEL not in conv.labels and stores.events == []
+
+
+# AC-8
+def test_routing_candidates_stay_in_the_chain(monkeypatch):
+    from omnigent.runtime import get_caps
+    from omnigent.server.smart_routing import _quota_eligible
+
+    monitor = _monitor()
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    offered = {"pi": ["small", "critic", "second-critic"], "codex": ["large"]}
+    chain = model_fallback.chain_models({PURPOSE_LABEL: "review"})
+    assert _quota_eligible(offered, None, chain) == ({"pi": ["critic", "second-critic"]}, False)
+    _fail(monitor, "judge/critic", now=time.time())
+    assert _quota_eligible(offered, "owner", chain) == ({"pi": ["second-critic"]}, True)
+    # All blocked: the last request stays inside the chain.
+    _fail(monitor, "reserve/second-critic", now=time.time())
+    assert _quota_eligible(offered, "owner", chain)[0] == {"pi": ["critic", "second-critic"]}
+    assert _quota_eligible({"codex": ["large"]}, None, chain) == ({"codex": ["large"]}, False)
+    assert model_fallback.chain_models({}) is None
+
+
+# AC-7
+def test_unknown_labels_are_server_owned():
+    from omnigent.server.routes._sessions.helpers import _reject_server_reserved_label_seed
+
+    labels = {CHAIN_LABEL: "economy", PURPOSE_LABEL: "review"}
+    with pytest.raises(OmnigentError, match="server-owned"):
+        _reject_server_reserved_label_seed(dict(labels))
+    _reject_server_reserved_label_seed(labels, at_creation=True)
+    assert labels == {PURPOSE_LABEL: "review"}

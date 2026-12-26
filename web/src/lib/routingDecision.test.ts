@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   fallbackDecisionTitle,
+  fallbackEndStateText,
   harnessDisplayLabel,
   isSessionScopedDecision,
   routingExtras,
@@ -208,5 +209,24 @@ describe("provider fallback decisions", () => {
     const exhausted = routingExtrasFromWire({ reason: "credit", from_target: "reserve/small" });
     expect(fallbackDecisionTitle(false, exhausted)).toBe("No provider left · credit");
     expect(fallbackDecisionTitle(false, skipped)).toBe("Fallback preview");
+  });
+
+  // AC-14
+  it("says how a turn without a provider ends", () => {
+    const waiting = routingExtrasFromWire({
+      reason: "credit",
+      end_state: "wait",
+      resume_at: "2026-12-26T14:05:00+00:00",
+    });
+    expect(routingExtras(waiting)).toEqual(waiting);
+    expect(fallbackEndStateText(waiting)).toMatch(/^Continues automatically at .*26.*:05/);
+    expect(fallbackEndStateText({ endState: "wait" })).toBe("Continues automatically.");
+    expect(fallbackEndStateText({ endState: "ask" })).toContain("Choose another model");
+    expect(fallbackEndStateText({ endState: "stop" })).toContain("Stopped");
+    expect(fallbackEndStateText({ reason: "credit" })).toBeNull();
+    expect(routingExtrasFromWire({ end_state: "later" })).toEqual({});
+    expect(fallbackDecisionTitle(false, { ...waiting, wouldSwitchTo: "reserve/small" })).toBe(
+      "Turn stopped · credit",
+    );
   });
 });

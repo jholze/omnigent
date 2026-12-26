@@ -35,7 +35,15 @@ export interface RoutingDecisionExtras {
   wouldSwitchTo?: string | null;
   /** Provider fallback: the left target was known to be out of quota and got no request. */
   skippedBeforeRequest?: boolean | null;
+  /** Provider fallback: how a turn without any provider ends. */
+  endState?: FallbackEndState | null;
+  /** Provider fallback: when a waiting session continues, ISO 8601. */
+  resumeAt?: string | null;
 }
+
+export type FallbackEndState = "wait" | "ask" | "stop";
+
+const END_STATES = new Set<string>(["wait", "ask", "stop"]);
 
 const SCOPES = new Set<string>(["session", "turn", "child_session", "native_subagent"]);
 
@@ -59,6 +67,7 @@ function str(value: unknown): string | undefined {
  */
 export function routingExtrasFromWire(rec: Record<string, unknown>): RoutingDecisionExtras {
   const scope = str(rec.scope);
+  const endState = str(rec.end_state);
   return {
     ...(str(rec.harness) !== undefined && { harness: str(rec.harness) }),
     ...(scope !== undefined && SCOPES.has(scope) && { scope: scope as RoutingScope }),
@@ -75,6 +84,9 @@ export function routingExtrasFromWire(rec: Record<string, unknown>): RoutingDeci
     ...(str(rec.from_target) !== undefined && { fromTarget: str(rec.from_target) }),
     ...(str(rec.would_switch_to) !== undefined && { wouldSwitchTo: str(rec.would_switch_to) }),
     ...(rec.skipped_before_request === true && { skippedBeforeRequest: true }),
+    ...(endState !== undefined &&
+      END_STATES.has(endState) && { endState: endState as FallbackEndState }),
+    ...(str(rec.resume_at) !== undefined && { resumeAt: str(rec.resume_at) }),
   };
 }
 
@@ -103,6 +115,8 @@ export function routingExtras(
     ...(source.skippedBeforeRequest != null && {
       skippedBeforeRequest: source.skippedBeforeRequest,
     }),
+    ...(source.endState != null && { endState: source.endState }),
+    ...(source.resumeAt != null && { resumeAt: source.resumeAt }),
   };
 }
 
@@ -127,7 +141,33 @@ export function fallbackDecisionTitle(
   if (fallbackChainExhausted(applied, routing)) {
     return `No provider left · ${routing?.reason}`;
   }
+  if (!applied && routing?.endState != null) return `Turn stopped · ${routing.reason}`;
   return applied ? "Provider switched" : "Fallback preview";
+}
+
+/**
+ * What happens next after a turn found no provider.
+ *
+ * @param routing - The decision's routing extras.
+ * @returns e.g. `"Continues automatically at 14:05."`, or null for other decisions.
+ */
+export function fallbackEndStateText(
+  routing: RoutingDecisionExtras | null | undefined,
+): string | null {
+  switch (routing?.endState) {
+    case "wait": {
+      const at = new Date(routing.resumeAt ?? "");
+      if (Number.isNaN(at.getTime())) return "Continues automatically.";
+      const time = at.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+      return `Continues automatically at ${time}.`;
+    }
+    case "ask":
+      return "Choose another model, or send your message again later.";
+    case "stop":
+      return "Stopped. Nothing is retried automatically.";
+    default:
+      return null;
+  }
 }
 
 /**

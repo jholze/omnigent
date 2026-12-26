@@ -5164,3 +5164,56 @@ async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> Non
             assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
     finally:
         _relinquish_session_live_state(session.id)
+
+
+# AC-14
+@pytest.mark.parametrize("source", ["executor", "harness-without-plan"])
+@pytest.mark.asyncio
+async def test_exhausted_turn_is_stored_with_its_end_state(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    chain = [{"provider": "primary", "model": "small"}]
+    monitor = ProviderMonitor(
+        parse_fallback({"enabled": True, "chains": {"economy": chain}}, {"primary": set()})
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation(
+        model_override="small", harness_override="claude-sdk"
+    ).id
+    if source == "executor":
+        item = {
+            "type": "routing_decision",
+            "router_source": "fallback",
+            "source": "fallback",
+            "applied": False,
+            "model": "small",
+            "reason": "credit",
+            "chain_id": "economy",
+            "from_target": "primary/small",
+            "rationale": "no provider left",
+        }
+        events: list[dict[str, Any]] = [{"type": "response.output_item.done", "item": item}]
+    else:
+        response = {"id": "turn-1", "model": "small"}
+        failed = {**response, "error": {"code": "runner_error", "message": "HTTP 402"}}
+        events = [
+            {"type": "response.in_progress", "response": response},
+            {"type": "response.failed", "response": failed},
+        ]
+    release = asyncio.Event()
+    release.set()
+    await _relay_runner_stream_once(
+        session_id,
+        _ScriptedRunnerClient(release, events),
+        store,  # type: ignore[arg-type]
+    )
+    (decision,) = store.list_items(session_id, type="routing_decision").data
+    assert decision.data.end_state == "ask" and not decision.data.applied
+    assert decision.data.from_target == "primary/small"
+    assert monitor.registry.health(monitor.targets("local")[0]).reason == "credit"

@@ -23,6 +23,8 @@ _SESSION_OVERRIDE_KEYS = (
     "share_workspace_files",
     # ``"smart_routing"`` while routing chose the effort; absent when explicit.
     "reasoning_effort_source",
+    # ``"on"`` / ``"off"``: whether a turn may switch provider; absent = the default rule.
+    "model_fallback_override",
 )
 
 

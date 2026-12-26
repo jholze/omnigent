@@ -233,7 +233,11 @@ export function UsagePage() {
                           return (
                             <p key={field} className="text-xs text-muted-foreground">
                               {field.replaceAll("_", " ")} ·{" "}
-                              {value == null ? "—" : formatProviderHealthTime(value)}
+                              {value != null
+                                ? formatProviderHealthTime(value)
+                                : field === "open_until" && row.state === "open"
+                                  ? "until reset"
+                                  : "—"}
                             </p>
                           );
                         })}

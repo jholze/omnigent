@@ -42,7 +42,7 @@ from omnigent.runtime.routing_settings import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     import httpx  # used in type annotations only; runtime import is lazy in fetch_runner_models
     from databricks.sdk.config import Config
@@ -483,9 +483,23 @@ async def fetch_runner_models(
 
 
 def _quota_eligible(
-    candidates: dict[str, list[str]], quota_tenant: str | None
+    candidates: dict[str, list[str]],
+    quota_tenant: str | None,
+    chain_models: Collection[str] | None = None,
 ) -> tuple[dict[str, list[str]], bool]:
-    """FR-010 Drop exhausted or low models; report whether anything was dropped."""
+    """FR-010 Drop exhausted or low models; report whether anything was dropped.
+
+    :param chain_models: AC-8 The models of the session's fallback chain. Candidates are
+        narrowed to them first, unless no candidate is in the chain.
+    """
+    if chain_models is not None:
+        in_chain = {
+            harness: [model for model in models if model in chain_models]
+            for harness, models in candidates.items()
+        }
+        candidates = {harness: models for harness, models in in_chain.items() if models} or (
+            candidates
+        )
     if quota_tenant is None:
         return candidates, False
     from omnigent.runtime import get_caps
@@ -2223,6 +2237,7 @@ async def route_session_harness(
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
     quota_tenant: str | None = None,
+    chain_models: Collection[str] | None = None,
 ) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
     """Pick the best harness + model for a new session via the routing client.
 
@@ -2346,7 +2361,7 @@ async def route_session_harness(
 
     if not harness_models:
         return None, None, None, "No routable harnesses are available on this runner."
-    harness_models, quota_filtered = _quota_eligible(harness_models, quota_tenant)
+    harness_models, quota_filtered = _quota_eligible(harness_models, quota_tenant, chain_models)
 
     try:
         call = await route_with_fallback(
@@ -2471,6 +2486,7 @@ async def route_turn(
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
     quota_tenant: str | None = None,
+    chain_models: Collection[str] | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Pick the best model for a turn via the deployment's routing backends.
 
@@ -2576,7 +2592,7 @@ async def route_turn(
             )
             return None, None
 
-    available, quota_filtered = _quota_eligible(available, quota_tenant)
+    available, quota_filtered = _quota_eligible(available, quota_tenant, chain_models)
     _prep_s = time.monotonic() - _prep_started
     _route_started = time.monotonic()
     call = await route_with_fallback(

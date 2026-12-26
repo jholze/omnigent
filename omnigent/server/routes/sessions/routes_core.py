@@ -266,6 +266,7 @@ from omnigent.server.routes._sessions.helpers import (
     _title_content_from_item,
     _validate_terminal_launch_args,
     _validated_cost_control_mode_override,
+    _validated_model_fallback_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
     tunnel_is_local,
@@ -5384,6 +5385,11 @@ def register_core_routes(
             conv_for_model = pre_write_conv
             if conv_for_model is None:
                 raise _session_not_found()
+            if model_override is not None and not body.silent:
+                # AC-6 A picked model must stay inside the session's strict chain.
+                from omnigent.server.model_fallback import require_strict_model
+
+                require_strict_model(conv_for_model.labels, model_override)
             from omnigent.server.routes.sandbox_inference import (
                 configured_snapshot,
                 validate_saved_selection,
@@ -5432,6 +5438,11 @@ def register_core_routes(
         subagent_routing_override = _validated_subagent_routing_override(
             body.subagent_routing_override
         )
+        clear_model_fallback = (
+            "model_fallback_override" in body.model_fields_set
+            and body.model_fallback_override is None
+        )
+        model_fallback_override = _validated_model_fallback_override(body.model_fallback_override)
 
         # Native-terminal pass-through args: ``None`` leaves them
         # unchanged; a provided list (including ``[]``) replaces the
@@ -5966,6 +5977,8 @@ def register_core_routes(
                 None if clear_subagent_routing else subagent_routing_override
             ),
             _unset_subagent_routing_override=clear_subagent_routing,
+            model_fallback_override=model_fallback_override,
+            _unset_model_fallback_override=clear_model_fallback,
             # Owner opt-in for workspace-file browsing. Presence is the signal:
             # an omitted field leaves it unchanged; True/False set or clear it.
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),

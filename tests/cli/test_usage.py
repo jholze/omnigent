@@ -130,3 +130,51 @@ def test_usage_command_json() -> None:
     payload = json.loads(result.output)
     assert payload["cost_today"] == 1.5
     assert payload["sessions"][0]["models"] == {"claude-opus-4-8": 1.5}
+
+
+# AC-15
+def test_model_availability_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    row = {
+        "provider": "primary",
+        "model": "small",
+        "quota_pool": None,
+        "state": "open",
+        "reason": "auth",
+        "open_until": None,
+        "last_success": None,
+        "last_failure": 1000,
+        "last_probe": None,
+    }
+    report = {"enabled": True, "mode": "enforce", "targets": [row]}
+    resets: list[dict[str, str]] = []
+
+    class _Answer(_FakeResponse):
+        def __init__(self, body: Any) -> None:
+            self.body = body
+
+        def json(self) -> Any:
+            return self.body
+
+    class _Client(_FakeClient):
+        def get(self, path: str) -> _FakeResponse:
+            assert path == "/v1/model-availability"
+            return _Answer(report)
+
+        def post(self, path: str, params: dict[str, str]) -> _FakeResponse:
+            assert path == "/v1/model-availability/reset"
+            resets.append(params)
+            return _Answer(params["provider"] == "primary")
+
+    monkeypatch.setattr("omnigent.cli._load_effective_config", dict)
+    monkeypatch.setattr("omnigent.cli._resolve_attach_server", lambda *a, **k: "http://x")
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda **k: {})
+    monkeypatch.setattr("omnigent.server_rejection.RateLimitRetryingClient", _Client)
+    shown = CliRunner().invoke(cli, ["model-availability", "--reset", "primary/vendor/small"])
+    assert shown.exit_code == 0, shown.output
+    assert resets == [{"provider": "primary", "model": "vendor/small"}]
+    assert "primary/small  open  reason=auth  open_until=until reset" in shown.output
+    unknown = CliRunner().invoke(cli, ["model-availability", "--reset", "other/small"])
+    assert unknown.exit_code != 0 and "Unknown target" in unknown.output
+    assert CliRunner().invoke(cli, ["model-availability", "--reset", "small"]).exit_code != 0
+    report["enabled"] = False
+    assert "disabled" in CliRunner().invoke(cli, ["model-availability"]).output

@@ -1034,6 +1034,7 @@ class ConversationStore(ABC):
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
         reasoning_effort_source: str | None = None,
+        model_fallback_override: str | None = None,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -1096,6 +1097,7 @@ class ConversationStore(ABC):
         :param cost_control_mode_override: Optional per-session cost-control mode.
         :param subagent_routing_override: Optional per-session sub-agent routing mode.
         :param harness_override: Optional per-session harness override.
+        :param model_fallback_override: Optional per-session provider failover switch.
         :param side_chat_parent_id: The session whose Workspace rail lists this
             conversation as a side chat, e.g. ``"conv_abc123"``; ``None`` for
             anything else.
@@ -1759,6 +1761,8 @@ class ConversationStore(ABC):
         _unset_cost_control_mode_override: bool = False,
         subagent_routing_override: str | None = None,
         _unset_subagent_routing_override: bool = False,
+        model_fallback_override: str | None = None,
+        _unset_model_fallback_override: bool = False,
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,
@@ -1803,6 +1807,10 @@ class ConversationStore(ABC):
             ``subagent_routing_override`` to ``None`` regardless of the
             ``subagent_routing_override`` param value. Unset reads as
             Default (the switch is two-state; nothing is inherited).
+        :param model_fallback_override: Per-session provider failover
+            switch, ``"on"`` or ``"off"``. ``None`` leaves unchanged.
+        :param _unset_model_fallback_override: When ``True``, clear
+            ``model_fallback_override`` to ``None`` (the default rule).
         :param harness_override: Per-session brain-harness override,
             e.g. ``"pi"``. ``None`` leaves unchanged. No ``_unset``
             variant — the override is set once at session create and
@@ -1859,6 +1867,8 @@ class ConversationStore(ABC):
         _unset_cost_control_mode_override: bool = False,
         subagent_routing_override: str | None = None,
         _unset_subagent_routing_override: bool = False,
+        model_fallback_override: str | None = None,
+        _unset_model_fallback_override: bool = False,
         harness_override: str | None = None,
         _unset_harness_override: bool = False,
         share_workspace_files: bool | None = None,

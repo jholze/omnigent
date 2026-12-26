@@ -430,3 +430,23 @@ async def test_existing_child_rejects_budget_and_effort_changes(
     assert "existing session" in output or "already exists" in output
     assert not any(method in {"POST", "PATCH"} for method, _path in requests)
     assert writes == []
+
+
+# AC-7
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("purpose", "label"), [(" review ", "review"), (None, None), (3, None)])
+async def test_spawn_purpose_reaches_the_child_as_a_label(
+    purpose: object, label: str | None
+) -> None:
+    writes: list[tuple[str, dict[str, Any]]] = []
+    await _send_new_child(
+        spec=_parent_spec(),
+        args={
+            "agent": "worker",
+            "title": "checked",
+            "args": {"input": "do work", "purpose": purpose},
+        },
+        writes=writes,
+    )
+    create = next(body for path, body in writes if path == "/v1/sessions")
+    assert create["labels"].get("omnigent.fallback.purpose") == label
