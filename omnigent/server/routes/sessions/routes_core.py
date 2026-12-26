@@ -6912,9 +6912,11 @@ def register_core_routes(
         from omnigent.server.startup_inputs import SENT_AT_LABEL
 
         dropped_label_keys_set.add(SENT_AT_LABEL)
-        if picked_model is not None:
-            from omnigent.server.model_fallback import ROUTED_MODEL_LABEL
+        from omnigent.server.model_fallback import DEFAULT_MODEL_LABEL, ROUTED_MODEL_LABEL
 
+        # The fork may run another agent, so it learns its own default model.
+        dropped_label_keys_set.add(DEFAULT_MODEL_LABEL)
+        if picked_model is not None:
             dropped_label_keys_set.add(ROUTED_MODEL_LABEL)
         if launch_args_set:
             dropped_label_keys_set |= {

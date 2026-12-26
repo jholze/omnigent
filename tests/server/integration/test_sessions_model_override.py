@@ -1283,11 +1283,131 @@ async def test_switched_turn_counts_for_the_provider_it_ran_on(
     assert settled[1]["from_target"] == own and settled[1]["end_state"] == "ask"
 
 
+# AC-3, AC-14, FR-021
+@pytest.mark.parametrize("reports_usage", [True, False])
+@pytest.mark.parametrize("configured", [None, "small"])
+@pytest.mark.parametrize("provider", ["primary", None])
+async def test_a_switched_turn_does_not_become_the_default_model(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str | None,
+    configured: str | None,
+    reports_usage: bool,
+) -> None:
+    """The harness returns to its own model, although it last reported the switched one."""
+    import itertools
+    import time
+
+    from omnigent.runtime import _globals
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions import orchestration
+
+    monitor = _install_monitor(monkeypatch)
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    launch = (provider, configured)
+    monkeypatch.setattr(orchestration, "_session_launch_target", lambda _conv: launch)
+    sid = await _harness_session(client, "claude-sdk")
+    store = _globals._conversation_store
+    assert store is not None
+    primary = monitor.target(RESERVED_USER_LOCAL, "primary", "small-model")
+    reserve = monitor.target(RESERVED_USER_LOCAL, "reserve", "medium-model")
+
+    numbers = itertools.count()
+
+    async def turn(error: str | None = None) -> str:
+        await _send(client, sid)
+        ran_on = captured["body"].get("model_override") or "small-model"
+        attempt = f"turn-{next(numbers)}"
+        response: dict[str, Any] = {"id": attempt}
+        if error is None or reports_usage:
+            response["usage"] = {"model": ran_on}
+        if error is not None:
+            response["error"] = {"code": "runner_error", "message": error}
+        kind = "response.completed" if error is None else "response.failed"
+        event = {"type": kind, "response": response}
+        orchestration._observe_provider_result(store, sid, attempt, event)
+        if error is not None:
+            assert orchestration._settle_unplanned_failure(store, sid) is not None
+        await orchestration._persist_relay_reported_model(response, sid, store)
+        return ran_on
+
+    assert await turn() == "small-model"
+    assert await turn("HTTP 402") == "small-model"
+    assert monitor.registry.health(primary).state == "open"
+    for _ in range(3):
+        assert await turn() == "medium-model"
+    # The primary is due for its probe: the session's own model takes it and fails again.
+    monitor.registry.reset(primary)
+    assert monitor.registry.failure(primary, "earlier", "credit", time.time() - 10**6)
+    assert await turn("HTTP 402") == "small-model"
+    assert monitor.registry.health(primary).state == "open"
+    assert monitor.registry.health(reserve).state == "closed"
+    assert await turn() == "medium-model"
+
+
 # AC-3
-async def test_a_lost_turn_does_not_answer_for_the_next_one(
+@pytest.mark.parametrize("provider", ["primary", None])
+async def test_a_cleared_pin_is_not_taken_for_the_default_model(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, provider: str | None
+) -> None:
+    from omnigent.runtime import _globals
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions import orchestration
+
+    monitor = _install_monitor(monkeypatch)
+    _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    launch = (provider, None)
+    monkeypatch.setattr(orchestration, "_session_launch_target", lambda _conv: launch)
+    sid = await _harness_session(client, "claude-sdk", "medium-model")
+    store = _globals._conversation_store
+    assert store is not None
+    await _send(client, sid)
+    done = {"id": "turn", "usage": {"model": "medium-model"}}
+    event: dict[str, object] = {"type": "response.completed", "response": done}
+    orchestration._observe_provider_result(store, sid, "turn", event)
+    await orchestration._persist_relay_reported_model(done, sid, store)
+    await client.patch(f"/v1/sessions/{sid}", json={"model_override": "default"})
+    await _send(client, sid)
+    error = {"code": "runner_error", "message": "HTTP 402"}
+    event = {"type": "response.failed", "response": {"id": "turn2", "error": error}}
+    orchestration._observe_provider_result(store, sid, "turn2", event)
+    for target in monitor.targets(RESERVED_USER_LOCAL):
+        assert monitor.registry.health(target).state == "closed"
+
+
+# AC-3
+async def test_a_failed_routed_turn_counts_for_the_model_it_was_sent_with(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.runtime import _globals
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions import orchestration
+
     monitor = _install_monitor(monkeypatch)
+    launch = (None, "small-model")
+    monkeypatch.setattr(orchestration, "_session_launch_target", lambda _conv: launch)
+    sid = await _harness_session(client, "claude-sdk")
+    store = _globals._conversation_store
+    assert store is not None
+    monitor.start_turn(sid, "medium-model")
+    error = {"code": "runner_error", "message": "HTTP 402"}
+    event: dict[str, object] = {
+        "type": "response.failed",
+        "response": {"id": "turn", "error": error},
+    }
+    orchestration._observe_provider_result(store, sid, "turn", event)
+    states = {
+        t.model: monitor.registry.health(t).state for t in monitor.targets(RESERVED_USER_LOCAL)
+    }
+    assert states == {"small-model": "closed", "medium-model": "open"}
+
+
+# AC-3
+@pytest.mark.parametrize("precheck", [True, False])
+async def test_a_lost_turn_does_not_answer_for_the_next_one(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, precheck: bool
+) -> None:
+    monitor = _install_monitor(monkeypatch, precheck={"enabled": precheck})
     _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
     sid = await _harness_session(client, "pi", "small-model")
     # The runner was lost, so no terminal event cleared the move.

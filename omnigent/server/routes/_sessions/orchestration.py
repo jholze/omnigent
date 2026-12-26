@@ -10210,6 +10210,7 @@ async def _forward_event_to_runner(
             _precheck_tenant,
             effective_runner_override,
             harness=_routed_harness,
+            store=conversation_store,
             # Routing chose this turn's model, unless its pick was not applied.
             routed=(
                 (_auto_card_model is not None and not _auto_route_failed)
@@ -12183,27 +12184,35 @@ def _observe_result(
             return None
     elif event.get("type") != "response.completed":
         return None
-    else:
+    usage = response.get("usage")
+    model = concrete_reported_model(usage.get("model")) if isinstance(usage, dict) else None
+    if reason is None:
         monitor.forget_failed_target(session_id)
-        monitor.finish_probe(session_id, time.time())
+        monitor.finish_probe(session_id, time.time(), model=model)
     conv = store.get_conversation(session_id)
     if not conv:
         return None
     if reason is None:
         model_fallback.drop_pending_resume(monitor, store, conv, time.time(), done=True)
-    usage = response.get("usage")
     provider, launch_model = _session_launch_target(conv)
-    model = usage.get("model") if isinstance(usage, dict) else None
+    sent = monitor.sent_model(session_id)
     moved_to, _, moved_model = (monitor.moved(session_id) or "").partition("/")
-    if moved_model and model in (None, moved_model):
+    if reason is None and model:
+        _learn_default_model(store, conv, launch_model, model, sent, bool(moved_model or left))
+    in_chains = {target.model for target in monitor.targets("")}
+    if moved_model and (model == moved_model or model not in in_chains):
+        # The harness may report the switched model under a name that no chain lists.
         provider, model = moved_to, moved_model
-    model = model or launch_model or conv.reported_model
-    if not isinstance(model, str) or not model:
+    if model is None:
+        model = sent or conv.model_override
+    if model is None:
+        model, certain = model_fallback.default_model(monitor, conv, launch_model)
+        if not certain and provider is None:
+            # Neither half of the target is known, so no breaker may open for it.
+            return None
+    if not model:
         return None
     provider = provider or _chain_provider(monitor, conv, model)
-    if provider is None and moved_model:
-        # The harness reports the switched model under a name that no chain lists.
-        provider, model = moved_to, moved_model
     if provider is None:
         return None
     owner = (
@@ -12236,6 +12245,27 @@ def _observe_result(
         time.time(),
         retry_after,
     )
+
+
+def _learn_default_model(
+    store: ConversationStore,
+    conv: Conversation,
+    configured: str | None,
+    reported: str,
+    sent: str | None,
+    switched: bool,
+) -> None:
+    """Store the model a turn without a named model ran on, for turns that report none."""
+    known = conv.labels.get(model_fallback.DEFAULT_MODEL_LABEL)
+    if switched or sent:
+        # From now on ``reported_model`` names the model of this turn only.
+        label = {model_fallback.DEFAULT_MODEL_LABEL: ""} if known is None else {}
+    elif sent is None:
+        return
+    else:
+        label = model_fallback.default_model_label(configured, reported)
+    if label and label[model_fallback.DEFAULT_MODEL_LABEL] != known:
+        store.set_labels(conv.id, label)
 
 
 def _default_provider_entry(executor: Any, harness: str) -> Any | None:
@@ -12564,6 +12594,7 @@ async def _quota_precheck(
     tenant: str | None,
     turn_model: str | None,
     *,
+    store: ConversationStore,
     harness: str | None = None,
     routed: bool = False,
     parent: Conversation | None = None,
@@ -12573,6 +12604,8 @@ async def _quota_precheck(
 
     The one exception is a strict chain this session cannot use, see ``refusal``.
     """
+    from omnigent.harness_aliases import is_native_harness
+
     monitor = get_caps().provider_monitor
     if monitor is None:
         return _QuotaPrecheck()
@@ -12580,6 +12613,10 @@ async def _quota_precheck(
     try:
         harness = harness or await asyncio.to_thread(_resolve_harness, conv)
         now = time.time()
+        model = turn_model or conv.model_override
+        if _session_active_response_cache.get(session_id) is None:
+            # A terminal can run another model than the one named for it.
+            monitor.start_turn(session_id, None if is_native_harness(harness) else model or "")
         if monitor.settings.mode == "observe":
             if tenant is None:
                 return _QuotaPrecheck()
@@ -12587,18 +12624,13 @@ async def _quota_precheck(
                 card=await asyncio.to_thread(_observe_precheck_card, conv, tenant, now)
             )
         provider, launch_model = await asyncio.to_thread(_session_launch_target, conv)
-        model = turn_model or conv.model_override
         planned = _harness_has_fallback_plan(harness)
         chain = model_fallback.session_chain(monitor.settings, conv.labels)
         if chain is not None and chain.strict:
             # AC-6 Never inherit a default: the turn gets a model from the chain by name.
             running = model or (launch_model if planned else None)
         else:
-            running = model or launch_model or conv.reported_model
-            in_chains = {target.model for target in monitor.targets("")}
-            if model is None and running not in in_chains and conv.reported_model in in_chains:
-                # The agent names an alias; the harness reported the model behind it.
-                running = conv.reported_model
+            running = model or model_fallback.default_model(monitor, conv, launch_model)[0]
         directive = await asyncio.to_thread(
             model_fallback.turn_directive,
             monitor,
@@ -12614,8 +12646,6 @@ async def _quota_precheck(
         result = _QuotaPrecheck(directive=directive.model_dump())
         snapshot: list[dict[str, Any]] = []
         if tenant is not None:
-            if _session_active_response_cache.get(session_id) is None:
-                monitor.start_turn(session_id)
             own_provider = provider
             if own_provider is None and running is not None:
                 own_provider = await asyncio.to_thread(_chain_provider, monitor, conv, running)
@@ -12654,6 +12684,19 @@ async def _quota_precheck(
                 directive,
                 provider,
             )
+            if (
+                switched.model_override is not None
+                and model is None
+                and running is not None
+                and running != launch_model
+                and not conv.labels.get(model_fallback.DEFAULT_MODEL_LABEL)
+            ):
+                # This turn will report the switched model, so keep the session's own.
+                await asyncio.to_thread(
+                    store.set_labels,
+                    session_id,
+                    model_fallback.default_model_label(launch_model, running),
+                )
             result.model_override = switched.model_override
             result.card = switched.card
             result.refusal = switched.refusal

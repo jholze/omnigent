@@ -464,6 +464,41 @@ def test_wait_counts_only_targets_the_session_can_use(stores, usable):
     assert earliest <= resume_at <= earliest + 90
 
 
+# AC-3
+def test_an_answer_from_another_chain_model_closes_no_breaker():
+    monitor = _monitor()
+    small, large = (t for t in monitor.targets("owner") if t.model in ("small", "large"))
+    monitor.registry.failure(small, "a", "credit", 0)
+    later = 10**6
+    for model, state in ((large.model, "open"), ("small-dated", "closed")):
+        monitor.snapshot("owner", later, [small], "first", small)
+        monitor.finish_probe("first", later + 1, model=model)
+        assert monitor.registry.health(small).state == state
+
+
+# AC-3, FR-021
+@pytest.mark.parametrize(
+    ("configured", "label", "reported", "expected"),
+    [
+        ("small", "|large", "large", ("small", True)),
+        (None, None, "small", ("small", False)),
+        (None, "", "small", (None, True)),
+        (None, "|small", "large", ("small", True)),
+        ("alias", "alias|small", "large", ("small", True)),
+        # The agent was configured anew since the label was written.
+        ("other", "alias|small", "large", ("other", True)),
+        ("other", None, "unlisted", ("other", True)),
+    ],
+)
+def test_default_model_ignores_reports_of_turns_with_a_named_model(
+    configured, label, reported, expected
+):
+    labels = {} if label is None else {model_fallback.DEFAULT_MODEL_LABEL: label}
+    conv = _conv(labels)
+    conv.reported_model = reported
+    assert model_fallback.default_model(_monitor(), conv, configured) == expected
+
+
 # AC-6
 def test_a_strict_session_that_changes_only_its_model_keeps_its_provider():
     monitor = _monitor()

@@ -360,6 +360,8 @@ class ProviderMonitor:
         # The targets an executor reported to have left during a session's current turn.
         self._reported: OrderedDict[tuple[int, str], frozenset[str]] = OrderedDict()
         self._moved: OrderedDict[tuple[int, str], tuple[str, str]] = OrderedDict()
+        # The model each running turn was sent with, ``""`` when nobody named one.
+        self._sent: OrderedDict[tuple[int, str], str] = OrderedDict()
         #: Set by the app once scheduled tasks are available (AC-14).
         self.resumes: ResumeScheduler | None = None
         self.registry = AvailabilityRegistry(settings.cooldown)
@@ -589,10 +591,14 @@ class ProviderMonitor:
         return (noted[0], noted[1]) if noted is not None else None
 
     # AC-3
-    def finish_probe(self, session_id: str, now: float, *, answered: bool = True) -> None:
+    def finish_probe(
+        self, session_id: str, now: float, *, answered: bool = True, model: str | None = None
+    ) -> None:
         """End the probe of *session_id*: close its breaker, or let the next turn probe.
 
         Only the target that served the turn counts: the one it moved to, else its own.
+
+        :param model: The model the harness reported, if any.
         """
         with self._lock:
             target, since, own = self._probes.pop(
@@ -606,6 +612,9 @@ class ProviderMonitor:
         name = f"{target.provider}/{target.model}"
         moved = self.moved(session_id)
         served = name == moved if moved else own and name not in self.reported(session_id)
+        if model != target.model and any(model == other.model for other in self.targets("")):
+            # Another model of the chains answered.
+            served = False
         if answered and served:
             self.registry.success(target, now)
         else:
@@ -631,9 +640,23 @@ class ProviderMonitor:
             while len(self._moved) > 4096:
                 self._moved.popitem(last=False)
 
-    def start_turn(self, session_id: str) -> None:
-        """Forget what an earlier turn reported, for example one lost with its runner."""
+    def start_turn(self, session_id: str, sent: str | None) -> None:
+        """Forget what an earlier turn reported, for example one lost with its runner.
+
+        :param sent: The model named for this turn, ``""`` for none, ``None`` if unknown.
+        """
         self.reported(session_id, clear=True)
+        if sent is None:
+            return
+        with self._lock:
+            self._sent[(current_workspace_id(), session_id)] = sent
+            while len(self._sent) > 4096:
+                self._sent.popitem(last=False)
+
+    def sent_model(self, session_id: str) -> str | None:
+        """The model the running turn was sent with, see :meth:`start_turn`."""
+        with self._lock:
+            return self._sent.get((current_workspace_id(), session_id))
 
     def moved(self, session_id: str) -> str | None:
         """The target the running turn moved to, ``None`` while it is on its own."""
@@ -655,6 +678,7 @@ class ProviderMonitor:
             if clear:
                 self._reported.pop(key, None)
                 self._moved.pop(key, None)
+                self._sent.pop(key, None)
         return found
 
     def forget_failed_target(self, session_id: str) -> None:

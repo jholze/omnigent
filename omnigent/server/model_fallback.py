@@ -41,9 +41,14 @@ CHAIN_LABEL = "omnigent.fallback.chain"
 STRICT_LABEL = "omnigent.fallback.strict"
 #: Server-owned: the model routing pinned, so a later manual pick is told apart.
 ROUTED_MODEL_LABEL = "omnigent.fallback.routed_model"
+#: Server-owned: the model a turn runs on when nobody names one, ``"<configured>|<reported>"``.
+#: Empty while only turns with a named model have reported one.
+DEFAULT_MODEL_LABEL = "omnigent.fallback.default_model"
 #: Server-owned: a pending resume, ``"<task id>|<resume at>|<waiting since>"``.
 WAIT_LABEL = FALLBACK_WAIT_LABEL_KEY
-SERVER_LABELS = frozenset({CHAIN_LABEL, STRICT_LABEL, ROUTED_MODEL_LABEL, WAIT_LABEL})
+SERVER_LABELS = frozenset(
+    {CHAIN_LABEL, STRICT_LABEL, ROUTED_MODEL_LABEL, DEFAULT_MODEL_LABEL, WAIT_LABEL}
+)
 
 EndState = Literal["wait", "ask", "stop"]
 
@@ -52,6 +57,37 @@ def _monitor() -> ProviderMonitor | None:
     from omnigent.runtime import get_caps
 
     return get_caps().provider_monitor
+
+
+# AC-3, FR-021
+def default_model(
+    monitor: ProviderMonitor, conv: Conversation, configured: str | None
+) -> tuple[str | None, bool]:
+    """``(model, certain)`` a turn of *conv* runs on when nobody names a model.
+
+    The harness reports the model behind an alias or an unnamed default. A report counts as
+    certain once a turn without a named model made it: one from a pinned, routed or switched
+    turn names another model.
+
+    :param configured: The model the agent or its provider configures, if any.
+    """
+    in_chains = {target.model for target in monitor.targets("")}
+    if configured in in_chains:
+        return configured, True
+    label = conv.labels.get(DEFAULT_MODEL_LABEL)
+    if label is None:
+        learned, certain = conv.reported_model, False
+    else:
+        named, _, learned = label.partition("|")
+        learned, certain = (learned if named == (configured or "") else None), True
+    if learned and (configured is None or learned in in_chains):
+        return learned, certain
+    return configured, True
+
+
+def default_model_label(configured: str | None, reported: str) -> dict[str, str]:
+    """The label that stores what a turn without a named model ran on."""
+    return {DEFAULT_MODEL_LABEL: f"{configured or ''}|{reported}"}
 
 
 # AC-6, AC-7
