@@ -3727,3 +3727,22 @@ class SqlRoutingOutcome(OmnigentBase):
             "quality",
         ),
     )
+
+
+class SqlProviderHealth(OmnigentBase):
+    """Breaker state of one failover target; written only while fallback is enabled."""
+
+    __tablename__ = "provider_health"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    #: SHA-256 of ``target``, whose parts have no bounded length.
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    target: Mapped[str] = mapped_column(Text, nullable=False)
+    health: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)

@@ -266,6 +266,7 @@ from omnigent.server.routes._sessions.helpers import (
     _title_content_from_item,
     _validate_terminal_launch_args,
     _validated_cost_control_mode_override,
+    _validated_model_fallback_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
     tunnel_is_local,
@@ -5384,6 +5385,11 @@ def register_core_routes(
             conv_for_model = pre_write_conv
             if conv_for_model is None:
                 raise _session_not_found()
+            if not clear_model and not body.silent:
+                # AC-6 A picked model must stay inside the session's strict chain.
+                from omnigent.server.model_fallback import require_strict_model
+
+                require_strict_model(conv_for_model.labels, model_override)
             from omnigent.server.routes.sandbox_inference import (
                 configured_snapshot,
                 validate_saved_selection,
@@ -5432,6 +5438,11 @@ def register_core_routes(
         subagent_routing_override = _validated_subagent_routing_override(
             body.subagent_routing_override
         )
+        clear_model_fallback = (
+            "model_fallback_override" in body.model_fields_set
+            and body.model_fallback_override is None
+        )
+        model_fallback_override = _validated_model_fallback_override(body.model_fallback_override)
 
         # Native-terminal pass-through args: ``None`` leaves them
         # unchanged; a provided list (including ``[]``) replaces the
@@ -5951,6 +5962,15 @@ def register_core_routes(
                 body.nest_source_id,
                 user_id=user_id,
             )
+        label_updates: dict[str, str] = {}
+        if defer_side_settings and (clear_effort or effort is not None):
+            label_updates[EFFORT_RESET_LABEL] = "true" if clear_effort else "false"
+        if (model_override is not None or clear_model) and not body.silent:
+            from omnigent.server.model_fallback import ROUTED_MODEL_LABEL
+
+            # AC-17 A model picked by hand is a pin, even when routing chose it before.
+            if pre_write_conv is not None and pre_write_conv.labels.get(ROUTED_MODEL_LABEL):
+                label_updates[ROUTED_MODEL_LABEL] = ""
         update_result = await asyncio.to_thread(
             conversation_store.update_conversation_with_changes,
             session_id,
@@ -5966,15 +5986,13 @@ def register_core_routes(
                 None if clear_subagent_routing else subagent_routing_override
             ),
             _unset_subagent_routing_override=clear_subagent_routing,
+            model_fallback_override=model_fallback_override,
+            _unset_model_fallback_override=clear_model_fallback,
             # Owner opt-in for workspace-file browsing. Presence is the signal:
             # an omitted field leaves it unchanged; True/False set or clear it.
             share_workspace_files=(body.share_workspace_files if set_share_workspace else None),
             terminal_launch_args=terminal_launch_args,
-            label_updates=(
-                {EFFORT_RESET_LABEL: "true" if clear_effort else "false"}
-                if defer_side_settings and (clear_effort or effort is not None)
-                else None
-            ),
+            label_updates=label_updates or None,
         )
         if update_result is None:
             raise _session_not_found()
@@ -6787,6 +6805,7 @@ def register_core_routes(
                 # aliases), so the fork falls back to the bound agent default.
                 clear_override_model = True
 
+        picked_model = override_model
         if source_configured:
             selected_model = (
                 (None if clear_override_model else override_model)
@@ -6796,6 +6815,36 @@ def register_core_routes(
             override_model = await validate_saved_selection(request, source, selected_model)
             clear_override_model = False
             model_override_set = True
+
+        # AC-6 The fork keeps the source's chain, so it must start on one of its models.
+        from omnigent.runtime import get_caps
+
+        if get_caps().provider_monitor is not None:
+            from omnigent.server.model_fallback import strict_fork_model
+            from omnigent.server.routes._sessions.orchestration import _harness_has_fallback_plan
+
+            fork_harness = continuation_harness or await asyncio.to_thread(
+                _resolve_harness,
+                dataclasses.replace(
+                    source,
+                    agent_id=base_agent.id,
+                    sub_agent_name=source.sub_agent_name if continue_source else None,
+                    harness_override=source.harness_override if copy_model_settings else None,
+                ),
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+            if picked_model is not None or not _harness_has_fallback_plan(fork_harness):
+                inherited_model = source.model_override if copy_model_settings else None
+                strict_model = strict_fork_model(
+                    source.labels,
+                    picked_model,
+                    override_model if model_override_set else inherited_model,
+                    fork_harness,
+                )
+                if strict_model is not None:
+                    override_model, clear_override_model = strict_model, False
+                    model_override_set = True
 
         override_effort: str | None = None
         clear_override_effort = False
@@ -6839,6 +6888,10 @@ def register_core_routes(
         from omnigent.server.startup_inputs import SENT_AT_LABEL
 
         dropped_label_keys_set.add(SENT_AT_LABEL)
+        if picked_model is not None:
+            from omnigent.server.model_fallback import ROUTED_MODEL_LABEL
+
+            dropped_label_keys_set.add(ROUTED_MODEL_LABEL)
         if launch_args_set:
             dropped_label_keys_set |= {
                 _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,

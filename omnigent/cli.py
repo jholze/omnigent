@@ -2305,6 +2305,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "update",
         "upgrade",
         "usage",
+        "model-availability",
         "version",
     }
 )
@@ -5307,9 +5308,14 @@ def server(
             },
         )
         if fallback_settings.enabled:
-            from omnigent.server.model_availability import ProviderMonitor
+            from omnigent.server.model_availability import ProviderMonitor, config_fingerprint
+            from omnigent.stores.provider_health_store import ProviderHealthStore
 
-            provider_monitor = ProviderMonitor(fallback_settings)
+            provider_monitor = ProviderMonitor(
+                fallback_settings,
+                ProviderHealthStore(db_uri),
+                config_fingerprint(cfg.get("providers"), cfg.get("acp"), raw_fallback),
+            )
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)
     # Wrap the local (judge) backend with the learned router when routing is on.
@@ -8380,6 +8386,81 @@ def usage(limit: int, server: str | None, as_json: bool) -> None:
     _render_usage(report, limit)
     for row in report.get("provider_health", []):
         click.echo(json.dumps(row))
+
+
+# AC-15
+@cli.command("model-availability")
+@click.option(
+    "--reset",
+    metavar="PROVIDER/MODEL",
+    default=None,
+    help="Make this target usable again, e.g. after topping up credit.",
+)
+@click.option(
+    "--server",
+    default=None,
+    help=(
+        "Omnigent server URL. "
+        "Defaults to the configured server, or a local server already running."
+    ),
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Emit raw JSON.")
+def model_availability(reset: str | None, server: str | None, as_json: bool) -> None:
+    """Show which providers and models failover can use right now.
+
+    \b
+    Examples:
+      omnigent model-availability
+      omnigent model-availability --reset my-provider/my-model
+    """
+    from omnigent.chat import _remote_headers
+    from omnigent.server_rejection import RateLimitRetryingClient
+
+    provider, _, model = (reset or "").partition("/")
+    if reset is not None and not (provider and model):
+        raise click.UsageError("--reset needs PROVIDER/MODEL")
+    cfg = _load_effective_config()
+    base_url = _resolve_attach_server(server, cfg.get("server"))
+    if base_url is None:
+        base_url = ensure_local_omnigent_server().url
+    base_url = base_url.rstrip("/")
+    with RateLimitRetryingClient(
+        base_url=base_url,
+        headers=_remote_headers(server_url=base_url, host_id=None),
+        timeout=60.0,
+        trust_env=_trust_env_for(base_url),
+    ) as client:
+        if reset is not None:
+            resp = client.post(
+                "/v1/model-availability/reset", params={"provider": provider, "model": model}
+            )
+            resp.raise_for_status()
+            if not resp.json():
+                raise click.ClickException(f"Unknown target: {reset}")
+        resp = client.get("/v1/model-availability")
+        resp.raise_for_status()
+        report = resp.json()
+    if as_json:
+        click.echo(json.dumps(report, indent=2))
+        return
+    if not report["enabled"]:
+        click.echo("Provider failover is disabled on this server.")
+        return
+
+    from datetime import UTC, datetime
+
+    def moment(value: float | None) -> str:
+        return datetime.fromtimestamp(value, UTC).strftime("%Y-%m-%d %H:%M UTC") if value else "-"
+
+    click.echo(f"mode: {report['mode']}")
+    for row in report["targets"]:
+        until = "until reset" if row["reason"] and not row["open_until"] else ""
+        click.echo(
+            f"{row['provider']}/{row['model'] or row['quota_pool']}  {row['state']}  "
+            f"reason={row['reason'] or '-'}  open_until={until or moment(row['open_until'])}  "
+            f"last_success={moment(row['last_success'])}  "
+            f"last_failure={moment(row['last_failure'])}  last_probe={moment(row['last_probe'])}"
+        )
 
 
 @cli.group("session", invoke_without_command=True)

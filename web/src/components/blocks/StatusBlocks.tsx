@@ -47,6 +47,7 @@ import {
   type RoutingDecisionExtras,
   fallbackChainExhausted,
   fallbackDecisionTitle,
+  fallbackEndStateText,
   harnessDisplayLabel,
   subagentScopeLabel,
 } from "@/lib/routingDecision";
@@ -1106,6 +1107,7 @@ export function RoutingDecisionCard({
       routerSource,
     ],
   );
+  const endStateText = routerSource === "fallback" ? fallbackEndStateText(routing) : null;
   return (
     <Collapsible
       defaultOpen={false}
@@ -1156,7 +1158,8 @@ export function RoutingDecisionCard({
             judge
           </span>
         ) : null}
-        {routerSource === "fallback" && fallbackChainExhausted(applied, routing) ? null : (
+        {routerSource === "fallback" &&
+        (fallbackChainExhausted(applied, routing) || endStateText) ? null : (
           <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
         )}
         {harnessLabel ? (
@@ -1177,6 +1180,11 @@ export function RoutingDecisionCard({
           <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
         </CollapsibleTrigger>
       </div>
+      {endStateText ? (
+        <p className="text-sm text-foreground" data-testid="routing-decision-end-state">
+          {endStateText}
+        </p>
+      ) : null}
       <div className="flex items-center gap-2 text-sm">
         {taskDescription ? (
           // Name the work even when sibling spawns share a type and rationale.

@@ -2,24 +2,32 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from threading import Lock
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.fallback import Cooldown, Entry, Fallback, chain_entries
 from omnigent.llms.errors import is_capacity_rejection
 from omnigent.runner.launch_failure import classify_native_turn_error
 
+if TYPE_CHECKING:
+    from omnigent.server.model_fallback import ResumeScheduler
+    from omnigent.stores.provider_health_store import ProviderHealthStore
+
 Reason = Literal["rate_limit", "usage_limit", "credit", "auth", "endpoint_disabled", "budget"]
 #: Reasons that mean a target has no quota left; only these feed the shared pre-check.
 QUOTA_REASONS: frozenset[str] = frozenset({"credit", "usage_limit", "rate_limit"})
+#: Reasons that make a turn try the next chain entry. The last two stay open until reset.
+SWITCH_REASONS: frozenset[str] = QUOTA_REASONS | {"auth", "endpoint_disabled"}
 
 
 # AC-2
@@ -96,8 +104,8 @@ class Health:
         return self.state != "closed" and (self.open_until is None or now < self.open_until)
 
     def blocks(self, now: float) -> bool:
-        """Whether this row is open and unexpired at *now*."""
-        return self.state != "closed" and self.open_until is not None and self.open_until > now
+        """Whether this row is open and unexpired at *now*; no end means until reset."""
+        return self.unavailable(now)
 
 
 # AC-3
@@ -107,6 +115,8 @@ class AvailabilityRegistry:
         self._lock = Lock()
         self._rows: dict[Target, Health] = {}
         self._seen: OrderedDict[tuple[Target, str], None] = OrderedDict()
+        # Rows changed since the last :meth:`take_changes`.
+        self._changed: set[Target] = set()
 
     @staticmethod
     def _pool(target: Target) -> Target:
@@ -145,18 +155,24 @@ class AvailabilityRegistry:
             row.open_until = (
                 max(row.open_until or now, now + max(delay, retry_after)) if delay else None
             )
+            self._changed.add(key)
             return True
 
     def health(self, target: Target) -> Health:
         with self._lock:
             return replace(self._effective(target))
 
-    def seed(self, target: Target, reason: Reason, open_until: float) -> None:
-        """Open *target* until *open_until* without counting a failure (shared pre-check)."""
+    def seed(self, target: Target, reason: Reason, open_until: float | None) -> None:
+        """Open *target* until *open_until* without counting a failure (shared pre-check).
+
+        ``None`` keeps it open until a reset.
+        """
         key = self._pool(target) if reason in ("usage_limit", "credit") else target
         with self._lock:
             row = self._rows.setdefault(key, Health())
-            if row.state != "closed" and (row.open_until is None or row.open_until >= open_until):
+            if row.state != "closed" and (
+                row.open_until is None or (open_until is not None and row.open_until >= open_until)
+            ):
                 return
             row.state = "open"
             row.reason = reason
@@ -165,27 +181,60 @@ class AvailabilityRegistry:
     def mark_low(self, target: Target, low_until: float) -> None:
         with self._lock:
             self._rows.setdefault(self._pool(target), Health()).low_until = low_until
+            self._changed.add(self._pool(target))
 
     def clear_low(self, target: Target) -> None:
         with self._lock:
             row = self._rows.get(self._pool(target))
-            if row is not None:
+            if row is not None and row.low_until is not None:
                 row.low_until = None
+                self._changed.add(self._pool(target))
 
     def rows(self) -> list[tuple[Target, Health]]:
         """Copies of every stored row, pool rows included."""
         with self._lock:
             return [(key, replace(row)) for key, row in self._rows.items()]
 
+    # AC-18
+    def restore(self, rows: Sequence[tuple[Target, Health]]) -> None:
+        """Take over stored rows; a row this process already knows wins."""
+        with self._lock:
+            for target, health in rows:
+                self._rows.setdefault(target, health)
+
+    def take_changes(self, workspace: int) -> list[tuple[Target, Health | None]]:
+        """Rows of *workspace* to store; ``None`` means the row is gone."""
+        with self._lock:
+            changed = {target for target in self._changed if target.workspace == workspace}
+            self._changed -= changed
+            return [
+                (key, replace(self._rows[key]) if key in self._rows else None) for key in changed
+            ]
+
+    def keep_changes(self, targets: Iterable[Target]) -> None:
+        """Store these rows with the next save, because this one failed."""
+        with self._lock:
+            self._changed.update(targets)
+
     def _effective(self, target: Target) -> Health:
         row = self._rows.get(target, Health())
         pool = self._rows.get(self._pool(target))
         return pool if pool and pool.state != "closed" else row
 
-    def reserve_probe(self, target: Target, now: float) -> bool:
+    def reserve_probe(self, target: Target, now: float, lease_s: float | None = None) -> bool:
+        """Claim the one probe of an expired target; a lease lets a lost probe be retried."""
         with self._lock:
             row = self._effective(target)
-            if row.state != "open" or row.open_until is None or now < row.open_until:
+            lost = (
+                lease_s is not None
+                and row.state == "half_open"
+                and now >= (row.last_probe or 0) + lease_s
+            )
+            if (
+                (row.state != "open" and not lost)
+                or row.open_until is None
+                or now < row.open_until
+            ):
                 return False
             row.state = "half_open"
             row.last_probe = now
@@ -202,6 +251,11 @@ class AvailabilityRegistry:
             for key in {target, self._pool(target)}:
                 row = self._rows.setdefault(key, Health())
                 if row.state != "open" or (row.open_until is not None and now >= row.open_until):
+                    if (
+                        row.state != "closed"
+                        or now - (row.last_success or 0) >= _SUCCESS_SAVE_INTERVAL_S
+                    ):
+                        self._changed.add(key)
                     self._rows[key] = Health(
                         last_success=now,
                         last_probe=row.last_probe,
@@ -211,8 +265,9 @@ class AvailabilityRegistry:
 
     def reset(self, target: Target) -> None:
         with self._lock:
-            self._rows.pop(target, None)
-            self._rows.pop(self._pool(target), None)
+            for key in {target, self._pool(target)}:
+                if self._rows.pop(key, None) is not None:
+                    self._changed.add(key)
 
     def any_unavailable(
         self,
@@ -269,11 +324,43 @@ class SwitchPreview:
 
 #: A failed target is attributed to a session failure only within this window (NFR-009).
 _FAILURE_NOTE_TTL_S = 120.0
+#: How long one turn owns the probe of a recovering target before another may try.
+PROBE_LEASE_S = 120.0
+#: A success is stored at most this often per target; a state change always is.
+_SUCCESS_SAVE_INTERVAL_S = 60.0
+
+
+# AC-3, AC-18
+def config_fingerprint(*sections: object) -> str:
+    """Identify the provider configuration without storing any of its values."""
+    encoded = json.dumps(sections, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 class ProviderMonitor:
-    def __init__(self, settings: Fallback) -> None:
+    def __init__(
+        self,
+        settings: Fallback,
+        store: ProviderHealthStore | None = None,
+        fingerprint: str = "",
+    ) -> None:
+        """
+        :param store: Keeps the breakers across restarts; ``None`` keeps them in memory.
+        :param fingerprint: Identifies the provider configuration. Rows that wait for a
+            configuration change (``auth``, ``endpoint_disabled``) end when it differs.
+        """
         self.settings = settings
+        self._store = store
+        self._fingerprint = fingerprint
+        self._loaded: set[int] = set()
+        self._store_lock = Lock()
+        self._save_failed = False
+        # The target each session currently probes for everyone (AC-3).
+        self._probes: dict[tuple[int, str], tuple[Target, float]] = {}
+        # The targets an executor reported to have left during a session's current turn.
+        self._reported: OrderedDict[tuple[int, str], frozenset[str]] = OrderedDict()
+        #: Set by the app once scheduled tasks are available (AC-14).
+        self.resumes: ResumeScheduler | None = None
         self.registry = AvailabilityRegistry(settings.cooldown)
         self.chains = chain_entries(settings)
         self._lock = Lock()
@@ -282,6 +369,73 @@ class ProviderMonitor:
             OrderedDict()
         )
         self._low_warned: set[tuple[str, str, float | None]] = set()
+
+    # AC-18
+    def load(self) -> None:
+        """Read the workspace's stored rows once. Blocking; a failure keeps memory only."""
+        workspace = current_workspace_id()
+        if self._store is None or workspace in self._loaded:
+            return
+        with self._store_lock:
+            if workspace in self._loaded:
+                return
+            try:
+                rows = []
+                for raw_target, raw_health in self._store.load():
+                    fingerprint = raw_health.pop("fingerprint", "")
+                    health = Health(**raw_health)
+                    if (
+                        health.reason in ("auth", "endpoint_disabled")
+                        and fingerprint != self._fingerprint
+                    ):
+                        continue
+                    rows.append((Target(**raw_target, workspace=workspace), health))
+                self.registry.restore(rows)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "Stored provider health is unavailable", exc_info=True
+                )
+            self._loaded.add(workspace)
+
+    def save(self) -> None:
+        """Store what changed since the last call. Blocking."""
+        changes = self.registry.take_changes(current_workspace_id())
+        if self._store is None or not changes:
+            return
+
+        def key(target: Target) -> dict[str, Any]:
+            return {k: v for k, v in asdict(target).items() if k != "workspace"}
+
+        try:
+            with self._store_lock:
+                self._store.save(
+                    [
+                        (
+                            key(target),
+                            asdict(health) | {"fingerprint": self._fingerprint}
+                            if health is not None
+                            else None,
+                        )
+                        for target, health in changes
+                    ],
+                    int(time.time()),
+                )
+        except Exception:
+            self.registry.keep_changes(target for target, _ in changes)
+            # Every later save tries again; one warning per outage is enough.
+            if not self._save_failed:
+                logging.getLogger(__name__).warning(
+                    "Provider health was not stored", exc_info=True
+                )
+            self._save_failed = True
+        else:
+            self._save_failed = False
+
+    def available_at(self, tenant: str, provider: str, model: str, now: float) -> float | None:
+        """When this target may be tried again; ``None`` while it waits for a reset."""
+        target = self.target(tenant, provider, model) or Target(tenant, provider, provider, model)
+        health = self.registry.health(target)
+        return health.open_until if health.blocks(now) else now
 
     @property
     def precheck_enforced(self) -> bool:
@@ -309,21 +463,62 @@ class ProviderMonitor:
         )
 
     # FR-004
-    def snapshot(self, tenant: str, now: float) -> list[dict[str, Any]]:
-        """Open, unexpired chain targets of *tenant*, with relative durations only."""
+    def snapshot(
+        self,
+        tenant: str,
+        now: float,
+        wanted: Sequence[Target] = (),
+        session_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Open, unexpired chain targets of *tenant*, with relative durations only.
+
+        :param wanted: The targets this turn would use, in order. The turn gets the one
+            probe of the first recovering target among them (AC-3); other turns see that
+            target as blocked until the probe reports or its lease ends.
+        :param session_id: The session whose finished turn ends that probe.
+        """
+        probing: Target | None = None
+        if session_id is not None:
+            # A turn that ended without a result must not answer for this one.
+            self.finish_probe(session_id, now, answered=False)
+        for target in wanted:
+            health = self.registry.health(target)
+            if health.state == "closed":
+                break
+            if self.registry.reserve_probe(target, now, PROBE_LEASE_S):
+                probing = target
+                if session_id is not None:
+                    with self._lock:
+                        self._probes[(current_workspace_id(), session_id)] = (target, now)
+                break
         rows = []
         for target in self.targets(tenant):
             health = self.registry.health(target)
-            if not health.blocks(now) or health.reason is None:
+            until = health.open_until
+            if health.state == "half_open" and health.last_probe is not None:
+                if probing is not None and (
+                    target == probing
+                    or (
+                        target.quota_pool is not None
+                        and (target.provider, target.quota_pool)
+                        == (probing.provider, probing.quota_pool)
+                    )
+                ):
+                    continue
+                until = max(until or now, health.last_probe + PROBE_LEASE_S)
+                if until <= now:
+                    continue
+            elif not health.blocks(now):
                 continue
-            assert health.open_until is not None
+            if health.reason is None:
+                continue
             rows.append(
                 {
                     "provider": target.provider,
                     "model": target.model,
                     "quota_pool": target.quota_pool,
                     "reason": health.reason,
-                    "open_for_s": round(health.open_until - now, 3),
+                    "open_for_s": None if until is None else round(until - now, 3),
                 }
             )
         return rows
@@ -335,7 +530,7 @@ class ProviderMonitor:
         source = item.get("from_target")
         if (
             item.get("router_source") != "fallback"
-            or reason not in QUOTA_REASONS
+            or reason not in SWITCH_REASONS
             or item.get("skipped_before_request") is True
             or not isinstance(source, str)
             or "/" not in source
@@ -372,6 +567,47 @@ class ProviderMonitor:
             self._failed_targets[key] = (tenant, target, now, retry_after)
             while len(self._failed_targets) > 4096:
                 self._failed_targets.popitem(last=False)
+
+    def failed_target(self, session_id: str) -> tuple[str, str] | None:
+        """``(tenant, "provider/model")`` a session's turn just failed on, if known."""
+        with self._lock:
+            noted = self._failed_targets.get((current_workspace_id(), session_id))
+        return (noted[0], noted[1]) if noted is not None else None
+
+    # AC-3
+    def finish_probe(self, session_id: str, now: float, *, answered: bool = True) -> None:
+        """End the probe of *session_id*: close its breaker, or let the next turn probe.
+
+        A target the turn reported to have left was not answered by it, whatever *answered* says.
+        """
+        with self._lock:
+            target, since = self._probes.pop((current_workspace_id(), session_id), (None, 0.0))
+        if target is None:
+            return
+        health = self.registry.health(target)
+        if health.state != "half_open" or health.last_probe != since:
+            return
+        if answered and f"{target.provider}/{target.model}" not in self.reported(session_id):
+            self.registry.success(target, now)
+        else:
+            self.registry.release_probe(target)
+
+    def note_report(self, session_id: str, target: str) -> None:
+        """Remember that the running turn of *session_id* left ``"provider/model"``."""
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            self._reported[key] = self._reported.pop(key, frozenset()) | {target}
+            while len(self._reported) > 4096:
+                self._reported.popitem(last=False)
+
+    def reported(self, session_id: str, *, clear: bool = False) -> frozenset[str]:
+        """The targets the running turn left; empty when its executor has no fallback plan."""
+        key = (current_workspace_id(), session_id)
+        with self._lock:
+            found = self._reported.get(key, frozenset())
+            if clear:
+                self._reported.pop(key, None)
+        return found
 
     def forget_failed_target(self, session_id: str) -> None:
         with self._lock:

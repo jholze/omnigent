@@ -306,6 +306,9 @@ class ExecutorAdapter(HarnessApp):
             executor, "accepts_provider_health", False
         ):
             extra["provider_health"] = request.provider_health
+        # AC-6, AC-7, AC-17 The server's decision about this turn's chain and switching.
+        if request.fallback is not None and getattr(executor, "accepts_provider_health", False):
+            extra["fallback"] = request.fallback
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(model=request.model_override, extra=extra)
         tools = _normalize_tool_schemas(request.tools or [])

@@ -1945,6 +1945,12 @@ class AcpExecutor(Executor):
     ) -> AsyncGenerator[ExecutorEvent]:
         # AC-1, AC-9
         if not self._config.fallback_enabled or not self._config.fallback_plan:
+            from omnigent.inner.provider_fallback import strict_chain_error
+
+            refused = strict_chain_error(config.extra if config else None)
+            if refused is not None:
+                yield refused
+                return
             async with contextlib.aclosing(
                 self._attempt(messages, tools, system_prompt, config)
             ) as events:
@@ -2009,7 +2015,13 @@ class AcpExecutor(Executor):
                     yield event
 
         # FR-005
-        self._fallback.sync_turn(config.extra if config else None)
+        self._fallback.begin_turn(
+            config.extra if config else None,
+            model=config.model if config else None,
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        )
         async with contextlib.aclosing(self._fallback.run(attempt)) as events:
             async for event in events:
                 yield event

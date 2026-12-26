@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import TracebackType
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -5164,3 +5165,120 @@ async def test_forwarded_opener_ids_are_bounded_and_consumed(db_uri: str) -> Non
             assert common._session_response_opener_cache.get(session.id) == (response_id, expected)
     finally:
         _relinquish_session_live_state(session.id)
+
+
+# AC-14
+@pytest.mark.parametrize(
+    ("source", "harness"),
+    [
+        ("executor", "claude-sdk"),
+        ("failure", "claude-sdk"),
+        # An ACP session can have no plan of its own, for example on the last chain entry.
+        ("failure", "jcode"),
+        ("both", "jcode"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_exhausted_turn_is_stored_with_its_end_state(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, source: str, harness: str
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    provider = "jcode" if harness == "jcode" else "primary"
+    chain = [{"provider": provider, "model": "small"}]
+    monitor = ProviderMonitor(
+        parse_fallback({"enabled": True, "chains": {"economy": chain}}, {provider: set()})
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation(model_override="small", harness_override=harness).id
+    events: list[dict[str, Any]] = []
+    if source != "failure":
+        item = {
+            "type": "routing_decision",
+            "router_source": "fallback",
+            "source": "fallback",
+            "applied": False,
+            "model": "small",
+            "reason": "credit",
+            "chain_id": "economy",
+            "from_target": f"{provider}/small",
+            "rationale": "no provider left",
+        }
+        events += [{"type": "response.output_item.done", "item": item}]
+    if source != "executor":
+        response = {"id": "turn-1", "model": "small"}
+        failed = {**response, "error": {"code": "runner_error", "message": "HTTP 402"}}
+        events = [
+            {"type": "response.in_progress", "response": response},
+            *events,
+            {"type": "response.failed", "response": failed},
+        ]
+    release = asyncio.Event()
+    release.set()
+    await _relay_runner_stream_once(
+        session_id,
+        _ScriptedRunnerClient(release, events),
+        store,  # type: ignore[arg-type]
+    )
+    (decision,) = store.list_items(session_id, type="routing_decision").data
+    assert decision.data.end_state == "ask" and not decision.data.applied
+    assert decision.data.from_target == f"{provider}/small"
+    assert monitor.registry.health(monitor.targets("local")[0]).reason == "credit"
+
+
+# AC-14
+@pytest.mark.parametrize("listed", [["small"], ["small", "large"]])
+@pytest.mark.asyncio
+async def test_unattended_turn_without_a_plan_waits_for_a_model_it_can_run(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, listed: list[str]
+) -> None:
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import orchestration
+
+    chain = [
+        {"provider": "primary", "model": "small"},
+        {"provider": "reserve", "model": "large"},
+    ]
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {"enabled": True, "chains": {"economy": chain}}, {"primary": set(), "reserve": set()}
+        )
+    )
+    settled: list[Any] = []
+
+    def _settle(*args: Any, usable: list[str], **_: Any) -> dict[str, str]:
+        settled.append((args[5], usable))
+        return {"end_state": "ask"}
+
+    monkeypatch.setattr(orchestration.model_fallback, "settle", _settle)
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    monkeypatch.setattr(orchestration, "_own_catalog_models", AsyncMock(return_value=set(listed)))
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation(
+        model_override="small", harness_override="claude-sdk", model_fallback_override="on"
+    ).id
+    for number, message in enumerate(["HTTP 402", "connection reset"]):
+        response = {"id": f"turn-{number}", "model": "small"}
+        failed = {**response, "error": {"code": "runner_error", "message": message}}
+        release = asyncio.Event()
+        release.set()
+        await orchestration._relay_runner_stream_once(
+            session_id,
+            _ScriptedRunnerClient(
+                release,
+                [
+                    {"type": "response.in_progress", "response": response},
+                    {"type": "response.failed", "response": failed},
+                ],
+            ),
+            store,  # type: ignore[arg-type]
+        )
+    # The second failure says nothing about a provider, so it gets no end-state card.
+    expected = ["primary/small", *(["reserve/large"] if len(listed) == 2 else [])]
+    assert settled == [("primary/small", expected)]

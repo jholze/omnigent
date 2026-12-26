@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
 from tests._helpers.session import post_session_bundle
 from tests.server.helpers import build_agent_bundle, create_test_agent
@@ -1127,12 +1128,18 @@ async def _send(client: httpx.AsyncClient, sid: str) -> None:
 
 
 async def _harness_session(
-    client: httpx.AsyncClient, harness: str, model: str | None = None
+    client: httpx.AsyncClient, harness: str, model: str | None = None, fallback: str | None = "on"
 ) -> str:
+    """*model* counts as picked by hand, so it only fails over while *fallback* is ``"on"``."""
     agent = await create_test_agent(client)
     resp = await client.post(
         "/v1/sessions",
-        json={"agent_id": agent["id"], "initial_items": [], "harness_override": harness},
+        json={
+            "agent_id": agent["id"],
+            "initial_items": [],
+            "harness_override": harness,
+            "model_fallback_override": fallback,
+        },
     )
     assert resp.status_code == 201, resp.text
     sid = resp.json()["id"]
@@ -1166,6 +1173,8 @@ async def test_runner_body_carries_provider_health_only_while_on(
     captured = _stub_catalog_runner(monkeypatch, ["small-model"])
     sid = await _harness_session(client, "pi", "small-model")
     await _send(client, sid)
+    # AC-20 Only a server with fallback enabled sends its decision.
+    assert ("fallback" in captured["body"]) is (monitor is not None)
     if monitor == "enforce":
         assert captured["body"]["provider_health"] == []
     else:
@@ -1191,6 +1200,317 @@ async def test_turn_only_failover_for_a_harness_without_a_plan(
     assert decision["reason"] == "credit"
     assert decision["from_target"] == "primary/small-model"
     assert decision["would_switch_to"] == "reserve/medium-model"
+
+
+# AC-17
+@pytest.mark.parametrize("fallback", [None, "off"])
+async def test_manual_model_is_not_switched_without_the_override(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, fallback: str | None
+) -> None:
+    monitor = _install_monitor(monkeypatch)
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "pi", "small-model", fallback)
+    _exhaust(monitor)
+    await _send(client, sid)
+    assert captured["body"]["model_override"] == "small-model"
+    assert captured["body"]["fallback"]["switch"] is False
+    assert await _fallback_decisions(client, sid) == []
+
+
+# AC-17
+async def test_fallback_override_is_validated_stored_and_cleared(
+    client: httpx.AsyncClient,
+) -> None:
+    sid = await _harness_session(client, "pi", fallback=None)
+    for value in ("on", "off", None):
+        patched = await client.patch(
+            f"/v1/sessions/{sid}", json={"model_fallback_override": value}
+        )
+        assert patched.status_code == 200, patched.text
+        renamed = await client.patch(f"/v1/sessions/{sid}", json={"title": "renamed"})
+        assert renamed.json()["model_fallback_override"] == value
+        assert (await client.get(f"/v1/sessions/{sid}")).json()["model_fallback_override"] == value
+    bad = await client.patch(f"/v1/sessions/{sid}", json={"model_fallback_override": "maybe"})
+    assert bad.status_code == 400
+
+
+# AC-6, AC-14
+@pytest.mark.parametrize("listed", [True, False])
+async def test_strict_chain_is_entered_or_the_turn_stops(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, listed: bool
+) -> None:
+    """A session whose chain became strict later never sends a request outside of it."""
+    chain = {"strict": True, "entries": [{"provider": "reserve", "model": "medium-model"}]}
+    captured = _stub_catalog_runner(
+        monkeypatch, ["small-model", *(["medium-model"] if listed else [])]
+    )
+    sid = await _harness_session(client, "pi", "small-model", None)
+    label = {"omnigent.fallback.purpose": "review"}
+    assert (await client.patch(f"/v1/sessions/{sid}", json={"labels": label})).status_code == 200
+    _install_monitor(monkeypatch, chains={"review": chain}, purposes={"review": "review"})
+    if listed:
+        await _send(client, sid)
+        assert captured["body"]["model_override"] == "medium-model"
+        (decision,) = await _fallback_decisions(client, sid)
+        assert decision["applied"] and decision["reason"] == "strict_chain"
+        return
+    captured.clear()
+    message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    refused = await client.post(
+        f"/v1/sessions/{sid}/events", json={"type": "message", "data": message}
+    )
+    assert refused.status_code == 409 and "strict fallback chain" in refused.text
+    assert "body" not in captured
+    (decision,) = await _fallback_decisions(client, sid)
+    assert not decision["applied"] and decision["end_state"] == "stop"
+    session = (await client.get(f"/v1/sessions/{sid}")).json()
+    assert session["last_task_error"]["code"] == "strict_chain_unavailable"
+    outside = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "small-model"})
+    assert outside.status_code == 400
+
+
+# AC-6, AC-7
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_new_session_starts_on_its_strict_chain(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    from omnigent.runtime import get_caps
+
+    chain = {"strict": True, "entries": [{"provider": "reserve", "model": "medium-model"}]}
+    if enabled:
+        _install_monitor(monkeypatch, chains={"review": chain}, purposes={"review": "review"})
+    else:
+        monkeypatch.setattr(get_caps(), "provider_monitor", None)
+    _stub_catalog_runner(monkeypatch, ["medium-model"])
+    agent = await create_test_agent(client)
+    body = {
+        "agent_id": agent["id"],
+        "harness_override": "pi",
+        "labels": {"omnigent.fallback.purpose": "review"},
+    }
+    created = await client.post("/v1/sessions", json=body)
+    assert created.status_code == 201, created.text
+    stored = {k: v for k, v in created.json()["labels"].items() if k.startswith("omnigent.fallb")}
+    if not enabled:
+        assert stored == {} and created.json()["model_override"] is None
+        return
+    assert created.json()["model_override"] == "medium-model"
+    assert stored["omnigent.fallback.chain"] == "review"
+    assert stored["omnigent.fallback.strict"] == "true"
+    outside = await client.post("/v1/sessions", json={**body, "model_override": "small-model"})
+    assert outside.status_code == 400 and "strict fallback chain" in outside.text
+
+
+_REVIEW = {"strict": True, "entries": [{"provider": "reserve", "model": "medium-model"}]}
+
+
+def _install_review(monkeypatch: pytest.MonkeyPatch) -> Any:
+    return _install_monitor(monkeypatch, chains={"review": _REVIEW}, purposes={"review": "review"})
+
+
+# AC-6
+async def test_failed_decision_never_lets_a_strict_turn_run(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    strict = await _harness_session(client, "pi", "small-model", None)
+    free = await _harness_session(client, "pi", "small-model", None)
+    label = {"omnigent.fallback.purpose": "review"}
+    await client.patch(f"/v1/sessions/{strict}", json={"labels": label})
+    monitor = _install_review(monkeypatch)
+
+    def _broken(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(monitor, "snapshot", _broken)
+    captured.clear()
+    message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    body = {"type": "message", "data": message}
+    refused = await client.post(f"/v1/sessions/{strict}/events", json=body)
+    assert refused.status_code == 409 and "body" not in captured
+    await _send(client, free)
+    assert captured["body"]["model_override"] == "small-model"
+
+
+# AC-6
+@pytest.mark.parametrize(
+    ("model", "reported", "provider", "accepted", "sent_model"),
+    [
+        ("small-model", None, None, False, None),
+        ("medium-model", None, None, True, None),
+        ("medium-model", "medium-model[1m]", None, True, None),
+        # A ``/model`` typed into the pane: the session's own pick goes with the message.
+        ("medium-model", "small-model", None, True, "medium-model"),
+        ("small-model", "medium-model", "reserve", True, None),
+        ("small-model", "other-model", None, False, None),
+        ("medium-model", None, "primary", False, None),
+    ],
+)
+async def test_native_message_stops_outside_a_strict_chain(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    reported: str | None,
+    provider: str | None,
+    accepted: bool,
+    sent_model: str | None,
+) -> None:
+    from omnigent.runtime import _globals
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(
+        orchestration,
+        "_session_launch_target",
+        lambda conv: (provider, conv.reported_model or conv.model_override),
+    )
+
+    outcome = orchestration._NativeTerminalEnsureOutcome(error=None)
+    ready = AsyncMock(return_value=outcome)
+    monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", ready)
+    forward = AsyncMock(return_value=None)
+    monkeypatch.setattr(orchestration, "_forward_native_terminal_message", forward)
+    _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    agent = await create_test_agent(
+        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+    )
+    created = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "model_override": model,
+            "labels": {
+                "omnigent.ui": "terminal",
+                "omnigent.wrapper": "claude-code-native-ui",
+                "omnigent.fallback.purpose": "review",
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    sid = created.json()["id"]
+    label = {"omnigent.fallback.purpose": "review"}
+    await client.patch(f"/v1/sessions/{sid}", json={"labels": label})
+    if reported is not None:
+        assert _globals._conversation_store is not None
+        _globals._conversation_store.update_conversation(sid, reported_model=reported)
+    _install_review(monkeypatch)
+    message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    sent = await client.post(
+        f"/v1/sessions/{sid}/events", json={"type": "message", "data": message}
+    )
+    if accepted:
+        assert sent.status_code == 202, sent.text
+        forward.assert_awaited_once()
+        assert forward.await_args.kwargs["model_override"] == sent_model
+        return
+    forward.assert_not_awaited()
+    (decision,) = await _fallback_decisions(client, sid)
+    assert decision["end_state"] == "stop" and decision["reason"] == "strict_chain"
+
+
+# AC-6, AC-13
+@pytest.mark.parametrize(
+    ("provider", "model"), [("primary", None), ("mirror", None), ("reserve", "medium-model")]
+)
+async def test_strict_turn_never_claims_another_provider(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    model: str | None,
+) -> None:
+    """The harness can change only its model, so the chain must list the session's provider."""
+    from omnigent.server.routes._sessions import orchestration
+
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "claude-sdk", "small-model", None)
+    label = {"omnigent.fallback.purpose": "review"}
+    await client.patch(f"/v1/sessions/{sid}", json={"labels": label})
+    monkeypatch.setattr(
+        orchestration, "_session_launch_target", lambda _conv: (provider, "small-model")
+    )
+    entries = [{"provider": "primary", "model": "small-model-2"}, *_REVIEW["entries"]]
+    _install_monitor(
+        monkeypatch,
+        chains={"review": {"strict": True, "entries": entries}},
+        purposes={"review": "review"},
+    )
+    captured.clear()
+    message = {"role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    sent = await client.post(
+        f"/v1/sessions/{sid}/events", json={"type": "message", "data": message}
+    )
+    (decision,) = await _fallback_decisions(client, sid)
+    if model is None:
+        assert sent.status_code == 409 and "body" not in captured
+        assert decision["end_state"] == "stop"
+        return
+    assert sent.status_code == 202 and captured["body"]["model_override"] == model
+    assert decision["applied"] and decision["would_switch_to"] == f"{provider}/{model}"
+
+
+# AC-6, AC-7
+async def test_uploaded_agent_session_is_bound_to_its_chain(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions.orchestration import _bundle_chain_metadata
+    from omnigent.server.schemas import SessionCreateMetadata
+
+    metadata = SessionCreateMetadata(labels={"omnigent.fallback.purpose": "review"})
+    assert _bundle_chain_metadata(metadata, "pi", None).labels == {}
+    _install_review(monkeypatch)
+    bound = _bundle_chain_metadata(metadata, "pi", None)
+    assert bound.model_override == "medium-model"
+    assert bound.labels["omnigent.fallback.chain"] == "review"
+    assert bound.labels["omnigent.fallback.strict"] == "true"
+    outside = metadata.model_copy(update={"model_override": "small-model"})
+    with pytest.raises(OmnigentError, match="strict fallback chain"):
+        _bundle_chain_metadata(outside, "pi", None)
+
+
+# AC-6, AC-17
+async def test_fork_and_manual_pick_follow_the_chain_rules(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import _globals
+    from omnigent.server.model_fallback import ROUTED_MODEL_LABEL
+
+    _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    sid = await _harness_session(client, "pi", "medium-model", None)
+    store = _globals._conversation_store
+    assert store is not None
+    label = {"omnigent.fallback.purpose": "review", ROUTED_MODEL_LABEL: "medium-model"}
+    store.set_labels(sid, label)
+    _install_review(monkeypatch)
+    outside = await client.post(f"/v1/sessions/{sid}/fork", json={"model_override": "small-model"})
+    assert outside.status_code == 400 and "strict fallback chain" in outside.text
+    cleared = await client.post(f"/v1/sessions/{sid}/fork", json={"model_override": None})
+    assert cleared.status_code == 201, cleared.text
+    assert cleared.json()["model_override"] == "medium-model"
+    # Picking the routed model by hand turns it into a pin.
+    picked = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "medium-model"})
+    assert picked.status_code == 200, picked.text
+    assert not store.get_conversation(sid).labels.get(ROUTED_MODEL_LABEL)
+    reset = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "default"})
+    assert reset.status_code == 200 and reset.json()["model_override"] is None, reset.text
+
+
+# AC-14
+async def test_unusable_strict_chain_is_not_retried(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import _globals
+    from omnigent.server.routes._sessions import orchestration
+
+    monitor = _install_monitor(monkeypatch, exhausted={"attended": "wait"})
+    monitor.resumes = Mock()
+    sid = await _harness_session(client, "pi")
+    item = {"router_source": "fallback", "reason": "strict_chain", "applied": False}
+    store = _globals._conversation_store
+    assert store is not None
+    ended = orchestration._record_fallback_decision(
+        store, sid, {**item, "from_target": "primary/small-model"}
+    )
+    assert ended == {"end_state": "ask"}
+    monitor.resumes.schedule.assert_not_called()
 
 
 # AC-029
@@ -1256,6 +1576,64 @@ async def test_observe_mode_previews_without_changing_the_turn(
     monkeypatch.setattr(orchestration, "_resolve_session_provider_entry", lambda conv: None)
     await _send(client, sid)
     assert len(await _fallback_decisions(client, sid)) == 1
+
+
+# AC-3
+@pytest.mark.parametrize("reason", [None, "credit", "cooldown"])
+async def test_default_target_is_probed_after_its_cooldown(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, reason: str | None
+) -> None:
+    """An agent that names no provider and no model recovers on the configured defaults."""
+    import time
+
+    from omnigent.onboarding import provider_config
+    from omnigent.runtime import _globals, get_caps
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.routes._sessions import orchestration
+
+    monitor = _install_monitor(monkeypatch)
+    openai = {"api_key": "test", "models": {"default": "small-model"}}
+    openai["base_url"] = "http://127.0.0.1:9/v1"
+    providers = {"primary": {"kind": "key", "default": True, "openai": openai}}
+    monkeypatch.setattr(provider_config, "load_config", lambda: {"providers": providers})
+    captured = _stub_catalog_runner(monkeypatch, ["small-model", "medium-model"])
+    agent = await create_test_agent(
+        client,
+        executor={"type": "omnigent", "config": {"harness": "openai-agents"}},
+        include_llm=False,
+    )
+    created = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "initial_items": []}
+    )
+    assert created.status_code == 201, created.text
+    sid = created.json()["id"]
+    target = monitor.target(RESERVED_USER_LOCAL, "primary", "small-model")
+    monitor.registry.failure(target, "earlier", "credit", time.time() - 7 * 86400)
+
+    await _send(client, sid)
+
+    assert captured["body"]["provider_health"] == []
+    assert monitor.registry.health(target).state == "half_open"
+    store = _globals._conversation_store
+    assert store is not None and get_caps().provider_monitor is monitor
+    if reason is not None:
+        # Both providers serve the same model id; the reserve answered. The primary failed
+        # or, for "cooldown", was skipped while another session probed it.
+        moved = {
+            "router_source": "fallback",
+            "reason": reason,
+            "from_target": "primary/small-model",
+            "would_switch_to": "reserve/medium-model",
+            "applied": True,
+        }
+        if reason == "cooldown":
+            monitor.finish_probe(sid, time.time(), answered=False)
+            assert monitor.snapshot(RESERVED_USER_LOCAL, time.time(), [target], "other") == []
+        orchestration._record_fallback_decision(store, sid, moved)
+    done = {"type": "response.completed", "response": {"usage": {"model": "small-model"}}}
+    orchestration._observe_provider_result(store, sid, "resp_1", done)
+    expected = {None: "closed", "credit": "open", "cooldown": "half_open"}[reason]
+    assert monitor.registry.health(target).state == expected
 
 
 # AC-027

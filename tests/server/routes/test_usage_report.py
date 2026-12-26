@@ -382,3 +382,47 @@ def test_low_quota_pool_is_listed_and_reset(db_uri, monkeypatch):
     assert "codex" not in {
         row["provider"] for row in client.get("/usage").json()["provider_health"]
     }
+
+
+# AC-15
+def test_model_availability_lists_and_resets_targets(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes.usage import create_usage_router
+    from omnigent.stores.provider_health_store import ProviderHealthStore
+
+    app = FastAPI()
+    app.include_router(create_usage_router(SqlAlchemyConversationStore(db_uri)))
+    client = TestClient(app)
+    monkeypatch.setattr(get_caps(), "provider_monitor", None)
+    assert client.get("/model-availability").json() == {
+        "object": "model_availability",
+        "enabled": False,
+        "mode": None,
+        "targets": [],
+    }
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "large"}]
+    settings = parse_fallback(
+        {"enabled": True, "chains": {"economy": chain}}, {"primary": set(), "reserve": set()}
+    )
+    store = ProviderHealthStore(db_uri)
+    monitor = ProviderMonitor(settings, store)
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    item = {"router_source": "fallback", "reason": "auth", "from_target": "primary/small"}
+    monitor.record_decision(RESERVED_USER_LOCAL, item, 1000)
+    monitor.save()
+    report = client.get("/model-availability").json()
+    assert report["enabled"] and report["mode"] == "enforce"
+    primary, reserve = report["targets"]
+    assert (primary["state"], primary["reason"], primary["open_until"]) == ("open", "auth", None)
+    assert primary["last_failure"] == 1000 and reserve["state"] == "closed"
+    params = {"provider": "primary", "model": "small"}
+    assert client.post("/model-availability/reset", params=params).json() is True
+    assert client.get("/model-availability").json()["targets"][0]["state"] == "closed"
+    assert store.load() == []

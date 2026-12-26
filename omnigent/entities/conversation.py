@@ -313,6 +313,8 @@ class Conversation:
     reported_model: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    #: ``"on"`` / ``"off"`` provider failover for this session; ``None`` = the default rule.
+    model_fallback_override: str | None = None
     harness_override: str | None = None
     share_workspace_files: bool = False
     sub_agent_name: str | None = None
@@ -903,6 +905,11 @@ class RoutingDecisionData(BaseModel):
     skipped_before_request: bool | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # AC-14 How an exhausted turn ends, and when a waiting one continues (ISO 8601).
+    end_state: Literal["wait", "ask", "stop"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    resume_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
     #: Effort the target runs at, and who chose it (``"smart_routing"`` or
     #: ``"caller"``). Absent unless effort routing or a failover recorded it.
