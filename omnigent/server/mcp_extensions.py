@@ -26,6 +26,7 @@ from urllib.parse import quote, unquote
 
 from omnigent.server.mcp_endpoint import (
     _CONFIRM_HELP,
+    IDEMPOTENCY_KEY_PROPERTY,
     InvalidArgument,
     ToolFailure,
     _Api,
@@ -576,7 +577,11 @@ def automation_tool_definitions() -> list[dict[str, Any]]:
             "Create an automation; each run starts a new top-level session. "
             f"{_AUTOMATION_SCOPE} Min interval 10 minutes. Pass agent_id or agent_name. "
             f"{_AUTOMATION_DRY_RUN}",
-            {**_automation_fields(update=False), "confirm": _CONFIRM},
+            {
+                **_automation_fields(update=False),
+                "idempotency_key": IDEMPOTENCY_KEY_PROPERTY,
+                "confirm": _CONFIRM,
+            },
             ["name", "prompt", "rrule"],
         ),
         _tool(
@@ -627,7 +632,11 @@ def automation_tool_definitions() -> list[dict[str, Any]]:
             "automation_run_now",
             f"Start a run now, also for a paused automation. {_AUTOMATION_SCOPE} "
             f"{_AUTOMATION_DRY_RUN}",
-            {"automation_id": _AUTOMATION_ID, "confirm": _CONFIRM},
+            {
+                "automation_id": _AUTOMATION_ID,
+                "idempotency_key": IDEMPOTENCY_KEY_PROPERTY,
+                "confirm": _CONFIRM,
+            },
             ["automation_id"],
         ),
         _tool(

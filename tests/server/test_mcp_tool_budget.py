@@ -173,9 +173,9 @@ def _error(result: dict[str, Any]) -> tuple[str, str]:
     ("query", "preset", "max_tokens", "max_with_schemas"),
     [
         ("?toolsets=core", None, 2700, 4100),
-        ("?toolsets=core,chat", None, 5300, 6700),
+        ("?toolsets=core,chat", None, 5400, 6800),
         ("?toolsets=core,workspace", None, 5300, 7050),
-        ("?toolsets=core,automations,bot_push", None, 5100, 7550),
+        ("?toolsets=core,automations,bot_push", None, 5150, 7650),
         ("?toolsets=core,workspace&read_only=true", None, 2450, 3800),
         ("", "lead", 9050, 11500),
         ("", "observer", 5350, 7300),

@@ -107,7 +107,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `list_sessions` | Compact rows: `id`, `title`, `status`, `agent_name`, `project_id`, `working_directory`, `updated_at`, `stalled`. `project` / `project_id` filters to one project (an id from `list_projects`, or the project name). `working_directory` is parsed from the `omnigent.composer_context.v1.0` label |
 | `get_session` | One session, without the embedded transcript |
 | `get_session_items` | Newest 30 items by default, text truncated |
-| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), `no_worktree` (opt out of the server's default worktree), `model_override` (LLM model for the session), and `message`. Dry-run unless `confirm` is true |
+| `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), `no_worktree` (opt out of the server's default worktree), `model_override` (LLM model for the session), and `message`. Dry-run unless `confirm` is true. Takes an [`idempotency_key`](#safe-retries-with-idempotency_key), as do `send_message`, `automation_create`, and `automation_run_now` |
 | `send_message` | `POST /v1/sessions/{id}/events` with `type: "message"` and an `input_text` block. `wait: true` reads the live stream until `session.status` is `idle` or `failed`, an elicitation arrives (`needs_input`), or `timeout_seconds` (default 120) |
 | `interrupt_turn`, `stop_session` | `{type: "interrupt"}` / `{type: "stop_session"}` on the events route. Dry-run unless `confirm` is true |
 | `get_elicitation` | `GET .../elicitations/{elicitation_id}` |
@@ -168,12 +168,12 @@ URL, so this saves tokens but is not a restriction.
 
 | Consumer | URL | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 21,113 | 5,278 | 61 % |
-| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,307 | 5,076 | 62 % |
-| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 19,704 | 4,926 | 64 % |
+| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 21,413 | 5,353 | 61 % |
+| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,607 | 5,151 | 62 % |
+| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 20,304 | 5,076 | 63 % |
 | Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 83 % |
-| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,494 | 2,623 | 81 % |
-| Full admin (default) | `/mcp` | 67 | 54,071 | 13,517 | - |
+| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,794 | 2,698 | 80 % |
+| Full admin (default) | `/mcp` | 67 | 54,671 | 13,667 | - |
 
 **Role presets on the token.** The owner binds a preset to an agent account, and
 the server enforces it for every request with that `ogc_` token. The bot connects
@@ -181,9 +181,9 @@ to plain `/mcp`.
 
 | Preset | Allows | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,515 | 8,878 | 34 % |
+| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,815 | 8,953 | 34 % |
 | `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 62 % |
-| `admin` | The full catalog of an agent account | 65 | 52,838 | 13,209 | 2 % |
+| `admin` | The full catalog of an agent account | 65 | 53,438 | 13,359 | 2 % |
 
 Sizes are the compact JSON of the tool list with all features on and protocol
 `2025-11-25`, without the output schemas of the tools under
@@ -197,15 +197,15 @@ second limit for the size with them:
 
 | Catalog | ~Tokens | With output schemas | More |
 | --- | --- | --- | --- |
-| `?toolsets=core,chat` | 5,278 | 6,649 | 26 % |
-| `?toolsets=core,workspace` | 5,076 | 6,909 | 36 % |
-| `?toolsets=core,automations,bot_push` | 4,926 | 7,400 | 50 % |
+| `?toolsets=core,chat` | 5,353 | 6,744 | 26 % |
+| `?toolsets=core,workspace` | 5,151 | 7,003 | 36 % |
+| `?toolsets=core,automations,bot_push` | 5,076 | 7,589 | 50 % |
 | `?toolsets=core,workspace&read_only=true` | 2,336 | 3,693 | 58 % |
-| `?toolsets=core` | 2,623 | 3,994 | 52 % |
-| `lead` preset | 8,878 | 11,329 | 28 % |
+| `?toolsets=core` | 2,698 | 4,089 | 52 % |
+| `lead` preset | 8,953 | 11,423 | 28 % |
 | `observer` preset | 5,172 | 7,148 | 38 % |
-| `admin` preset | 13,209 | 16,046 | 21 % |
-| `/mcp` | 13,517 | 16,453 | 22 % |
+| `admin` preset | 13,359 | 16,235 | 22 % |
+| `/mcp` | 13,667 | 16,642 | 22 % |
 
 ```bash
 # New account. The admin CLI takes --mcp-preset lead.
@@ -356,6 +356,51 @@ The text block carries `message` and `hint` for clients that do not read
 `structuredContent`. A refused wait always says 10 seconds, because the server cannot
 know when a running turn ends. Every other `rate_limited` tool error, such as the shared
 window of an agent account, has the same three fields; chat tools keep them under `error`.
+
+### Safe retries with `idempotency_key`
+
+A client that times out cannot know whether its call ran. `create_session`, `send_message`,
+`automation_create`, and `automation_run_now` therefore accept an optional `idempotency_key`:
+text of at most 128 printable ASCII characters. A blank key counts as none. Send the same key
+with the same arguments again, and the call runs only once.
+
+Use a name you can form again from the task, such as `pr-256-review-1` or `wave1-261-coding`.
+A UUID works too, but a model rarely repeats the same one on a retry.
+
+```json
+{
+  "name": "create_session",
+  "arguments": {
+    "agent_name": "reviewer",
+    "title": "Review PR 256",
+    "idempotency_key": "pr-256-review-1",
+    "confirm": true
+  }
+}
+```
+
+| Repeated call | Answer |
+| --- | --- |
+| Same key, same arguments, within 10 minutes | The first result plus `idempotent_replay: true` and `dedupe_mode: "idempotency_key"`. Nothing runs |
+| Same key, other arguments | Error `idempotency_conflict`, `retryable: false`. Use a new key, or the first arguments |
+| First call still running | The repeat waits up to 10 seconds for its result, then gets the error `idempotency_in_progress`, `retryable: true`. Repeat it unchanged |
+| First call failed (`isError: true`) | The call runs. Failures are never kept, so the arguments may change too |
+
+**Without a key.** An identical confirmed `create_session` or `send_message` also runs only once
+within 60 seconds after the first one finished. The repeat returns the first result with
+`idempotent_replay: true`, `dedupe_mode: "payload_hash"`, and a `hint`. Any difference in the
+arguments, such as another title or text, makes it a new call. To run the same call again on
+purpose, for example to send `continue` twice or to open several identical sessions, pass a new
+`idempotency_key` each time. `OMNIGENT_MCP_IMPLICIT_DEDUPE_SECONDS` sets the seconds, and `0`
+turns this off. The two `automation_*` tools are only protected with a key.
+
+* Keys belong to the signed-in caller and the tool. One bot never gets the result of another. Two connectors of one person share their keys.
+* `confirm`, the key, and the order of the arguments do not count as a difference. Everything else does, `wait` and `timeout_seconds` included.
+* A dry run is never stored and never answered from an earlier call.
+* If the connection drops while `send_message` waits for the turn, the message is already sent. The retry does not send it again: it returns `end_reason: "client_disconnected"` and `"next": "poll get_session_items"`.
+* A waited turn that ends with `status: "failed"` is an error, so the same call sends the message again.
+* A replay does not count against the [limits per tool](#rate-limits-per-tool). The audit row records `idempotent_replay=true`.
+* Results live in the server process: at most 1,000 with a key and 1,000 without, the least recently used dropped first. They are gone after a restart, and several server processes do not share them.
 
 ### Git worktrees and `create_session`
 

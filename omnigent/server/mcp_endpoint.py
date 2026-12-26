@@ -35,6 +35,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
@@ -53,6 +54,18 @@ from omnigent.server.chat_rate_limit import (
 from omnigent.server.event_retry import retry_same_key
 from omnigent.server.feature_flags import Feature
 from omnigent.server.mcp_error_hints import id_format, recovery, set_argument
+from omnigent.server.mcp_idempotency import (
+    IDEMPOTENT_TOOLS,
+    IMPLICIT_DEDUPE_TOOLS,
+    IN_PROGRESS_WAIT_SECONDS,
+    KEY_TTL_SECONDS,
+    MAX_KEY_LENGTH,
+    IdempotencyStores,
+    KeyConflict,
+    StillRunning,
+    implicit_dedupe_seconds,
+    payload_hash,
+)
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
@@ -82,6 +95,13 @@ _logger = logging.getLogger(__name__)
 
 # Shared by every write tool. Boolean true is required; the string "true" is not.
 _CONFIRM_HELP = "true performs the request; false (default) only previews it."
+IDEMPOTENCY_KEY_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "maxLength": MAX_KEY_LENGTH,
+    "description": (
+        "Repeat it on a retry and the call runs only once. Any text, e.g. pr-256-review-1."
+    ),
+}
 
 _MCP_ENV = "OMNIGENT_MCP_ENABLED"
 _MAX_RESPONSE_ENV = "OMNIGENT_MCP_MAX_RESPONSE_BYTES"
@@ -538,6 +558,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                             "the agent's default."
                         ),
                     },
+                    "idempotency_key": IDEMPOTENCY_KEY_PROPERTY,
                     "confirm": {"type": "boolean", "description": _CONFIRM_HELP},
                 },
             },
@@ -562,6 +583,7 @@ def tool_definitions() -> list[dict[str, Any]]:
                         "type": "number",
                         "description": "Wait budget in seconds. Default 120, max 600.",
                     },
+                    "idempotency_key": IDEMPOTENCY_KEY_PROPERTY,
                     "confirm": {"type": "boolean", "description": _CONFIRM_HELP},
                 },
                 "required": ["session_id", "text"],
@@ -1464,6 +1486,96 @@ def _budget_refusal(
     )
 
 
+def _idempotency_key(args: Mapping[str, Any]) -> str | None:
+    """The caller's key, or ``None`` when it is omitted or blank."""
+    key = args.get("idempotency_key")
+    if key is None:
+        return None
+    if (
+        not isinstance(key, str)
+        or len(key) > MAX_KEY_LENGTH
+        or not (key.isascii() and key.isprintable())
+    ):
+        raise InvalidArgument(
+            f"idempotency_key must be text of at most {MAX_KEY_LENGTH} printable ASCII characters",
+            "idempotency_key",
+            f"at most {MAX_KEY_LENGTH} printable ASCII characters, e.g. pr-256-review-1",
+            code="invalid_arguments",
+        )
+    return _blank_to_none(key)
+
+
+async def _run_once(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    tool: str,
+    args: Mapping[str, Any],
+    run: Callable[[], Awaitable[Any]],
+) -> tuple[Any, dict[str, Any]]:
+    """Run a confirmed write, or return the result an earlier identical call got.
+
+    Dry runs and failed calls are never stored. A message that was delivered
+    before the caller went away is, so that the retry does not send it twice.
+
+    :returns: The tool's result, and the fields that mark it as a replay (empty
+        when the call ran).
+    """
+    if tool not in IDEMPOTENT_TOOLS:
+        return await run(), {}
+    key = _idempotency_key(args)
+    window = implicit_dedupe_seconds() if tool in IMPLICIT_DEDUPE_TOOLS else 0
+    if args.get("confirm") is not True or (key is None and not window):
+        return await run(), {}
+    stores = getattr(request.app.state, "mcp_idempotency", None)
+    if stores is None:
+        stores = request.app.state.mcp_idempotency = IdempotencyStores()
+    payload = payload_hash(args)
+    store = stores.by_payload if key is None else stores.by_key
+    principal = _caller_id(request, auth_provider) or "local"
+    store_key = (str(current_workspace_id()), principal, tool, key or payload)
+    way_out = "To run it again, pass a new idempotency_key." if key is None else ""
+    try:
+        replayed = await store.replay(store_key, payload, wait_seconds=IN_PROGRESS_WAIT_SECONDS)
+    except KeyConflict:
+        raise ToolFailure(
+            f"idempotency_key was already used for another {tool} call.",
+            code="idempotency_conflict",
+            hint="Use a new idempotency_key for a new request, or repeat the first call's "
+            "arguments unchanged to get its result.",
+            retryable=False,
+        ) from None
+    except StillRunning:
+        raise ToolFailure(
+            f"The first {tool} call with these arguments is still running.",
+            code="idempotency_in_progress",
+            retry_after_seconds=IN_PROGRESS_WAIT_SECONDS,
+            hint=f"Wait {IN_PROGRESS_WAIT_SECONDS} seconds, then repeat this call unchanged; it "
+            f"does not run twice. {way_out}".rstrip(),
+            retryable=True,
+        ) from None
+    if replayed is not None:
+        fields: dict[str, Any] = {"idempotent_replay": True, "dedupe_mode": "idempotency_key"}
+        if key is None:
+            fields |= {
+                "dedupe_mode": "payload_hash",
+                "hint": f"An identical {tool} call finished less than {window} seconds ago, so "
+                f"this one did not run. {way_out}",
+            }
+        return json.loads(replayed), fields
+    with store.claim(store_key, payload, ttl=window if key is None else KEY_TTL_SECONDS) as claim:
+        try:
+            result = await run()
+        except BaseException:
+            delivered = getattr(request.state, "mcp_delivered", None)
+            if delivered is not None:
+                claim.keep(delivered)
+            raise
+        if not (isinstance(result, dict) and result.get("_mcp_is_error")):
+            # Over the size cap, the caller only ever sees the envelope, so keep just that.
+            claim.keep(_capped_payload(result, strip_none=False)[0])
+        return result, {}
+
+
 async def _perform_call(
     request: Request,
     auth_provider: AuthProvider | None,
@@ -1480,6 +1592,7 @@ async def _perform_call(
     outcome = "ok"
     error_code: str | None = None
     confirm = False
+    replay: dict[str, Any] = {}
     try:
         if not isinstance(name, str) or not name:
             outcome, error_code = "error", "validation_error"
@@ -1531,8 +1644,12 @@ async def _perform_call(
                 raise refusal
             validate_tool_arguments(name, args, dispatchable=dispatchable)
             reject_blocked_write(request, auth_provider, name, args)
-            async with _tool_budget(request, auth_provider, scope_name, args):
-                data = await _call_tool(request, auth_provider, name, args)
+
+            async def run() -> Any:
+                async with _tool_budget(request, auth_provider, scope_name, args):
+                    return await _call_tool(request, auth_provider, name, args)
+
+            data, replay = await _run_once(request, auth_provider, name, args, run)
         except ToolFailure as exc:
             code = exc.code or ("validation_error" if name in CHAT_TOOL_NAMES else None)
             advice = None
@@ -1599,6 +1716,9 @@ async def _perform_call(
         # an error result; the marker never reaches the serialized payload.
         failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
         payload, text = _capped_payload(data, strip_none=not keep_nulls)
+        if replay and isinstance(payload, dict):
+            payload = replay | payload
+            text = encode_json(payload)
         return _tool_result(
             text,
             is_error=failed_turn,
@@ -1635,6 +1755,7 @@ async def _perform_call(
                 account_id=account_id,
                 owner_id=owner_id if isinstance(owner_id, str) else None,
                 confirm="true" if confirm else "false",
+                idempotent_replay="true" if replay else None,
                 outcome=outcome,
                 error_code=error_code,
             )
@@ -2771,7 +2892,14 @@ async def _watch_turn(
     """Read-check the session, subscribe, post the message, then read until the turn ends."""
 
     async def post() -> Any:
-        return await api.call("POST", f"{_session_path(session_id)}/events", body)
+        accepted = await api.call("POST", f"{_session_path(session_id)}/events", body)
+        # What a retry gets if this caller goes away before the turn ends.
+        unwatched = _TurnState()
+        unwatched.end_reason = "client_disconnected"
+        api._request.state.mcp_delivered = unwatched.to_result(accepted, False) | {
+            "next": "poll get_session_items"
+        }
+        return accepted
 
     return await _watch_posted(api, session_id, post, budget_s)
 
