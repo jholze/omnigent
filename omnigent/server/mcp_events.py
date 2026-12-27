@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from omnigent.db.account_authority import account_generation
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch_us
 from omnigent.server.event_catalog import (
@@ -189,8 +190,9 @@ class Viewer:
     :param user_id: The human whose rights apply, ``None`` without auth.
     :param account_id: The agent account, when the principal is one.
     :param project_ids: Its project allow-list, ``None`` when unscoped.
-    :param account_generation: Of a person's account; it changes with a password
-        reset and when the name is registered again.
+    :param account_generation: Changes when the credentials are replaced: a person's
+        account generation, or the version of an agent account's token.
+    :param read_only: An observer account, which may poll but not subscribe.
     """
 
     principal_id: str | None
@@ -198,6 +200,7 @@ class Viewer:
     account_id: str | None = None
     project_ids: frozenset[str] | None = None
     account_generation: str | None = None
+    read_only: bool = False
 
 
 def viewer_for(app: Any, principal_id: str | None) -> Viewer | None:
@@ -208,6 +211,7 @@ def viewer_for(app: Any, principal_id: str | None) -> Viewer | None:
     if principal_id is None:
         return Viewer(None, None)
     user_id, account_id, project_ids = principal_id, None, None
+    generation, read_only = None, False
     if principal_kind(principal_id) == "agent_account":
         store = store_for()
         account = (
@@ -218,17 +222,17 @@ def viewer_for(app: Any, principal_id: str | None) -> Viewer | None:
         if account is None:
             return None
         user_id, account_id = account.owner_id, account.id
+        generation, read_only = str(account.secret_version), account.mcp_preset == "observer"
         if account.project_ids is not None:
             project_ids = frozenset(account.project_ids)
     owner_live = getattr(app.state.team_chat_store, "owner_account_live", None)
     if callable(owner_live) and owner_live(user_id) is False:
         return None
     permissions = app.state.permission_store
-    user = (
-        permissions.get_user(user_id) if permissions is not None and account_id is None else None
-    )
-    generation = user.account_generation if user is not None else None
-    return Viewer(principal_id, user_id, account_id, project_ids, generation)
+    if permissions is not None and account_id is None:
+        user = permissions.get_user(user_id)
+        generation = user.account_generation if user is not None else None
+    return Viewer(principal_id, user_id, account_id, project_ids, generation, read_only)
 
 
 class Access:
@@ -360,11 +364,19 @@ class EventsCaller:
     """Who sent an ``events/*`` request.
 
     :param read_only: The caller may store nothing, so it may not subscribe.
+    :param token_version: Of the agent token that authenticated the request.
     """
 
     app: Any
     principal_id: str | None
     read_only: bool
+    token_version: int | None = None
+
+    def signed_in_generation(self) -> str | None:
+        """The account generation at sign-in, ``None`` when sign-in does not capture one."""
+        if self.token_version is not None:
+            return str(self.token_version)
+        return account_generation(self.principal_id) if self.principal_id is not None else None
 
 
 def declares_extension(capabilities: object) -> bool:
@@ -518,6 +530,8 @@ def authorize(caller: EventsCaller, wanted: EventFilter) -> Access:
     viewer = viewer_for(caller.app, caller.principal_id)
     if viewer is None:
         raise EventsError(FORBIDDEN, "Not allowed")
+    if caller.signed_in_generation() not in (None, viewer.account_generation):
+        raise EventsError(FORBIDDEN, "The credentials were replaced; sign in again")
     access = Access(caller.app, viewer)
     if wanted.project_id is not None and not access.reads_project(wanted.project_id):
         raise EventsError(FORBIDDEN, "Not allowed for this project")

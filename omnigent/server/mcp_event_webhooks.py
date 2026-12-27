@@ -23,7 +23,6 @@ import random
 import re
 import secrets
 import time
-from collections import defaultdict
 from collections.abc import Mapping
 from contextlib import suppress
 from typing import Any
@@ -56,8 +55,9 @@ MAX_ATTEMPTS = 5
 ROTATION_OVERLAP_US = 600 * 1_000_000
 _TIMEOUT_SECONDS = 5.0
 _LEASE_US = 60 * 1_000_000
-# One endpoint's deliveries run in turn, so a whole batch must fit the lease.
-_BATCH = 8
+#: Deliveries one server has under way, and how many of them for one principal.
+_CONCURRENCY = 16
+_PER_PRINCIPAL = 4
 _IDLE_SECONDS = 2.0
 _MAX_URL = 2048
 _MAX_HANDSHAKE_BYTES = 4096
@@ -341,6 +341,7 @@ async def deliver(store: McpEventStore, row: OutboxRow) -> None:
         return
     code, _body = await _post(built)
     delivered = isinstance(code, int) and 200 <= code < 300
+    unreachable = isinstance(code, str)
     given_up = code in _PERMANENT or row.attempts >= MAX_ATTEMPTS
     _logger.info(
         "mcp_events delivery subscription=%s type=%s attempt=%d outcome=%s result=%s",
@@ -350,6 +351,9 @@ async def deliver(store: McpEventStore, row: OutboxRow) -> None:
         "delivered" if delivered else "given_up" if given_up else "retry",
         code,
     )
+    if given_up and unreachable:
+        await asyncio.to_thread(store.give_up_endpoint, row, now_us=now_epoch_us())
+        return
     if delivered or given_up:
         await asyncio.to_thread(store.settle, row)
         return
@@ -375,7 +379,11 @@ def _build(store: McpEventStore, row: OutboxRow) -> bot_push.CallbackRequest | S
     if subscription is None or subscription.refresh_before <= now_us:
         return None
     viewer = mcp_events.viewer_for(_app, subscription.principal_id)
-    if viewer is None or viewer.account_generation != subscription.account_generation:
+    if (
+        viewer is None
+        or viewer.read_only
+        or viewer.account_generation != subscription.account_generation
+    ):
         return subscription
     keys = _keys(subscription, now_us)
     if not keys or bot_push.callback_url_rejected(subscription.url):
@@ -433,40 +441,55 @@ async def _terminate(store: McpEventStore, subscription: Subscription) -> None:
 
 
 async def run_once(store: McpEventStore) -> int:
-    """Deliver one batch. Returns the number of rows claimed."""
-    if _app is None or not mcp_events.enabled():
-        return 0
-    rows = await asyncio.to_thread(
-        store.claim_batch, limit=_BATCH, now_us=now_epoch_us(), lease_us=_LEASE_US
-    )
-    by_subscription: dict[str, list[OutboxRow]] = defaultdict(list)
-    for row in sorted(rows, key=lambda item: item.sequence):
-        by_subscription[row.account_id].append(row)
-    await asyncio.gather(*(_deliver_in_turn(store, group) for group in by_subscription.values()))
+    """Deliver what is due now, one event per subscription. Returns their number."""
+    rows = await _claim(store, _CONCURRENCY)
+    await asyncio.gather(*(_deliver_logged(store, row) for row in rows))
     return len(rows)
 
 
-async def _deliver_in_turn(store: McpEventStore, rows: list[OutboxRow]) -> None:
-    for row in rows:
-        try:
-            await deliver(store, row)
-        except Exception:  # the lease expires and the row is tried again
-            _logger.exception("MCP event delivery failed for %s", row.account_id)
+async def _claim(store: McpEventStore, limit: int) -> list[OutboxRow]:
+    if _app is None or not mcp_events.enabled():
+        return []
+    return await asyncio.to_thread(
+        store.claim_due,
+        limit=limit,
+        per_principal=_PER_PRINCIPAL,
+        now_us=now_epoch_us(),
+        lease_us=_LEASE_US,
+    )
+
+
+async def _deliver_logged(store: McpEventStore, row: OutboxRow) -> None:
+    try:
+        await deliver(store, row)
+    except Exception:  # the lease expires and the row is tried again
+        _logger.exception("MCP event delivery failed for %s", row.account_id)
 
 
 async def _run(store: McpEventStore) -> None:
-    """Deliver until MCP Events is turned off."""
+    """Deliver until MCP Events is turned off. A slow endpoint holds up only itself."""
     global _wake, _loop
     wake = _wake = asyncio.Event()
     _loop = asyncio.get_running_loop()
-    while mcp_events.enabled():
-        wake.clear()
-        try:
-            claimed = await run_once(store)
-        except Exception:  # one bad cycle must not stop delivery
-            _logger.exception("MCP event delivery cycle failed")
-            claimed = 0
-        if claimed == 0:
+    async with asyncio.TaskGroup() as group:
+        under_way: set[asyncio.Task[None]] = set()
+
+        def _finished(task: asyncio.Task[None]) -> None:
+            under_way.discard(task)
+            wake.set()
+
+        while mcp_events.enabled():
+            wake.clear()
+            try:
+                free = _CONCURRENCY - len(under_way)
+                rows = await _claim(store, free) if free else []
+            except Exception:  # one bad cycle must not stop delivery
+                _logger.exception("MCP event delivery cycle failed")
+                rows = []
+            for row in rows:
+                task = group.create_task(_deliver_logged(store, row))
+                under_way.add(task)
+                task.add_done_callback(_finished)
             with suppress(TimeoutError):
                 await asyncio.wait_for(wake.wait(), timeout=_IDLE_SECONDS)
 

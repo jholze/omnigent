@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import (
     SqlChatAgentAccount,
     SqlChatAgentOutbox,
@@ -23,7 +24,8 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.server import bot_push, mcp_event_webhooks, mcp_events
-from omnigent.stores.chat_store.sqlalchemy_store import encode_project_ids
+from omnigent.stores import mcp_event_store
+from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore, encode_project_ids
 from tests.server.auto_approvals.mcp_events_kit import (
     SECRET,
     Events,
@@ -270,6 +272,85 @@ async def test_delivery_gives_up(world: World) -> None:
     assert count(world, SqlChatAgentOutbox, SqlChatAgentOutbox.status == "mcp_pending") == 0
 
 
+async def test_a_hanging_endpoint_does_not_hold_up_others(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hanging_ports = range(9301, 9301 + mcp_event_webhooks._PER_PRINCIPAL + 2)
+    slow = Events(world, token=world.make_bot("slow", callback=False).token)
+    for port in hanging_ports:
+        await subscribe(slow, port)
+    await subscribe(Events(world))
+    release, hanging = asyncio.Event(), set()
+
+    async def _handle(request: httpx.Request) -> httpx.Response:
+        if request.url.port in hanging_ports:
+            hanging.add(request.url.port)
+            await release.wait()
+        return world.receivers.handle(request)
+
+    bot_push.set_transport_for_tests(httpx.MockTransport(_handle))
+    monkeypatch.setattr(mcp_event_webhooks, "_TIMEOUT_SECONDS", 60.0)
+    turns = [f"turn-{number}" for number in range(24)]
+    for turn in turns:
+        completed(world, turn)
+    bot_push.configure(world.db_uri)
+    mcp_event_webhooks.supervise()
+    try:
+        async with asyncio.timeout(30):
+            while len(sent(world)) < len(turns):
+                await asyncio.sleep(0.02)
+        assert len(hanging) == mcp_event_webhooks._PER_PRINCIPAL
+        # One at a time per endpoint, so its events arrive in order.
+        assert [json.loads(r.content)["data"]["response_id"] for r in sent(world)] == turns
+    finally:
+        release.set()
+        await mcp_event_webhooks.stop()
+
+
+async def test_an_unreachable_endpoint_gets_one_gap_notice(world: World) -> None:
+    result = await subscribe(Events(world))
+    reachable = False
+    tries: list[str] = []
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if not reachable:
+            tries.append(request.headers["webhook-id"])
+            raise httpx.ConnectTimeout("unreachable")
+        return world.receivers.handle(request)
+
+    bot_push.set_transport_for_tests(httpx.MockTransport(_handle))
+    completed(world, "turn-1")
+    await deliver_events(world)
+    completed(world, "turn-2")
+    # The later event waits for the next try instead of timing out as well.
+    assert await deliver_events(world) == 0
+    for _ in range(mcp_event_webhooks.MAX_ATTEMPTS - 2):
+        make_due(world)
+        assert await mcp_event_webhooks.run_once(event_store(world)) == 1
+    assert len(tries) == mcp_event_webhooks.MAX_ATTEMPTS - 1 and len(set(tries)) == 1
+    make_due(world)
+    await mcp_event_webhooks.run_once(event_store(world))
+    reachable = True
+    assert await deliver_events(world) == 1
+    (notice,) = [json.loads(request.content) for request in sent(world)]
+    assert notice["type"] == "gap" and int(notice["cursor"]) >= int(result["cursor"])
+    page = await Events(world).poll(notice["cursor"])
+    assert [event["data"]["response_id"] for event in page["events"]] == ["turn-1", "turn-2"]
+
+
+async def test_too_many_waiting_events_become_a_gap_notice(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_event_store, "MAX_WAITING", 2)
+    await subscribe(Events(world))
+    for turn in ("turn-1", "turn-2", "turn-3"):
+        completed(world, turn)
+    assert await deliver_events(world) == 1
+    (notice,) = [json.loads(request.content) for request in sent(world)]
+    page = await Events(world).poll(notice["cursor"])
+    assert notice["type"] == "gap" and len(page["events"]) == 3
+
+
 # ── Rights at delivery ───────────────────────────────────────────────
 
 
@@ -318,6 +399,54 @@ async def test_a_new_account_generation_ends_the_subscription(world: World) -> N
     await deliver_events(world)
     assert [json.loads(request.content)["type"] for request in sent(world)] == ["terminated"]
     assert count(world, SqlMcpEventSubscription) == 0
+
+
+async def test_a_rotated_token_ends_the_subscription(world: World) -> None:
+    bot = world.make_bot("rotated", callback=False)
+    await subscribe(Events(world, token=bot.token))
+    accounts = SqlAlchemyChatStore(world.db_uri)
+    issued = accounts.rotate_agent_token(bot.account_id, JENS)
+    assert issued.issue is not None
+    completed(world, "turn-1")
+    await deliver_events(world)
+    assert [json.loads(request.content)["type"] for request in sent(world)] == ["terminated"]
+    assert count(world, SqlMcpEventSubscription) == 0
+
+    await subscribe(Events(world, token=issued.issue.token))
+    completed(world, "turn-2")
+    await deliver_events(world)
+    assert json.loads(sent(world)[-1].content)["data"]["response_id"] == "turn-2"
+
+
+async def test_credentials_replaced_during_a_request_cannot_subscribe(world: World) -> None:
+    bot = world.make_bot("late", callback=False)
+    app = world.client._transport.app  # type: ignore[attr-defined]
+    wanted = mcp_events.EventFilter("session.completed", None, None)
+    with Session(get_or_create_engine(world.db_uri)) as session:
+        principal_id = session.scalar(
+            select(SqlChatAgentAccount.principal_id).where(
+                SqlChatAgentAccount.id == bot.account_id
+            )
+        )
+    caller = mcp_events.EventsCaller(app, principal_id, False, token_version=1)
+    mcp_events.authorize(caller, wanted)
+    _change_account(world, bot, secret_version=2)
+    with pytest.raises(mcp_events.EventsError, match="replaced"):
+        mcp_events.authorize(caller, wanted)
+    with (
+        account_authority_scope(JENS, "before-the-reset"),
+        pytest.raises(mcp_events.EventsError, match="replaced"),
+    ):
+        mcp_events.authorize(mcp_events.EventsCaller(app, JENS, False), wanted)
+
+
+async def test_an_account_that_becomes_an_observer_is_terminated(world: World) -> None:
+    bot = world.make_bot("observer", callback=False)
+    await subscribe(Events(world, token=bot.token))
+    completed(world, "turn-1")
+    _change_account(world, bot, mcp_preset="observer")
+    await deliver_events(world)
+    assert [json.loads(request.content)["type"] for request in sent(world)] == ["terminated"]
 
 
 # ── Switch and the other dispatcher ──────────────────────────────────

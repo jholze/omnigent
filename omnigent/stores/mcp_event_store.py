@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import secrets
 import uuid
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -31,7 +32,12 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.utils import run_write_transaction
-from omnigent.stores.bot_push_store import BotPushStore, OutboxRow, _leased_outbox_row
+from omnigent.stores.bot_push_store import (
+    BotPushStore,
+    OutboxRow,
+    _leased_outbox_row,
+    _to_outbox,
+)
 
 LOG_STATUS = "mcp_log"
 #: How long an event can be replayed.
@@ -39,6 +45,8 @@ RETENTION_US = 7 * 86_400 * 1_000_000
 #: The most log rows one poll reads and one new subscription replays.
 SCAN_LIMIT = 200
 REPLAY_LIMIT = 500
+#: More waiting deliveries than this become one gap notice.
+MAX_WAITING = 1000
 #: Appends between two prunes of the log.
 _PRUNE_EVERY = 100
 _NAMESPACE = uuid.UUID("5d0b7c0e-6a0f-4c1c-8a51-0f7d3c2b9e64")
@@ -325,6 +333,98 @@ class McpEventStore(BotPushStore):
 
     # ── Deliveries ───────────────────────────────────────────────
 
+    def claim_due(
+        self, *, limit: int, per_principal: int, now_us: int, lease_us: int
+    ) -> list[OutboxRow]:
+        """Lease the oldest due delivery of up to *limit* subscriptions.
+
+        A subscription with a delivery under way, or waiting to reach its endpoint
+        again, is left out. Principals with the fewest deliveries under way go first.
+
+        :param per_principal: The most deliveries one principal has under way.
+        """
+        row, owner = SqlChatAgentOutbox, SqlMcpEventSubscription
+        here = row.workspace_id == current_workspace_id()
+        due = or_(
+            (row.status == self.pending_status) & (row.next_attempt_at <= now_us),
+            (row.status == self.leased_status) & (row.lease_until < now_us),
+        )
+        owned = (owner.workspace_id == row.workspace_id) & (owner.id == row.account_id)
+
+        def _write(session: Session) -> list[OutboxRow]:
+            waiting = session.execute(
+                select(
+                    row.account_id,
+                    owner.principal_id,
+                    func.min(row.next_attempt_at).label("since"),
+                    func.count().label("rows"),
+                )
+                .outerjoin(owner, owned)
+                .where(here, due)
+                .group_by(row.account_id, owner.principal_id)
+            ).all()
+            if not waiting:
+                return []
+            under_way = session.execute(
+                select(row.account_id, owner.principal_id)
+                .outerjoin(owner, owned)
+                .where(here, row.status == self.leased_status, row.lease_until >= now_us)
+            ).all()
+            unreachable = session.execute(
+                select(row.account_id).where(
+                    here,
+                    row.status == self.pending_status,
+                    row.next_attempt_at > now_us,
+                    row.attempts > 0,
+                    row.last_http_code.is_(None),
+                )
+            ).scalars()
+            skip = {item.account_id for item in under_way} | set(unreachable)
+            running = Counter(item.principal_id for item in under_way)
+            ready = [item for item in waiting if item.account_id not in skip]
+            claimed: list[OutboxRow] = []
+            while ready and len(claimed) < limit:
+                item = min(ready, key=lambda each: (running[each.principal_id], each.since))
+                if running[item.principal_id] >= per_principal:
+                    break
+                ready.remove(item)
+                if not _claimable(session, item.account_id, now_us):
+                    continue
+                if item.rows > MAX_WAITING:
+                    _collapse(session, item.account_id, now_us)
+                found = session.execute(
+                    select(row)
+                    .where(here, due, row.account_id == item.account_id)
+                    .order_by(row.sequence)
+                    .limit(1)
+                    .with_for_update(skip_locked=True)
+                ).scalar_one_or_none()
+                if found is None:
+                    continue
+                found.status = self.leased_status
+                found.lease_until = now_us + lease_us
+                found.attempts = found.attempts + 1
+                running[item.principal_id] += 1
+                claimed.append(_to_outbox(found))
+            session.flush()
+            return claimed
+
+        return run_write_transaction(self._session_immediate, "claim_mcp_events", _write)
+
+    def give_up_endpoint(self, lease: OutboxRow, *, now_us: int) -> bool:
+        """Replace a delivery and all that wait behind it by one gap notice."""
+
+        def _write(session: Session) -> bool:
+            row = _leased_outbox_row(session, lease, self.leased_status)
+            if row is None:
+                return False
+            row.status = self.pending_status
+            session.flush()
+            _collapse(session, lease.account_id, now_us)
+            return True
+
+        return run_write_transaction(self._session_immediate, "give_up_mcp_endpoint", _write)
+
     def watermark(self, subscription_id: str, sequence: int) -> int:
         """Up to where everything is settled once the delivery at *sequence* is."""
         with self._session("get_mcp_event_watermark") as session:
@@ -432,17 +532,68 @@ def _mark_gap(session: Session, head: SqlChatAgentOutbox, now_us: int) -> None:
         )
     ).all()
     for subscription_id, event_name in live:
-        session.add(
-            _outbox(
-                event_id=uuid.uuid4().hex,
-                account_id=subscription_id,
-                sequence=head.sequence,
-                event_type=event_name,
-                payload={"message_id": f"msg_gap_{secrets.token_hex(16)}", _GAP: True},
-                status=McpEventStore.pending_status,
-                now_us=now_us,
-            )
+        _queue_gap(session, subscription_id, event_name, head.sequence, now_us)
+
+
+def _queue_gap(
+    session: Session, subscription_id: str, event_name: str, sequence: int, now_us: int
+) -> None:
+    session.add(
+        _outbox(
+            event_id=uuid.uuid4().hex,
+            account_id=subscription_id,
+            sequence=sequence,
+            event_type=event_name,
+            payload={"message_id": f"msg_gap_{secrets.token_hex(16)}", _GAP: True},
+            status=McpEventStore.pending_status,
+            now_us=now_us,
         )
+    )
+
+
+def _claimable(session: Session, subscription_id: str, now_us: int) -> bool:
+    """Lock the subscription and check that no other server delivers to it by now."""
+    locked = session.execute(
+        select(SqlMcpEventSubscription.id)
+        .where(
+            SqlMcpEventSubscription.workspace_id == current_workspace_id(),
+            SqlMcpEventSubscription.id == subscription_id,
+        )
+        .with_for_update(skip_locked=True)
+    ).first()
+    if locked is None:
+        # Held by another claim, or removed: then its leftover rows are still taken.
+        return _subscription_row(session, subscription_id) is None
+    return (
+        session.execute(
+            select(SqlChatAgentOutbox.event_id)
+            .where(
+                SqlChatAgentOutbox.workspace_id == current_workspace_id(),
+                SqlChatAgentOutbox.account_id == subscription_id,
+                SqlChatAgentOutbox.status == McpEventStore.leased_status,
+                SqlChatAgentOutbox.lease_until >= now_us,
+            )
+            .limit(1)
+        ).first()
+        is None
+    )
+
+
+def _collapse(session: Session, subscription_id: str, now_us: int) -> None:
+    """Replace the waiting deliveries by a gap notice in front of them.
+
+    The events stay in the log, so polling from the notice's cursor returns them.
+    """
+    waiting = (
+        SqlChatAgentOutbox.workspace_id == current_workspace_id(),
+        SqlChatAgentOutbox.account_id == subscription_id,
+        SqlChatAgentOutbox.status == McpEventStore.pending_status,
+    )
+    first = session.execute(select(func.min(SqlChatAgentOutbox.sequence)).where(*waiting)).scalar()
+    subscription = _subscription_row(session, subscription_id)
+    session.execute(delete(SqlChatAgentOutbox).where(*waiting))
+    if first is not None and subscription is not None:
+        _queue_gap(session, subscription_id, subscription.event_name, int(first) - 1, now_us)
 
 
 def _start(

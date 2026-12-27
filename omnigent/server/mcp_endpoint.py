@@ -794,6 +794,7 @@ async def _dispatch(
                 app=request.app,
                 principal_id=_caller_id(request, auth_provider),
                 read_only=read_only_requested(request),
+                token_version=request.scope.get("mcp_token_version"),
             )
             return await mcp_events.handle(caller, method, params)
     if method == "initialize":
