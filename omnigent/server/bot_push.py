@@ -45,6 +45,8 @@ import httpx
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch_us
+from omnigent.server import event_catalog
+from omnigent.server.event_catalog import OPT_IN_EVENTS
 from omnigent.stores.bot_push_store import (
     DEAD_LETTER,
     DELIVERED,
@@ -56,23 +58,17 @@ from omnigent.stores.bot_push_store import (
 
 _logger = logging.getLogger(__name__)
 
-APPROVAL_REQUESTED = "approval.requested"
-APPROVAL_RESOLVED = "approval.resolved"
-AWAITING_DECISION = "session.awaiting_decision"
-SESSION_COMPLETED = "session.completed"
-SESSION_FAILED = "session.failed"
-RESULT_READY = "session.result_ready"
-CI_RUN_FINISHED = "ci.run_finished"
+APPROVAL_REQUESTED = event_catalog.APPROVAL_REQUESTED
+APPROVAL_RESOLVED = event_catalog.APPROVAL_RESOLVED
+AWAITING_DECISION = event_catalog.AWAITING_DECISION
+SESSION_COMPLETED = event_catalog.SESSION_COMPLETED
+SESSION_FAILED = event_catalog.SESSION_FAILED
+RESULT_READY = event_catalog.RESULT_READY
+CI_RUN_FINISHED = event_catalog.CI_RUN_FINISHED
+CHAT_MENTION = event_catalog.CHAT_MENTION
+CI_PR_CHECKS_SETTLED = event_catalog.CI_PR_CHECKS_SETTLED
 TEST_EVENT = "bot_push.test"
-EVENT_TYPES = (
-    APPROVAL_REQUESTED,
-    APPROVAL_RESOLVED,
-    AWAITING_DECISION,
-    SESSION_COMPLETED,
-    SESSION_FAILED,
-    RESULT_READY,
-    CI_RUN_FINISHED,
-)
+EVENT_TYPES = event_catalog.DEFAULT_PUSH_EVENTS
 OMNIGENT_SIGNED = "omnigent_signed"
 GROKBOT_ROUTINE = "grokbot_routine"
 CALLBACK_TYPES = (OMNIGENT_SIGNED, GROKBOT_ROUTINE)
@@ -123,6 +119,18 @@ _TICKETS = {
 }
 
 
+def _names_event(events: Iterable[str] | None, event_type: str) -> bool:
+    """Whether a callback for *events* gets *event_type*; ``None`` is the default set."""
+    return event_type in (EVENT_TYPES if events is None else events)
+
+
+def available_events() -> tuple[str, ...]:
+    """Event names a callback may list now; the opt-in ones come with MCP Events."""
+    from omnigent.server import mcp_events
+
+    return EVENT_TYPES + (OPT_IN_EVENTS if mcp_events.enabled() else ())
+
+
 @dataclass(frozen=True)
 class ServerTarget:
     """A server-level ``grokbot_routine`` target from ``bot_push.targets``.
@@ -147,7 +155,7 @@ class ServerTarget:
         return (url, key) if url and key else None
 
     def wants(self, event_type: str, project_id: str | None) -> bool:
-        if self.events is not None and event_type not in self.events:
+        if not _names_event(self.events, event_type):
             return False
         if self.project_ids is None:
             return True
@@ -408,6 +416,7 @@ def publish(
     dedupe_key: str,
     message: str = "",
     location: str | None = None,
+    principal_id: str | None = None,
 ) -> list[str]:
     """Write one outbox row per member bot with a callback and per server target.
 
@@ -416,44 +425,60 @@ def publish(
     owner owns the project.
 
     :param message: Short status for ``grokbot_routine`` (an id, never model text).
+    :param principal_id: The only principal the event is for (a chat mention).
     :returns: The inserted event ids.
     """
+    from omnigent.server import mcp_events
+
+    mcp_events.record(
+        event_type=event_type,
+        project_id=project_id,
+        session_id=session_id,
+        data=data,
+        dedupe_key=dedupe_key,
+        principal_id=principal_id,
+        location=location,
+    )
     active = settings()
-    if not active.enabled or event_type not in EVENT_TYPES:
+    if not active.enabled or event_type not in available_events():
         return []
     store = store_for(location)
     if store is None:
         return []
     now_us = now_epoch_us()
     rows: list[NewOutboxRow] = []
-    if project_id:
+    members: list[Any] = []
+    if principal_id is not None:
+        if principal_id.startswith("agent:"):
+            account = store.get_account(principal_id.removeprefix("agent:"))
+            members = [account] if account is not None and not account.revoked else []
+    elif project_id:
         from omnigent.stores.approval_store import ApprovalStore
 
         members = ApprovalStore(store.storage_location).project_members(
             project_id, include_unscoped=True
         )
-        for member in members:
-            if not member.webhook_url:
-                continue
-            if member.push_events is not None and event_type not in member.push_events:
-                continue
-            rows.append(
-                NewOutboxRow(
-                    event_id=event_id_for(dedupe_key, event_type, member.account_id),
-                    account_id=member.account_id,
+    for member in members:
+        if not member.webhook_url or not _names_event(member.push_events, event_type):
+            continue
+        rows.append(
+            NewOutboxRow(
+                event_id=event_id_for(dedupe_key, event_type, member.account_id),
+                account_id=member.account_id,
+                event_type=event_type,
+                payload=_payload(
+                    target="account",
                     event_type=event_type,
-                    payload=_payload(
-                        target="account",
-                        event_type=event_type,
-                        project_id=project_id,
-                        session_id=session_id,
-                        message=message,
-                        data=data,
-                    ),
-                    next_attempt_at=now_us,
-                )
+                    project_id=project_id,
+                    session_id=session_id,
+                    message=message,
+                    data=data,
+                ),
+                next_attempt_at=now_us,
             )
-    for target in active.targets:
+        )
+    # A mention is for one principal, never for a server-wide target.
+    for target in active.targets if principal_id is None else ():
         if not target.wants(event_type, project_id) or target.endpoint() is None:
             continue
         rows.append(
@@ -505,7 +530,10 @@ def publish_session_event(
     top_level_only: bool = False,
 ) -> list[str]:
     """:func:`publish` for a session lifecycle event, resolving the root project."""
-    if not settings().enabled:
+    from omnigent.server import mcp_events
+
+    events_on = mcp_events.enabled()
+    if not events_on and (not settings().enabled or event_type in OPT_IN_EVENTS):
         return []
     project_id, top_level = session_project(session_id)
     if top_level_only and not top_level:
@@ -795,7 +823,8 @@ def _log_attempt(row: OutboxRow, outcome: str, http_code: int | None, error: str
     )
 
 
-def _client() -> httpx.AsyncClient:
+def callback_client() -> httpx.AsyncClient:
+    """A client for callbacks: no redirects, no proxy from the environment."""
     return httpx.AsyncClient(follow_redirects=False, transport=_transport, trust_env=False)
 
 
@@ -836,7 +865,7 @@ async def send_test_ping(account_id: str, *, location: str | None = None) -> dic
     row = await asyncio.to_thread(store.lease_one, event_id, now_us=now_us, lease_us=_LEASE_US)
     if row is None:
         return {"status": "skipped", "reason": "not_leased", "event_id": event_id}
-    async with _client() as client:
+    async with callback_client() as client:
         status, http_code = await deliver_row(client, store, row, max_attempts=1)
     stored = await asyncio.to_thread(store.get_row, event_id)
     return {
@@ -891,14 +920,17 @@ async def run_once(client: httpx.AsyncClient, store: BotPushStore) -> int:
 async def run_dispatcher(store: BotPushStore) -> None:
     """Deliver until cancelled. Pending rows from before a restart go out first."""
     global _wake_event, _wake_loop
+    from omnigent.server import mcp_event_webhooks
+
     loop = asyncio.get_running_loop()
     wake = asyncio.Event()
     _wake_loop = loop
     _wake_event = wake
     try:
-        async with _client() as client:
+        async with callback_client() as client:
             while True:
                 try:
+                    mcp_event_webhooks.supervise()
                     claimed = await run_once(client, store)
                 except Exception:  # one bad cycle must not stop delivery
                     _logger.exception("bot_push dispatcher cycle failed")
@@ -912,6 +944,7 @@ async def run_dispatcher(store: BotPushStore) -> None:
                 else:
                     wake.clear()
     finally:
+        await mcp_event_webhooks.stop()
         if _wake_event is wake:
             _wake_event = None
             _wake_loop = None

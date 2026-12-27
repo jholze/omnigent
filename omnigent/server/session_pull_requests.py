@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.git_providers import provider_display
+from omnigent.server.pull_request_checks import PullRequestChecks
 from omnigent.server.schemas import SessionPullRequest, SessionPullRequestList
 from omnigent.stores.session_pull_request_store import (
     FetchedState,
@@ -409,6 +410,7 @@ class PullRequestRefresher:
         self._expired_attempts_since_compaction = 0
         self._running: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._closed = False
+        self.checks = PullRequestChecks(self._refresh_once)
 
     def bind(self, refresh: Callable[[str], Awaitable[None]]) -> None:
         """Set how one session is refreshed; failures are logged.
@@ -497,6 +499,7 @@ class PullRequestRefresher:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.checks.aclose()
 
 
 # The app's refresher, for turn ends published outside a request.

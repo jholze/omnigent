@@ -1,4 +1,4 @@
-"""Exact bytes of the two existing callback formats, for receivers that predate MCP Events."""
+"""Exact bytes of the two existing callback formats, with MCP Events off and on."""
 
 from __future__ import annotations
 
@@ -41,6 +41,12 @@ async def _deliver_one(world: World, bot: Bot, event_type: str) -> httpx.Request
     await world.deliver()
     (request,) = world.receivers.requests[bot.port or 0]
     return request
+
+
+@pytest.fixture(autouse=True, params=["events-off", "events-on"])
+def _mcp_events(request: pytest.FixtureRequest) -> None:
+    if request.param == "events-on":
+        request.getfixturevalue("events_on")
 
 
 @pytest.fixture(autouse=True)

@@ -40,6 +40,7 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
+from omnigent.server import mcp_events
 from omnigent.server.agent_account_tokens import consume_mcp_request
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.chat_access import principal_kind
@@ -710,6 +711,7 @@ async def _handle_post(request: Request, auth_provider: AuthProvider | None) -> 
     meta = params.get("_meta")
     if isinstance(meta, dict) and meta.get(_META_PROTOCOL_KEY) == _STATELESS_PROTOCOL:
         request.state.mcp_stateless_protocol = True
+        request.state.mcp_events = mcp_events.requested(params)
     method = message["method"]
     if not has_id and method.startswith("notifications/"):
         return Response(status_code=202)
@@ -739,7 +741,14 @@ async def _answer(
     except _RpcFailure as exc:
         if not has_id:
             return Response(status_code=202)
-        return _rpc_error(message["id"], exc.rpc_code, str(exc))
+        # A client that declares MCP Events speaks the full stateless revision.
+        unknown_method = exc.rpc_code == -32601 and _events_requested(request)
+        status = 404 if unknown_method else 200
+        return _rpc_error(message["id"], exc.rpc_code, str(exc), status=status)
+    except mcp_events.EventsError as exc:
+        if not has_id:
+            return Response(status_code=202)
+        return _rpc_error(message["id"], exc.rpc_code, str(exc), status=exc.status, data=exc.data)
     except ToolFailure as exc:
         if not has_id:
             return Response(status_code=202)
@@ -755,6 +764,8 @@ async def _answer(
         return _rpc_error(message["id"], -32603, "Internal error")
     if not has_id:
         return Response(status_code=202)
+    if _events_requested(request):
+        result = mcp_events.complete_result(method, result)
     response = JSONResponse({"jsonrpc": "2.0", "id": message["id"], "result": result})
     if method == "initialize" and isinstance(result, dict):
         version = result.get("protocolVersion")
@@ -772,15 +783,21 @@ async def _dispatch(
     method: str,
     params: dict[str, Any],
 ) -> Any:
+    if _events_requested(request):
+        if method == "server/discover":
+            return mcp_events.discover_result(
+                _initialize(request, auth_provider, {}), _PROTOCOL_VERSIONS
+            )
+        if method.startswith("events/"):
+            mcp_events.check_headers(request.headers, method, params)
+            caller = mcp_events.EventsCaller(
+                app=request.app,
+                principal_id=_caller_id(request, auth_provider),
+                read_only=read_only_requested(request),
+            )
+            return await mcp_events.handle(caller, method, params)
     if method == "initialize":
-        result = _initialize_result(
-            params,
-            _visible_tools(request, auth_provider),
-            stateless=request_protocol_version(request) == _STATELESS_PROTOCOL,
-        )
-        if _onboarding_enabled(request):
-            result["capabilities"]["resources"] = {"listChanged": False}
-        return result
+        return _initialize(request, auth_provider, params)
     if method == "ping":
         return {}
     if method.startswith("notifications/"):
@@ -815,6 +832,30 @@ async def _dispatch(
     if method == "tools/call":
         return await _perform_call(request, auth_provider, params)
     raise _RpcFailure(-32601, f"Method not found: {method}")
+
+
+def _events_requested(request: Request) -> bool:
+    """Whether this request may use MCP Events, decided once when it is read."""
+    return bool(getattr(request.state, "mcp_events", False))
+
+
+def _initialize(
+    request: Request, auth_provider: AuthProvider | None, params: Mapping[str, Any]
+) -> dict[str, Any]:
+    result = _initialize_result(
+        params,
+        _visible_tools(request, auth_provider),
+        stateless=request_protocol_version(request) == _STATELESS_PROTOCOL,
+    )
+    if _onboarding_enabled(request):
+        result["capabilities"]["resources"] = {"listChanged": False}
+    if (
+        result["protocolVersion"] == _STATELESS_PROTOCOL
+        and mcp_events.declares_extension(params.get("capabilities"))
+        and mcp_events.enabled()
+    ):
+        mcp_events.add_capability(result)
+    return result
 
 
 def _instructions(tools: list[dict[str, Any]]) -> str:
@@ -1846,11 +1887,18 @@ def _capped_payload(
     return envelope, encode(envelope)
 
 
-def _rpc_error(rpc_id: Any, code: int, message: str, *, status: int = 200) -> JSONResponse:
-    return JSONResponse(
-        {"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}},
-        status_code=status,
-    )
+def _rpc_error(
+    rpc_id: Any,
+    code: int,
+    message: str,
+    *,
+    status: int = 200,
+    data: Mapping[str, Any] | None = None,
+) -> JSONResponse:
+    error: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        error["data"] = dict(data)
+    return JSONResponse({"jsonrpc": "2.0", "id": rpc_id, "error": error}, status_code=status)
 
 
 class _InProcessApp:
