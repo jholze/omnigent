@@ -2086,6 +2086,76 @@ def test_delete_user_revokes_durable_authority(accounts_app: TestClient, db_uri:
     assert alice.get("/auth/me").status_code == 401
 
 
+def test_agent_accounts_end_with_their_owner(
+    accounts_app: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Agent accounts survive a password reset and end when their owner is deleted."""
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", "test-chat-agent-secret")
+    admin = _login(accounts_app, "admin", "admin-pw-12345")
+
+    def register() -> TestClient:
+        invite = admin.post("/auth/invite", json={}).json()["token"]
+        alice = TestClient(accounts_app.app)
+        response = alice.post(
+            "/auth/register",
+            json={"invite": invite, "username": "alice", "password": "alice-pw-1234"},
+        )
+        assert response.status_code == 200, response.text
+        return alice
+
+    def issue_token(owner: TestClient, handle: str) -> str:
+        response = owner.post(
+            "/v1/agent-accounts", json={"display_name": "Helper", "handle": handle}
+        )
+        assert response.status_code == 201, response.text
+        return response.json()["token"]
+
+    def status(token: str) -> int:
+        caller = TestClient(accounts_app.app, headers={"Authorization": f"Bearer {token}"})
+        return caller.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "ping"}).status_code
+
+    alice_token = issue_token(register(), "alice-helper")
+    admin_token = issue_token(admin, "admin-helper")
+    assert admin.post("/auth/users/alice/reset").status_code == 200
+    assert status(alice_token) == 200
+
+    assert admin.delete("/auth/users/alice").status_code == 204
+    assert status(alice_token) == 401
+    alice = register()
+    assert status(alice_token) == 401
+    assert alice.get("/v1/agent-accounts").json() == []
+    assert status(admin_token) == 200
+
+
+@pytest.mark.parametrize("path", ["password", "passwordless", "google"])
+def test_assigning_a_deleted_username_revokes_leftover_agent_accounts(
+    accounts_app: TestClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """An agent account still active under a deleted name ends when the name is assigned."""
+    from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
+
+    del accounts_app
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", "test-chat-agent-secret")
+    store = SqlAlchemyAccountStore(db_uri)
+    chat = SqlAlchemyChatStore(db_uri)
+    name = "alice@example.com"
+    store.create_user_with_password(name, "hash")
+    assert store.delete_user(name) is True
+    for owner in (name, "admin"):
+        chat.create_agent_account(owner, "Helper", f"{owner.split('@')[0]}-helper")
+
+    if path == "password":
+        store.create_user_with_password(name, "hash")
+    elif path == "passwordless":
+        store.create_passwordless_user(name)
+    else:
+        identity = {"issuer": "https://idp.example.com", "subject": "s1", "email": name}
+        store.issue_bind_nonce("nonce", **identity, expires_at=100)
+        assert store.consume_bind_and_create(jti="nonce", **identity, now=1) == "ok"
+
+    assert [account.owner_id for account in chat.list_active_agent_accounts()] == ["admin"]
+
+
 def test_change_own_password_round_trip(accounts_app: TestClient) -> None:
     """POST /auth/users/me/password rotates the password.
 
