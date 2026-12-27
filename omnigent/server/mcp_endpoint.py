@@ -67,6 +67,11 @@ from omnigent.server.mcp_idempotency import (
     payload_hash,
 )
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
+from omnigent.server.mcp_progress import (
+    TurnProgress,
+    requested_progress_token,
+    respond_with_progress,
+)
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
     ALIAS_PROPERTIES,
@@ -711,6 +716,24 @@ async def _handle_post(request: Request, auth_provider: AuthProvider | None) -> 
     limited = await _guard_agent_call(request, auth_provider, method, params, message.get("id"))
     if limited is not None:
         return limited
+    answer = _answer(request, auth_provider, message, params, has_id=has_id)
+    token = requested_progress_token(request, method, params) if has_id else None
+    if token is None:
+        return await answer
+    progress = request.state.mcp_progress = TurnProgress()
+    return await respond_with_progress(progress, token, message["id"], answer)
+
+
+async def _answer(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    message: Mapping[str, Any],
+    params: dict[str, Any],
+    *,
+    has_id: bool,
+) -> Response:
+    """Run one valid JSON-RPC message and build its JSON response."""
+    method = message["method"]
     try:
         result = await _dispatch(request, auth_provider, method, params)
     except _RpcFailure as exc:
@@ -2823,7 +2846,11 @@ async def _wait_for_client(request: Request, waiter: asyncio.Future[Any], timeou
 
 
 async def _watch_posted(
-    api: _Api, session_id: str, post: Callable[[], Awaitable[Any]], budget_s: float
+    api: _Api,
+    session_id: str,
+    post: Callable[[], Awaitable[Any]],
+    budget_s: float,
+    progress: TurnProgress | None = None,
 ) -> dict[str, Any]:
     """Read-check the session, subscribe, run ``post``, then read until the turn ends.
 
@@ -2839,7 +2866,7 @@ async def _watch_posted(
         raise ToolFailure("client disconnected")
     state = _TurnState()
     ready = asyncio.Event()
-    task = asyncio.create_task(_pump_live_events(session_id, state, ready))
+    task = asyncio.create_task(_pump_live_events(session_id, state, ready, progress))
     accepted: Any = None
     timed_out = False
     post_error: ToolFailure | None = None
@@ -2890,6 +2917,7 @@ async def _watch_turn(
     api: _Api, session_id: str, body: dict[str, Any], budget_s: float
 ) -> dict[str, Any]:
     """Read-check the session, subscribe, post the message, then read until the turn ends."""
+    progress: TurnProgress | None = getattr(api._request.state, "mcp_progress", None)
 
     async def post() -> Any:
         accepted = await api.call("POST", f"{_session_path(session_id)}/events", body)
@@ -2899,12 +2927,19 @@ async def _watch_turn(
         api._request.state.mcp_delivered = unwatched.to_result(accepted, False) | {
             "next": "poll get_session_items"
         }
+        if progress is not None:
+            progress.delivered()
         return accepted
 
-    return await _watch_posted(api, session_id, post, budget_s)
+    return await _watch_posted(api, session_id, post, budget_s, progress)
 
 
-async def _pump_live_events(session_id: str, state: _TurnState, ready: asyncio.Event) -> None:
+async def _pump_live_events(
+    session_id: str,
+    state: _TurnState,
+    ready: asyncio.Event,
+    progress: TurnProgress | None = None,
+) -> None:
     from omnigent.runtime import session_stream
 
     events = session_stream.subscribe(session_id, ready_event={"type": "session.heartbeat"})
@@ -2918,6 +2953,13 @@ async def _pump_live_events(session_id: str, state: _TurnState, ready: asyncio.E
                 ready.set()
                 continue
             state.observe(event)
+            if progress is not None:
+                progress.observe(
+                    _flatten_event(event),
+                    started=state.turn_started,
+                    status=state.status,
+                    needs_input=state.needs_input is not None,
+                )
             if state.done:
                 return
     finally:

@@ -108,7 +108,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `get_session` | One session, without the embedded transcript |
 | `get_session_items` | Newest 30 items by default, text truncated |
 | `create_session` | `POST /v1/sessions`. `agent_id` or `agent_name`, plus optional `host_id`, `workspace`, `git` (worktree options — see below), `no_worktree` (opt out of the server's default worktree), `model_override` (LLM model for the session), and `message`. Dry-run unless `confirm` is true. Takes an [`idempotency_key`](#safe-retries-with-idempotency_key), as do `send_message`, `automation_create`, and `automation_run_now` |
-| `send_message` | `POST /v1/sessions/{id}/events` with `type: "message"` and an `input_text` block. `wait: true` reads the live stream until `session.status` is `idle` or `failed`, an elicitation arrives (`needs_input`), or `timeout_seconds` (default 120) |
+| `send_message` | `POST /v1/sessions/{id}/events` with `type: "message"` and an `input_text` block. `wait: true` reads the live stream until `session.status` is `idle` or `failed`, an elicitation arrives (`needs_input`), or `timeout_seconds` (default 120). Can send [progress](#progress-while-send_message-waits) meanwhile |
 | `interrupt_turn`, `stop_session` | `{type: "interrupt"}` / `{type: "stop_session"}` on the events route. Dry-run unless `confirm` is true |
 | `get_elicitation` | `GET .../elicitations/{elicitation_id}` |
 | `answer_elicitation` | `POST .../elicitations/{id}/resolve`. `approve`/`deny` map to `accept`/`decline`. `text` is sent as `content.text`. `wait: true` subscribes to the live stream before the verdict and reads until the turn ends |
@@ -401,6 +401,76 @@ turns this off. The two `automation_*` tools are only protected with a key.
 * A waited turn that ends with `status: "failed"` is an error, so the same call sends the message again.
 * A replay does not count against the [limits per tool](#rate-limits-per-tool). The audit row records `idempotent_replay=true`.
 * Results live in the server process: at most 1,000 with a key and 1,000 without, the least recently used dropped first. They are gone after a restart, and several server processes do not share them.
+
+### Progress while `send_message` waits
+
+A turn can take minutes. With `wait: true`, a client can get short progress messages over
+that time instead of silence, which also keeps proxies from closing the connection. A call
+opts in with both of these:
+
+* the header `Accept` names `text/event-stream` (a wildcard such as `*/*` does not count)
+* `params._meta.progressToken` is a string or an integer
+
+The response is then `Content-Type: text/event-stream`: `notifications/progress` events
+first, and the JSON-RPC response as the last event. Without either one, the response is the
+same single JSON object as before. Other tools always answer with JSON.
+
+```bash
+curl -N http://127.0.0.1:6767/mcp \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+        "name":"send_message","_meta":{"progressToken":"review-1"},
+        "arguments":{"session_id":"<id>","text":"Review the diff","wait":true,"timeout_seconds":600,"confirm":true}}}'
+```
+
+```text
+event: message
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"review-1","progress":1,"message":"turn running (0s elapsed, 0 items)"}}
+
+event: message
+data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"review-1","progress":2,"message":"tool call 1 started (4s elapsed, 1 item)"}}
+
+event: message
+data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"…"}]}}
+```
+
+* A message comes when the turn changes its status, when a tool call starts or finishes, and after 15 seconds without another message. `progress` goes up by one each time; there is no `total`.
+* A message is one of `sending the message`, `waiting for the turn to start`, `session launching`, `turn running`, `waiting for background work`, `awaiting approval`, `turn finished`, `turn failed`, `tool call N started`, or `tool call N finished`, plus the seconds and the number of items so far. Names of tools, arguments, output, replies, and error texts are never in it.
+* A client that reads slowly loses the oldest messages once 100 are waiting, never the result.
+* A call that ends before any progress, such as a dry run or a refused call, sends only its result event. `Retry-After` is a header there too.
+* If the client disconnects, the server stops waiting and closes its subscription. The agent's turn goes on. Read it with `get_session_items`, or repeat the call, see [Safe retries](#safe-retries-with-idempotency_key). To end the turn itself, call `interrupt_turn`.
+* The events have no ids, so a stream cannot be resumed with `Last-Event-ID`.
+* Progress does not extend `timeout_seconds`.
+
+### Readiness for MCP Tasks (SEP-2663)
+
+[SEP-2663](https://modelcontextprotocol.io/seps/2663-tasks-extension) lets a server answer a
+long `tools/call` with a task that the client then polls. This server does **not** implement
+`tasks/*` yet; it waits until the client SDKs no longer call their support experimental. This
+note records how the existing tools map to it. Clients can already work this way today: call
+`send_message` without `wait`, then poll.
+
+| Tasks | Omnigent today |
+| --- | --- |
+| `CreateTaskResult` for `tools/call` | `send_message` without `wait`: the answer comes as soon as the message is stored |
+| `taskId` | `session_id` plus the turn. The turn is the `item_id` or `pending_id` that `send_message` returns; while it runs, `get_session` shows it as `active_response_id` |
+| `tasks/get` | `get_session` for the status, `get_session_items` for the reply |
+| `working` | `status` `launching`, `running`, or `waiting` |
+| `input_required` with `inputRequests` | An open elicitation: `needs_input` of a waiting call, or `get_elicitation` |
+| `completed` with `result` | `status` `idle` after the turn; `result` is what the waiting call returns today |
+| `completed` with `isError: true` in `result` | `status` `failed`. The task status `failed` is only for JSON-RPC errors |
+| `tasks/update` with `inputResponses` | `answer_elicitation` |
+| `tasks/cancel` | `interrupt_turn` |
+| `statusMessage` | The progress messages above. Tasks do not use `notifications/progress` |
+| `pollIntervalMs` | 15,000, the interval of the heartbeat |
+
+What a later implementation has to add:
+
+* An opaque `taskId` that stands for the session and the turn, with the same access check as `get_session` on every request.
+* A stored outcome per turn. `get_session` has the status of the session, not of an earlier turn, and a message sent while a turn runs waits for the next one.
+* A task only for clients that declare `io.modelcontextprotocol/tasks` in the `_meta` of that request. All others keep today's answers.
+* `resultType` and `server/discover`, which this endpoint does not have yet (see [Protocol versions](#protocol-versions)).
 
 ### Git worktrees and `create_session`
 
