@@ -3652,8 +3652,8 @@ class SqlMcpEventSubscription(OmnigentBase):
     ``id`` is derived from ``(principal_id, url, event_name, arguments)``.
     ``project_id`` and ``session_id`` repeat ``arguments`` so matching stays in
     SQL. The signing secrets are encrypted. Times are epoch microseconds.
-    ``account_generation`` is that of a person's account, so a password reset or
-    a new account with the same name ends the subscription.
+    ``account_generation`` binds it to a person's account generation, or to an
+    agent account's token version and its owner's account.
     """
 
     __tablename__ = "mcp_event_subscriptions"

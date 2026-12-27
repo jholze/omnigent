@@ -24,6 +24,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.server import bot_push, mcp_event_webhooks, mcp_events
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.stores import mcp_event_store
 from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore, encode_project_ids
 from tests.server.auto_approvals.mcp_events_kit import (
@@ -416,6 +417,18 @@ async def test_a_rotated_token_ends_the_subscription(world: World) -> None:
     completed(world, "turn-2")
     await deliver_events(world)
     assert json.loads(sent(world)[-1].content)["data"]["response_id"] == "turn-2"
+
+
+async def test_a_subscription_ends_when_the_owner_account_is_replaced(world: World) -> None:
+    bot = world.make_bot("owned", callback=False)
+    await subscribe(Events(world, token=bot.token))
+    completed(world, "turn-1")
+    users = SqlAlchemyAccountStore(world.db_uri)
+    assert users.delete_user(JENS)
+    users.create_user_with_password(JENS, "another-password-hash")
+    await deliver_events(world)
+    assert [json.loads(request.content)["type"] for request in sent(world)] == ["terminated"]
+    assert count(world, SqlMcpEventSubscription) == 0
 
 
 async def test_credentials_replaced_during_a_request_cannot_subscribe(world: World) -> None:

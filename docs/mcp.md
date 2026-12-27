@@ -846,7 +846,7 @@ address, which is checked again and pinned for every delivery. Redirects are not
 * A failed delivery is tried 5 times, usually within 15 minutes; 410 and 413 end it at once. Each subscription gets one event at a time, and a failed one can arrive after later ones.
 * While an endpoint cannot be reached or does not answer within 5 seconds, its later events wait for the next try. After the fifth try, one `gap` replaces everything that waits. The same happens when more than 1000 events wait. Other subscribers are not held up.
 * `cursor` in the body is safe to resume from: everything before it is settled.
-* Besides events, `{"type": "gap", "cursor": …}` says that events were missed; poll from its cursor to get those that are still in the log. `{"type": "terminated", "error": …}` says that the subscriber lost its access and the subscription is removed. That also happens after a password reset or a token rotation, and when a bot becomes an `observer`; subscribe again with the new credentials.
+* Besides events, `{"type": "gap", "cursor": …}` says that events were missed; poll from its cursor to get those that are still in the log. `{"type": "terminated", "error": …}` says that the subscriber lost its access and the subscription is removed. That also happens after a password reset or a token rotation, when a bot becomes an `observer`, and when the account it belongs to is replaced.
 
 **For existing webhook receivers.** Nothing changes for `bot_push` and manager webhook callbacks:
 same body, headers, secrets, and event names. The new event types reach a bot-push callback only
