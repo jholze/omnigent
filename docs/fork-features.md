@@ -36,6 +36,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 |---|---|---|---|
 | Automation tools | `automation_create/list/get/update/delete/run_now/runs_list` over `/v1/scheduled-tasks`; listed only when `/v1/scheduled-tasks` is mounted and enabled for the caller | (requires automations enabled on the server) | [docs/mcp.md](mcp.md) |
 | Session nesting | `parent_session_id` on `create_session`; result queued in parent inbox | — | [docs/mcp.md](mcp.md#sub-agent-additions-fork) |
+| Progress streaming | `send_message` with `wait: true` sends `notifications/progress` over SSE until the turn ends, then the result; messages have only status, seconds, and counters | `Accept: text/event-stream` plus `_meta.progressToken` on the call | [docs/mcp.md](mcp.md#progress-while-send_message-waits) |
 | Stall field | `list_sessions` rows include `stalled` boolean | — | [docs/mcp.md](mcp.md#stall-detection) |
 
 ### Agent accounts and admin
