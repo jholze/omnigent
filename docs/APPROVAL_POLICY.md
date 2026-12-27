@@ -236,6 +236,8 @@ and a claim takes only as many rows as fit in that lease.
 | `session.completed` | A turn finished |
 | `session.failed` | A turn failed (error code only) |
 | `session.result_ready` | The final assistant message of a top-level session has a `RESULT` block |
+| `session.stalled` | A running turn made no progress for the stall threshold (default 300 s) |
+| `session.recovered` | A stalled turn made progress again |
 | `bot_push.test` | Sent once when onboarding becomes active |
 
 Payloads carry ids, the class, `rule_id`, the tool name, and a structured

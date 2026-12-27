@@ -1035,3 +1035,21 @@ async def test_default_project_members_excludes_unscoped_accounts(world: World) 
     assert default == explicit == {scoped.account_id}
     assert outsider.account_id not in wide
     assert wide == {scoped.account_id, unscoped.account_id}
+
+
+async def test_stalled_and_recovered_reach_member_bots_once_per_anchor(world: World) -> None:
+    """A quiet running turn pushes session.stalled and session.recovered to project bots."""
+    bot = world.make_bot("stall-bot")
+    bot_push.configure(world.db_uri)
+    try:
+        session_outbox.record_session_stalled(
+            session_id=world.session_id, anchor_ms=1000, seconds_since_last_event=301.0
+        )
+        session_outbox.record_session_stalled(
+            session_id=world.session_id, anchor_ms=1000, seconds_since_last_event=330.0
+        )
+        session_outbox.record_session_recovered(session_id=world.session_id, anchor_ms=1000)
+    finally:
+        bot_push.configure(None)
+    types = sorted(r.event_type for r in world.deliveries(bot))
+    assert types == ["session.recovered", "session.stalled"]
