@@ -2,15 +2,17 @@ import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { Agent as HttpAgent, validateHeaderName, validateHeaderValue } from "node:http";
 import { Agent as HttpsAgent } from "node:https";
+import { createRequire } from "node:module";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import type { Plugin, ProxyOptions } from "vite";
+import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
 import { shikiManualChunk } from "./vite.shiki";
 import { streamdownManualChunk } from "./vite.streamdown";
 import { devServerWorkerExports, workerBuildOptions } from "./vite.workerExports";
+import { withReactOverride } from "./vite.reactOverride";
 
 // Databricks workspace-hosted omnigent is mounted behind the api-proxy at this
 // path; a local / self-hosted server mounts at the root. Mirrors the Python
@@ -333,7 +335,7 @@ function safariLookbehindWorkarounds(): Plugin {
   };
 }
 
-export default defineConfig(({ command, mode }) => ({
+const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
   // Relative asset base for production builds so the SPA can be served under
   // any path prefix (e.g. code-server's `/proxy/6767/`), decided purely at
   // server runtime via OMNIGENT_WEB_BASE_PATH — no separate build needed per
@@ -421,4 +423,12 @@ export default defineConfig(({ command, mode }) => ({
       },
     },
   },
-}));
+});
+
+// The optional React 19 loader needs a distinct React 18 base runtime.
+const reactVersion: string = createRequire(import.meta.url)("react/package.json").version;
+export default defineConfig((env) =>
+  reactVersion.startsWith("18.")
+    ? withReactOverride(appConfig(env), env, __dirname)
+    : appConfig(env),
+);

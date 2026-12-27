@@ -1068,6 +1068,8 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
           ? (rawArgs as Record<string, unknown>)
           : {},
+      macChromeEligible: data.mac_chrome_eligible === true,
+      boundDevice: typeof data.bound_device === "string" ? data.bound_device : null,
     } satisfies BrowserActionRequestEvent;
   }
 
@@ -1310,6 +1312,7 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
       type: "tool_result",
       callId: String(rec.call_id ?? ""),
       output: String(rec.output ?? ""),
+      ...(rec.cancelled === true ? { cancelled: true } : {}),
       itemId,
       responseId,
     } satisfies ToolResult;

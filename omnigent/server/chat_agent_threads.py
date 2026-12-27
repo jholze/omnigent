@@ -1034,7 +1034,7 @@ async def _maybe_forward_bot_reply(
     ):
         await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
         return
-    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.auth import LEVEL_EDIT, level_satisfies
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     level = await asyncio.to_thread(
@@ -1042,7 +1042,7 @@ async def _maybe_forward_bot_reply(
         account.owner_id,
         session_id,
     )
-    if not isinstance(level, int) or level < LEVEL_EDIT:
+    if not isinstance(level, int) or not level_satisfies(level, LEVEL_EDIT):
         await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
         return
     owner_name = await asyncio.to_thread(
@@ -1146,7 +1146,7 @@ async def _forward_reply(
     ``[Bot (Owner)] text`` with the owner's rights. Below EDIT the reply is
     ``not_forwarded``; a failed delivery is ``failed`` so it can be retried.
     """
-    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.auth import LEVEL_EDIT, level_satisfies
 
     account = None
     principal = message.author_id
@@ -1163,7 +1163,7 @@ async def _forward_reply(
         ):
             await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
             return "not_forwarded"
-    if await _session_level(chat_store, principal, session_id) < LEVEL_EDIT:
+    if not level_satisfies(await _session_level(chat_store, principal, session_id), LEVEL_EDIT):
         await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
         return "not_forwarded"
     name = await asyncio.to_thread(

@@ -57,3 +57,40 @@ The 2026-12-19 sync records v0.25.0 as the merge base (`git merge -s ours v0.25.
 | Lead REST launcher, session-bot prototype, session chat storage | Unchanged | RETIRE (unchanged, still open) | Remove per the earlier audit | S |
 
 Open upstream hotspots: #12489, #13943, #11946 (usage limits vs our pre-check), #15029 (read-only tool flag vs approval classification), #11241 (owner-controlled session messages vs team chat and session wake), #16451 (Codex sub-agents inherit approve mode), #18427, #15314, #18611 (worktrees), #17792 (idempotency).
+
+## Reconciliation 2026-12-26
+
+Integration review of `6421b934fa..2df7369965` (493 commits) against fork `4e4444d4ba`. All rows dated 2026-12-26. Links identify related boundaries, not confirmed conflicts. UPSTREAM denotes a submission candidate. Each deferred code change needs its own branch and worktree after sync.
+
+| Customization | Upstream change | Classification | Concrete next step | Effort |
+| --- | --- | --- | --- | --- |
+| Fork workflow, CI, rollback and drafts | [#19478](https://github.com/omnigent-ai/omnigent/pull/19478) | KEEP | Retain both CI lanes and check isolated port retries. | S |
+| Lead and UX agents, role presets, tool budgets | [#18916](https://github.com/omnigent-ai/omnigent/pull/18916) | KEEP | Check role automation grants against installed worker policies. | S |
+| Team Chat channels, DMs, mentions, bot threads, WS and UI (ADRs 1–3, 5–8) | [#17524](https://github.com/omnigent-ai/omnigent/pull/17524) | ADAPT | Use `level_satisfies` for grants. COMMENT stores 5 but ranks below EDIT. Test posting and thread launch separately. | M |
+| Agent accounts, admin CLI, principals, onboarding (ADRs 4, 10–11) | [#18746](https://github.com/omnigent-ai/omnigent/pull/18746) | ADAPT | Test parent depth limits and revoked project grants across bot and owner reads. | M |
+| MCP catalog, security fixes and bot allowlist (ADR 9) | [#19383](https://github.com/omnigent-ai/omnigent/pull/19383) | ADAPT | Pass caller context through scoped reads and verify cross-project denial. | M |
+| Automation adapters and Run now | [#19017](https://github.com/omnigent-ai/omnigent/pull/19017) | ADAPT | Respect managed watcher locks and check replay against open #17792. | M |
+| Approval policy, escalation and child answers (ADR 12) | [#18990](https://github.com/omnigent-ai/omnigent/pull/18990) | ADAPT | Use `sys_session_answer_question` with generation for informational questions only. Retain approval checks and race human and parent answers. | L |
+| Native approval retries and inheritance | [#18922](https://github.com/omnigent-ai/omnigent/pull/18922), [#18926](https://github.com/omnigent-ai/omnigent/pull/18926), [#16451](https://github.com/omnigent-ai/omnigent/pull/16451) | ADAPT | Assert one card and one escalation across reconnect and inherited mode. | M |
+| Manager webhook, public URL, bot push and outboxes | [#18753](https://github.com/omnigent-ai/omnigent/pull/18753), [#18870](https://github.com/omnigent-ai/omnigent/pull/18870) | EXTEND | Compare project-plane backoff with signed delivery. Preserve event IDs and public links. | M |
+| Google login and desktop handoff | [#18723](https://github.com/omnigent-ai/omnigent/pull/18723) | KEEP | Verify desktop identity continuity after shared auth changes. | S |
+| Learned routing, outcomes and reasoning effort | [#19193](https://github.com/omnigent-ai/omnigent/pull/19193) | ADAPT | Invalidate incompatible effort on harness switch and replay labelled outcomes. | M |
+| Quota precheck and failover chains | [#12489](https://github.com/omnigent-ai/omnigent/pull/12489), [#13943](https://github.com/omnigent-ai/omnigent/pull/13943) | EXTEND | Both PRs are open. Consume host windows once available and assign one dispatch retry owner. | M |
+| Worktree defaults, write guard and cleanup | [#18427](https://github.com/omnigent-ai/omnigent/pull/18427), [#15314](https://github.com/omnigent-ai/omnigent/pull/15314) | EXTEND | Both PRs are open. Test opt-out and sibling roots before adopting failed checkout cleanup. | M |
+| Session nesting, archive, inbox and wake | [#18927](https://github.com/omnigent-ai/omnigent/pull/18927), [#19216](https://github.com/omnigent-ai/omnigent/pull/19216) | ADAPT | Check actor attribution, restored children and exactly one parent notification. | M |
+| Independent sibling sessions | [#17524](https://github.com/omnigent-ai/omnigent/pull/17524) | KEEP | Check that grouping grants no parent answer rights. | S |
+| Stall watchdog, buffered input and MCP stalled field | [#18967](https://github.com/omnigent-ai/omnigent/pull/18967) | KEEP | Exercise pending reminders alongside interrupt and blocked cards. | S |
+| CI progress and disconnected reporter | [#18514](https://github.com/omnigent-ai/omnigent/pull/18514) | UPSTREAM | Compare server observations with external suite events before proposing the reporter. | M |
+| ECC policies, pin checks and advisory skills | [#18934](https://github.com/omnigent-ai/omnigent/pull/18934) | KEEP | Retain pin checks and verify linked commands stay in the repository. | S |
+| macOS reproduction transport | [range](https://github.com/omnigent-ai/omnigent/compare/6421b934fa...2df7369965) | UPSTREAM | Transport unchanged. Isolate long socket path regression coverage. | S |
+| Native runtime, listener and process fixes | [#19241](https://github.com/omnigent-ai/omnigent/pull/19241), [#18932](https://github.com/omnigent-ai/omnigent/pull/18932) | ADAPT | Recheck descriptor inheritance and child enumeration independently. | M |
+| Event idempotency, rate-limit errors and retry lint | [#17792](https://github.com/omnigent-ai/omnigent/pull/17792) | KEEP | Open automation proposal covers Run now only. Preserve event keys and bound combined retries. | S |
+| React 19 runtime and test aliases | [#18867](https://github.com/omnigent-ai/omnigent/pull/18867) | ADAPT | Enable the optional loader only on React 18. The fork builds directly on React 19. | M |
+| Provider sandbox profiles | [#19125](https://github.com/omnigent-ai/omnigent/pull/19125), [#19116](https://github.com/omnigent-ai/omnigent/pull/19116) | EXTEND | Reuse shipped harness validation on import and resume while retaining provider access checks. | M |
+| Chrome DevTools MCP and project MCP defaults | [#18476](https://github.com/omnigent-ai/omnigent/pull/18476), [#19292](https://github.com/omnigent-ai/omnigent/pull/19292) | ADAPT | Check Mac browser tool overlap and honor native project server opt-out. | M |
+| Lead REST launcher and session-bot prototype | [range](https://github.com/omnigent-ai/omnigent/compare/6421b934fa...2df7369965) | RETIRE | Check callers and archive requirements before removal. | S |
+| Legacy in-session chat storage | [range](https://github.com/omnigent-ai/omnigent/compare/6421b934fa...2df7369965) | RETIRE | Keep migrations and mark historical requirements as superseded. | S |
+
+Open upstream watchlist on 2026-12-26 ([issue and PR tracker](https://github.com/omnigent-ai/omnigent/issues)) — usage #11946, read-only metadata #15029, session messaging #11241, worktree permissions #18525/#18529 and SDK #18611, live effort #18582/#18602, MCP defaults #17671/#17930, refresh #18137 and bundle validation #19295. No direct title match for role presets, tool budget or Chrome DevTools.
+
+**Resolved review finding (#17524).** Chat thread creation, forwarding, parent authorization and linked grants use `level_satisfies`. Linked account maxima use `level_rank`. The permission matrix covers READ, COMMENT, EDIT, MANAGE and OWNER.

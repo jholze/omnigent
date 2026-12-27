@@ -82,6 +82,7 @@ from omnigent.tools.builtins.session_projects import (
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
 from omnigent.tools.builtins.spaces import SPACE_TOOLS
 from omnigent.tools.builtins.spawn import (
+    SysSessionAnswerQuestionTool,
     SysSessionArchiveTool,
     SysSessionCloseTool,
     SysSessionCreateTool,
@@ -138,6 +139,7 @@ __all__ = [
     "SysScheduledTaskListTool",
     "SysScheduledTaskUpdateTool",
     "SysSessionAnswerChildTool",
+    "SysSessionAnswerQuestionTool",
     "SysSessionArchiveTool",
     "SysSessionCloseTool",
     "SysSessionCompactTool",
