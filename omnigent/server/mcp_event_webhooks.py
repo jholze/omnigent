@@ -92,7 +92,7 @@ async def subscribe(caller: EventsCaller, params: Mapping[str, Any]) -> dict[str
     cursor, max_age_us = mcp_events.parse_cursor(params), mcp_events.parse_max_age_us(params)
     ttl_ms = _parse_ttl(params)
     principal_id = _require_principal(caller)
-    await asyncio.to_thread(mcp_events.authorize, caller, wanted)
+    access = await asyncio.to_thread(mcp_events.authorize, caller, wanted)
     if await asyncio.to_thread(bot_push.callback_url_rejected, url):
         raise EventsError(INVALID_PARAMS, "delivery.url must be https with a public host")
     store = mcp_events.store_for()
@@ -111,6 +111,7 @@ async def subscribe(caller: EventsCaller, params: Mapping[str, Any]) -> dict[str
             Subscription(
                 id=subscription_id,
                 principal_id=principal_id,
+                account_generation=access.account_generation,
                 event_name=wanted.name,
                 url=url,
                 project_id=wanted.project_id,
@@ -374,7 +375,7 @@ def _build(store: McpEventStore, row: OutboxRow) -> bot_push.CallbackRequest | S
     if subscription is None or subscription.refresh_before <= now_us:
         return None
     viewer = mcp_events.viewer_for(_app, subscription.principal_id)
-    if viewer is None:
+    if viewer is None or viewer.account_generation != subscription.account_generation:
         return subscription
     keys = _keys(subscription, now_us)
     if not keys or bot_push.callback_url_rejected(subscription.url):

@@ -3652,6 +3652,8 @@ class SqlMcpEventSubscription(OmnigentBase):
     ``id`` is derived from ``(principal_id, url, event_name, arguments)``.
     ``project_id`` and ``session_id`` repeat ``arguments`` so matching stays in
     SQL. The signing secrets are encrypted. Times are epoch microseconds.
+    ``account_generation`` is that of a person's account, so a password reset or
+    a new account with the same name ends the subscription.
     """
 
     __tablename__ = "mcp_event_subscriptions"
@@ -3665,6 +3667,7 @@ class SqlMcpEventSubscription(OmnigentBase):
     )
     id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
     principal_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    account_generation: Mapped[str | None] = mapped_column(String(32), nullable=True)
     event_name: Mapped[str] = mapped_column(String(32), nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)

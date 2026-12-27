@@ -109,6 +109,7 @@ class Subscription:
 
     id: str
     principal_id: str
+    account_generation: str | None
     event_name: str
     url: str
     project_id: str | None
@@ -275,6 +276,7 @@ class McpEventStore(BotPushStore):
                     row.secret_rotated_at = now_us
                     row.secret = wanted.secret
                 row.refresh_before = wanted.refresh_before
+                row.account_generation = wanted.account_generation
                 return SubscribeOutcome(_watermark(session, wanted.id, head.sequence), False)
             _drop_expired(session, wanted.principal_id, now_us)
             if _live_count(session, wanted.principal_id) >= limit:
@@ -283,6 +285,7 @@ class McpEventStore(BotPushStore):
                 SqlMcpEventSubscription(
                     id=wanted.id,
                     principal_id=wanted.principal_id,
+                    account_generation=wanted.account_generation,
                     event_name=wanted.event_name,
                     url=wanted.url,
                     project_id=wanted.project_id,
@@ -641,6 +644,7 @@ def _to_subscription(row: SqlMcpEventSubscription) -> Subscription:
     return Subscription(
         id=row.id,
         principal_id=row.principal_id,
+        account_generation=row.account_generation,
         event_name=row.event_name,
         url=row.url,
         project_id=row.project_id,

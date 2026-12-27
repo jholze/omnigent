@@ -189,12 +189,15 @@ class Viewer:
     :param user_id: The human whose rights apply, ``None`` without auth.
     :param account_id: The agent account, when the principal is one.
     :param project_ids: Its project allow-list, ``None`` when unscoped.
+    :param account_generation: Of a person's account; it changes with a password
+        reset and when the name is registered again.
     """
 
     principal_id: str | None
     user_id: str | None
     account_id: str | None = None
     project_ids: frozenset[str] | None = None
+    account_generation: str | None = None
 
 
 def viewer_for(app: Any, principal_id: str | None) -> Viewer | None:
@@ -220,7 +223,12 @@ def viewer_for(app: Any, principal_id: str | None) -> Viewer | None:
     owner_live = getattr(app.state.team_chat_store, "owner_account_live", None)
     if callable(owner_live) and owner_live(user_id) is False:
         return None
-    return Viewer(principal_id, user_id, account_id, project_ids)
+    permissions = app.state.permission_store
+    user = (
+        permissions.get_user(user_id) if permissions is not None and account_id is None else None
+    )
+    generation = user.account_generation if user is not None else None
+    return Viewer(principal_id, user_id, account_id, project_ids, generation)
 
 
 class Access:
@@ -229,6 +237,7 @@ class Access:
     def __init__(self, app: Any, viewer: Viewer) -> None:
         self._app = app
         self._viewer = viewer
+        self.account_generation = viewer.account_generation
         self._sessions: dict[str, bool] = {}
         self._projects: dict[str, bool] = {}
         self._active: frozenset[str] | None = None

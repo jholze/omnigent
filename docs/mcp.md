@@ -844,7 +844,7 @@ address, which is checked again and pinned for every delivery. Redirects are not
 * A subscription lasts `ttlMs`: 1 hour by default, 1 minute to 24 hours. `ttlMs: null` also gets 24 hours. Repeat the same `events/subscribe` before `refreshBefore`. A new secret replaces the old one, which still signs next to it for 10 minutes.
 * A principal can hold 50 subscriptions (`-32025`). A read-only or `observer` caller can only poll. Webhooks need `OMNIGENT_CHAT_AGENT_SECRET`, which encrypts the stored secrets; without it, `events/list` offers only `poll`.
 * A failed delivery is tried 5 times within 15 minutes; 410 and 413 end it at once. Events can arrive out of order. `cursor` in the body is safe to resume from: everything before it is settled.
-* Besides events, `{"type": "gap", "cursor": …}` says that events were missed, and `{"type": "terminated", "error": …}` that the subscriber lost its access.
+* Besides events, `{"type": "gap", "cursor": …}` says that events were missed, and `{"type": "terminated", "error": …}` that the subscriber lost its access, for example after a password reset.
 
 **For existing webhook receivers.** Nothing changes for `bot_push` and manager webhook callbacks:
 same body, headers, secrets, and event names. The new event types reach a bot-push callback only

@@ -15,7 +15,12 @@ import pytest
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlChatAgentAccount, SqlChatAgentOutbox, SqlMcpEventSubscription
+from omnigent.db.db_models import (
+    SqlChatAgentAccount,
+    SqlChatAgentOutbox,
+    SqlMcpEventSubscription,
+    SqlUser,
+)
 from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.server import bot_push, mcp_event_webhooks, mcp_events
 from omnigent.stores.chat_store.sqlalchemy_store import encode_project_ids
@@ -28,6 +33,7 @@ from tests.server.auto_approvals.mcp_events_kit import (
     event_store,
 )
 from tests.server.auto_approvals.testkit import Bot, World
+from tests.server.chat_testkit import JENS
 
 pytestmark = pytest.mark.asyncio
 
@@ -300,6 +306,17 @@ async def test_a_revoked_subscriber_is_terminated(world: World) -> None:
     body = json.loads(request.content)
     assert body["type"] == "terminated" and body["error"]["code"] == -32024
     assert request.headers["webhook-signature"] == standard_signatures(request, b"k" * 32)
+    assert count(world, SqlMcpEventSubscription) == 0
+
+
+async def test_a_new_account_generation_ends_the_subscription(world: World) -> None:
+    await subscribe(Events(world))
+    completed(world, "turn-1")
+    with Session(get_or_create_engine(world.db_uri)) as session:
+        session.execute(update(SqlUser).where(SqlUser.id == JENS).values(account_generation="new"))
+        session.commit()
+    await deliver_events(world)
+    assert [json.loads(request.content)["type"] for request in sent(world)] == ["terminated"]
     assert count(world, SqlMcpEventSubscription) == 0
 
 

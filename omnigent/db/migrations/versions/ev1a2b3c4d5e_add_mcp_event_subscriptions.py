@@ -33,6 +33,7 @@ def upgrade() -> None:
         sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
         sa.Column("id", Uuid16(), nullable=False),
         sa.Column("principal_id", sa.String(160), nullable=False),
+        sa.Column("account_generation", sa.String(32), nullable=True),
         sa.Column("event_name", sa.String(32), nullable=False),
         sa.Column("url", sa.Text(), nullable=False),
         sa.Column("project_id", Uuid16(), nullable=True),
