@@ -67,6 +67,7 @@ _SESSION = _object(
     "id status",
 )
 _ACKNOWLEDGED = _types("boolean", "queued")
+_REPLAY = _types("boolean", "idempotent_replay")
 _WATCHED = (
     _ACKNOWLEDGED
     | _types("string", "reply")
@@ -121,12 +122,12 @@ OUTPUT_SCHEMAS: dict[str, _Schema] = {
     "get_session": _result(_SESSION["properties"], "id status"),
     "get_session_items": _page({"type": "object"}, cursors=True),
     "create_session": _result(
-        {"session": _object(_types("string", "id status agent_id"), "id")},
+        {"session": _object(_types("string", "id status agent_id"), "id")} | _REPLAY,
         "session",
         preview=True,
     ),
     "send_message": _result(
-        _WATCHED | _types("string", "item_id pending_id delivery"),
+        _WATCHED | _types("string", "item_id pending_id delivery") | _REPLAY,
         "queued",
         "reply status end_reason timed_out",
         preview=True,
@@ -174,7 +175,7 @@ OUTPUT_SCHEMAS: dict[str, _Schema] = {
     "list_extensions": _page(_object(_EXTENSION, "id")),
     "get_extension": _result(_EXTENSION | _types("array", "permissions pages"), "id version"),
     # automations
-    "automation_create": _result(_AUTOMATION_SAVED, "id state", preview=True),
+    "automation_create": _result(_AUTOMATION_SAVED | _REPLAY, "id state", preview=True),
     "automation_list": _result(
         {"automations": _array(_object(_AUTOMATION, "id name state"))}, "automations"
     ),
@@ -184,7 +185,7 @@ OUTPUT_SCHEMAS: dict[str, _Schema] = {
         _types("boolean", "deleted") | _types("string", "id"), "deleted id", preview=True
     ),
     "automation_run_now": _result(
-        _types("boolean", "triggered") | _types("string", "id run_id"),
+        _types("boolean", "triggered") | _types("string", "id run_id") | _REPLAY,
         "triggered id",
         preview=True,
     ),

@@ -54,7 +54,9 @@ class _Backend:
 
 @pytest.fixture()
 def backend(monkeypatch: pytest.MonkeyPatch) -> _Backend:
+    """Identical calls all reach the limits: the dedupe window is off."""
     stub = _Backend()
+    monkeypatch.setenv("OMNIGENT_MCP_IMPLICIT_DEDUPE_SECONDS", "0")
     monkeypatch.setattr(mcp_endpoint, "_call_tool", stub)
     return stub
 
