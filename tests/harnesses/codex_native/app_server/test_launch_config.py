@@ -25,6 +25,7 @@ from omnigent.harnesses.codex_native.app_server import (
     build_codex_native_server,
     codex_terminal_env,
 )
+from omnigent.harnesses.codex_native.bridge import read_applied_codex_effort
 from omnigent.runner.native.orchestration import _native_terminal_start_error_payload
 from tests.harnesses.codex_native.app_server._support import (
     _disable_codex_startup_rpc,
@@ -701,11 +702,15 @@ async def test_start_pins_reasoning_effort_in_config(
 
     server = _test_app_server(tmp_path, codex_home, tmp_path / "bridge", workspace)
     server.pinned_effort = "ultra"
+    server.bridge_dir.mkdir(exist_ok=True)
     await server.start()
     await server.close()
 
     rendered = (codex_home / "config.toml").read_text(encoding="utf-8")
     assert tomllib.loads(rendered)["model_reasoning_effort"] == "ultra"
+    # The forwarder reads this to tell the launch level from a user's pick.
+    applied = read_applied_codex_effort(server.bridge_dir)
+    assert applied is not None and applied.effort == "ultra"
     assert rendered.count("model_reasoning_effort") == 1
     assert (real_codex_home / "config.toml").read_text(encoding="utf-8") == original
 

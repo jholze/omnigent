@@ -3374,6 +3374,8 @@ async def _persist_external_reasoning_effort_change(
         ``"conv_abc123"``.
     :param conv: Conversation row for ``session_id`` at the route boundary.
     :param body: External effort-change event body.
+        ``data.chosen_in_terminal: false`` marks a level Omnigent applied or the
+        terminal defaults to, which is nobody's choice.
     :param conversation_store: Store used to update ``reasoning_effort``.
     :returns: None.
     """
@@ -3383,10 +3385,11 @@ async def _persist_external_reasoning_effort_change(
         _note_settings_write(session_id, {"reasoning_effort": effort})
         return
     await asyncio.to_thread(
-        conversation_store.update_conversation,
+        conversation_store.update_conversation_with_changes,
         session_id,
         reasoning_effort=effort,
         _unset_reasoning_effort=effort is None,
+        effort_report=("applied" if body.data.get("chosen_in_terminal") is False else "observed"),
     )
     _note_settings_write(session_id, {"reasoning_effort": effort})
     event = SessionReasoningEffortEvent(
@@ -5331,6 +5334,7 @@ async def _create_and_publish_codex_child(
                 else None
             ),
             reasoning_effort=parent_conv.reasoning_effort if side_chat else None,
+            reasoning_effort_source=parent_conv.reasoning_effort_source if side_chat else None,
             # Lists the /side fork in its parent's Workspace rail on every device.
             side_chat_parent_id=parent_conv.id if side_chat else None,
         )
@@ -10620,6 +10624,10 @@ async def _emit_server_routing_decision(
         ),
         "cost_at_decision_usd": cost_at_decision_usd,
     }
+    # Recorded only once settled: a router's raw recommendation has no source.
+    if verdict.get("reasoning_effort_source") and verdict.get("reasoning_effort"):
+        item_data["reasoning_effort"] = verdict["reasoning_effort"]
+        item_data["reasoning_effort_source"] = verdict["reasoning_effort_source"]
     if router_source == "fallback":
         for key in (
             "source",
@@ -10628,6 +10636,8 @@ async def _emit_server_routing_decision(
             "from_target",
             "would_switch_to",
             "skipped_before_request",
+            "end_state",
+            "resume_at",
         ):
             item_data[key] = verdict.get(key)
     if agent is not None:
@@ -12122,6 +12132,22 @@ def _validated_subagent_routing_override(value: str | None) -> str | None:
     )
 
 
+def _validated_model_fallback_override(value: str | None) -> str | None:
+    """
+    Validate a caller-supplied per-session provider failover switch.
+
+    :param value: ``"on"``, ``"off"``, or ``None`` when unset or cleared.
+    :returns: The value unchanged when valid.
+    :raises OmnigentError: 400 (``invalid_input``) for anything else.
+    """
+    if value in (None, "on", "off"):
+        return value
+    raise OmnigentError(
+        f"invalid model_fallback_override: {value!r} (expected 'on', 'off', or null to clear)",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
 def _parse_session_create_metadata(metadata: str) -> SessionCreateMetadata:
     """
     Parse the JSON metadata part from bundled session creation.
@@ -12800,6 +12826,15 @@ def _reject_server_reserved_label_seed(
                 )
             # A /clear copies the source's labels; the server sets these on a new session.
             del labels[key]
+    from omnigent.server.model_fallback import SERVER_LABELS
+
+    for key in SERVER_LABELS & labels.keys():
+        if not at_creation:
+            raise OmnigentError(
+                "Fallback state labels are server-owned", code=ErrorCode.INVALID_INPUT
+            )
+        # A copied session gets its chain from its own purpose or routing.
+        del labels[key]
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
@@ -14986,6 +15021,7 @@ __all__ = [
     "_validated_cost_control_mode_override",
     "_validated_harness_override",
     "_validated_harness_override_executor_type",
+    "_validated_model_fallback_override",
     "_validated_spec_smart_routing_harness",
     "_validated_subagent_routing_override",
     "_wait_for_managed_runner_tunnel",

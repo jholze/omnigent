@@ -3782,3 +3782,123 @@ async def test_a_runner_rebind_invalidates_the_routing_catalog() -> None:
     await fetch_runner_models("conv_overlay", client)
 
     assert client.get.call_count == 2
+
+
+# ── effort routing ──────────────────────────────────────────────────
+
+
+def _effort_caps_double(client: Any, *, enabled: bool) -> FakeCaps:  # type: ignore[explicit-any]
+    from omnigent.runtime.routing_settings import RoutingSettings
+
+    return FakeCaps(
+        routing_client=client, routing_settings=RoutingSettings(effort_routing=enabled)
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [(True, True), (False, False), ("true", False), (None, False)]
+)
+def test_effort_routing_needs_a_real_true(value: object, expected: bool) -> None:
+    from omnigent.cli import parse_routing_settings
+
+    assert parse_routing_settings({"effort_routing": value}).effort_routing is expected
+    assert parse_routing_settings(None).effort_routing is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_judge_is_asked_for_an_effort_only_while_enabled(enabled: bool) -> None:
+    from omnigent.server.smart_routing import _VERDICT_SCHEMA, _build_rubric
+
+    sent: dict[str, Any] = {}
+
+    class _Recorder(_FakeLLMClient):
+        async def create(self, **kwargs: Any) -> _FakeResponse:
+            sent.update(kwargs)
+            return await super().create(**kwargs)
+
+    models = {"claude-sdk": _TEST_MODELS["claude-sdk"]}
+    verdict = {
+        "harness": "claude-sdk",
+        "model": models["claude-sdk"][0],
+        "rationale": "r",
+        "reasoning_effort": "high",
+    }
+    client = LLMRoutingClient(_Recorder(verdict))
+    with patch(
+        "omnigent.runtime._globals._caps", new=_effort_caps_double(client, enabled=enabled)
+    ):
+        result = await client.route("task", models)
+    assert result is not None and result.reasoning_effort == "high"
+    wire = json.dumps(sent, default=str)
+    assert ("reasoning_effort" in wire) is enabled
+    if not enabled:
+        assert json.dumps(_VERDICT_SCHEMA) in wire
+        assert json.dumps(_build_rubric(models)) in wire
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("enabled", "raw", "expected"),
+    [
+        (True, "high", "high"),
+        (True, "ultra", "xhigh"),
+        (True, "bogus", None),
+        (True, None, None),
+        (False, "high", None),
+    ],
+)
+async def test_routes_carry_a_fitted_effort_only_while_enabled(
+    enabled: bool, raw: str | None, expected: str | None
+) -> None:
+    model = "databricks-gpt-5-5"
+    client = FakeRoutingClient(
+        RoutingResult(model=model, rationale="r", harness="codex", reasoning_effort=raw)
+    )
+    with patch(
+        "omnigent.runtime._globals._caps", new=_effort_caps_double(client, enabled=enabled)
+    ):
+        turn_model, turn_verdict = await route_turn(
+            "codex", "task", session_id="s", runner_client=_catalog_client()
+        )
+        _harness, session_model, session_verdict, _error = await route_session_harness(
+            "task", session_id="s", runner_client=_catalog_client()
+        )
+    # The pick may come back in the gateway spelling of the same model.
+    for picked in (turn_model, session_model):
+        assert picked is not None and picked.endswith("gpt-5-5")
+    for verdict in (turn_verdict, session_verdict):
+        assert verdict is not None
+        assert verdict.get("reasoning_effort") == expected
+        assert ("reasoning_effort" in verdict) is (expected is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({"reasoning_effort": "low"}, "low"),
+        ({"reasoning_effort": 3}, None),
+        ({"score": float("nan")}, None),
+        (None, None),
+    ],
+)
+async def test_external_router_may_send_an_effort_in_params(
+    params: dict[str, object] | None, expected: str | None
+) -> None:
+    import httpx
+
+    from omnigent.server.smart_routing import ExternalRoutingClient
+
+    selection: dict[str, Any] = {"route_option": {"model": "gpt-5-5", "harness": "codex"}}
+    if params is not None:
+        selection["params"] = params
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=json.dumps({"route_selection": [selection]}))
+
+    client = ExternalRoutingClient(base_url="https://host/v1", router_name="task_v0")
+    with _patch_httpx(httpx.MockTransport(handler)):
+        result = await client.route("hi", {"codex": ["gpt-5-5"]})
+    assert result is not None and result.model == "gpt-5-5"
+    assert result.reasoning_effort == expected

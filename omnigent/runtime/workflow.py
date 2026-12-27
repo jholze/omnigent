@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import yaml
 
 if TYPE_CHECKING:
+    from omnigent.fallback import EffortCap
     from omnigent.inner.claude_model_access import ClaudeModelAccess
 
     # Lazy: PolicyEngine + PolicyResult are pulled in at runtime via
@@ -2398,12 +2399,37 @@ def _set_openai_agents_reasoning_item_id_policy_env(
     env["HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY"] = value
 
 
+def _fallback_effort_caps(config: dict[str, Any]) -> dict[str, EffortCap] | None:
+    """Read ``routing.effort_caps`` for a harness that switches models itself."""
+    from omnigent.fallback import EffortCap
+    from omnigent.server.smart_routing import parse_routing_tables
+
+    caps = parse_routing_tables(config.get("routing"))["model_effort_caps"]
+    if caps is None:
+        return None
+    return {
+        model: EffortCap(
+            fallback=caps.fallback.get(model),
+            unsupported=sorted(caps.unsupported.get(model, ())),
+        )
+        for model in {*caps.fallback, *caps.unsupported}
+    }
+
+
 def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     config = load_config()
     raw = config.get("fallback")
     if not isinstance(raw, dict) or raw.get("enabled") is not True:
         return
-    from omnigent.fallback import Fallback, TurnPlan, candidates, primary_pool
+    from omnigent.fallback import (
+        Fallback,
+        TurnPlan,
+        candidates,
+        extra_targets,
+        plan_chains,
+        primary_pool,
+        target_window,
+    )
     from omnigent.onboarding.provider_config import load_providers
 
     settings = Fallback.model_validate(raw)
@@ -2414,11 +2440,13 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     model = env["HARNESS_OPENAI_AGENTS_MODEL"]
     # AC-1, AC-9
     chain_id, entries = candidates(settings, primary, model)
-    if not entries:
+    targets = [*entries, *extra_targets(settings, primary, model, entries)]
+    if not targets:
         return
     catalog = load_providers(config)
     alternatives = []
-    for entry in entries:
+    default = 0
+    for position, entry in enumerate(targets):
         provider = catalog.get(entry.provider)
         if not provider or provider.kind not in ("key", "gateway", "local"):
             continue
@@ -2430,11 +2458,13 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
             continue
         binding = {"HARNESS_OPENAI_AGENTS_MODEL": entry.model}
         _apply_provider_to_openai_agents(binding, family)
-        alternatives.append(entry)
+        alternatives.append(entry.model_copy(update={"context_window": target_window(entry)}))
+        default += position < len(entries)
         for name, value in binding.items():
             env[f"FALLBACK_{len(alternatives)}_{name}"] = value
     if not alternatives:
         return
+    effort_caps = _fallback_effort_caps(config)
     env["HARNESS_OPENAI_AGENTS_FALLBACK"] = TurnPlan(
         chain_id=chain_id,
         primary=primary,
@@ -2442,8 +2472,14 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
         quota_pool=primary_pool(settings, primary, model),
         cooldown=settings.cooldown,
         switches=settings.max_switches_per_turn,
+        max_attempts=settings.max_attempts_per_turn,
+        retry_window_s=settings.retry_window_s,
         alternatives=alternatives,
-    ).model_dump_json()
+        default=default,
+        chains=plan_chains(settings, primary),
+        needs_directive=bool(settings.provider_allowlist),
+        effort_caps=effort_caps,
+    ).model_dump_json(exclude={"effort_caps"} if effort_caps is None else None)
 
 
 def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:

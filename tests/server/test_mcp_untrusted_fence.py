@@ -14,6 +14,7 @@ from omnigent.server.agent_onboarding import onboarding_tool_definitions
 from omnigent.server.mcp_chat import chat_tool_definitions
 from omnigent.server.mcp_endpoint import tool_definitions
 from omnigent.server.mcp_extensions import automation_tool_definitions, bot_push_tool_definitions
+from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_untrusted import untrusted_tool_text
 from tests.server.chat_testkit import (
     ANNA,
@@ -152,7 +153,10 @@ async def test_every_untrusted_tool_and_alias_gets_one_outer_fence(
             result = await _result(chat_client, name, arguments, protocol)
             _assert_one_fence(result["content"][0]["text"])
             assert result_json(result) == rows, name
-            assert "structuredContent" not in result, name
+            if protocol is None or name not in OUTPUT_SCHEMAS or name == "get_session_items":
+                assert "structuredContent" not in result, name
+            else:
+                assert result["structuredContent"] == rows, name
 
     for name, arguments in _CHAT_CALLS.items():
         text = (await _result(chat_client, name, arguments))["content"][0]["text"]
@@ -210,6 +214,7 @@ async def test_oversized_result_keeps_the_closing_marker(
     chat_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, filler: str, cap: int
 ) -> None:
     monkeypatch.setenv("OMNIGENT_MCP_MAX_RESPONSE_BYTES", str(cap))
+    monkeypatch.setenv("OMNIGENT_MCP_READ_HEAVY_OUTPUT", "full")
     _answer(monkeypatch, {"content": filler * cap})
     arguments = {"session_id": "s1", "action": "read", "path": "a.txt"}
     result = await _result(chat_client, "session_workspace_read", arguments)
@@ -224,6 +229,7 @@ async def test_oversized_result_keeps_the_closing_marker(
 async def test_workspace_file_text_is_verbatim_in_structured_content(
     chat_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_READ_HEAVY_OUTPUT", "full")
     payload = {"content": _SOURCE + _ATTACK}
     _answer(monkeypatch, payload)
     arguments = {"session_id": "s1", "action": action, "path": "a.txt"}

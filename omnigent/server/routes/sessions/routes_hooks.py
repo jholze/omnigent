@@ -71,6 +71,7 @@ from omnigent.server.auth import (
     AuthProvider,
     level_satisfies,
 )
+from omnigent.server.model_fallback import chain_models
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
@@ -122,6 +123,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _native_ask_elicitation_params,
     _open_parked_harness_elicitation,
     _publish_and_wait_for_harness_elicitation,
+    _quota_tenant,
     _spawn_native_blocked_notice_forward,
     _spawn_routing_backing,
 )
@@ -2508,6 +2510,8 @@ def register_hooks_routes(
             gateway_backed=gateway_backed,
             allow_static_fallback=allow_static_fallback,
             persist=store_persister(session_id, conversation_store),
+            quota_tenant=await asyncio.to_thread(_quota_tenant, conversation_store, conv),
+            chain_models=chain_models(conv.labels),
         )
         return Response(
             content=json.dumps(decision.to_payload()),
@@ -2614,6 +2618,12 @@ def register_hooks_routes(
             else (True, True)
         )
 
+        quota_tenant = (
+            await asyncio.to_thread(_quota_tenant, conversation_store, conv)
+            if conv is not None
+            else None
+        )
+
         async def _route(
             harness: str | None, prompt: str
         ) -> tuple[str | None, dict[str, Any] | None]:
@@ -2625,6 +2635,8 @@ def register_hooks_routes(
                 catalog=catalog,
                 gateway_backed=turn_gateway_backed,
                 allow_static_fallback=turn_static_backed,
+                quota_tenant=quota_tenant,
+                chain_models=chain_models(conv.labels) if conv is not None else None,
             )
 
         async def _pin(model: str) -> bool:
@@ -2653,7 +2665,7 @@ def register_hooks_routes(
                 scope=decision_scope(),
                 harness=route_request.harness,
             )
-            await _stamp_routing_decision_label(session_id, conversation_store, decision_id)
+            await _stamp_routing_decision_label(session_id, conversation_store, decision_id, model)
 
         async def _record_decline(cause: str) -> None:
             """Persist the declined chip for a failed routing call.

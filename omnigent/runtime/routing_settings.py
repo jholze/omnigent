@@ -68,6 +68,9 @@ class RoutingSettings:
         :data:`~omnigent.util.reasoning_effort.DEFAULT_MODEL_EFFORT_CAPS`. The
         provider ladders themselves are not configurable — they are the wire
         APIs' own vocabularies, not a deployment fact.
+    :param effort_routing: Whether routing may also pick ``reasoning_effort``
+        for a session whose caller set none. Off by default; read per call
+        through :func:`omnigent.server.smart_routing.effort_routing_enabled`.
     """
 
     router_name: str = DEFAULT_ROUTER_NAME
@@ -77,3 +80,4 @@ class RoutingSettings:
     servable_aliases: Mapping[str, str] | None = None
     current_generation_models: Mapping[str, Sequence[str]] | None = None
     model_effort_caps: ModelEffortCaps | None = None
+    effort_routing: bool = False

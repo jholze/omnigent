@@ -374,6 +374,51 @@ async def test_every_known_exhausted_target_is_skipped():
     assert _decisions(events)[0]["reason"] == "credit"
 
 
+# AC-14
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [True, False])
+async def test_failure_after_output_is_reported_with_or_without_a_next_target(last):
+    from omnigent.inner.executor import ExecutorError, TextChunk
+    from omnigent.inner.provider_fallback import TurnFallback
+
+    async def attempt(index):
+        if index == int(last):
+            yield TextChunk(text="partial")
+        yield ExecutorError(message="HTTP 402 Insufficient Balance")
+
+    fallback = TurnFallback(_plan(alternatives=[{"provider": "reserve", "model": "large"}]))
+    events = [event async for event in fallback.run(attempt)]
+    decision = _decisions(events)[-1]
+    assert isinstance(events[-1], ExecutorError) and not decision["applied"]
+    assert decision["from_target"] == ("reserve/large" if last else "primary/small")
+    assert decision.get("would_switch_to") == (None if last else "reserve/large")
+    assert decision["usable_targets"] == ["primary/small", "reserve/large"]
+
+
+# AC-12, AC-14
+@pytest.mark.asyncio
+async def test_end_of_the_chain_names_only_usable_targets():
+    from omnigent.inner.executor import ExecutorError
+    from omnigent.inner.provider_fallback import InvalidBinding, TurnFallback
+
+    async def attempt(index):
+        if index == 1:
+            raise InvalidBinding
+        yield ExecutorError(message="HTTP 402 Insufficient Balance")
+
+    fallback = TurnFallback(
+        _plan(
+            alternatives=[
+                {"provider": "middle", "model": "medium"},
+                {"provider": "reserve", "model": "large", "tools": False},
+            ]
+        )
+    )
+    fallback.begin_turn({}, tools=[{"name": "read"}])
+    events = [event async for event in fallback.run(attempt)]
+    assert _decisions(events)[-1]["usable_targets"] == ["primary/small"]
+
+
 # AC-009, AC-011, AC-019 (executor side)
 @pytest.mark.asyncio
 async def test_exhausted_chain_sends_one_request_and_names_the_last_target(monkeypatch):
@@ -624,3 +669,126 @@ def test_quota_block_notes_are_scoped_to_workspace():
         assert monitor.quota_block("shared-session", "credit", 11)["target"] is None
     with workspace_scope(1):
         assert monitor.quota_block("shared-session", "credit", 11)["target"] == "reserve/large"
+
+
+def _directed_plan(**overrides):
+    from omnigent.fallback import TurnPlan
+
+    plan = _plan().model_dump()
+    plan["alternatives"].append({"provider": "judge", "model": "critic"})
+    chains = {
+        "economy": {
+            "entries": [{"provider": "primary", "model": "small"}, *plan["alternatives"][:2]]
+        },
+        "review": {"strict": True, "entries": [{"provider": "judge", "model": "critic"}]},
+    }
+    return TurnPlan.model_validate({**plan, "default": 2, "chains": chains, **overrides})
+
+
+async def _directed(plan, directive, failing=(), tools=(), text="", **turn):
+    from omnigent.inner.executor import ExecutorError, TurnComplete
+    from omnigent.inner.provider_fallback import TurnFallback
+
+    fallback, requests = TurnFallback(plan), []
+    entries = fallback.entries()
+
+    async def attempt(index):
+        requests.append(entries[index].provider)
+        if entries[index].provider in failing:
+            yield ExecutorError(message=turn.get("message", "HTTP 402"))
+        else:
+            yield TurnComplete(response="ok")
+
+    fallback.begin_turn({"fallback": directive}, tools=tools, system_prompt=text)
+    return [event async for event in fallback.run(attempt)], requests
+
+
+# AC-6, AC-7, AC-16, AC-17
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("directive", "requests"),
+    [
+        (None, ["primary", "middle", "reserve"]),
+        ({"switch": True}, ["primary", "middle", "reserve"]),
+        ({"switch": False}, ["primary"]),
+        ({"switch": True, "chain_id": "economy"}, ["primary", "middle", "reserve"]),
+        ({"switch": True, "providers": ["reserve"]}, ["primary", "reserve"]),
+        ({"switch": True, "providers": []}, ["primary"]),
+        ({"switch": True, "chain_id": "review", "strict": True}, ["judge"]),
+        ({"switch": False, "chain_id": "review", "strict": True}, ["judge"]),
+        ({"switch": True, "chain_id": "gone", "strict": True}, []),
+        ({"switch": True, "chain_id": "gone"}, ["primary"]),
+        ({"switch": "not a bool"}, ["primary"]),
+    ],
+)
+async def test_directive_limits_the_targets_of_a_turn(directive, requests):
+    from omnigent.inner.executor import ExecutorError
+
+    failing = ("primary", "middle", "reserve", "judge")
+    events, sent = await _directed(_directed_plan(), directive, failing)
+    assert sent == requests
+    assert isinstance(events[-1], ExecutorError)
+    assert _decisions(events)[-1]["applied"] is False
+
+
+# AC-6
+@pytest.mark.asyncio
+async def test_strict_chain_is_entered_without_using_the_own_target():
+    events, sent = await _directed(
+        _directed_plan(switches=0), {"switch": True, "chain_id": "review", "strict": True}
+    )
+    assert sent == ["judge"]
+    (decision,) = _decisions(events)
+    assert decision["applied"] and decision["reason"] == "strict_chain"
+
+
+# AC-16
+@pytest.mark.asyncio
+async def test_allowlist_without_a_server_decision_never_switches():
+    _events, sent = await _directed(_directed_plan(needs_directive=True), None, ("primary",))
+    assert sent == ["primary"]
+
+
+# AC-16
+@pytest.mark.asyncio
+async def test_target_must_support_the_turn():
+    alternatives = [
+        {"provider": "middle", "model": "medium", "tools": False},
+        {"provider": "reserve", "model": "large", "context_window": 100},
+    ]
+    plan = _directed_plan(alternatives=alternatives, chains={})
+    turn = {"switch": True}
+    assert (await _directed(plan, turn, ("primary",), tools=["search"]))[1] == [
+        "primary",
+        "reserve",
+    ]
+    assert (await _directed(plan, turn, ("primary",), text="x" * 4000))[1] == ["primary", "middle"]
+
+
+# AC-12
+@pytest.mark.asyncio
+async def test_attempts_of_one_turn_are_limited():
+    _events, sent = await _directed(
+        _directed_plan(max_attempts=2), {"switch": True}, ("primary", "middle", "reserve")
+    )
+    assert sent == ["primary", "middle"]
+
+
+# AC-2, AC-3
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["HTTP 401 invalid key", "HTTP 403"])
+async def test_auth_failure_switches(message):
+    events, sent = await _directed(
+        _directed_plan(), {"switch": True}, ("primary",), message=message
+    )
+    assert sent == ["primary", "middle"]
+    assert _decisions(events)[0]["reason"] == "auth"
+
+
+# AC-6
+def test_executor_without_a_plan_refuses_a_target_outside_the_strict_chain():
+    from omnigent.inner.provider_fallback import strict_chain_error
+
+    assert strict_chain_error({"fallback": {"outside": True}}) is not None
+    for extra in (None, {}, {"fallback": {"outside": False}}, {"fallback": "broken"}):
+        assert strict_chain_error(extra) is None

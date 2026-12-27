@@ -695,11 +695,11 @@ async def test_ac_104b_unset_quota_allows_three_starts(
     created = await create_account(chat_client, JENS, "grok-jens")
     token = created.json()["token"]
     before = _conversation_count(db_uri)
-    for _ in range(3):
+    for title in ("one", "two", "three"):
         called = await tools_call(
             chat_client,
             "create_session",
-            {"agent_name": "coder", "confirm": True},
+            {"agent_name": "coder", "title": title, "confirm": True},
             token=token,
         )
         result = called.json()["result"]

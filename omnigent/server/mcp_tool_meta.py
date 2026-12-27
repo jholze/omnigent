@@ -104,6 +104,10 @@ FILE_CONTENT_ACTIONS: dict[str, frozenset[str]] = {
     "session_workspace_read": frozenset({"read", "diff"}),
 }
 
+# Reads whose result is large enough that sending it twice, as text and as
+# ``structuredContent``, would matter for a client that gives both to its model.
+READ_HEAVY_TOOLS = _names("get_session_items session_workspace_read")
+
 # Writes that can delete, revoke, reset, stop, or run a shell.
 DESTRUCTIVE_TOOLS = _names(
     "session_file_delete session_workspace_write manage_session_write "
@@ -368,6 +372,11 @@ def preset_allows(preset: str | None, name: str) -> bool:
     if preset == "observer":
         return name in READ_ONLY_TOOLS
     return preset == "lead" and name in LEAD_TOOLS
+
+
+def presets_allowing(name: str) -> tuple[str, ...]:
+    """The role presets that permit the canonical tool *name*."""
+    return tuple(preset for preset in MCP_PRESETS if preset_allows(preset, name))
 
 
 def preset_allows_chat_route(preset: str | None, method: str, path: str) -> bool:

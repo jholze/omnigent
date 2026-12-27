@@ -21,6 +21,10 @@ _SESSION_OVERRIDE_KEYS = (
     # Stored as the string ``"on"`` when the owner shares workspace files
     # with view-level collaborators; absent (SQL NULL blob key) otherwise.
     "share_workspace_files",
+    # ``"smart_routing"`` while routing chose the effort; absent when explicit.
+    "reasoning_effort_source",
+    # ``"on"`` / ``"off"``: whether a turn may switch provider; absent = the default rule.
+    "model_fallback_override",
 )
 
 
@@ -47,6 +51,15 @@ def encode_session_overrides(overrides: dict[str, str | None]) -> str | None:
             code=ErrorCode.INVALID_INPUT,
         )
     return encoded
+
+
+def session_overrides_fit(overrides: dict[str, str | None]) -> bool:
+    """Whether *overrides* encode within the stored column's limit."""
+    try:
+        encode_session_overrides(overrides)
+    except OmnigentError:
+        return False
+    return True
 
 
 def decode_session_overrides(raw: str | None) -> dict[str, str | None]:

@@ -296,6 +296,11 @@ class ExecutorAdapter(HarnessApp):
             effort = request.reasoning.get("effort")
             if effort:
                 extra["reasoning_effort"] = effort
+                # Some executors hand ``extra`` to their API unfiltered.
+                if getattr(executor, "accepts_effort_marks", False):
+                    for mark in ("routed", "changed"):
+                        if request.reasoning.get(mark) == "true":
+                            extra[f"reasoning_effort_{mark}"] = True
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
         # FR-005 Only executors with a fallback plan read the shared health snapshot.
@@ -311,6 +316,9 @@ class ExecutorAdapter(HarnessApp):
         conversation_id = ctx.session_id or bound_session_id()
         if conversation_id:
             extra[CONVERSATION_ID_EXTRA_KEY] = conversation_id
+        # AC-6, AC-7, AC-17 The server's decision about this turn's chain and switching.
+        if request.fallback is not None and getattr(executor, "accepts_provider_health", False):
+            extra["fallback"] = request.fallback
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(
             model=request.model_override,

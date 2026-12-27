@@ -1365,6 +1365,8 @@ class CreateResponseRequest(BaseModel):
     # Shared provider health from the server (FR-004): open, unexpired targets
     # as {provider, model, quota_pool, reason, open_for_s}. None from older servers.
     provider_health: list[dict[str, Any]] | None = None
+    # The server's failover decision for this turn (see ``TurnDirective``).
+    fallback: dict[str, Any] | None = None
     # Compaction strategy objects, e.g. [{"type": "compaction", ...}]
     context_management: list[dict[str, Any]] | None = None
     # Ignored fields — agent controls these; silently dropped.
@@ -1890,6 +1892,10 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         when the session starts on Smart Routing, and otherwise leaves
         the session on Default. An explicit value always wins. Mutable
         mid-session via ``PATCH /v1/sessions/{id}``.
+    :param model_fallback_override: Per-session provider failover
+        switch: ``"on"`` allows a switch even on a manually chosen model,
+        ``"off"`` never switches. Unset keeps manually chosen models and
+        fails over otherwise. No effect while fallback is disabled.
     :param harness_override: Optional per-session brain-harness
         override to persist at create time, e.g. ``"pi"`` or
         ``"openai-agents"``. Set by the web UI's new-chat harness
@@ -1961,6 +1967,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    model_fallback_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
 
@@ -2626,6 +2633,10 @@ class SessionResponse(BaseModel):
         a row created before this became explicit inherits nothing.
         Stamped ``"on"`` at create for Smart Routing sessions; also set
         via ``PATCH /v1/sessions/{id}``.
+    :param model_fallback_override: Per-session provider failover
+        switch: ``"on"`` allows a switch even on a manually chosen model,
+        ``"off"`` never switches. Unset keeps manually chosen models and
+        fails over otherwise. No effect while fallback is disabled.
     :param share_workspace_files: Whether the owner opted into letting
         view-level collaborators browse the workspace (Files/Changes/GitHub
         surfaces). ``False`` by default — read grants share the conversation
@@ -2805,6 +2816,11 @@ class SessionResponse(BaseModel):
     host_online: bool | None = None
     host_resumable: bool = False
     reasoning_effort: str | None = None
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
+    reasoning_effort_source: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
 
@@ -2822,6 +2838,7 @@ class SessionResponse(BaseModel):
     model_override: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    model_fallback_override: str | None = None
     share_workspace_files: bool = False
     context_window: int | None = None
     last_total_tokens: int | None = None
@@ -2969,6 +2986,10 @@ class UpdateSessionRequest(BaseModel):
         presence-is-the-clear-signal rule as
         ``cost_control_mode_override``). Effective on the next spawn, so
         it can be changed at any point in a session.
+    :param model_fallback_override: Per-session provider failover
+        switch: ``"on"`` allows a switch even on a manually chosen model,
+        ``"off"`` never switches. Unset keeps manually chosen models and
+        fails over otherwise. No effect while fallback is disabled.
     :param share_workspace_files: Opt-in that lets people with *view*
         (read-only) access browse the session's workspace files. ``True``
         turns sharing on, ``False`` turns it off (back to the default, where
@@ -3046,6 +3067,7 @@ class UpdateSessionRequest(BaseModel):
     approval_mode: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    model_fallback_override: str | None = None
     share_workspace_files: bool | None = None
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -4314,6 +4336,11 @@ class SessionListItem(BaseModel):
     runner_online: bool | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
+    reasoning_effort_source: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     permission_level: int | None = None
 
     @field_serializer("permission_level")
@@ -4705,6 +4732,21 @@ class UsageReport(BaseModel):
     total_cost_usd: float = 0.0
     daily_costs: list[DailyCost] = Field(default_factory=list)
     sessions: list[SessionUsage] = Field(default_factory=list)
+
+
+class ModelAvailability(BaseModel):
+    """Provider failover health for ``GET /v1/model-availability``.
+
+    :param enabled: Whether this server runs with ``fallback.enabled``.
+    :param mode: ``"observe"`` or ``"enforce"``; ``None`` while disabled.
+    :param targets: One row per provider and model: ``state``, ``reason``, ``open_until``,
+        ``last_success``, ``last_failure`` and ``last_probe`` (epoch seconds).
+    """
+
+    object: Literal["model_availability"] = "model_availability"
+    enabled: bool = False
+    mode: Literal["observe", "enforce"] | None = None
+    targets: list[dict[str, str | int | float | None]] = Field(default_factory=list)
 
 
 # ── Permissions ────────────────────────────────────────────────────

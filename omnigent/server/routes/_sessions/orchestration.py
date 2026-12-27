@@ -30,7 +30,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
 import httpx
 from fastapi import (
@@ -77,6 +77,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.fallback import PURPOSE_LABEL
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
@@ -177,7 +178,12 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, session_pull_requests, shutdown_state
+from omnigent.server import (
+    model_fallback,
+    session_live_state,
+    session_pull_requests,
+    shutdown_state,
+)
 from omnigent.server._elicitation_registry import (
     _discard_pre_resolved_harness_elicitation,
     _harness_elicitation_owners,
@@ -483,6 +489,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_harness_override,
     _validated_harness_override_executor_type,
+    _validated_model_fallback_override,
     _validated_subagent_routing_override,
     _wait_for_managed_runner_tunnel,
     _wait_for_runner_client,
@@ -518,6 +525,7 @@ from omnigent.server.schemas import (
     SessionListItem,
     SessionModelEvent,
     SessionPullRequestSummary,
+    SessionReasoningEffortEvent,
     SessionResponse,
     SessionStatusEvent,
     SessionUsageEvent,
@@ -596,6 +604,11 @@ from omnigent.telemetry.events import SessionCreatedEvent as _TelSessionCreatedE
 from omnigent.telemetry.events import TurnEndEvent as _TelTurnEndEvent
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
+from omnigent.util.reasoning_effort import (
+    EFFORT_SOURCE_CALLER,
+    EFFORT_SOURCE_SMART_ROUTING,
+    clamp_effort_to_target,
+)
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -610,8 +623,14 @@ if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.session_ids import SessionIdCodec
+    from omnigent.fallback import Entry, TurnDirective
     from omnigent.server.host_session_recovery import HostSessionRecoverer
-    from omnigent.server.model_availability import SwitchPreview
+    from omnigent.server.model_availability import (
+        ProviderMonitor,
+        SwitchPreview,
+        TurnRecord,
+        TurnState,
+    )
     from omnigent.session_recovery import SessionRecovery
 
 
@@ -1814,6 +1833,7 @@ def _build_session_list_item(
         runner_id=conv.runner_id,
         host_id=conv.host_id,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=conv.reasoning_effort_source,
         permission_level=level,
         owner=owner,
         external_session_id=conv.external_session_id,
@@ -2245,6 +2265,7 @@ def _build_session_response(
         host_online=host_online,
         host_resumable=host_resumable,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=conv.reasoning_effort_source,
         items=items,
         permission_level=permission_level,
         sub_agent_name=conv.sub_agent_name,
@@ -2257,6 +2278,7 @@ def _build_session_response(
         model_override=conv.model_override,
         cost_control_mode_override=conv.cost_control_mode_override,
         subagent_routing_override=conv.subagent_routing_override,
+        model_fallback_override=conv.model_fallback_override,
         share_workspace_files=conv.share_workspace_files,
         context_window=context_window,
         last_total_tokens=last_total_tokens,
@@ -2337,6 +2359,36 @@ def _build_session_response(
 _WARNED_PRICING_LOOKUPS: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 
 
+def _session_executor_spec(conv: Any) -> Any | None:
+    """The executor block of the session's agent or sub-agent; raises on a broken bundle."""
+    spec = _session_spec(conv)
+    return spec.executor if spec is not None else None
+
+
+def _session_spec(conv: Any) -> Any | None:
+    """The spec of the session's agent or sub-agent; raises on a broken bundle."""
+    from omnigent.runtime import get_agent_cache, get_agent_store
+
+    # Bundle-resolution site: this reads the agent's CURRENT bundle, not the
+    # provider the live process launched with.
+    agent = get_agent_store().get(conv.agent_id)
+    if agent is None:
+        return None
+    # Gate env expansion on operator_authored, not session_id: a user bundle
+    # can have no session yet still be tenant input whose ${VAR} must not expand.
+    loaded = get_agent_cache().load(
+        agent.id, agent.bundle_location, expand_env=agent.operator_authored
+    )
+    # Sub-agent sessions price on their own executor; resolve the child
+    # spec recursively (as the policy builder does) so nested sub-agents
+    # and the synthesized web_fetch researcher use their own provider.
+    if conv.sub_agent_name:
+        sub = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
+        if sub is not None and sub is not loaded.spec:
+            return sub
+    return loaded.spec
+
+
 def _resolve_session_provider_entry(
     conv: Any,
 ) -> Any | None:
@@ -2363,29 +2415,9 @@ def _resolve_session_provider_entry(
         from omnigent.inference_config import load_runtime_inference_config
         from omnigent.onboarding.detected import resolve_named_provider
         from omnigent.onboarding.provider_config import load_config
-        from omnigent.runtime import get_agent_cache, get_agent_store
         from omnigent.spec.types import ProviderAuth
 
-        # Bundle-resolution site: this reads the agent's CURRENT bundle (see the
-        # known limitation in the docstring), not the provider the live process
-        # launched with.
-        agent = get_agent_store().get(conv.agent_id)
-        if agent is None:
-            return None
-        agent_cache = get_agent_cache()
-        # Gate env expansion on operator_authored, not session_id: a user bundle
-        # can have no session yet still be tenant input whose ${VAR} must not expand.
-        loaded = agent_cache.load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-        # Sub-agent sessions price on their own executor; resolve the child
-        # spec recursively (as the policy builder does) so nested sub-agents
-        # and the synthesized web_fetch researcher use their own provider.
-        executor = loaded.spec.executor
-        if conv.sub_agent_name:
-            sub = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
-            if sub is not None and sub is not loaded.spec:
-                executor = sub.executor
+        executor = _session_executor_spec(conv)
         auth = executor.auth if executor else None
         if not isinstance(auth, ProviderAuth):
             return None
@@ -9293,6 +9325,8 @@ def _build_native_terminal_message_event(
     conv: Conversation,
     body: SessionEventInput,
     model_override: str | None = None,
+    routed_effort: str | None = None,
+    stored_effort: str | None = None,
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
 ) -> dict[str, Any]:
@@ -9308,6 +9342,10 @@ def _build_native_terminal_message_event(
         so the claude-native executor applies ``/model`` and injects the
         message under one lock (no separate racing ``model_change``
         event). ``None`` when routing did not pick a model.
+    :param routed_effort: Effort Smart Routing picked for this message, or
+        ``None`` to leave the pane's effort alone.
+    :param stored_effort: The session's stored effort, which a Codex message
+        carries so the runner does not reuse an older one it remembers.
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :returns: Harness ``MessageEvent`` body for the runner-local
@@ -9362,6 +9400,19 @@ def _build_native_terminal_message_event(
     # inject as ONE locked step, so the switch can't race the message.
     if model_override is not None:
         event["model_override"] = model_override
+    # ``routed`` tells the pane's executor to switch effort for this message;
+    # an effort the runner merely remembers never does.
+    if routed_effort is not None:
+        event["reasoning"] = {"effort": routed_effort, "routed": "true"}
+        if routed_effort != conv.reasoning_effort:
+            # The pane's effort was set or cleared since its last routed one.
+            event["reasoning"]["changed"] = "true"
+    elif stored_effort is not None and harness == "codex-native":
+        from omnigent.server.smart_routing import effort_routing_enabled
+
+        # A pick outlives the option, so a routed session keeps this while it is off.
+        if effort_routing_enabled() or conv.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING:
+            event["reasoning"] = {"effort": stored_effort}
     return event
 
 
@@ -9373,6 +9424,8 @@ async def _forward_native_terminal_message(
     file_store: FileStore | None = None,
     artifact_store: ArtifactStore | None = None,
     model_override: str | None = None,
+    routed_effort: str | None = None,
+    stored_effort: str | None = None,
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
@@ -9406,6 +9459,8 @@ async def _forward_native_terminal_message(
         in-band on the message so the executor applies ``/model`` and the
         inject under one lock (no separate racing ``model_change``).
         ``None`` when routing did not pick a model.
+    :param routed_effort: Effort Smart Routing picked for this message, carried
+        in-band the same way. ``None`` leaves the pane's effort alone.
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
@@ -9422,6 +9477,8 @@ async def _forward_native_terminal_message(
         conv,
         body,
         model_override=model_override,
+        routed_effort=routed_effort,
+        stored_effort=stored_effort,
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
@@ -10082,6 +10139,112 @@ def _publish_routed_model(session_id: str, model: str) -> None:
     session_stream.publish(session_id, event.model_dump())
 
 
+#: Native panes that take a routed effort in-band with the message.
+_ROUTED_EFFORT_PANES = frozenset({"claude-native", "codex-native"})
+#: Native panes that switch to the model a message names before they run it.
+_MESSAGE_MODEL_PANES = frozenset({"claude-native", "codex-native", "opencode-native", "pi-native"})
+
+
+def _launch_args_set_effort(args: list[str] | None) -> bool:
+    """Whether a terminal's own launch args already choose the effort."""
+    return any(
+        arg == "--effort" or arg.startswith("--effort=") or "model_reasoning_effort" in arg
+        for arg in args or ()
+    )
+
+
+def _verdict_with_effort(
+    verdict: dict[str, Any], effort: str | None, source: str | None
+) -> dict[str, Any]:
+    """Return *verdict* recording the effort in force, or none at all."""
+    settled = {
+        key: value
+        for key, value in verdict.items()
+        if key not in ("reasoning_effort", "reasoning_effort_source")
+    }
+    if effort is not None and source is not None:
+        settled.update(reasoning_effort=effort, reasoning_effort_source=source)
+    return settled
+
+
+def _effort_with_message(conv: Conversation, message_effort: str | None) -> str | None:
+    """The effort of a turn before routing: a stored explicit one, else the message's."""
+    if message_effort is None or conv.reasoning_effort_source == EFFORT_SOURCE_CALLER:
+        return conv.reasoning_effort
+    return message_effort
+
+
+def _effort_named_in(data: Mapping[str, Any]) -> str | None:
+    """The effort a message names for its own turn, if any."""
+    reasoning = data.get("reasoning")
+    effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+    return effort if isinstance(effort, str) and effort else None
+
+
+async def _settle_routed_effort(
+    session_id: str,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    verdict: dict[str, Any],
+    *,
+    message_effort: str | None = None,
+) -> tuple[str | None, dict[str, Any]]:
+    """Apply a routing verdict's effort to a session whose caller set none.
+
+    :param session_id: Session/conversation identifier.
+    :param conv: The session row read at the start of the request.
+    :param conversation_store: Store holding the session's overrides.
+    :param verdict: The router's verdict for this turn.
+    :param message_effort: Effort the message itself names; it wins for this turn.
+    :returns: ``(effort, verdict)``: the effort this turn runs at, and the
+        verdict recording it with its source. Both unchanged while effort
+        routing is off.
+    """
+    from omnigent.server.smart_routing import effort_routing_enabled
+
+    if not effort_routing_enabled():
+        return conv.reasoning_effort, verdict
+    if message_effort is not None:
+        effort = _effort_with_message(conv, message_effort)
+        return effort, _verdict_with_effort(verdict, effort, EFFORT_SOURCE_CALLER)
+    if _launch_args_set_effort(conv.terminal_launch_args):
+        return conv.reasoning_effort, _verdict_with_effort(verdict, None, None)
+    pick = verdict.get("reasoning_effort")
+    try:
+        if verdict.get("quota_filtered"):
+            # The model is for this turn only, so its effort is too.
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            stored = (
+                (current.reasoning_effort, current.reasoning_effort_source) if current else None
+            )
+            if stored is None or stored[1] != EFFORT_SOURCE_CALLER:
+                stored = (pick, EFFORT_SOURCE_SMART_ROUTING)
+        else:
+            stored = await asyncio.to_thread(
+                conversation_store.set_routed_reasoning_effort, session_id, pick
+            )
+    except Exception:  # noqa: BLE001
+        # Fail open: the turn runs at the effort the session already had.
+        _logger.warning(
+            "smart_routing: failed to persist reasoning effort for session=%s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        stored = (conv.reasoning_effort, conv.reasoning_effort_source)
+    effort, source = stored or (None, None)
+    if effort != conv.reasoning_effort and not verdict.get("quota_filtered"):
+        session_stream.publish(
+            session_id,
+            SessionReasoningEffortEvent(
+                type="session.reasoning_effort",
+                conversation_id=session_id,
+                reasoning_effort=effort,
+            ).model_dump(),
+        )
+    return effort, _verdict_with_effort(verdict, effort, source)
+
+
 def _runner_reject_detail(response: httpx.Response) -> str:
     """
     Describe a runner's refusal of a forwarded event, for the user-visible error.
@@ -10383,11 +10546,18 @@ async def _forward_event_to_runner(
     _auto_harness: str | None = None
     # Shared provider-health tenant; ``None`` while the quota pre-check is off.
     _precheck_tenant: str | None = None
+    _chain_models: model_fallback.ChainModels | None = None
     if body.type == "message" and get_caps().provider_monitor is not None:
         try:
-            _precheck_tenant = await asyncio.to_thread(_quota_tenant, conversation_store, conv)
+            _precheck_tenant = await asyncio.to_thread(
+                _begin_fallback_turn, conversation_store, conv
+            )
+            _chain_models = model_fallback.chain_models(conv.labels)
         except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
             _logger.warning("Quota pre-check tenant unavailable for session=%s", session_id)
+    # The effort this turn is forwarded with; routing and failover may change it.
+    _message_effort = _effort_named_in(forwarded_data)
+    _turn_effort = _effort_with_message(conv, _message_effort)
     if conv.harness_override == "auto" and body.type == "message":
         from omnigent.server.smart_routing import (
             _AUTO_ROUTING_HARNESSES,
@@ -10413,6 +10583,7 @@ async def _forward_event_to_runner(
                 gateway_backed=_auto_backed,
                 allow_static_fallback=_auto_static,
                 quota_tenant=_precheck_tenant,
+                chain_models=_chain_models,
             )
             try:
                 # Always clear the "auto" sentinel even when routing
@@ -10444,6 +10615,13 @@ async def _forward_event_to_runner(
                 )
             # Defer card emission until after input.consumed (see below).
             if _auto_model is not None and _auto_verdict is not None:
+                _turn_effort, _auto_verdict = await _settle_routed_effort(
+                    session_id,
+                    conv,
+                    conversation_store,
+                    _auto_verdict,
+                    message_effort=_message_effort,
+                )
                 _auto_card_model = _auto_model
                 _auto_card_verdict = _auto_verdict
             elif _auto_error is not None:
@@ -10568,6 +10746,7 @@ async def _forward_event_to_runner(
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_static,
                     quota_tenant=_precheck_tenant,
+                    chain_models=_chain_models,
                 )
                 if _routed_model is not None:
                     effective_runner_override = _routed_model
@@ -10594,6 +10773,14 @@ async def _forward_event_to_runner(
                         session_id,
                         exc_info=True,
                         extra={"session_id": session_id},
+                    )
+                if _routed_model is not None and _verdict is not None:
+                    _turn_effort, _verdict = await _settle_routed_effort(
+                        session_id,
+                        conv,
+                        conversation_store,
+                        _verdict,
+                        message_effort=_message_effort,
                     )
                 if _routed_model is None and _route_err is not None:
                     # ``route_session_harness`` already fails open, so the spawn
@@ -10627,6 +10814,7 @@ async def _forward_event_to_runner(
                     gateway_backed=_turn_backed,
                     allow_static_fallback=_turn_static,
                     quota_tenant=_precheck_tenant,
+                    chain_models=_chain_models,
                 )
                 if _turn_route_err is not None:
                     # Not routed, and visibly so — the turn runs on the
@@ -10663,17 +10851,40 @@ async def _forward_event_to_runner(
                                 exc_info=True,
                                 extra={"session_id": session_id},
                             )
+                        if _verdict is not None:
+                            _turn_effort, _verdict = await _settle_routed_effort(
+                                session_id,
+                                conv,
+                                conversation_store,
+                                _verdict,
+                                message_effort=_message_effort,
+                            )
     # ────────────────────────────────────────────────────────────────
     # FR-004, FR-008, FR-021 Shared provider health for this turn.
     _precheck = (
         await _quota_precheck(
-            session_id, conv, runner_client, _precheck_tenant, effective_runner_override
+            session_id,
+            conv,
+            runner_client,
+            _precheck_tenant,
+            effective_runner_override,
+            harness=_routed_harness,
+            store=conversation_store,
+            # Routing chose this turn's model, unless its pick was not applied.
+            routed=(
+                (_auto_card_model is not None and not _auto_route_failed)
+                or (_routed_model is not None and not _route_failed and not _turn_unapplied)
+            ),
+            parent=_parent_conv,
+            agent=agent_name,
         )
         if body.type == "message"
         else _QuotaPrecheck()
     )
     if _precheck.provider_health is not None:
         runner_body["provider_health"] = _precheck.provider_health
+    if _precheck.directive is not None:
+        runner_body["fallback"] = _precheck.directive
     if _precheck.model_override is not None:
         effective_runner_override = _precheck.model_override
     if effective_runner_override is not None:
@@ -10681,8 +10892,54 @@ async def _forward_event_to_runner(
     # Forward the persisted create-time effort on every downward event, like
     # model_override above. Safe and idempotent: the runner reads the body as a
     # raw dict (extra keys ignored) and the value never changes after create.
-    if conv.reasoning_effort is not None:
-        runner_body["reasoning"] = {"effort": conv.reasoning_effort}
+    _settled_verdict = _auto_card_verdict or _verdict or {}
+    _turn_effort_source = _settled_verdict.get("reasoning_effort_source") or (
+        conv.reasoning_effort_source
+        if _message_effort is None or _turn_effort != _message_effort
+        else EFFORT_SOURCE_CALLER
+    )
+    # Routing dropped the stored effort for good, not for this turn only.
+    _stored_effort_dropped = (
+        conv.reasoning_effort is not None
+        and _turn_effort is None
+        and not _settled_verdict.get("quota_filtered")
+    )
+    if _precheck.model_override is not None and _turn_effort is not None:
+        # The fallback model may not take the effort the session was set to.
+        _fallback_effort = clamp_effort_to_target(
+            _turn_effort,
+            harness=_routed_harness or _resolve_harness(conv),
+            model=_precheck.model_override,
+        )
+        if _fallback_effort != _turn_effort:
+            _logger.info(
+                "failover: reasoning effort %s -> %s for session=%s model=%s",
+                _turn_effort,
+                _fallback_effort or "model default",
+                session_id,
+                _precheck.model_override,
+            )
+            _turn_effort = _fallback_effort
+            if _fallback_effort is not None and _precheck.card is not None:
+                _precheck.card = (
+                    _precheck.card[0],
+                    _verdict_with_effort(
+                        _precheck.card[1],
+                        _fallback_effort,
+                        _turn_effort_source,
+                    ),
+                )
+    if _turn_effort is not None:
+        # The message's own block is forwarded as sent unless its effort changed.
+        if _message_effort is None or _turn_effort != _message_effort:
+            runner_body["reasoning"] = {"effort": _turn_effort}
+            if _turn_effort_source == EFFORT_SOURCE_SMART_ROUTING:
+                runner_body["reasoning"]["routed"] = "true"
+    elif conv.reasoning_effort is not None or _message_effort is not None:
+        # The runner would otherwise reuse the effort it remembers. A separate
+        # key, because an older runner would hand any effort value to the harness.
+        runner_body.pop("reasoning", None)
+        runner_body["reasoning_cleared"] = "session" if _stored_effort_dropped else "turn"
     runner_body.update(genie_permission_turn_fields(conv, runs_genie=runs_genie))
     # Per-session brain-harness override — create-time only, so no
     # per-event value exists; the persisted column is the source.
@@ -10703,6 +10960,11 @@ async def _forward_event_to_runner(
         persisted_items = await persist_input()
     # A cold runner replaces this stored, unresolved input with the resolved body by ID.
     runner_body["persisted_item_id"] = persisted_items[0].id
+    if _precheck.refusal is not None:
+        # AC-6, AC-14 No request may leave the strict chain, so the turn stops here.
+        await _stop_refused_turn(
+            session_id, conv, conversation_store, _precheck, persisted_items[0]
+        )
 
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
@@ -10784,6 +11046,7 @@ async def _forward_event_to_runner(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        _place_turn_record(session_id, _precheck, _forward_resp)
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
         if factory_live and factory is not None:
@@ -10819,7 +11082,10 @@ async def _forward_event_to_runner(
                 # create-time outage the reason nothing routes this session
                 # again. The card still shows what happened.
                 await _stamp_routing_decision_label(
-                    session_id, conversation_store, _auto_decision_id
+                    session_id,
+                    conversation_store,
+                    _auto_decision_id,
+                    None if _auto_card_verdict.get("quota_filtered") else _auto_card_model,
                 )
             if conv.parent_conversation_id is not None:
                 await _emit_server_routing_decision(
@@ -10864,7 +11130,16 @@ async def _forward_event_to_runner(
                 # label is the route-once gate, so stamping it would make one
                 # outage the reason the session never routes again. The card
                 # still shows what happened.
-                await _stamp_routing_decision_label(session_id, conversation_store, _decision_id)
+                # A pick that only avoided an exhausted model is not pinned (a child's is).
+                _pinned = not _turn_unapplied and (
+                    _parent_routing_on or not _verdict.get("quota_filtered")
+                )
+                await _stamp_routing_decision_label(
+                    session_id,
+                    conversation_store,
+                    _decision_id,
+                    _routed_model if _pinned else None,
+                )
             # Mirror the routing decision into the parent session so the
             # orchestrator's transcript also shows which model was chosen
             # for this sub-agent — the decision is otherwise only visible
@@ -10913,6 +11188,7 @@ async def _stamp_routing_decision_label(
     session_id: str,
     conversation_store: ConversationStore,
     decision_id: str | None,
+    pinned_model: str | None = None,
 ) -> None:
     """Record the decision behind a session's pinned model as a label.
 
@@ -10922,14 +11198,21 @@ async def _stamp_routing_decision_label(
     :param session_id: Session/conversation identifier.
     :param conversation_store: Store exposing ``set_labels``.
     :param decision_id: Decision identity, or ``None`` to skip.
+    :param pinned_model: The routed model the session keeps. While fallback is enabled it is
+        recorded with its chain, so a later manual pick is told apart from routing.
     """
     if decision_id is None:
         return
+    fallback_labels: dict[str, str] = {}
+    if pinned_model is not None and get_caps().provider_monitor is not None:
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is not None:
+            fallback_labels = model_fallback.routed_labels(conv.labels, pinned_model)
     try:
         await to_thread_joined(
             conversation_store.set_labels,
             session_id,
-            {ROUTING_DECISION_LABEL_KEY: decision_id},
+            {ROUTING_DECISION_LABEL_KEY: decision_id, **fallback_labels},
         )
     except (OSError, ValueError):
         _logger.warning(
@@ -11493,6 +11776,14 @@ async def _dispatch_session_event_to_runner_impl(
         _native_routing_enabled = (
             conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
         ) or _native_parent_routing_on
+        _native_tenant: str | None = None
+        if queues_message and get_caps().provider_monitor is not None:
+            try:
+                _native_tenant = await asyncio.to_thread(
+                    _begin_fallback_turn, conversation_store, conv
+                )
+            except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
+                _logger.warning("Quota pre-check tenant unavailable for session=%s", session_id)
         _native_routed_model: str | None = None
         _native_verdict: dict[str, Any] | None = None
         # Set when nothing was routed — the call failed, or the family rule
@@ -11506,6 +11797,8 @@ async def _dispatch_session_event_to_runner_impl(
         # pane cannot take must not become ``model_override``, which would
         # disable routing for every later turn and misattribute usage.
         _native_applied_model: str | None = None
+        _native_effort: str | None = None
+        _native_stored_effort = conv.reasoning_effort
         if _native_routing_enabled and (
             conv.model_override is None or conv.parent_conversation_id is not None
         ):
@@ -11548,6 +11841,8 @@ async def _dispatch_session_event_to_runner_impl(
                     catalog=await _native_turn_catalog(session_id, conv, _native_runner_client),
                     gateway_backed=_native_backed,
                     allow_static_fallback=_native_backed,
+                    quota_tenant=_native_tenant,
+                    chain_models=model_fallback.chain_models(conv.labels),
                 )
                 if _native_route_err is not None:
                     _native_routed_model, _native_verdict = _unavailable_routing_card(
@@ -11582,6 +11877,63 @@ async def _dispatch_session_event_to_runner_impl(
                             exc_info=True,
                             extra={"session_id": session_id},
                         )
+                    # Another pane has no way to take an effort mid-session, so
+                    # none is recorded for it.
+                    if _native_verdict is not None and _effort_named_in(body.data) is not None:
+                        # The pane does not read the message's effort, but routing
+                        # must not put another one in its place.
+                        _native_verdict = _verdict_with_effort(_native_verdict, None, None)
+                    elif _native_verdict is not None and _harness in _ROUTED_EFFORT_PANES:
+                        if (
+                            "reasoning_effort" not in _native_verdict
+                            and conv.reasoning_effort_source == EFFORT_SOURCE_SMART_ROUTING
+                        ):
+                            # The pane still runs at the earlier pick.
+                            _native_verdict = {
+                                **_native_verdict,
+                                "reasoning_effort": clamp_effort_to_target(
+                                    conv.reasoning_effort,
+                                    harness=_harness,
+                                    model=_native_routed_model,
+                                ),
+                            }
+                        _settled_effort, _native_verdict = await _settle_routed_effort(
+                            session_id, conv, conversation_store, _native_verdict
+                        )
+                        _native_stored_effort = _settled_effort
+                        if (
+                            _native_verdict.get("reasoning_effort_source")
+                            == EFFORT_SOURCE_SMART_ROUTING
+                        ):
+                            _native_effort = _settled_effort
+        # AC-6 No later check exists for a pane, so a model outside a strict chain stops here.
+        _native_model = _native_routed_model if _native_applied_model is not None else None
+        _native_refusal, _native_chain_model = await asyncio.to_thread(
+            _native_strict_check, session_id, conv, _native_model
+        )
+        _native_model = _native_model or _native_chain_model
+        if _native_refusal is not None:
+            if pending_id is not None:
+                pending_inputs.resolve(session_id, pending_id)
+            await _emit_strict_refusal(session_id, conv, conversation_store, _native_refusal)
+            if startup_input is not None:
+                raise OmnigentError(_native_refusal, code=ErrorCode.CONFLICT)
+            item_id = await _persist_native_terminal_failure(
+                session_id,
+                conv,
+                body,
+                conversation_store,
+                ErrorData(
+                    source="execution",
+                    code="strict_chain_unavailable",
+                    message=_native_refusal,
+                ),
+                runner_router,
+                created_by=created_by,
+            )
+            return _SessionEventDispatchResult(
+                item_id=item_id, pending_id=None, accepted=False, rejected=_native_refusal
+            )
         # ────────────────────────────────────────────────────────────
         # Forward the message, carrying any routed model in-band. The
         # executor applies ``/model`` and injects the message as ONE step
@@ -11638,9 +11990,9 @@ async def _dispatch_session_event_to_runner_impl(
                 artifact_store=artifact_store,
                 # The executor speaks the pane's own vocabulary, so it takes the
                 # routed id; ``None`` when the pane has no spelling for it.
-                model_override=(
-                    _native_routed_model if _native_applied_model is not None else None
-                ),
+                model_override=_native_model,
+                routed_effort=_native_effort,
+                stored_effort=_native_stored_effort,
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 factory=factory if factory_live else None,
@@ -11720,7 +12072,10 @@ async def _dispatch_session_event_to_runner_impl(
                 # claim it — one outage would otherwise stop this pane's
                 # in-harness hook from ever routing.
                 await _stamp_routing_decision_label(
-                    session_id, conversation_store, _native_decision_id
+                    session_id,
+                    conversation_store,
+                    _native_decision_id,
+                    _native_routed_model if _native_applied_model is not None else None,
                 )
             if _native_parent_routing_on and conv.parent_conversation_id is not None:
                 await _emit_server_routing_decision(
@@ -12545,18 +12900,44 @@ async def _relay_runner_stream(
 def _observe_provider_result(
     store: ConversationStore, session_id: str, attempt: str, event: dict[str, object]
 ) -> SwitchPreview | None:
-    from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.model_availability import Target, classify_failure
-
     monitor = get_caps().provider_monitor
     if monitor is None:
         return None
+    monitor.load()
+    preview = None
+    try:
+        preview = _observe_result(monitor, store, session_id, attempt, event)
+        return preview
+    finally:
+        if event.get("type") != "response.completed":
+            monitor.finish_probe(session_id, time.time(), answered=False)
+        # Without a preview the end state of a failed turn is settled next.
+        if event.get("type") != "response.failed" or preview is not None:
+            monitor.end_turn(session_id)
+        monitor.save()
+
+
+def _observe_result(
+    monitor: ProviderMonitor,
+    store: ConversationStore,
+    session_id: str,
+    attempt: str,
+    event: dict[str, object],
+) -> SwitchPreview | None:
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.model_availability import Target, classify_failure
+
     response = event.get("response")
     if not isinstance(response, dict):
         return None
     reason = None
     retry_after = 0.0
+    # What an executor with a fallback plan reported is more exact than the guess below.
+    left = monitor.reported(session_id)
     if event.get("type") == "response.failed":
+        if not left:
+            # An earlier turn's failure says nothing about this one.
+            monitor.forget_failed_target(session_id)
         error = response.get("error") or event.get("error")
         if not isinstance(error, dict):
             return None
@@ -12575,38 +12956,65 @@ def _observe_provider_result(
             return None
     elif event.get("type") != "response.completed":
         return None
-    else:
+    usage = response.get("usage")
+    model = concrete_reported_model(usage.get("model")) if isinstance(usage, dict) else None
+    if reason is None:
         monitor.forget_failed_target(session_id)
+        monitor.finish_probe(session_id, time.time(), model=model)
     conv = store.get_conversation(session_id)
     if not conv:
         return None
-    provider = _resolve_session_provider_entry(conv)
-    if not provider:
+    if reason is None:
+        model_fallback.drop_pending_resume(monitor, store, conv, time.time(), done=True)
+    turn = monitor.turn(session_id)
+    moved_to, _, moved_model = (monitor.moved(session_id) or "").partition("/")
+    if reason is None and model and turn is not None:
+        _learn_default_model(store, conv, turn, model, bool(moved_model or left))
+    in_chains = {target.model for target in monitor.targets("")}
+    if moved_model and (model == moved_model or model not in in_chains):
+        # The harness may report the switched model under a name that no chain lists.
+        provider, model = moved_to, moved_model
+    else:
+        turn = turn or _unrecorded_turn(monitor, conv)
+        provider = turn.provider
+        if model is None and not turn.certain and provider is None:
+            # Neither half of the target is known, so no breaker may open for it.
+            return None
+        if model is None or (
+            # The harness may report its own model under a name that no chain lists.
+            turn.certain and turn.model in in_chains and model not in in_chains
+        ):
+            model = turn.model
+    if not model:
         return None
-    usage = response.get("usage")
-    model = (
-        (usage.get("model") if isinstance(usage, dict) else None)
-        or conv.reported_model
-        or conv.model_override
-        or _resolve_llm_model(conv)
-    )
-    if not isinstance(model, str) or not model:
+    provider = provider or _chain_provider(monitor, conv, model)
+    if provider is None:
         return None
     owner = (
         store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
     )
+    origin = monitor.moved_from(session_id)
+    if reason is not None and origin and monitor.target(owner, provider, model) is None:
+        # No chain lists the switched model at this provider; the turn waits for its own target.
+        monitor.note_failed_target(session_id, owner, origin, time.time(), retry_after=retry_after)
+        return None
+    if reason is None and f"{provider}/{model}" in left:
+        # Another provider answered this turn; the one it left has not recovered.
+        return None
     if reason is not None:
         # FR-011 A fallback decision of this turn names the target more precisely.
         monitor.note_failed_target(
             session_id,
             owner,
-            f"{provider.name}/{model}",
+            f"{provider}/{model}",
             time.time(),
             replace=False,
             retry_after=retry_after,
         )
+        if left:
+            return None
     return monitor.observe(
-        Target(owner, provider.name, provider.name, model),
+        Target(owner, provider, provider, model),
         attempt,
         reason,
         time.time(),
@@ -12614,16 +13022,214 @@ def _observe_provider_result(
     )
 
 
+def _unrecorded_turn(monitor: ProviderMonitor, conv: Conversation) -> TurnRecord:
+    """What a turn without a record most likely ran on: a terminal's, or one before a restart."""
+    from omnigent.server.model_availability import TurnRecord
+
+    provider, model = _session_launch_target(conv)
+    if conv.model_override:
+        return TurnRecord(provider, model, named=True)
+    model, certain = model_fallback.default_model(monitor, conv, model)
+    return TurnRecord(provider, model, certain=certain)
+
+
+def _place_turn_record(session_id: str, precheck: _QuotaPrecheck, response: Any) -> None:
+    """Keep the record of a message its runner holds back until the running turn ends."""
+    monitor = get_caps().provider_monitor
+    if monitor is None or not precheck.recorded:
+        return
+    try:
+        answer = response.json()
+        status = answer.get("status") if isinstance(answer, dict) else None
+    except (AttributeError, ValueError):
+        status = None
+    held = status == "buffered" if isinstance(status, str) else precheck.mid_turn
+    if held:
+        monitor.queue_turn(session_id, precheck.turn, precheck.replaced)
+    elif precheck.mid_turn:
+        # The turn that looked active had ended, so this message starts one.
+        monitor.start_turn(session_id, precheck.turn)
+
+
+def _learn_default_model(
+    store: ConversationStore,
+    conv: Conversation,
+    turn: TurnRecord,
+    reported: str,
+    switched: bool,
+) -> None:
+    """Store the model a turn without a named model ran on, for turns that report none."""
+    known = conv.labels.get(model_fallback.DEFAULT_MODEL_LABEL)
+    if switched or turn.named:
+        # From now on ``reported_model`` names the model of this turn only.
+        label = {model_fallback.DEFAULT_MODEL_LABEL: ""} if known is None else {}
+    else:
+        label = model_fallback.default_model_label(turn.configured, reported, known)
+    if label and label[model_fallback.DEFAULT_MODEL_LABEL] != known:
+        store.set_labels(conv.id, label)
+
+
+def _default_provider_entry(executor: Any, harness: str) -> Any | None:
+    """The configured provider of an executor that names no credentials itself."""
+    from omnigent.inference_config import load_runtime_inference_config, resolve_bound_provider
+    from omnigent.onboarding.provider_config import default_provider_for_harness, load_config
+
+    if executor.auth is not None or executor.profile:
+        return None
+    config = load_runtime_inference_config(load_config())
+    return resolve_bound_provider(
+        config, harness, allow_empty=True
+    ) or default_provider_for_harness(config, harness)
+
+
+def _spec_launch_provider(spec: AgentSpec, harness: str) -> str | None:
+    """The provider a session of an uploaded agent will run on, if the server can tell."""
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.onboarding.provider_config import harness_family
+    from omnigent.spec.types import ProviderAuth
+
+    if isinstance(spec.executor.auth, ProviderAuth):
+        return spec.executor.auth.name
+    canonical = canonicalize_harness(harness)
+    if canonical is None or harness_family(canonical) is None:
+        return None
+    try:
+        entry = _default_provider_entry(spec.executor, canonical)
+    except Exception:  # noqa: BLE001 — a broken config leaves the provider unknown
+        _logger.debug("Could not resolve the provider of an uploaded agent", exc_info=True)
+        return None
+    return entry.name if entry is not None else None
+
+
+def _session_launch_target(conv: Conversation) -> tuple[str | None, str | None]:
+    """``(provider, model)`` the session runs on when a turn names neither.
+
+    Follows the launch order of the executor: a named provider or the family default of the
+    configuration, and the agent's model or that provider's default model. Only a terminal
+    keeps the model it last reported; every other turn starts on the session's own.
+    """
+    from omnigent.harness_aliases import is_native_harness
+
+    entry = _resolve_session_provider_entry(conv)
+    model = conv.model_override
+    if conv.reported_model and (model is None or conv.reported_model != model):
+        if is_native_harness(_native_pane_harness(conv)):
+            model = conv.reported_model
+    if (entry is not None and model) or conv.agent_id is None:
+        return entry.name if entry is not None else None, model
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.onboarding.provider_config import harness_family
+
+    harness = canonicalize_harness(_resolve_harness(conv) or "")
+    family = harness_family(harness) if harness else None
+    try:
+        spec = _session_spec(conv)
+        executor = spec.executor if spec is not None else None
+        if model is None and spec is not None and spec.llm is not None:
+            model = spec.llm.model
+        if executor is None or harness is None or family is None:
+            return entry.name if entry is not None else None, model or getattr(
+                executor, "model", None
+            )
+        entry = entry or _default_provider_entry(executor, harness)
+        model = model or executor.model
+        if model is None and entry is not None:
+            model = entry.family_default_model(family)
+    except Exception:  # noqa: BLE001 — a broken bundle or config must not stop the turn
+        _logger.debug("Could not resolve the launch target of %s", conv.id, exc_info=True)
+    return entry.name if entry is not None else None, model
+
+
+def _launch_provider(
+    agent_id: str | None, sub_agent_name: str | None, harness: str | None
+) -> str | None:
+    """The provider a session of this agent will run on, before the session exists."""
+    planned = Conversation(
+        id="",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id="",
+        agent_id=agent_id,
+        sub_agent_name=sub_agent_name,
+        harness_override=harness,
+    )
+    return _session_launch_target(planned)[0]
+
+
+def _strict_default_model(conv: Conversation, routed: bool) -> str | None:
+    """AC-6 The model a strict terminal returns to when its pick is cleared. Blocking.
+
+    ``None`` clears the pick: without a strict chain, for a session that Smart Routing serves,
+    and for any other harness, whose next turn gets a chain model by name.
+
+    :param routed: Whether Smart Routing picks the session's models from now on.
+    """
+    from omnigent.harness_aliases import is_native_harness
+
+    if get_caps().provider_monitor is None or routed:
+        return None
+    harness = _native_pane_harness(conv)
+    if harness is None or not is_native_harness(harness):
+        return None
+    return model_fallback.strict_creation_model(
+        conv.labels, harness, lambda: _session_launch_target(conv)[0]
+    )
+
+
+def _chain_provider(monitor: ProviderMonitor, conv: Conversation, model: str) -> str | None:
+    """The one provider the chains name for *model*, when the agent itself names none.
+
+    An ACP agent is its own provider, named by its slug.
+    """
+    harness = _resolve_harness(conv)
+    if _harness_has_fallback_plan(harness):
+        slug = (harness or "").removeprefix("acp:")
+        return slug if monitor.target("", slug, model) is not None else None
+    providers = {
+        entry.provider
+        for chain in monitor.chains.values()
+        for entry in chain
+        if entry.model == model
+    }
+    return providers.pop() if len(providers) == 1 else None
+
+
+def _fallback_tenant(store: ConversationStore, conv: Conversation) -> str:
+    """Whose provider health the session of *conv* shares: its owner's."""
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    return (
+        store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
+    )
+
+
 def _quota_tenant(store: ConversationStore, conv: Conversation) -> str | None:
     """The shared-health tenant of *conv*, or ``None`` while the pre-check is off."""
+    monitor = get_caps().provider_monitor
+    if monitor is None or not monitor.settings.precheck.enabled:
+        return None
+    monitor.load()
+    return _fallback_tenant(store, conv)
+
+
+def _creation_quota_tenant(user_id: str | None) -> str | None:
+    """:func:`_quota_tenant` for a session *user_id* is about to create."""
     from omnigent.server.auth import RESERVED_USER_LOCAL
 
     monitor = get_caps().provider_monitor
     if monitor is None or not monitor.settings.precheck.enabled:
         return None
-    return (
-        store.get_session_owner(conv.root_conversation_id, owner_only=True) or RESERVED_USER_LOCAL
-    )
+    monitor.load()
+    return user_id or RESERVED_USER_LOCAL
+
+
+def _begin_fallback_turn(store: ConversationStore, conv: Conversation) -> str | None:
+    """Drop a scheduled resume this message overtakes; return its pre-check tenant."""
+    monitor = get_caps().provider_monitor
+    if monitor is None:
+        return None
+    model_fallback.drop_pending_resume(monitor, store, conv, time.time())
+    return _quota_tenant(store, conv)
 
 
 def _harness_has_fallback_plan(harness: str | None) -> bool:
@@ -12644,6 +13250,16 @@ class _QuotaPrecheck:
     model_override: str | None = None
     #: ``(model, verdict)`` of the routing card to emit after the forward.
     card: tuple[str, dict[str, Any]] | None = None
+    #: The ``TurnDirective`` for an executor with a fallback plan.
+    directive: dict[str, Any] | None = None
+    #: Why no request may be sent; set when a strict chain has nothing this harness runs.
+    refusal: str | None = None
+    #: What the turn runs on, ``None`` for a terminal; valid once ``recorded``.
+    turn: TurnRecord | None = None
+    recorded: bool = False
+    #: Whether a turn was running when the message came, or else what its record replaced.
+    mid_turn: bool = False
+    replaced: TurnState | None = None
 
 
 def _observe_precheck_card(
@@ -12651,11 +13267,10 @@ def _observe_precheck_card(
 ) -> tuple[str, dict[str, Any]] | None:
     """FR-008 Preview the switch the pre-check would make, without changing anything."""
     monitor = get_caps().provider_monitor
-    provider = _resolve_session_provider_entry(conv)
-    if monitor is None or provider is None:
+    if monitor is None:
         return None
-    model = conv.reported_model or conv.model_override or _resolve_llm_model(conv)
-    target = monitor.target(tenant, provider.name, model) if isinstance(model, str) else None
+    provider, model = _session_launch_target(conv)
+    target = monitor.target(tenant, provider, model) if provider and model else None
     if target is None:
         return None
     health = monitor.registry.health(target)
@@ -12676,64 +13291,112 @@ async def _turn_only_failover(
     turn_model: str | None,
     tenant: str,
     now: float,
-) -> tuple[str, tuple[str, dict[str, Any]]] | None:
-    """FR-021 Run this turn on the next chain entry the session's own catalog lists."""
-    from omnigent.fallback import candidates
+    harness: str | None,
+    directive: TurnDirective,
+    runs_on: str | None,
+    mid_turn: bool,
+) -> _QuotaPrecheck:
+    """FR-021 Run this turn on the next chain entry the session's own catalog lists.
+
+    Used when the turn's model is exhausted, or when a strict chain does not list it. In the
+    second case the turn is refused if the harness offers nothing from the chain (AC-6).
+
+    :param runs_on: The session's provider, if known. Only the model can change here.
+    :param turn_model: ``None`` when nobody named one, which a strict chain never accepts.
+    :param mid_turn: The message waits for a running turn, so it claims no probe yet.
+    """
     from omnigent.models.model_override import harness_supports_model_override
-    from omnigent.server.smart_routing import _fetch_runner_catalog
 
     monitor = get_caps().provider_monitor
-    harness = _resolve_harness(conv)
-    if (
-        monitor is None
-        or _harness_has_fallback_plan(harness)
-        or not harness_supports_model_override(harness)
-    ):
-        return None
-    model = turn_model or conv.model_override or conv.reported_model
-    if not model:
-        return None
-    providers = {row["provider"] for row in snapshot if row["model"] == model}
-    if len(providers) != 1:
-        if providers:
-            _logger.debug("Quota pre-check: %s is open on several providers", model)
-        return None
-    row = next(row for row in snapshot if row["model"] == model)
-    chain_id, entries = candidates(monitor.settings, row["provider"], model)
+    if monitor is None or _harness_has_fallback_plan(harness):
+        return _QuotaPrecheck()
+    refused = _QuotaPrecheck(
+        refusal=(
+            model_fallback.SessionChain(directive.chain_id or "", True, ()).refusal()
+            if directive.outside
+            else None
+        )
+    )
+    model = turn_model
+    if not harness_supports_model_override(harness) or not (model or directive.outside):
+        return refused
+    rows = [
+        row for row in snapshot if row["model"] == model and runs_on in (None, row["provider"])
+    ]
+    provider = runs_on
+    if directive.outside:
+        reason = "strict_chain"
+    else:
+        providers = {row["provider"] for row in rows}
+        if len(providers) != 1:
+            if providers:
+                _logger.debug("Quota pre-check: %s is open on several providers", model)
+            return refused
+        provider, reason = rows[0]["provider"], rows[0]["reason"]
+        if not directive.switch:
+            return refused
+    chain_id, entries = model_fallback.next_entries(
+        monitor.settings, directive, model, provider, runs_on=runs_on
+    )
     if not entries:
-        return None
-    catalog = await _fetch_runner_catalog(session_id, runner_client)
-    listed = {entry.id for entry in (catalog or {}).get("self", [])}
+        return refused
+    listed = await _own_catalog_models(session_id, runner_client)
     if not listed:
         _logger.warning(
             "Quota pre-check: model catalog unavailable for session=%s harness=%s",
             session_id,
             harness,
         )
-        return None
-    for entry in entries:
-        target = monitor.target(tenant, entry.provider, entry.model)
-        if entry.model not in listed or (
-            target is not None and monitor.registry.health(target).blocks(now)
-        ):
-            continue
-        if _routed_turn_model_spelling(session_id, conv, entry.model) is None:
-            continue
-        origin = f"{row['provider']}/{model}"
-        destination = f"{entry.provider}/{entry.model}"
-        verdict = {
-            "router_source": "fallback",
-            "source": "fallback",
-            "applied": True,
-            "reason": row["reason"],
-            "chain_id": chain_id,
-            "from_target": origin,
-            "would_switch_to": destination,
-            "skipped_before_request": True,
-            "rationale": f"{chain_id} · {row['reason']} · {origin} → {destination}",
-        }
-        return entry.model, (entry.model, verdict)
-    return None
+        return refused
+    usable = [
+        entry
+        for entry in entries
+        if entry.model in listed
+        # The same model at another provider would run on this provider again.
+        and entry.model != model
+        and _routed_turn_model_spelling(session_id, conv, entry.model) is not None
+    ]
+
+    def serving(entry: Entry) -> str:
+        """The provider the turn really runs on: the session keeps its own."""
+        return runs_on or entry.provider
+
+    def available(entry: Entry) -> bool:
+        listed_target = monitor.target(tenant, entry.provider, entry.model)
+        if listed_target is not None and monitor.registry.health(listed_target).blocks(now):
+            return False
+        target = monitor.target(tenant, serving(entry), entry.model)
+        if target is None:
+            return True
+        if mid_turn:
+            return not monitor.registry.health(target).blocks(now)
+        return monitor.claim(target, session_id, now)
+
+    chosen = next((entry for entry in usable if available(entry)), None)
+    if chosen is None and directive.outside and usable:
+        # All of the chain is exhausted: let the turn fail inside it, never outside.
+        chosen = usable[0]
+    if chosen is None:
+        return refused
+    origin = f"{provider}/{model}" if provider and model else model or "default model"
+    destination = f"{serving(chosen)}/{chosen.model}"
+    return _QuotaPrecheck(
+        model_override=chosen.model,
+        card=(
+            chosen.model,
+            {
+                "router_source": "fallback",
+                "source": "fallback",
+                "applied": True,
+                "reason": reason,
+                "chain_id": chain_id,
+                "from_target": origin,
+                "would_switch_to": destination,
+                "skipped_before_request": True,
+                "rationale": f"{chain_id} · {reason} · {origin} → {destination}",
+            },
+        ),
+    )
 
 
 async def _quota_precheck(
@@ -12742,26 +13405,133 @@ async def _quota_precheck(
     runner_client: httpx.AsyncClient,
     tenant: str | None,
     turn_model: str | None,
+    *,
+    store: ConversationStore,
+    harness: str | None = None,
+    routed: bool = False,
+    parent: Conversation | None = None,
+    agent: str | None = None,
 ) -> _QuotaPrecheck:
-    """Attach shared provider health to a turn; never blocks it (NFR-003)."""
+    """Attach the turn's failover decision and shared health; never blocks it (NFR-003).
+
+    The one exception is a strict chain this session cannot use, see ``refusal``.
+    """
+    from omnigent.harness_aliases import is_native_harness
+    from omnigent.models.model_override import harness_supports_model_override
+    from omnigent.server.model_availability import TurnRecord
+
     monitor = get_caps().provider_monitor
-    if monitor is None or tenant is None:
+    if monitor is None:
         return _QuotaPrecheck()
+    directive: TurnDirective | None = None
+    result = _QuotaPrecheck()
     try:
+        harness = harness or await asyncio.to_thread(_resolve_harness, conv)
         now = time.time()
+        model = turn_model or conv.model_override
+        provider, launch_model = await asyncio.to_thread(_session_launch_target, conv)
+        default, certain = model_fallback.default_model(monitor, conv, launch_model)
+        turn = TurnRecord(
+            provider,
+            model or default,
+            configured=launch_model,
+            named=model is not None,
+            certain=model is not None or certain,
+        )
+        result = _QuotaPrecheck(
+            # A terminal can run another model than the one named for it.
+            turn=None if is_native_harness(harness) else turn,
+            recorded=True,
+            mid_turn=_session_active_response_cache.get(session_id) is not None,
+        )
+        if not result.mid_turn:
+            result.replaced = monitor.start_turn(session_id, result.turn)
         if monitor.settings.mode == "observe":
-            return _QuotaPrecheck(
-                card=await asyncio.to_thread(_observe_precheck_card, conv, tenant, now)
+            if tenant is not None:
+                result.card = await asyncio.to_thread(_observe_precheck_card, conv, tenant, now)
+            return result
+        planned = _harness_has_fallback_plan(harness)
+        chain = model_fallback.session_chain(monitor.settings, conv.labels)
+        if chain is not None and chain.strict:
+            # AC-6 Never inherit a default: the turn gets a model from the chain by name.
+            running = model or (launch_model if planned else None)
+        else:
+            running = model or default
+        directive = await asyncio.to_thread(
+            model_fallback.turn_directive,
+            monitor,
+            conv,
+            model=running,
+            pinned=model,
+            routed=routed,
+            provider=provider,
+            parent=parent,
+            agent=agent,
+        )
+        assert directive is not None
+        result.directive = directive.model_dump()
+        snapshot: list[dict[str, Any]] = []
+        if tenant is not None:
+            own_provider = provider
+            if own_provider is None and running is not None:
+                own_provider = await asyncio.to_thread(_chain_provider, monitor, conv, running)
+            wanted = model_fallback.wanted_targets(
+                monitor, tenant, directive, running, own_provider
             )
-        snapshot = monitor.snapshot(tenant, now)
-        switched = await _turn_only_failover(
-            session_id, conv, runner_client, snapshot, turn_model, tenant, now
-        )
-        return _QuotaPrecheck(
-            provider_health=snapshot,
-            model_override=switched[0] if switched else None,
-            card=switched[1] if switched else None,
-        )
+            own = next(
+                (
+                    target
+                    for target in wanted[:1]
+                    if not directive.outside
+                    and (target.provider, target.model) == (own_provider, running)
+                ),
+                None,
+            )
+            snapshot = monitor.snapshot(
+                tenant,
+                now,
+                # Without a plan the server picks the alternative and claims its probe then.
+                () if result.mid_turn else wanted if planned else wanted[: own is not None],
+                None if result.mid_turn else session_id,
+                own,
+            )
+            result.provider_health = snapshot
+        if tenant is not None or directive.outside:
+            switched = await _turn_only_failover(
+                session_id,
+                conv,
+                runner_client,
+                snapshot,
+                running,
+                # Only a strict chain gets here without the pre-check; it reads no health then.
+                tenant or "",
+                now,
+                harness,
+                directive,
+                provider,
+                result.mid_turn,
+            )
+            result.model_override = switched.model_override
+            result.card = switched.card
+            result.refusal = switched.refusal
+        if result.turn is None or result.refusal is not None:
+            return result
+        if not planned and harness_supports_model_override(harness):
+            if model is None and result.model_override is None:
+                result.model_override = model_fallback.default_to_send(conv.labels, launch_model)
+            elif label := model_fallback.left_default_label(
+                conv.labels.get(model_fallback.DEFAULT_MODEL_LABEL),
+                launch_model,
+                running if model is None else None,
+            ):
+                # This turn reports another model, so keep the session's own.
+                await asyncio.to_thread(store.set_labels, session_id, label)
+        if result.card is not None:
+            moved, origin = result.card[1]["would_switch_to"], result.card[1]["from_target"]
+            result.turn = dataclasses.replace(result.turn, moved=moved, origin=origin)
+            if not result.mid_turn:
+                monitor.note_move(session_id, moved, origin)
+        return result
     except Exception:  # noqa: BLE001 NFR-003: the turn runs as without a pre-check
         _logger.warning(
             "Quota pre-check unavailable for session=%s; the turn runs unchanged",
@@ -12769,33 +13539,202 @@ async def _quota_precheck(
             exc_info=True,
             extra={"session_id": session_id},
         )
-        return _QuotaPrecheck()
+        # AC-6 Unless the turn is known to run inside its strict chain, it must not run.
+        chain = model_fallback.session_chain(monitor.settings, conv.labels)
+        inside = directive is not None and not directive.outside
+        return dataclasses.replace(
+            result,
+            provider_health=None,
+            model_override=None,
+            card=None,
+            # Without a decision an executor with a plan must not leave its target.
+            directive=directive.model_dump() if directive is not None else {"switch": False},
+            refusal=(
+                chain.refusal()
+                if chain and chain.strict and not inside and monitor.settings.mode == "enforce"
+                else None
+            ),
+        )
+
+
+def _native_strict_check(
+    session_id: str, conv: Conversation, routed_model: str | None
+) -> tuple[str | None, str | None]:
+    """``(refusal, model)`` for a message to a pane whose session has a strict chain.
+
+    ``model`` is set when the pane reports a model outside the chain, for example after a
+    ``/model`` typed into it, but the session's own pick is inside and goes with the message.
+    """
+    monitor = get_caps().provider_monitor
+    if monitor is None or monitor.settings.mode != "enforce":
+        return None, None
+    chain = model_fallback.session_chain(monitor.settings, conv.labels)
+    if chain is None or not chain.strict:
+        return None, None
+    provider, running = _session_launch_target(conv)
+    refusal = model_fallback.strict_refusal(conv.labels, routed_model or running, provider)
+    picked = conv.model_override
+    if (
+        refusal is not None
+        and routed_model is None
+        and picked is not None
+        and _native_pane_harness(conv) in _MESSAGE_MODEL_PANES
+        and model_fallback.strict_refusal(conv.labels, picked, provider) is None
+        and _routed_turn_model_spelling(session_id, conv, picked) is not None
+    ):
+        return None, picked
+    return refusal, None
+
+
+async def _emit_strict_refusal(
+    session_id: str, conv: Conversation, conversation_store: ConversationStore, refusal: str
+) -> None:
+    """Show on a routing card that a strict chain stopped the turn before any request."""
+    await _emit_server_routing_decision(
+        session_id,
+        conversation_store,
+        conv.reported_model or conv.model_override or "unavailable",
+        {
+            "router_source": "fallback",
+            "source": "fallback",
+            "applied": False,
+            "reason": "strict_chain",
+            "chain_id": conv.labels.get(model_fallback.CHAIN_LABEL),
+            "end_state": "stop",
+            "rationale": refusal,
+        },
+    )
+
+
+async def _stop_refused_turn(
+    session_id: str,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    precheck: _QuotaPrecheck,
+    item: ConversationItem,
+) -> NoReturn:
+    """End a stored message whose strict chain offers no usable model, without a request."""
+    assert precheck.refusal is not None
+    await _emit_strict_refusal(session_id, conv, conversation_store, precheck.refusal)
+    error = ErrorDetail(code="strict_chain_unavailable", message=precheck.refusal)
+    await _persist_session_status_error_labels(
+        session_id,
+        error,
+        conversation_store,
+        owner_runner_id=conv.runner_id,
+        item_id=item.id,
+    )
+    _publish_status(session_id, "failed", error, failure_origin="strict_chain_unavailable")
+    raise OmnigentError(precheck.refusal, code=ErrorCode.CONFLICT)
 
 
 def _record_fallback_decision(
     store: ConversationStore, session_id: str, item: Mapping[str, Any]
-) -> None:
-    """FR-002, FR-019 Share an executor's failed fallback target with every session."""
+) -> dict[str, str]:
+    """FR-002, FR-019 Share an executor's failed fallback target with every session.
+
+    :returns: AC-14 How the turn ends, to add to the card, when nothing took it over.
+    """
     from omnigent.server.model_availability import QUOTA_REASONS
 
     monitor = get_caps().provider_monitor
     if monitor is None or item.get("router_source") != "fallback":
-        return
+        return {}
+    source = item.get("from_target")
+    if isinstance(source, str):
+        monitor.note_report(session_id, source)
+    destination = item.get("would_switch_to")
+    if item.get("applied") is True and isinstance(destination, str):
+        monitor.note_move(session_id, destination)
     conv = store.get_conversation(session_id)
     if conv is None:
-        return
-    tenant = _quota_tenant(store, conv)
-    if tenant is None:
-        return
+        return {}
+    monitor.load()
+    tenant = _fallback_tenant(store, conv)
     now = time.time()
     monitor.record_decision(tenant, item, now)
-    source = item.get("from_target")
+    monitor.save()
     if (
         isinstance(source, str)
         and item.get("reason") in QUOTA_REASONS
         and item.get("skipped_before_request") is not True
     ):
         monitor.note_failed_target(session_id, tenant, source, now)
+    if item.get("applied") is not False or not isinstance(source, str):
+        return {}
+    if item.get("reason") == "strict_chain":
+        # AC-14 The chain itself is unusable; no provider recovers by waiting.
+        return model_fallback.give_up(conv)
+    if item.get("would_switch_to") and not model_fallback.unattended(conv):
+        # The turn stopped after side effects; the next message uses the named target.
+        return {}
+    usable = item.get("usable_targets")
+    return model_fallback.settle(
+        monitor,
+        store,
+        conv,
+        _resume_owner(store, conv),
+        tenant,
+        source,
+        now,
+        [str(name) for name in usable] if isinstance(usable, list) else None,
+    )
+
+
+def _resume_owner(store: ConversationStore, conv: Conversation) -> str | None:
+    """The scheduled-task owner of a resume: the session's owner, ``None`` without auth."""
+    return store.get_session_owner(conv.root_conversation_id, owner_only=True)
+
+
+async def _own_catalog_models(session_id: str, runner_client: httpx.AsyncClient) -> set[str]:
+    """The models the session's own harness lists; empty when its catalog is unavailable."""
+    from omnigent.server.smart_routing import _fetch_runner_catalog
+
+    try:
+        catalog = await _fetch_runner_catalog(session_id, runner_client)
+    except Exception:  # noqa: BLE001 NFR-003: an unreachable runner lists nothing
+        _logger.debug("No model catalog for session=%s", session_id, exc_info=True)
+        return set()
+    return {entry.id for entry in (catalog or {}).get("self", [])}
+
+
+def _settle_unplanned_failure(
+    store: ConversationStore, session_id: str
+) -> tuple[str, dict[str, Any]] | None:
+    """AC-14 The end-state card of an exhausted turn whose executor reported none.
+
+    Such a session cannot change its provider, so it waits for the target that failed.
+    """
+    monitor = get_caps().provider_monitor
+    if monitor is not None and monitor.end_turn(session_id):
+        return None
+    noted = monitor.failed_target(session_id) if monitor is not None else None
+    conv = store.get_conversation(session_id) if noted is not None else None
+    if monitor is None or noted is None or conv is None or monitor.settings.mode != "enforce":
+        return None
+    tenant, source = noted
+    provider, _, model = source.partition("/")
+    target = monitor.target(tenant, provider, model)
+    if target is None:
+        return None
+    reason = monitor.registry.health(target).reason
+    if reason is None:
+        return None
+    chain = model_fallback.session_chain(
+        monitor.settings, conv.labels, model
+    ) or model_fallback.routed_chain(monitor.settings, model, provider)
+    chain_id = chain.chain_id if chain is not None else None
+    end = model_fallback.settle(monitor, store, conv, _resume_owner(store, conv), tenant, source)
+    return model, {
+        "router_source": "fallback",
+        "source": "fallback",
+        "applied": False,
+        "reason": reason,
+        "chain_id": chain_id,
+        "from_target": source,
+        "rationale": f"{chain_id or 'fallback'} · {reason} · {source} → no provider left",
+        **end,
+    }
 
 
 def _record_provider_quota(
@@ -12817,6 +13756,7 @@ def _record_provider_quota(
         float(resets_at) if isinstance(resets_at, (int, float)) else None,
         time.time(),
     )
+    monitor.save()
 
 
 _RUNNER_DISCONNECT_ERROR = ErrorDetail(
@@ -13487,6 +14427,16 @@ async def _relay_runner_stream_once(
                                         preview.candidate.model,
                                         preview.verdict(),
                                     )
+                                elif evt_type == "response.failed":
+                                    ended = await asyncio.to_thread(
+                                        _settle_unplanned_failure,
+                                        conversation_store,
+                                        session_id,
+                                    )
+                                    if ended is not None:
+                                        await _emit_server_routing_decision(
+                                            session_id, conversation_store, *ended
+                                        )
                             except (LookupError, ValueError, RuntimeError, OSError):
                                 _logger.warning("Provider health observation unavailable")
                         _final_model = conversation_events.final_model(event)
@@ -13609,12 +14559,22 @@ async def _relay_runner_stream_once(
                         # FR-002, FR-019 Other sessions skip a target this one found exhausted.
                         if get_caps().provider_monitor is not None:
                             try:
-                                await asyncio.to_thread(
+                                end = await asyncio.to_thread(
                                     _record_fallback_decision,
                                     conversation_store,
                                     session_id,
                                     event["item"],
                                 )
+                                shown = {
+                                    key: value
+                                    for key, value in event["item"].items()
+                                    if key != "usable_targets"
+                                }
+                                event = {**event, "item": {**shown, **end}}
+                                if end:
+                                    routing_item = (
+                                        _routing_decision_item_from_sse(event) or routing_item
+                                    )
                             except Exception:  # noqa: BLE001 never break the relay
                                 _logger.warning("Relay: fallback decision not recorded")
                         # Persist failure must NOT suppress the live chip
@@ -15343,6 +16303,8 @@ async def _resolve_fixed_native_model_routing(
         catalog=await _pre_session_model_catalog(request, host, (harness,)),
         gateway_backed=backed,
         allow_static_fallback=backed,
+        quota_tenant=await asyncio.to_thread(_creation_quota_tenant, user_id),
+        chain_models=model_fallback.chain_models(body.labels or {}),
     )
     if model is None or verdict is None:
         return None, None, error or "Routing unavailable; using the harness default model."
@@ -15430,6 +16392,8 @@ async def _resolve_native_smart_routing(
         catalog=await _pre_session_model_catalog(request, host, candidates),
         gateway_backed=backed,
         allow_static_fallback=backed,
+        quota_tenant=await asyncio.to_thread(_creation_quota_tenant, user_id),
+        chain_models=model_fallback.chain_models(body.labels or {}),
     )
     if judge_only:
         kept = native_coding_agent_for_harness(candidates[0])
@@ -16246,6 +17210,25 @@ async def _create_session_from_existing_agent(
             sub_agent_name=body.sub_agent_name,
         )
 
+    # AC-6 A session that starts on a strict chain starts on one of its models. A harness
+    # with its own fallback plan enters the chain itself; "auto" is routed inside it.
+    _strict_model: str | None = None
+    if get_caps().provider_monitor is not None and body.labels:
+        _named_model = _native_routed_model or _fixed_routed_model or body.model_override
+        if _named_model is not None:
+            model_fallback.require_strict_model(body.labels, _named_model)
+        elif (
+            selected_harness is not None
+            and selected_harness != "auto"
+            and not _harness_has_fallback_plan(selected_harness)
+        ):
+            _strict_model = await asyncio.to_thread(
+                model_fallback.strict_creation_model,
+                body.labels,
+                selected_harness,
+                lambda: _launch_provider(agent.id, body.sub_agent_name, selected_harness),
+            )
+
     # The persisted override reaches a native CLI as a ``--model`` argv
     # element at terminal launch, so reject shell-/flag-shaped values
     # before any row or worktree exists.
@@ -16254,9 +17237,9 @@ async def _create_session_from_existing_agent(
         # the client sends none of its own on that path. A fixed-harness routed
         # create does the same, and only ever ran because the client sent none.
         model_override=(
-            _native_routed_model
+            _native_routed_model or _strict_model
             if _native_smart_routing
-            else _fixed_routed_model or body.model_override
+            else _fixed_routed_model or body.model_override or _strict_model
         ),
         reasoning_effort=body.reasoning_effort,
     )
@@ -16269,6 +17252,7 @@ async def _create_session_from_existing_agent(
     subagent_routing_override = _validated_subagent_routing_override(
         body.subagent_routing_override
     )
+    model_fallback_override = _validated_model_fallback_override(body.model_fallback_override)
 
     # A child of an auto-harness parent whose subagent-routing switch is on is
     # routed regardless of the harness/model the orchestrator chose: force the
@@ -16906,6 +17890,46 @@ async def _create_session_from_existing_agent(
                 reasoning_effort=spec_effort,
             )
 
+    # A create that routed the model takes the router's effort only when the
+    # request, the agent spec and the launch args all left it open.
+    _effort_routed = False
+    _create_verdict = _native_routing_verdict or _fixed_routing_verdict
+    if _create_verdict is not None:
+        from omnigent.server.smart_routing import effort_routing_enabled
+        from omnigent.stores.conversation_store.overrides import session_overrides_fit
+
+        if effort_routing_enabled():
+            _effort_source = EFFORT_SOURCE_CALLER
+            _routed_create_effort = _create_verdict.get("reasoning_effort")
+            if (
+                reasoning_effort is None
+                and _routed_create_effort is not None
+                and not _launch_args_set_effort(validated_launch_args)
+                # An effort that does not fit the stored overrides is dropped,
+                # never a reason to refuse the create.
+                and session_overrides_fit(
+                    {
+                        "reasoning_effort": _routed_create_effort,
+                        "reasoning_effort_source": EFFORT_SOURCE_SMART_ROUTING,
+                        "model_override": model_override,
+                        "cost_control_mode_override": cost_control_mode_override,
+                        "subagent_routing_override": subagent_routing_override,
+                        "model_fallback_override": model_fallback_override,
+                        "harness_override": harness_override,
+                    }
+                )
+            ):
+                reasoning_effort = _routed_create_effort
+                _effort_source = EFFORT_SOURCE_SMART_ROUTING
+                _effort_routed = True
+            _create_verdict = _verdict_with_effort(
+                _create_verdict, reasoning_effort, _effort_source
+            )
+            if _native_routing_verdict is not None:
+                _native_routing_verdict = _create_verdict
+            else:
+                _fixed_routing_verdict = _create_verdict
+
     # Git worktree options (optional). Two modes on body.git:
     #  - create (default): make a worktree; it becomes the stored
     #    workspace and its branch is recorded.
@@ -17094,6 +18118,15 @@ async def _create_session_from_existing_agent(
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
     initial_labels.update(inherited_mcp_labels)
+    if get_caps().provider_monitor is None:
+        # Spawns always name their purpose; it only means something with fallback enabled.
+        initial_labels.pop(PURPOSE_LABEL, None)
+    initial_labels.update(
+        model_fallback.creation_labels(
+            initial_labels,
+            _native_routed_model or _fixed_routed_model or _strict_model,
+        )
+    )
     if created_worktree_path is not None:
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,
@@ -17211,6 +18244,7 @@ async def _create_session_from_existing_agent(
                 "model_override": model_override,
                 "cost_control_mode_override": cost_control_mode_override,
                 "subagent_routing_override": subagent_routing_override,
+                "model_fallback_override": model_fallback_override,
                 "harness_override": harness_override,
             }
         )
@@ -17241,7 +18275,11 @@ async def _create_session_from_existing_agent(
                     reasoning_effort=reasoning_effort,
                     cost_control_mode_override=cost_control_mode_override,
                     subagent_routing_override=subagent_routing_override,
+                    model_fallback_override=model_fallback_override,
                     harness_override=harness_override,
+                    reasoning_effort_source=(
+                        EFFORT_SOURCE_SMART_ROUTING if _effort_routed else None
+                    ),
                     **snapshot_kwargs,
                 )
             )
@@ -17394,6 +18432,7 @@ async def _create_session_from_existing_agent(
                 scope="session",
                 harness=_fixed_native_harness,
             )
+            # Its model and chain were recorded with the labels at creation.
             await _stamp_routing_decision_label(conv.id, conversation_store, _fixed_decision_id)
             if _fixed_decision_id is not None:
                 conv.labels[ROUTING_DECISION_LABEL_KEY] = _fixed_decision_id
@@ -17588,6 +18627,31 @@ async def _create_session_from_existing_agent(
     return response, conv, body
 
 
+def _bundle_chain_metadata(
+    metadata: SessionCreateMetadata, spec: AgentSpec, inference_model: str | None
+) -> SessionCreateMetadata:
+    """AC-6, AC-7 Bind an uploaded agent's session to its chain, like a JSON create does."""
+    if PURPOSE_LABEL not in (metadata.labels or {}):
+        return metadata
+    labels = dict(metadata.labels)
+    if get_caps().provider_monitor is None:
+        labels.pop(PURPOSE_LABEL)
+        return metadata.model_copy(update={"labels": labels})
+    strict_model: str | None = None
+    harness = _spec_harness(spec)
+    named = inference_model or metadata.model_override
+    if named is not None:
+        model_fallback.require_strict_model(labels, named)
+    elif harness is not None and not _harness_has_fallback_plan(harness):
+        strict_model = model_fallback.strict_creation_model(
+            labels, harness, lambda: _spec_launch_provider(spec, harness)
+        )
+    labels.update(model_fallback.creation_labels(labels, strict_model))
+    return metadata.model_copy(
+        update={"labels": labels, "model_override": metadata.model_override or strict_model}
+    )
+
+
 def _create_session_from_bundle(
     conversation_store: ConversationStore,
     artifact_store: ArtifactStore,
@@ -17684,6 +18748,8 @@ def _create_session_from_bundle(
             reasoning_effort=spec.executor.reasoning_effort,
         )
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
+
+    metadata = _bundle_chain_metadata(metadata, spec, inference_model)
 
     from omnigent.factory.role_launch import role_requires_approval
 
