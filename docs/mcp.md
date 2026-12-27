@@ -436,7 +436,7 @@ data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"…"}]
 ```
 
 * A message comes when the turn changes its status, when a tool call starts or finishes, and after 15 seconds without another message. `progress` goes up by one each time; there is no `total`.
-* A message is one of `sending the message`, `waiting for the turn to start`, `session launching`, `turn running`, `waiting for background work`, `awaiting approval`, `turn finished`, `turn failed`, `tool call N started`, or `tool call N finished`, plus the seconds and the number of items so far. Names of tools, arguments, output, replies, and error texts are never in it.
+* A message is one of `sending the message`, `waiting for the turn to start`, `session launching`, `turn running`, `waiting for background work`, `awaiting approval`, `turn finished`, `turn failed`, `tool call N started`, `tool call N finished`, or `tool call finished` (for a call that started before the wait), plus the seconds and the number of items so far. Names of tools, arguments, output, replies, and error texts are never in it.
 * A client that reads slowly loses the oldest messages once 100 are waiting, never the result.
 * A call that ends before any progress, such as a dry run or a refused call, sends only its result event. `Retry-After` is a header there too.
 * If the client disconnects, the server stops waiting and closes its subscription. The agent's turn goes on. Read it with `get_session_items`, or repeat the call, see [Safe retries](#safe-retries-with-idempotency_key). To end the turn itself, call `interrupt_turn`.
@@ -454,9 +454,9 @@ note records how the existing tools map to it. Clients can already work this way
 | Tasks | Omnigent today |
 | --- | --- |
 | `CreateTaskResult` for `tools/call` | `send_message` without `wait`: the answer comes as soon as the message is stored |
-| `taskId` | `session_id` plus the turn. The turn is the `item_id` or `pending_id` that `send_message` returns; while it runs, `get_session` shows it as `active_response_id` |
+| `taskId` | `session_id` plus the message, which is the `item_id` or `pending_id` that `send_message` returns. This is not an id of the turn: one turn can answer several messages. `get_session` can show the running turn as `active_response_id`, which is a different id |
 | `tasks/get` | `get_session` for the status, `get_session_items` for the reply |
-| `working` | `status` `launching`, `running`, or `waiting` |
+| `working` | `status` `running`, also while the session waits for background work |
 | `input_required` with `inputRequests` | An open elicitation: `needs_input` of a waiting call, or `get_elicitation` |
 | `completed` with `result` | `status` `idle` after the turn; `result` is what the waiting call returns today |
 | `completed` with `isError: true` in `result` | `status` `failed`. The task status `failed` is only for JSON-RPC errors |
@@ -467,8 +467,8 @@ note records how the existing tools map to it. Clients can already work this way
 
 What a later implementation has to add:
 
-* An opaque `taskId` that stands for the session and the turn, with the same access check as `get_session` on every request.
-* A stored outcome per turn. `get_session` has the status of the session, not of an earlier turn, and a message sent while a turn runs waits for the next one.
+* An opaque `taskId` that stands for the session and the message, with the same access check as `get_session` on every request.
+* A stored link from each message to the turn that answers it, and the outcome of that turn. `get_session` has the status of the session, not of an earlier turn. A message sent while a turn runs joins that turn or waits for the next one, depending on the harness, so several tasks can share one turn and its outcome.
 * A task only for clients that declare `io.modelcontextprotocol/tasks` in the `_meta` of that request. All others keep today's answers.
 * `resultType` and `server/discover`, which this endpoint does not have yet (see [Protocol versions](#protocol-versions)).
 

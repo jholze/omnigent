@@ -151,6 +151,12 @@ async def test_a_republished_tool_call_counts_once() -> None:
     ]
 
 
+async def test_a_call_that_started_before_the_wait_has_no_number() -> None:
+    progress = TurnProgress()
+    _observe(progress, _item("function_call_output", "early"), started=False, status=None)
+    assert await _drain(progress) == ["tool call finished (0s elapsed, 1 item)"]
+
+
 async def test_messages_never_repeat_text_from_an_event() -> None:
     progress = TurnProgress()
     _observe(progress, {"type": _SECRET}, status=_SECRET)
@@ -210,22 +216,61 @@ async def test_a_call_refused_before_any_progress_keeps_its_retry_header() -> No
     assert _events(text) == [body]
 
 
-async def test_a_crash_raises_before_the_stream_and_is_an_event_inside_it() -> None:
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_a_crash_raises_before_the_stream_and_is_an_event_inside_it(
+    failure: type[BaseException], caplog: pytest.LogCaptureFixture
+) -> None:
     progress = TurnProgress()
 
     async def crash() -> Response:
-        raise RuntimeError(_SECRET)
+        raise failure(_SECRET)
 
     async def crash_later() -> Response:
         progress.delivered()
         await asyncio.sleep(0.01)
-        raise RuntimeError(_SECRET)
+        raise failure(_SECRET)
 
-    with pytest.raises(RuntimeError):
+    with pytest.raises(failure):
         await respond_with_progress(TurnProgress(), "tok", 1, crash())
     text = await _stream_text(await respond_with_progress(progress, "tok", 1, crash_later()))
     assert _events(text)[-1]["error"] == {"code": -32603, "message": "Internal error"}
     assert _SECRET not in text
+    assert "a call failed after its progress stream started" in caplog.text
+
+
+@pytest.mark.parametrize("client_left", [True, False])
+async def test_a_server_stop_cancels_the_call_but_a_disconnect_does_not(client_left: bool) -> None:
+    progress = TurnProgress()
+    cancelled = asyncio.Event()
+    listening = asyncio.Event()
+
+    async def hang() -> Response:
+        progress.delivered()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+        raise AssertionError
+
+    async def receive() -> dict[str, Any]:
+        listening.set()
+        if not client_left:
+            await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    async def send(_message: Any) -> None:
+        return None
+
+    response = await respond_with_progress(progress, "tok", 1, hang())
+    scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+    serving = asyncio.create_task(response(scope, receive, send))
+    await asyncio.wait_for(listening.wait(), 5)
+    await asyncio.sleep(0.05)
+    assert not cancelled.is_set()
+    serving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(serving, 5)
+    assert cancelled.is_set()
 
 
 async def test_a_cancelled_request_cancels_a_call_that_sent_nothing() -> None:
@@ -394,6 +439,7 @@ async def test_a_disconnect_ends_the_wait_but_not_the_turn(
         return bool(ended) and not session_stream._subscribers.get(session_id)
 
     monkeypatch.setattr(mcp_endpoint, "_watch_posted", watched)
+    monkeypatch.setenv("OMNIGENT_MCP_MAX_CONCURRENT_WAITS", "1")
     body = _send_body(session_id, timeout_seconds=60)
     try:
         async with _socket_client(mcp_app) as client:
@@ -414,5 +460,9 @@ async def test_a_disconnect_ends_the_wait_but_not_the_turn(
             kinds = [sent.get("type") for _path, sent in runner.posts if isinstance(sent, dict)]
             assert "interrupt" not in kinds and "stop_session" not in kinds
             assert kinds.count("message") == 1
+            # The only wait slot is free again.
+            other = _send_body(session_id, text="another", timeout_seconds=0.2)
+            waited = _events((await client.post("/mcp", json=other, headers=_SSE)).text)[-1]
+            assert result_json(waited["result"])["end_reason"] == "timeout"
     finally:
         await _unbind_scripted(sessions_module, original, runner)

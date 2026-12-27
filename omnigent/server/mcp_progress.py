@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections import deque
@@ -18,6 +19,8 @@ from typing import Any
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 from starlette.types import Receive, Scope, Send
+
+_logger = logging.getLogger(__name__)
 
 ProgressToken = str | int
 
@@ -146,6 +149,16 @@ def _sse(message: Mapping[str, Any]) -> str:
     return f"event: message\ndata: {json.dumps(message, separators=(',', ':'))}\n\n"
 
 
+async def _settle(call: asyncio.Task[Response]) -> None:
+    """Wait until *call* ended. A server stop cancels the waiting task, and so the call too."""
+    try:
+        await asyncio.wait({call})
+    except asyncio.CancelledError:
+        call.cancel()
+        await asyncio.wait({call})
+        raise
+
+
 class _CallStreamResponse(StreamingResponse):
     """Ends only after the call did, so its slot, subscription, and audit row are settled."""
 
@@ -166,7 +179,7 @@ class _CallStreamResponse(StreamingResponse):
         finally:
             # After a disconnect the call notices it on its own, as without a stream.
             # Cancelling it then could cut off a message that is being delivered.
-            await asyncio.wait({self._call})
+            await _settle(self._call)
 
 
 async def respond_with_progress(
@@ -192,7 +205,7 @@ async def respond_with_progress(
         first = await progress.next_message(call)
     except asyncio.CancelledError:
         call.cancel()
-        await asyncio.wait({call})
+        await _settle(call)
         raise
     early = call.result() if first is None else None
 
@@ -206,7 +219,9 @@ async def respond_with_progress(
             message = await progress.next_message(call)
         try:
             body = json.loads(bytes(call.result().body))
-        except Exception:  # noqa: BLE001 - the status is sent, so only an event can report it
+        except (Exception, asyncio.CancelledError):
+            # The status is sent, so only an event can report it.
+            _logger.exception("mcp: a call failed after its progress stream started")
             error = {"code": -32603, "message": "Internal error"}
             body = {"jsonrpc": "2.0", "id": rpc_id, "error": error}
         yield _sse(body)
