@@ -14,12 +14,14 @@ import omnigent.server.mcp_endpoint as mcp_endpoint
 from omnigent.server.mcp_idempotency import (
     IDEMPOTENT_TOOLS,
     IdempotencyStore,
+    IdempotencyStores,
     KeyConflict,
     StillRunning,
     implicit_dedupe_seconds,
     payload_hash,
 )
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
+from omnigent.server.routes.sessions import routes_events
 from tests._helpers.polling import poll_until_async
 from tests.server.chat_testkit import (
     JENS,
@@ -300,6 +302,45 @@ async def test_a_replay_uses_no_rate_limit_and_is_marked_in_the_audit(
     assert _error(limited)["code"] == "rate_limited"
 
 
+@pytest.mark.parametrize(("extra", "seconds"), [({"idempotency_key": _KEY}, 600), ({}, 60)])
+async def test_how_long_a_result_is_replayed(
+    chat_client: httpx.AsyncClient, backend: _Backend, extra: dict[str, Any], seconds: int
+) -> None:
+    clock = _Clock()
+    stores = IdempotencyStores()
+    stores.by_key._clock = stores.by_payload._clock = clock
+    transport = chat_client._transport
+    assert isinstance(transport, httpx.ASGITransport)
+    transport.app.state.mcp_idempotency = stores  # type: ignore[attr-defined]
+    for now, calls in ((0, 1), (seconds - 1, 1), (seconds, 2)):
+        clock.now = now
+        await _call(chat_client, "create_session", {**_CREATE, **extra})
+        assert backend.calls == calls
+
+
+async def test_workspaces_do_not_share_results(
+    chat_client: httpx.AsyncClient, backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for workspace in (1, 2):
+        monkeypatch.setattr(mcp_endpoint, "current_workspace_id", lambda value=workspace: value)
+        await _call(chat_client, "create_session", _CREATE)
+        assert backend.calls == workspace
+
+
+async def test_an_oversized_result_is_stored_as_its_short_envelope(
+    chat_client: httpx.AsyncClient, backend: _Backend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_MAX_RESPONSE_BYTES", "512")
+    backend.outcomes = [{"reply": "x" * 5000}]
+    first = result_json(await _call(chat_client, "send_message", _SEND))
+    monkeypatch.delenv("OMNIGENT_MCP_MAX_RESPONSE_BYTES")
+    again = result_json(await _call(chat_client, "send_message", _SEND))
+    assert first["truncated"] is True
+    assert again["idempotent_replay"] is True
+    assert again["original_bytes"] == first["original_bytes"]
+    assert backend.calls == 1
+
+
 # --- calls in flight ---
 
 
@@ -411,6 +452,37 @@ async def test_a_retry_after_a_lost_connection_does_not_send_the_prompt_again(
         assert items.text.count("only once") == 1
     finally:
         await _unbind_scripted(sessions_module, original, runner)
+
+
+@pytest.mark.parametrize("extra", [{}, {"idempotency_key": _KEY}])
+@pytest.mark.parametrize("mode", ["send", "wait", "lost connection"])
+async def test_a_message_the_policy_refused_is_checked_again(
+    mcp_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    extra: dict[str, Any],
+) -> None:
+    session_id = await _confirmed_session(mcp_client, "denied-agent")
+    checks: list[str] = []
+    real_wait: Callable[..., Any] = mcp_endpoint._wait_for_client
+
+    async def deny(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        checks.append("denied")
+        return {"reason": "over budget"}
+
+    async def gone_after_the_answer(request: Any, waiter: Any, timeout: float) -> Any:
+        if mode == "lost connection" and getattr(request.state, "stream_open", False):
+            raise mcp_endpoint.ToolFailure("client disconnected")
+        request.state.stream_open = True
+        return await real_wait(request, waiter, timeout)
+
+    monkeypatch.setattr(routes_events, "_evaluate_input_policy", deny)
+    monkeypatch.setattr(mcp_endpoint, "_wait_for_client", gone_after_the_answer)
+    args = {"session_id": session_id, "text": "hi", "wait": mode != "send", **extra}
+    for attempt in (1, 2):
+        result = await _call(mcp_client, "send_message", {**args, "timeout_seconds": 5})
+        assert "idempotent_replay" not in result["content"][0]["text"]
+        assert len(checks) == attempt
 
 
 async def test_a_repeated_key_makes_one_automation_and_one_run(

@@ -1505,6 +1505,14 @@ def _idempotency_key(args: Mapping[str, Any]) -> str | None:
     return _blank_to_none(key)
 
 
+def _policy_denied(result: Any) -> bool:
+    """Whether the input policy refused the message; the events route answers that with 200."""
+    if not isinstance(result, dict):
+        return False
+    accepted = result.get("accepted", result)
+    return isinstance(accepted, dict) and accepted.get("denied") is True
+
+
 async def _run_once(
     request: Request,
     auth_provider: AuthProvider | None,
@@ -1514,8 +1522,9 @@ async def _run_once(
 ) -> tuple[Any, dict[str, Any]]:
     """Run a confirmed write, or return the result an earlier identical call got.
 
-    Dry runs and failed calls are never stored. A message that was delivered
-    before the caller went away is, so that the retry does not send it twice.
+    Dry runs, failed calls, and messages the input policy refused are never
+    stored. A message that was delivered before the caller went away is, so that
+    the retry does not send it twice.
 
     :returns: The tool's result, and the fields that mark it as a replay (empty
         when the call ran).
@@ -1570,7 +1579,8 @@ async def _run_once(
             if delivered is not None:
                 claim.keep(delivered)
             raise
-        if not (isinstance(result, dict) and result.get("_mcp_is_error")):
+        failed = isinstance(result, dict) and result.get("_mcp_is_error")
+        if not failed and not _policy_denied(result):
             # Over the size cap, the caller only ever sees the envelope, so keep just that.
             claim.keep(_capped_payload(result, strip_none=False)[0])
         return result, {}
@@ -2893,6 +2903,8 @@ async def _watch_turn(
 
     async def post() -> Any:
         accepted = await api.call("POST", f"{_session_path(session_id)}/events", body)
+        if _policy_denied(accepted):
+            return accepted
         # What a retry gets if this caller goes away before the turn ends.
         unwatched = _TurnState()
         unwatched.end_reason = "client_disconnected"

@@ -399,6 +399,9 @@ turns this off. The two `automation_*` tools are only protected with a key.
 * A dry run is never stored and never answered from an earlier call.
 * If the connection drops while `send_message` waits for the turn, the message is already sent. The retry does not send it again: it returns `end_reason: "client_disconnected"` and `"next": "poll get_session_items"`.
 * A waited turn that ends with `status: "failed"` is an error, so the same call sends the message again.
+* A message that the input policy refused (`denied: true`) was not delivered and is not stored. The same call asks the policy again.
+* Calls with and without a key are kept apart. Repeat the key on every retry: the same call without it runs again.
+* A replay is the answer from back then. The session can be deleted since, or the caller can have lost access to it. To create a deleted session again, pass a new key.
 * A replay does not count against the [limits per tool](#rate-limits-per-tool). The audit row records `idempotent_replay=true`.
 * Results live in the server process: at most 1,000 with a key and 1,000 without, the least recently used dropped first. They are gone after a restart, and several server processes do not share them.
 
