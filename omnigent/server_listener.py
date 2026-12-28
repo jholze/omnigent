@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import subprocess
@@ -32,6 +33,28 @@ def spawn_server_process(
     )
 
 
+def _is_listening(listener: socket.socket) -> bool:
+    """Report whether *listener* is listening, including on macOS.
+
+    Darwin rejects ``SO_ACCEPTCONN`` with ``ENOPROTOOPT``; there the best
+    available check is a bound, unconnected socket (the parent always calls
+    ``listen`` before handing the descriptor over).
+    """
+    try:
+        return bool(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+    except OSError as exc:
+        if exc.errno != errno.ENOPROTOOPT:
+            raise
+    try:
+        listener.getpeername()
+    except OSError as exc:
+        if exc.errno != errno.ENOTCONN:
+            raise
+    else:
+        return False
+    return listener.getsockname()[1] != 0
+
+
 def inherited_server_listener(descriptor: int) -> socket.socket:
     """Take ownership of a listener passed by the parent server launcher."""
     if descriptor < 0:
@@ -45,7 +68,7 @@ def inherited_server_listener(descriptor: int) -> socket.socket:
     try:
         if listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
             raise click.UsageError("Inherited listener must be a stream socket")
-        if not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+        if not _is_listening(listener):
             raise click.UsageError("Inherited listener must already be listening")
     except BaseException:
         listener.close()

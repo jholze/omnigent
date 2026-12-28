@@ -205,6 +205,55 @@ async def test_session_new_success_skips_authenticate_despite_auth_methods() -> 
 
 
 @pytest.mark.asyncio
+async def test_reset_returns_to_the_agents_starting_model_without_a_configured_one() -> None:
+    """A builtin row with no launch or default model resets to the agent's own model."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_session_models(
+        {"currentModelId": "a", "availableModels": [{"modelId": "a"}, {"modelId": "b"}]}
+    )
+    ex._initial_model = "a"
+    switches: list[str] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        switches.append(params["modelId"])
+        return {"result": {}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_model_override("sid", "b")
+    await ex._apply_model_override("sid", None)
+    assert switches == ["b", "a"]
+    assert [row["id"] for row in ex._model_options() if row["isDefault"]] == ["a"]
+
+
+def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
+    """An agent with only a ``model`` config option still fills the picker."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "fast",
+                "options": [
+                    {
+                        "group": "g1",
+                        "name": "Group",
+                        "options": [{"value": "fast", "name": "Fast"}],
+                    },
+                    {"value": "large"},
+                ],
+            }
+        ]
+    )
+    ex._initial_model = ex._active_model
+    # A later update that omits ``options`` keeps the list.
+    ex._note_config_options([{"id": "model", "currentValue": "fast"}])
+    assert ex._model_options() == [
+        {"id": "fast", "displayName": "Fast", "isDefault": True},
+        {"id": "large", "displayName": "large", "isDefault": False},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_initialize_skips_authenticate_without_auth_methods() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     calls: list[str] = []
@@ -886,6 +935,14 @@ def test_claimed_completion_frame_emits_no_spurious_parent_card() -> None:
                 "title": "omnigent: sys session get info",
                 "rawInput": {"session_id": ""},
                 "_meta": {"goose": {"toolCall": {"toolName": "omnigent__sys_session_get_info"}}},
+            },
+            True,
+        ),
+        (
+            {
+                "name": "mcp_omnigent_sys_session_get_info",
+                "title": "Run mcp_omnigent_sys_session_get_info",
+                "rawInput": {"toolSummary": "Get session info"},
             },
             True,
         ),
@@ -3110,3 +3167,289 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+# AC-2
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled, binding", [(False, False), (True, False), (False, True)])
+async def test_acp_capacity_error_is_transient(enabled, binding):
+    from omnigent.server.model_availability import classify_failure
+
+    executor = AcpExecutor(
+        AcpAgentConfig(command="unused", name="grok", omnigent_mcp=False, fallback_enabled=enabled)
+    )
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "acp-session"
+    if binding:
+        executor._fallback = Mock()
+
+    async def send(message):
+        executor._pending[message["id"]].set_result(
+            {
+                "error": {
+                    "message": "429 resource-exhausted / model at capacity",
+                    "data": {"retry_after": 15, "status_code": 429},
+                }
+            }
+        )
+
+    executor._send = send
+    events = [
+        event
+        async for event in executor.run_turn([{"role": "user", "content": "hello"}], [], "system")
+    ]
+    error = events[-1]
+    assert isinstance(error, ExecutorError) and error.retryable
+    assert error.code == ("transient_upstream_error" if enabled or binding else None)
+    assert error.retry_after == (15 if enabled or binding else None)
+    assert error.status_code == (429 if enabled or binding else None)
+    assert classify_failure(error.message) == "rate_limit"
+
+
+# AC-3, AC-9, AC-11
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault,partial",
+    [
+        ("429 resource-exhausted / model at capacity", False),
+        ("HTTP 402", False),
+        ("HTTP 429", True),
+        ("HTTP 402", True),
+        ("HTTP 402", "tool"),
+    ],
+)
+async def test_acp_rebind_and_recover(monkeypatch, fault, partial):
+    from unittest.mock import AsyncMock
+
+    from omnigent.fallback import configure_acp_fallback
+    from omnigent.inner import provider_fallback
+
+    env = {"HARNESS_ACP_OMNIGENT_MCP": "0"}
+    config = {
+        "fallback": {
+            "enabled": True,
+            "chains": {
+                "pool": [
+                    {"provider": "primary", "model": "small"},
+                    {"provider": "reserve", "model": "other"},
+                ]
+            },
+        },
+        "acp": {
+            "agents": [
+                {
+                    "name": "reserve",
+                    "command": "alternate",
+                    "model": "other",
+                    "omnigent_mcp": False,
+                }
+            ]
+        },
+    }
+    configure_acp_fallback(config, env, "primary", "small")
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="first",
+            name="primary",
+            omnigent_mcp=False,
+            fallback_enabled=True,
+            fallback_plan=env["HARNESS_ACP_FALLBACK_PLAN"],
+        )
+    )
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(provider_fallback, "time", Mock(monotonic=clock))
+    sleep = AsyncMock()
+    monkeypatch.setattr(provider_fallback, "asyncio", Mock(sleep=sleep))
+    calls = []
+
+    async def attempt(self, *args):
+        calls.append(self._config.command)
+        if self is executor and not clock():
+            if partial == "tool":
+                yield ToolCallRequest(name="example")
+            elif partial:
+                yield TextChunk(text="partial")
+            yield ExecutorError(message=fault, retryable=True)
+        else:
+            yield TurnComplete(response="ok")
+
+    monkeypatch.setattr(AcpExecutor, "_attempt", attempt)
+
+    async def turn():
+        return [event async for event in executor.run_turn([], [], "")]
+
+    events = await turn()
+    if partial:
+        assert calls == ["first"]
+        assert isinstance(events[-1], ExecutorError) and not events[-1].retryable
+        events = await turn()
+    assert isinstance(events[-1], TurnComplete)
+    if "429" in fault and not partial:
+        sleep.assert_awaited_once()
+        assert sleep.await_args.args[0] > 0
+        assert calls == ["first", "first", "alternate"]
+    else:
+        sleep.assert_not_awaited()
+        assert calls == ["first", "alternate"]
+    clock.return_value = 901
+    await turn()
+    await turn()
+    assert calls[-2:] == ["first", "first"]
+
+
+# FR-005 (quota pre-check) A primary the server knows is exhausted gets no request.
+@pytest.mark.asyncio
+async def test_acp_precheck_starts_on_the_next_chain_entry(monkeypatch):
+    from omnigent.fallback import configure_acp_fallback
+    from omnigent.inner.executor import ExecutorConfig, FallbackDecision
+
+    env = {"HARNESS_ACP_OMNIGENT_MCP": "0"}
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "other"}]
+    configure_acp_fallback(
+        {
+            "fallback": {"enabled": True, "chains": {"pool": chain}},
+            "acp": {
+                "agents": [
+                    {"name": "reserve", "command": "alternate", "model": "other"}
+                    | {"omnigent_mcp": False}
+                ]
+            },
+        },
+        env,
+        "primary",
+        "small",
+    )
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="first",
+            name="primary",
+            omnigent_mcp=False,
+            fallback_enabled=True,
+            fallback_plan=env["HARNESS_ACP_FALLBACK_PLAN"],
+        )
+    )
+    calls = []
+
+    finished = []
+
+    async def attempt(self, *args):
+        calls.append(self._config.command)
+        try:
+            yield TurnComplete(response="ok")
+        finally:
+            finished.append(self._config.command)
+
+    monkeypatch.setattr(AcpExecutor, "_attempt", attempt)
+    health = [{"provider": "primary", "model": "small", "reason": "credit", "open_for_s": 900}]
+    turn = executor.run_turn([], [], "", ExecutorConfig(extra={"provider_health": health}))
+    try:
+        decision = await anext(turn)
+        assert isinstance(decision, FallbackDecision)
+        assert decision.item["skipped_before_request"] and decision.item["reason"] == "credit"
+    finally:
+        await turn.aclose()
+    assert calls == ["alternate"]
+    assert finished == ["alternate"]
+    # The server reset the row: the next turn starts on the primary again.
+    [_ async for _ in executor.run_turn([], [], "", ExecutorConfig(extra={"provider_health": []}))]
+    assert calls == ["alternate", "first"]
+
+
+# AC-1, AC-11
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "signal",
+    [
+        "tool_call",
+        "tool_call_update",
+        "permission",
+        "mcp",
+        "HTTP 429",
+        "HTTP 402",
+        "usage limit reached",
+    ],
+)
+async def test_acp_effect_boundary(signal):
+    from unittest.mock import AsyncMock
+
+    from omnigent.fallback import configure_acp_fallback
+    from omnigent.inner.executor import FallbackDecision
+
+    unbound = signal.startswith(("HTTP", "usage"))
+    config = {
+        "fallback": {
+            "enabled": True,
+            "chains": {
+                "pool": [
+                    {"provider": "first", "model": "small"},
+                    {"provider": "reserve", "model": "other"},
+                ]
+            },
+        },
+        "acp": {"agents": [{"name": "reserve", "command": "unused", "send_model": True}]},
+    }
+    env = {"HARNESS_ACP_OMNIGENT_MCP": "1"}
+    configure_acp_fallback(config, env, "outside" if unbound else "first", "small")
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="unused",
+            omnigent_mcp=False,
+            fallback_enabled="HARNESS_ACP_FALLBACK_ENABLED" in env,
+            fallback_plan=env.get("HARNESS_ACP_FALLBACK_PLAN"),
+        )
+    )
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "session"
+    prompts = []
+
+    async def send(message):
+        if message.get("method") != "session/prompt":
+            return
+        prompts.append(message)
+        if signal == "permission":
+            executor._queue.put_nowait(
+                {"id": 99, "method": "session/request_permission", "params": {}}
+            )
+        elif signal == "mcp":
+            executor._tool_executor = AsyncMock(return_value={})
+            await executor._tracked_tool()("example", {})
+        elif not unbound:
+            executor._queue.put_nowait(
+                {
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": signal,
+                            "toolCallId": "one",
+                            "title": "example",
+                            "status": "in_progress",
+                        }
+                    },
+                }
+            )
+        response = (
+            {"error": {"message": signal if unbound else "HTTP 402"}}
+            if len(prompts) == 1
+            else {"result": {"stopReason": "end_turn"}}
+        )
+        executor._pending[message["id"]].set_result(response)
+
+    executor._send = send
+
+    async def turn():
+        return [
+            event
+            async for event in executor.run_turn([{"role": "user", "content": "hello"}], [], "")
+        ]
+
+    events = await turn()
+    assert len(prompts) == 1
+    if unbound:
+        assert executor._fallback is None
+        assert events == [ExecutorError(message=signal, retryable=True)]
+        assert isinstance((await turn())[-1], TurnComplete)
+    else:
+        assert isinstance(events[-1], ExecutorError) and not events[-1].retryable
+        assert isinstance(events[-2], FallbackDecision) and not events[-2].item["applied"]

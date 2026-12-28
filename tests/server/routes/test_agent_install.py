@@ -11,6 +11,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import random
 import tarfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -21,8 +22,16 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import update
+from sqlalchemy.orm import Session
 
-from omnigent.db.utils import builtin_agent_id, generate_agent_id, installed_agent_id
+from omnigent.db.db_models import SqlAgent
+from omnigent.db.utils import (
+    builtin_agent_id,
+    generate_agent_id,
+    get_or_create_engine,
+    installed_agent_id,
+)
 from omnigent.entities import Agent
 from omnigent.errors import OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
@@ -542,6 +551,29 @@ async def test_reinstalling_the_same_files_restores_a_lost_bundle(
     assert artifact_store.exists(location)
 
 
+@pytest.mark.parametrize("new_owner", [None, "carol@example.com"])
+async def test_installing_over_someone_elses_agent_adds_an_own_one(
+    client, agent_store, db_uri: str, new_owner: str | None
+) -> None:
+    """An agent an earlier holder of the username left or took along stays as it is."""
+    with Session(get_or_create_engine(db_uri)) as session:
+        earlier = (await _install(client, ALICE, "orion", "earlier")).json()["id"]
+        session.execute(update(SqlAgent).values(created_by=new_owner))
+        session.commit()
+    before = agent_store.get(earlier)
+
+    first = await _install(client, ALICE, "orion", "v1")
+    second = await _install(client, ALICE, "orion", "v2")
+
+    assert first.status_code == second.status_code == 200, first.text
+    own = first.json()["id"]
+    assert own != earlier and second.json()["id"] == own
+    assert agent_store.get(earlier) == before
+    assert agent_store.get(own).created_by == "alice@example.com"
+    assert await _my_names(client, ALICE) == ["orion"]
+    assert (await client.delete(f"/v1/agents/{own}", headers=ALICE)).status_code == 200
+
+
 async def test_same_name_for_another_user_is_a_separate_agent(client, agent_store) -> None:
     alice = (await _install(client, ALICE, "orion", "alice")).json()
     bob = (await _install(client, BOB, "orion", "bob")).json()
@@ -591,13 +623,20 @@ async def test_oversized_streamed_bundle_is_rejected_before_it_is_all_read(
     assert sent < 200, "the server kept reading past the cap"
 
 
-async def test_invalid_bundle_is_rejected_without_a_row(client, agent_store) -> None:
+@pytest.mark.parametrize("damage", ["not-a-tarball", "truncated-body"])
+async def test_invalid_bundle_is_rejected_without_a_row(client, agent_store, damage: str) -> None:
+    bundle = b"not a tarball"
+    if damage == "truncated-body":
+        bundle = bundle_files({"payload.bin": random.Random(0).randbytes(200_000)})
+        bundle = bundle[: len(bundle) // 2]
     resp = await client.post(
         "/v1/agents",
         headers=ALICE,
-        files={"bundle": ("bundle.tar.gz", b"not a tarball", "application/gzip")},
+        files={"bundle": ("bundle.tar.gz", bundle, "application/gzip")},
     )
     assert resp.status_code == 400, resp.text
+    if damage == "truncated-body":
+        assert resp.json()["error"] == "cannot read bundle: uploaded bundle"
     assert await _my_names(client, ALICE) == []
 
 

@@ -19,6 +19,9 @@ import jwt
 import pytest
 from fastapi.testclient import TestClient
 
+from omnigent.db.account_authority import account_authority_scope
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server import login_lockout
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -671,6 +674,18 @@ def test_bind_wrong_password_is_uniform(
     assert _store(tmp_path).linked_email("jens") == "jens@example.com"
 
 
+def test_login_failure_counter_bounds_tracked_names(monkeypatch: pytest.MonkeyPatch) -> None:
+    from collections import OrderedDict
+
+    monkeypatch.setattr(login_lockout, "_failures", OrderedDict())
+    monkeypatch.setattr(login_lockout, "_MAX_TRACKED_USERNAMES", 2)
+    for username in ("first", "second", " FIRST ", "third"):
+        login_lockout.record_failure(username)
+    assert failure_count("first") == 2
+    assert failure_count("second") == 0
+    assert failure_count("third") == 1
+
+
 def test_bind_expired_replayed_and_tampered(
     google_app: TestClient,
     tmp_path: Path,
@@ -1038,6 +1053,121 @@ def test_unlink_removes_only_the_link(
     assert missing.status_code == 404
     google_app.cookies.clear()
     assert google_app.delete("/auth/google/link").status_code == 401
+
+
+def test_reassigned_username_starts_without_a_google_link(
+    google_app: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Google identity signs in to the account it was linked to and to no later one."""
+    _add_user(tmp_path, "jens", _JENS_PASSWORD)
+    _prepare(google_app, monkeypatch, _Identity())
+    assert _bind(google_app, "jens", _JENS_PASSWORD).status_code == 200
+    google_app.cookies.clear()
+    signed_in = _prepare(google_app, monkeypatch, _Identity())
+    assert _issued(signed_in, "ap_session") is not None
+
+    assert _store(tmp_path).delete_user("jens") is True
+    google_app.cookies.clear()
+    assert _prepare(google_app, monkeypatch, _Identity()).status_code == 401
+
+    _add_user(tmp_path, "jens", "another-password")
+    google_app.cookies.clear()
+    response = _prepare(google_app, monkeypatch, _Identity())
+    assert _issued(response, "ap_session") is None
+    assert google_app.get("/auth/me").status_code == 401
+    assert _store(tmp_path).linked_email("jens") is None
+
+
+@pytest.mark.parametrize("path", ["passwordless", "google"])
+def test_other_ways_to_assign_a_username_drop_its_google_link(
+    google_app: TestClient, tmp_path: Path, path: str
+) -> None:
+    """Passwordless creation and Google sign-up also start without an earlier link."""
+    del google_app
+    store = _store(tmp_path)
+    name = "ada@example.com"
+    store.create_user_with_password(name, "hash")
+    assert store.link_google(GOOGLE_ISSUER, "earlier", name, "other@example.com") == "ok"
+    assert store.delete_user(name) is True
+
+    if path == "passwordless":
+        store.create_passwordless_user(name)
+        assert store.linked_email(name) is None
+    else:
+        identity = {"issuer": GOOGLE_ISSUER, "subject": "later", "email": name}
+        store.issue_bind_nonce("nonce", **identity, expires_at=100)
+        assert store.consume_bind_and_create(jti="nonce", **identity, now=1) == "ok"
+        assert store.linked_email(name) == name
+    assert store.google_user_for_subject(GOOGLE_ISSUER, "earlier") is None
+
+
+def test_google_link_needs_the_account_that_started_it(
+    google_app: TestClient, tmp_path: Path
+) -> None:
+    """A link request does not carry over to a later account of the same name."""
+    del google_app
+    store = _store(tmp_path)
+    earlier = store.create_user_with_password("jens", "hash").account_generation
+    assert store.delete_user("jens") is True
+    store.create_user_with_password("jens", "hash")
+
+    with account_authority_scope("jens", earlier), pytest.raises(OmnigentError) as refused:
+        store.link_google(GOOGLE_ISSUER, "sub", "jens", "jens@example.com")
+    assert refused.value.code == ErrorCode.UNAUTHORIZED
+    assert store.linked_email("jens") is None
+
+    assert store.link_google(GOOGLE_ISSUER, "later", "jens", "jens@example.com") == "ok"
+    with account_authority_scope("jens", earlier), pytest.raises(OmnigentError) as refused:
+        store.unlink_google("jens")
+    assert refused.value.code == ErrorCode.UNAUTHORIZED
+    assert store.linked_email("jens") == "jens@example.com"
+
+
+def _replace_account_before(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str) -> None:
+    """Delete and re-create jens right before the first call of *method*."""
+    original = getattr(SqlAlchemyAccountStore, method)
+
+    def replace_then_call(self: SqlAlchemyAccountStore, *args: object, **kwargs: object) -> object:
+        monkeypatch.setattr(SqlAlchemyAccountStore, method, original)
+        with account_authority_scope(None, None):
+            assert _store(tmp_path).delete_user("jens") is True
+            _add_user(tmp_path, "jens", "another-password")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, method, replace_then_call)
+
+
+def test_bind_needs_the_account_whose_password_was_checked(
+    google_app: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account that is replaced after the password check is not linked."""
+    _add_user(tmp_path, "jens", _JENS_PASSWORD)
+    _prepare(google_app, monkeypatch, _Identity())
+    _replace_account_before(monkeypatch, tmp_path, "consume_bind_and_link")
+
+    response = _bind(google_app, "jens", _JENS_PASSWORD)
+
+    assert response.status_code == 401, response.text
+    assert _issued(response, "ap_session") is None
+    assert _store(tmp_path).linked_email("jens") is None
+
+
+def test_google_sign_in_needs_the_linked_account(
+    google_app: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account that is replaced after the link was read gets no session."""
+    _add_user(tmp_path, "jens", _JENS_PASSWORD)
+    _prepare(google_app, monkeypatch, _Identity())
+    assert _bind(google_app, "jens", _JENS_PASSWORD).status_code == 200
+    google_app.cookies.clear()
+    _replace_account_before(monkeypatch, tmp_path, "ensure_account_generation")
+
+    response = _prepare(google_app, monkeypatch, _Identity())
+
+    assert response.status_code == 401
+    assert _issued(response, "ap_session") is None
 
 
 def test_username_cannot_collide_with_linked_email(

@@ -48,6 +48,9 @@ _ERROR: dict[str, Any] = {
                 "http_status": {"type": "integer"},
                 "message": {"type": "string"},
                 "retry_after_s": {"type": "integer"},
+                "retryable": {"type": "boolean"},
+                "retry_after_seconds": {"type": "integer"},
+                "hint": {"type": "string"},
             },
             "required": ["code", "http_status", "message"],
         }

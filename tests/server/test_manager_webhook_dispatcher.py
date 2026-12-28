@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import logging
+import socket
 import uuid
+from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from omnigent.entities import LifecycleOutboxEvent
 from omnigent.server.manager_webhook_dispatcher import (
     _BACKOFF_BASE_SECONDS,
     _BACKOFF_CAP_SECONDS,
+    _CLAIM_BATCH_SIZE,
+    _batch_limits,
+    _deliver_one,
     _log_attempt,
     _run_once,
     backoff_seconds,
@@ -25,6 +31,52 @@ def test_backoff_is_full_jitter_and_capped() -> None:
         assert min(samples) >= cap * 0.5
         assert max(samples) <= cap
         assert min(samples) < max(samples)
+
+
+def test_batch_lease_covers_sequential_request_deadlines() -> None:
+    assert _batch_limits(0.2) == (_CLAIM_BATCH_SIZE, 60)
+    assert _batch_limits(10) == (4, 60)
+    assert _batch_limits(120) == (1, 151)
+
+
+async def test_delivery_refuses_non_public_dns_before_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_args, **_kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("10.0.0.2", 443))],
+    )
+    monkeypatch.setenv("OMNIGENT_MANAGER_WEBHOOK_SECRET", "test-key")
+    event = LifecycleOutboxEvent(
+        id=uuid.uuid4().hex,
+        session_id="ab" * 16,
+        event_type="session.failed",
+        transition_key="turn:1:failed",
+        sequence=1,
+        event_version=1,
+        payload="{}",
+        status="leased",
+        attempt_count=1,
+        next_attempt_at=1,
+        created_at=1,
+        workspace_id=0,
+    )
+    store = Mock()
+    transport = Mock(side_effect=AssertionError("unexpected HTTP delivery"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+        await _deliver_one(
+            client,
+            store,
+            event,
+            endpoint="https://receiver.example.com/hook",
+            key_id=None,
+            timeout_seconds=2,
+            max_attempts=3,
+            extra_headers={},
+        )
+    transport.assert_not_called()
+    assert store.mark_delivery_failed.call_args.kwargs["error_code"] == "callback_rejected"
 
 
 def test_delivery_log_has_no_body_or_signature(caplog: object) -> None:

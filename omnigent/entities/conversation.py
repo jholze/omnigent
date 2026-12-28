@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -305,11 +306,15 @@ class Conversation:
     session_usage: dict[str, Any] = field(default_factory=dict)
     session_todos: list[dict[str, Any]] = field(default_factory=list)
     reasoning_effort: str | None = None
+    #: ``"smart_routing"``, ``"caller"`` or ``"default"``; ``None`` without an effort.
+    reasoning_effort_source: str | None = None
     model_override: str | None = None
     inference_snapshot: dict[str, Any] | None = None
     reported_model: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    #: ``"on"`` / ``"off"`` provider failover for this session; ``None`` = the default rule.
+    model_fallback_override: str | None = None
     harness_override: str | None = None
     share_workspace_files: bool = False
     sub_agent_name: str | None = None
@@ -359,10 +364,26 @@ class StartupInputOptions(BaseModel):
     automatic: str | None = None
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
+    factory_source_session_id: SkipJsonSchema[str | None] = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
 _MAX_MESSAGE_LABEL_LENGTH = 64
+
+# Origin the server stamps on user messages a runner posts (e.g. sub-agent wake
+# notices). Only runner posts may carry it; the events route refuses it otherwise.
+RUNTIME_MESSAGE_ORIGIN = "runtime"
+
+
+def without_runtime_origin(data: Any) -> Any:
+    """Drop the server-only runtime origin from client-supplied item data.
+
+    Paths that replay transcripts (imports, seeded items, transcript mirrors)
+    strip it rather than refusing it, so exported sessions still import.
+    """
+    if isinstance(data, Mapping) and data.get("origin") == RUNTIME_MESSAGE_ORIGIN:
+        return {key: value for key, value in data.items() if key != "origin"}
+    return data
 
 
 def message_label(label: object) -> str | None:
@@ -731,6 +752,13 @@ class NativeToolData(BaseModel):
 
     item: dict[str, Any]
 
+    @field_validator("item")
+    @classmethod
+    def reject_framework_blocks(cls, item: dict[str, Any]) -> dict[str, Any]:
+        """Replayed as-is, so it can't carry the notice blocks only the server writes."""
+        reject_authored_framework_notices(item)
+        return item
+
 
 class ResourceEventData(BaseModel):
     """Data payload for a persisted resource lifecycle event.
@@ -868,7 +896,34 @@ class RoutingDecisionData(BaseModel):
     raw_model: str | None = None
     attempted_override: str | None = None
     router_source: str | None = None
+    source: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    chain_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    from_target: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    would_switch_to: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # FR-006 The switch skipped a target known to be out of quota; it sent it no request.
+    skipped_before_request: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # AC-14 How an exhausted turn ends, and when a waiting one continues (ISO 8601).
+    end_state: Literal["wait", "ask", "stop"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    resume_at: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    #: Effort the target runs at, and who chose it (``"smart_routing"`` or
+    #: ``"caller"``). Absent unless effort routing or a failover recorded it.
+    reasoning_effort: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    reasoning_effort_source: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
     task_description: str | None = None
+    #: Snapshot of ``session_usage.total_cost_usd`` at the moment this decision
+    #: was stored.  Used by the learned-router outcome record to compute
+    #: ``cost_usd`` as the increase since the decision.  ``None`` for decisions
+    #: persisted before this field existed or when usage was not yet available.
+    cost_at_decision_usd: float | None = None
 
     @field_validator("model")
     @classmethod

@@ -283,6 +283,9 @@ def test_reads_the_file_a_real_process_runs(tmp_path) -> None:
     sleep = shutil.which("sleep")
     assert sleep is not None
     shutil.copy(sleep, copy)
+    if sys.platform == "darwin":
+        # Copying a signed system binary breaks its signature; re-sign or the kernel kills it.
+        subprocess.run(["codesign", "--force", "--sign", "-", str(copy)], check=True)
     process = subprocess.Popen([str(copy), "30"])
     try:
         running = shell_inspection.process_file_identity(process.pid)
@@ -427,11 +430,12 @@ def test_rebuilds_an_answer_from_the_expected_fields_only(
     assert set(rebuilt.to_dict()) == {"state", "foreground", "background_jobs"}
 
 
-# A stand-in tmux server: it starts a real ``sh`` waiting on its input, its only pane, and
+# A stand-in tmux server: it starts a real ``bash`` (macOS runs ``sh`` as /bin/bash, a different
+# file from the one ``sh`` names) waiting on its input, its only pane, and
 # prints that shell's pid.
 _SERVER = (
     "import subprocess, sys; "
-    "shell = subprocess.Popen(['sh'], stdin=subprocess.PIPE); "
+    "shell = subprocess.Popen(['bash'], stdin=subprocess.PIPE); "
     "print(shell.pid, flush=True); sys.stdin.read(); shell.kill(); shell.wait()"
 )
 
@@ -460,7 +464,7 @@ def _fake_tmux(pids: str) -> list[str]:
 async def test_reads_a_real_process_table_for_the_pane(pane_process: tuple[int, int]) -> None:
     server, pane = pane_process
     tmux = _fake_tmux(f"{server} {pane}")
-    assert await read_pane_shell(tmux, "main", "sh") == ShellInspection(ShellState.IDLE)
+    assert await read_pane_shell(tmux, "main", "bash") == ShellInspection(ShellState.IDLE)
     # The same childless process read as another configured program can't be called idle.
     assert await read_pane_shell(tmux, "main", "vim") == UNKNOWN
 
@@ -471,7 +475,7 @@ async def test_a_pane_that_is_not_the_tmux_servers_child_is_unknown(
 ) -> None:
     # Same pane, but tmux claims another server: as if the pid had been reused.
     tmux = _fake_tmux(f"1 {pane_process[1]}")
-    assert await read_pane_shell(tmux, "main", "sh") == UNKNOWN
+    assert await read_pane_shell(tmux, "main", "bash") == UNKNOWN
 
 
 @pytest.mark.asyncio

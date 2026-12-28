@@ -780,7 +780,10 @@ with session policies around built-in or external backends, see the
 Direct MCP requests use the caller's connected account. A shared session's runner
 uses its authenticated account (normally the owner), while policies evaluate the
 turn's initiating user. Databricks connections ask for a workspace URL before
-OAuth. KMS limits serialized grants to 4096 bytes; use Vault for larger grants.
+OAuth. KMS rejects serialized grants over 4096 bytes unless the
+`kms_envelope_writes` feature is on, which stores them with a KMS data key and
+needs `kms:GenerateDataKey` besides the usual `kms:Encrypt` and `kms:Decrypt`.
+Follow the [reader-first rollout](designs/FEATURE_FLAGS.md#kms-envelope-writes) before enabling writes.
 
 An agent is a short YAML file: your prompt, your tools — local Python
 functions, MCP servers, and sub-agents a supervisor can delegate to. You don't
@@ -839,6 +842,16 @@ Omnigent through a managed service or distribution, please consult your managed
 service agreement to determine any data collection that may impact your use of
 the service. To opt out, follow our instructions in
 [Usage Telemetry](https://omnigent.ai/docs/deploy/telemetry).
+
+---
+
+## Fork features (jholze/omnigent)
+
+This repository is a personal fork of omnigent-ai/omnigent. It adds features
+not yet in upstream. See [docs/fork-features.md](docs/fork-features.md) for
+the full index: CI runs in sessions, agent accounts and an admin CLI, team
+chat, a manager webhook, automatic approval policy, session worktree guard,
+stall watchdog, and more.
 
 ---
 

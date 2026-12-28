@@ -25,6 +25,7 @@ from tests.server.chat_testkit import (
     chat_client,
     create_account,
     headers_for,
+    result_json,
     rpc,
     tools_call,
 )
@@ -32,13 +33,14 @@ from tests.server.helpers import create_test_agent
 
 _ = chat_client
 _MUST_INCLUDE = {
-    "session_workspace",
-    "host_fs",
-    "policy",
-    "session_access",
-    "sharing",
-    "session_mcp",
-    "manage_session",
+    # Split read halves of the previously mixed tools
+    "session_workspace_read",
+    "host_fs_read",
+    "policy_read",
+    "session_access_read",
+    "sharing_get",
+    "session_mcp_list",
+    "manage_session_read",
     "get_elicitation",
     "answer_elicitation",
     *CHAT_TOOL_NAMES,
@@ -277,14 +279,12 @@ async def test_bot_create_session_parent_follows_owner_edit(chat_client, db_uri:
     assert session["root_conversation_id"] == parent_id
 
     listed = await tools_call(chat_client, "list_sessions", {"limit": 100}, token=token)
-    ids = [row["id"] for row in json.loads(listed.json()["result"]["content"][0]["text"])["data"]]
+    ids = [row["id"] for row in result_json(listed.json()["result"])["data"]]
     assert session["id"] not in ids
     children = await tools_call(
         chat_client, "list_sessions", {"limit": 100, "kind": "sub_agent"}, token=token
     )
-    child_ids = [
-        row["id"] for row in json.loads(children.json()["result"]["content"][0]["text"])["data"]
-    ]
+    child_ids = [row["id"] for row in result_json(children.json()["result"])["data"]]
     assert session["id"] in child_ids
 
 
@@ -443,14 +443,13 @@ async def test_ac_101a_list_sessions_matches_the_owner(chat_client, db_uri: str)
 
 
 def _rows(response) -> list[dict]:
-    import json
 
     result = response.json()["result"]
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
         data = structured
     else:
-        data = json.loads(result["content"][0]["text"])
+        data = result_json(result)
     rows = data.get("data") or data.get("sessions") or data.get("items") or []
     return rows if isinstance(rows, list) else []
 
@@ -696,11 +695,11 @@ async def test_ac_104b_unset_quota_allows_three_starts(
     created = await create_account(chat_client, JENS, "grok-jens")
     token = created.json()["token"]
     before = _conversation_count(db_uri)
-    for _ in range(3):
+    for title in ("one", "two", "three"):
         called = await tools_call(
             chat_client,
             "create_session",
-            {"agent_name": "coder", "confirm": True},
+            {"agent_name": "coder", "title": title, "confirm": True},
             token=token,
         )
         result = called.json()["result"]

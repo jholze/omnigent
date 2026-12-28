@@ -1,14 +1,18 @@
 # experiments
 
-Prototypen aus dem alten Ordner `~/Documents/scripts/omnigent` (ohne Git), am 2026-10-18 beim Mac-Umzug hierher übernommen. Sie sind **nicht Teil des Produkt-Builds**: keine Tests unter `tests/`, von ruff ausgenommen, nicht im pyrefly-Scope. Der Code ist unverändert; Imports zeigen noch auf die alte Struktur (`from bots.bot import …`).
+Die Prototypen hier sind eigenständig und gehören nicht zum Produkt-Build.
 
 | Pfad | Herkunft | Inhalt |
 |------|----------|--------|
-| `session-bot/` | `bots/` | Session-Bot-Prototyp (Datensatz, Tore, CLI), Spezifikation in `SPEC.md`, Test `test_session_bot.py` |
+| `session_bot/` | `bots/` | Session-Bot-Prototyp (Datensatz, Tore, CLI), Spezifikation in `SPEC.md`, Test `test_session_bot.py` |
+
+Vom Repository-Root aus zeigt `python3 -m experiments.session_bot --help` die
+Befehle. `python3 -m unittest experiments.session_bot.test_session_bot` führt
+die Tests aus.
 
 Aus demselben Ordner stammen außerdem:
 
-- `agents/lead/` (vorher `agents/lead/`): das Lead-Team für diesen Fork (Grok-Lead plus 12 Worker-Konfigurationen, `scripts/spawn.py`). Es wurde nicht verworfen, weil es keine neuere Fassung gibt (`~/.omnigent/agent-configs` enthält nur einen älteren `reviewer.yaml`, im Repo gab es keine Agent-Konfigurationen) und die Lead-Session es noch nutzt. Es liegt am alten relativen Pfad, damit `python3 agents/lead/scripts/spawn.py` aus dem Repo-Root weiter funktioniert. Die Worker pinnen ihre Modelle absichtlich; `agents/lead/` ist deshalb vom Lint `no-hardcoded-models` ausgenommen.
+- `agents/lead/` enthält das Lead-Team und die Worker-Konfigurationen. Der Lead startet registrierte Worker mit `sys_session_create`. Die Worker pinnen ihre Modelle absichtlich, deshalb ist `agents/lead/` vom Lint `no-hardcoded-models` ausgenommen.
 - `.grok/scripts/invoke-github.sh`: lokaler Qwen/Ollama-Aufruf für GitHub-Routinearbeit, von `agents/lead` referenziert.
 - `docs/omnigent-agents.md`, `docs/omnigent-testing.md`.
 

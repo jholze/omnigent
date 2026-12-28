@@ -54,10 +54,10 @@ import os
 import secrets
 import shlex
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
@@ -73,6 +73,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -86,6 +87,7 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
+from omnigent.native.native_policy_hook import decode_json_object_arguments
 from omnigent.process_logging import current_process_log_path, display_log_path
 
 from .sandbox import (
@@ -275,6 +277,8 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    fallback_enabled: bool = False
+    fallback_plan: str | None = None
 
 
 class _AcpModelSwitchError(RuntimeError):
@@ -352,6 +356,21 @@ def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
     if not mime.startswith("image/") or not payload:
         return None
     return mime, payload
+
+
+def _select_option_values(options: object) -> list[tuple[str, str]]:
+    """``(value, name)`` pairs from a select config option, flattening groups."""
+    pairs: list[tuple[str, str]] = []
+    for option in options if isinstance(options, list) else []:
+        if not isinstance(option, dict):
+            continue
+        if isinstance(option.get("options"), list):
+            pairs.extend(_select_option_values(option["options"]))
+            continue
+        value, name = option.get("value"), option.get("name")
+        if isinstance(value, str) and value:
+            pairs.append((value, name if isinstance(name, str) and name else value))
+    return pairs
 
 
 def _is_auth_required_error(error: object) -> bool:
@@ -468,8 +487,15 @@ def _resolve_policy_cwd(
             raise HarnessSandboxValidationError(str(exc), reason="cwd_unavailable") from exc
 
 
+if TYPE_CHECKING:
+    from omnigent.inner.provider_fallback import TurnFallback
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
+
+    #: Reads the server's ``provider_health`` snapshot from ``config.extra`` (FR-005).
+    accepts_provider_health = True
 
     def __init__(
         self,
@@ -492,6 +518,9 @@ class AcpExecutor(Executor):
             a vendor wrap). The default is protocol-only,
             so the generic ``acp`` harness reads no vendor field.
         """
+        self._fallback: TurnFallback | None = None
+        self._alternate: AcpExecutor | None = None
+        self._active_worker: AcpExecutor = self
         self._config = config
         self._extension = extension
         self._cwd = _resolve_policy_cwd(cwd, os_env)
@@ -552,6 +581,9 @@ class AcpExecutor(Executor):
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
         self._session_model_ids: set[str] = set()
+        # The agent's own model list as ``(id, display name)``, for the picker;
+        # ``None`` until the agent advertises one.
+        self._advertised_models: list[tuple[str, str]] | None = None
 
         # ACP toolCallId → tool name / rawInput from the originating tool_call, so
         # a later tool_call_update can close the right tool card, and a permission
@@ -1011,11 +1043,17 @@ class AcpExecutor(Executor):
             return
         available = models.get("availableModels")
         if isinstance(available, list):
+            advertised: list[tuple[str, str]] = []
             for entry in available:
                 if isinstance(entry, dict):
                     model_id = entry.get("modelId")
                     if isinstance(model_id, str) and model_id:
                         self._session_model_ids.add(model_id)
+                        name = entry.get("name")
+                        advertised.append(
+                            (model_id, name if isinstance(name, str) and name else model_id)
+                        )
+            self._advertised_models = advertised
         current = models.get("currentModelId")
         if isinstance(current, str) and current:
             self._active_model = current
@@ -1031,7 +1069,7 @@ class AcpExecutor(Executor):
         if self._config.omnigent_mcp:
             mcp_servers = self._mcp.session_new_servers(
                 tools=self._omnigent_tools,
-                tool_executor=getattr(self, "_tool_executor", None),
+                tool_executor=self._tracked_tool() if self._fallback else self._tool_executor,
                 loop=asyncio.get_event_loop(),
                 enabled=True,
             )
@@ -1298,7 +1336,8 @@ class AcpExecutor(Executor):
             action: str | None
             try:
                 verdict = await policy_eval(
-                    "PHASE_TOOL_CALL", {"name": tool_name, "arguments": tool_input}
+                    "PHASE_TOOL_CALL",
+                    {"name": tool_name, "arguments": decode_json_object_arguments(tool_input)},
                 )
                 action = getattr(verdict, "action", None)
             except Exception as exc:  # noqa: BLE001 — fail open to elicitation
@@ -1539,6 +1578,8 @@ class AcpExecutor(Executor):
         """
         if not self._bridge_tool_aliases:
             return False
+        update_name = update.get("name")
+        update_name = update_name if isinstance(update_name, str) else ""
         raw = update.get("rawInput")
         raw_tool = str(raw.get("tool", "")) if isinstance(raw, dict) else ""
         # Goose reports the machine name under ``_meta.goose.toolCall.toolName``;
@@ -1552,14 +1593,27 @@ class AcpExecutor(Executor):
                 (inner.get("toolName", "") if isinstance(inner, dict) else "")
                 or goose.get("toolName", "")
             )
-        candidates = {c for c in (name, raw_tool, meta_tool) if c}
+        candidates = {c for c in (name, update_name, raw_tool, meta_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
+
+    def _tracked_tool(self) -> _ToolExecutor | None:
+        tool = self._tool_executor
+        if tool is None:
+            return None
+
+        async def invoke(name: str, arguments: _AcpJsonObject) -> _AcpJsonObject:
+            if self._fallback:
+                self._fallback.effect_seen = True
+            return await tool(name, arguments)
+
+        return invoke
 
     def _reset_session_state(self) -> None:
         """Forget state that is only valid for the current ACP session."""
         self._session_id = None
         self._initial_model = None
         self._system_prompt_sent = False
+        self._advertised_models = None
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
@@ -1692,6 +1746,8 @@ class AcpExecutor(Executor):
         if model_option is None:
             return None
         self._model_config_option_id = model_option["id"]
+        if not self._session_model_ids and isinstance(model_option.get("options"), list):
+            self._advertised_models = _select_option_values(model_option["options"])
         current = model_option.get("currentValue")
         if not isinstance(current, str) or not current:
             return None
@@ -1713,13 +1769,7 @@ class AcpExecutor(Executor):
         :param session_id: The live ACP session to reconfigure.
         :param model: Requested model id, or ``None`` to restore the configured default.
         """
-        # A launch override must not replace the default restored by later turns.
-        default_model = self._config.default_model
-        if default_model is None:
-            default_model = self._config.model
-        elif not default_model:
-            default_model = self._initial_model
-        model = model or default_model
+        model = model or self._default_model()
         if not model:
             return
         available = getattr(self._config, "available_models", ())
@@ -1798,6 +1848,26 @@ class AcpExecutor(Executor):
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
 
+    def _default_model(self) -> str | None:
+        """The model a turn without a pick runs on.
+
+        A launch override must not replace the default restored by later turns:
+        ``default_model`` wins, an empty one means the agent's starting model,
+        and unset falls back to the launch model, else the agent's starting model.
+        """
+        default_model = self._config.default_model
+        if default_model is None:
+            return self._config.model or self._initial_model
+        return default_model or self._initial_model
+
+    def _model_options(self) -> list[dict[str, object]]:
+        """The agent's advertised models as picker rows, marking the reset target."""
+        default_model = self._default_model()
+        return [
+            {"id": model_id, "displayName": name, "isDefault": model_id == default_model}
+            for model_id, name in self._advertised_models or []
+        ]
+
     async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
         """Warm-switch the model with ``session/set_model``.
 
@@ -1872,7 +1942,97 @@ class AcpExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
+        # AC-1, AC-9
+        if not self._config.fallback_enabled or not self._config.fallback_plan:
+            from omnigent.inner.provider_fallback import strict_chain_error
+
+            refused = strict_chain_error(config.extra if config else None)
+            if refused is not None:
+                yield refused
+                return
+            async with contextlib.aclosing(
+                self._attempt(messages, tools, system_prompt, config)
+            ) as events:
+                async for event in events:
+                    yield event
+            return
+        from omnigent.fallback import AcpPlan
+        from omnigent.inner.provider_fallback import TurnFallback
+
+        plan = AcpPlan.model_validate_json(self._config.fallback_plan)
+        if self._fallback is None:
+            self._fallback = TurnFallback(plan)
+        previous_index = None
+
+        async def attempt(index: int) -> AsyncGenerator[ExecutorEvent]:
+            binding = plan.bindings[index - 1] if plan and index else None
+            if binding:
+                provider = binding.provider
+                if self._alternate is None or self._alternate._config.name != provider:
+                    if self._alternate:
+                        await self._alternate.close()
+                    alternate_config = replace(
+                        self._config,
+                        command=binding.command,
+                        name=provider,
+                        model=binding.model,
+                        default_model=binding.model,
+                        session_id_mode=binding.session_id_mode,
+                        send_model_in_session_new=binding.send_model,
+                        env_passthrough=tuple(binding.env_passthrough),
+                        available_models=(binding.model,),
+                        fallback_enabled=False,
+                        fallback_plan=None,
+                    )
+                    self._alternate = AcpExecutor(
+                        alternate_config, cwd=self._cwd, os_env=self._os_env
+                    )
+                worker = self._alternate
+                worker._policy_evaluator = self._policy_evaluator
+                worker._tool_executor = self._tool_executor
+                worker._elicitation_handler = self._elicitation_handler
+                worker._elicitation_choice_handler = self._elicitation_choice_handler
+                worker._fallback = self._fallback
+                turn_config = replace(config, model=binding.model) if config else None
+            else:
+                if self._alternate:
+                    await self._alternate.close()
+                    self._alternate = None
+                    self._reset_session_state()
+                worker = self
+                turn_config = config
+            # AC-11 Replay the transcript once in a fresh ACP session on retry.
+            nonlocal previous_index
+            if index == previous_index:
+                worker._reset_session_state()
+            previous_index = index
+            self._active_worker = worker
+            async with contextlib.aclosing(
+                worker._attempt(messages, tools, system_prompt, turn_config)
+            ) as events:
+                async for event in events:
+                    yield event
+
+        # FR-005
+        self._fallback.begin_turn(
+            config.extra if config else None,
+            model=config.model if config else None,
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        )
+        async with contextlib.aclosing(self._fallback.run(attempt)) as events:
+            async for event in events:
+                yield event
+
+    async def _attempt(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> AsyncGenerator[ExecutorEvent]:
         """Run one turn of the agent loop via ACP.
 
         Sends ``session/prompt`` and yields streaming events (text, reasoning,
@@ -1908,6 +2068,9 @@ class AcpExecutor(Executor):
         # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
         await self._drain_stale_queue()
+        if not self._system_prompt_sent:
+            # The agent may report its live model just after session/new.
+            self._initial_model = self._active_model
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -2027,10 +2190,29 @@ class AcpExecutor(Executor):
                     error_msg = response["error"].get("message", "Unknown ACP error")
                     if "Session not found" in error_msg:
                         self._reset_session_state()
-                    yield ExecutorError(message=error_msg, retryable=True)
+                    # AC-2
+                    failure = ExecutorError(message=error_msg, retryable=True)
+                    if self._config.fallback_enabled or self._fallback is not None:
+                        from omnigent.llms.errors import is_capacity_rejection
+                        from omnigent.util.http_retry import parse_retry_after
+
+                        if is_capacity_rejection(error_msg):
+                            failure.code = "transient_upstream_error"
+                        data = response["error"].get("data")
+                        if isinstance(data, dict):
+                            failure.retry_after = parse_retry_after(
+                                str(data.get("retry_after") or data.get("Retry-After") or "")
+                            )
+                            status = data.get("status_code")
+                            if isinstance(status, int):
+                                failure.status_code = status
+                    yield failure
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                # In-process every turn; the runner posts only a list the server lacks.
+                if self._advertised_models is not None:
+                    yield ModelOptionsReported(models=self._model_options())
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 
@@ -2046,6 +2228,11 @@ class AcpExecutor(Executor):
 
             if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
                 update = params.get("update", {})
+                if self._fallback and update.get("sessionUpdate") in (
+                    _UPDATE_TOOL_CALL,
+                    _UPDATE_TOOL_CALL_UPDATE,
+                ):
+                    self._fallback.effect_seen = True
                 for event in self._handle_session_update(update):
                     if isinstance(event, TextChunk):
                         accumulated_text.append(event.text)
@@ -2053,18 +2240,24 @@ class AcpExecutor(Executor):
             elif notification.get("id") is not None and notification.get("method"):
                 # Server-initiated request (session/request_permission / fs/*):
                 # routes through policy + elicitation. Blocks while the human decides.
+                if self._fallback:
+                    self._fallback.effect_seen = True
                 await self._respond_to_agent_request(notification)
 
             # Inbound message = progress; reset the idle deadline.
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
 
-    async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
+    async def interrupt_session(self, session_key: str) -> bool:
         """Abort the running turn via the ACP ``session/cancel`` notification.
 
         The agent responds by ending the in-flight ``session/prompt`` with a
         ``cancelled`` stop reason, which the ``run_turn`` loop then surfaces.
         Best-effort: a no-op (returns ``False``) if there's no live session.
         """
+        if self._fallback:
+            self._fallback.cancelled = True
+        if self._active_worker is not self:
+            return await self._active_worker.interrupt_session(session_key)
         if self._proc is None or self._proc.returncode is not None or self._session_id is None:
             return False
         try:
@@ -2093,6 +2286,10 @@ class AcpExecutor(Executor):
 
     async def close(self) -> None:
         """Allow a cancelled prompt to answer, then terminate the agent subprocess."""
+        if self._alternate:
+            await self._alternate.close()
+            self._alternate = None
+        self._active_worker = self
         if self._cancel_grace_deadline is not None and self._active_prompt_request_id is not None:
             response = self._pending.get(self._active_prompt_request_id)
             remaining = self._cancel_grace_deadline - asyncio.get_running_loop().time()

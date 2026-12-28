@@ -24,7 +24,8 @@ import {
   type PullRequestStatusSummary,
 } from "@/lib/pullRequestStatus";
 
-export type ComposerPullRequest = PullRequestAssociation & PullRequestStatusSummary;
+export type ComposerPullRequest = PullRequestAssociation &
+  PullRequestStatusSummary & { head_sha?: string };
 
 /** How much we actually know about the session's checked-out branch. */
 export type ComposerBranchState =
@@ -173,6 +174,7 @@ function enrichPullRequest(
   if (!source.live) return lifecycle;
   return {
     ...lifecycle,
+    head_sha: pr.head_sha,
     checks: pr.checks,
     checks_supported: pr.checks_supported,
     merge_state_status: pr.merge_state_status,

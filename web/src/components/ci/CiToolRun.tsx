@@ -1,7 +1,14 @@
 import { useMemo } from "react";
-import { type CiRun, ciRunFromSummary, ciRunIdFromOutput, isDetachedCiCommand } from "@/lib/ciRuns";
+import { useScopedConversationId } from "@/components/chat/conversationScope";
+import {
+  type CiRun,
+  ciNotConnectedReason,
+  ciRunFromSummary,
+  ciRunIdFromOutput,
+  isDetachedCiCommand,
+} from "@/lib/ciRuns";
 import type { ToolState } from "@/lib/renderItems";
-import { findCiRun, useCiRunsStore } from "@/store/ciRunsStore";
+import { findCiRun, useConversationCiRuns } from "@/store/ciRunsStore";
 import { CiRunCard } from "./CiRunCard";
 
 /** Stand-in while the run has not reported yet. */
@@ -44,15 +51,21 @@ export function CiToolRun({
   state: ToolState;
 }) {
   const runId = useMemo(() => ciRunIdFromOutput(output), [output]);
-  const reported = useCiRunsStore((store) =>
-    findCiRun(store.byConversation, { runId, name, startedAfter: null }),
-  );
+  const runs = useConversationCiRuns(useScopedConversationId());
   const summarized = useMemo(() => ciRunFromSummary(output), [output]);
+  const reported = findCiRun(runs, { runId, name });
   const detached = isDetachedCiCommand(command);
+  // A report that reached the session proves the connection, whatever the output said.
+  const notConnected = useMemo(
+    () => (reported === null ? ciNotConnectedReason(output) : null),
+    [reported, output],
+  );
   const run =
-    reported ??
     summarized ??
-    (state === "input-available" || (detached && runId !== null) ? startingRun(name) : null);
+    reported ??
+    (state === "input-available" || (detached && runId !== null) || notConnected !== null
+      ? startingRun(name)
+      : null);
   if (run === null) return null;
-  return <CiRunCard run={run} className="mt-1 mb-1.5" />;
+  return <CiRunCard run={run} notConnected={notConnected} className="mt-1 mb-1.5" />;
 }

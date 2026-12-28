@@ -17,6 +17,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
+from weakref import WeakValueDictionary
 
 import cachetools
 
@@ -29,8 +30,9 @@ T = TypeVar("T")
 _acks: WorkspaceScopedCache[tuple[str, str], Any] = WorkspaceScopedCache(
     lambda: cachetools.LRUCache(maxsize=_ACK_MAX)
 )
+# Active requests hold the lock; completed requests leave only their ack.
 _locks: WorkspaceScopedCache[tuple[str, str], asyncio.Lock] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=_ACK_MAX)
+    WeakValueDictionary
 )
 
 

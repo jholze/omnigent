@@ -46,8 +46,10 @@ async def test_ac_064a_rotate_invalidates_the_previous_token_on_mcp(chat_client)
         "chat_list_members",
         "chat_unread",
         "chat_mark_read",
-        "session_workspace",
-        "host_fs",
+        "session_workspace_read",
+        "session_workspace_write",
+        "host_fs_read",
+        "host_fs_mkdir",
     } <= names
 
 

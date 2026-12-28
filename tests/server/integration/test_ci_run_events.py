@@ -69,6 +69,7 @@ async def test_ci_run_publishes_live_and_replays_in_snapshot(
 
         snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
         assert [run["run_id"] for run in snapshot["ci_runs"]] == ["ci_0001"]
+        assert snapshot["ci_runs"][0]["status"] == "stalled"
         assert pushed == []
 
         final = _run(status="failed", percent=100, updated_at=1_200.0, finished_at=1_200.0)
@@ -90,6 +91,8 @@ async def test_ci_run_rejects_malformed_payloads(client: httpx.AsyncClient) -> N
         (_run(status="exploded"), "status"),
         (_run(run_id="../etc"), "run_id"),
         (_run(percent=140), "percent"),
+        (_run(updated_at="Infinity"), "updated_at"),
+        (_run(run_id="ci_0001\n"), "run_id"),
     ):
         resp = await _post(client, session_id, data)
         assert resp.status_code == 400, resp.text
@@ -113,3 +116,17 @@ def test_bot_push_carries_ids_and_counts_but_no_agent_text() -> None:
     data = ci_runs.bot_push_data(run)
     assert data["status"] == "failed" and data["failed"] == 1
     assert "Fork-CI" not in repr(data) and "test_b" not in repr(data)
+
+
+def test_ci_cache_evicts_old_sessions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ci_runs, "time", lambda: 1060)
+    run = ci_runs.parse_ci_run(_run())
+    session_ids = [f"ci-session-{index}" for index in range(ci_runs.MAX_CACHED_SESSIONS + 1)]
+    try:
+        for session_id in session_ids:
+            ci_runs.store_ci_run(session_id, run)
+        assert ci_runs.ci_runs_for(session_ids[0]) == []
+        assert ci_runs.ci_runs_for(session_ids[-1]) == [run]
+    finally:
+        for session_id in session_ids:
+            ci_runs.forget_session(session_id)

@@ -206,12 +206,13 @@ def test_shell_reconciliation_requires_idle_or_the_original_parent(
 
 
 @pytest.mark.parametrize(
-    "changed_field", ["pending_shell_command_id", "session_id", "thread_id", "socket_path"]
+    "changed_field",
+    ["pending_shell_command_id", "session_id", "thread_id", "socket_path", "active_turn_id"],
 )
-def test_shell_reconciliation_does_not_clear_a_newer_submission_or_session(
+def test_shell_reconciliation_ignores_stale_idle_responses(
     tmp_path: Path, changed_field: str
 ) -> None:
-    """A delayed fence response cannot change state that replaced its captured submission."""
+    """A turn can start while an idle response is in flight."""
     from dataclasses import replace
 
     _seed_active_turn(tmp_path, None)
@@ -222,10 +223,12 @@ def test_shell_reconciliation_does_not_clear_a_newer_submission_or_session(
     assert observed is not None
     newer = replace(observed, **{changed_field: "newer_value"})
     write_bridge_state(tmp_path, newer)
+    snapshot = read_bridge_state(tmp_path)
+    assert snapshot is not None
 
     codex_native_bridge.reconcile_shell_command_state(tmp_path, observed, None)
 
-    assert read_bridge_state(tmp_path) == newer
+    assert read_bridge_state(tmp_path) == snapshot
 
 
 def test_shell_reconciliation_never_restores_a_completed_turn(tmp_path: Path) -> None:
@@ -1667,7 +1670,7 @@ def test_mirror_applied_codex_settings_records_failed_writes_until_the_config_ch
     config = home / "config.toml"
     config.write_text('model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n')
     write_model = codex_native_bridge.write_codex_config_model
-    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_: False)
+    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_, **__: False)
 
     failed = codex_native_bridge.mirror_applied_codex_settings(
         bridge_dir, {"effort": "high", "model": "gpt-6-sol"}
@@ -1736,7 +1739,7 @@ def test_mirror_applied_codex_settings_ignores_values_codex_rewrote_after_them(
     home.mkdir(parents=True, exist_ok=True)
     config = home / "config.toml"
     config.write_text('model = "gpt-5.4"\nmodel_reasoning_effort = "low"\n')
-    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_: False)
+    monkeypatch.setattr(codex_native_bridge, "write_codex_config_model", lambda *_, **__: False)
     record = codex_native_bridge.write_unmirrored_codex_settings
 
     def terminal_switch_then_record(*args: Any, **kwargs: Any) -> None:

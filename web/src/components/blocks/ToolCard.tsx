@@ -40,6 +40,7 @@ import {
   formatToolTitle,
   shellCommandPreview,
   shellToolCall,
+  stripOmnigentPrefix,
   splitEnvPrefix,
 } from "@/lib/toolTitle";
 import {
@@ -160,9 +161,14 @@ export function ToolCard({
 }: ToolCardProps) {
   const view = toolViewFor(name);
   const ciShell = useMemo(() => {
-    const shell = shellToolCall(name, args);
-    const ciName = shell === null ? null : ciRunNameFromCommand(shell.command);
-    return ciName === null || shell === null ? null : { name: ciName, command: shell.command };
+    // A shell tool's command, or a command the agent typed into a terminal.
+    const typed =
+      stripOmnigentPrefix(name) === "sys_terminal_send" && typeof args.text === "string"
+        ? args.text
+        : null;
+    const command = shellToolCall(name, args)?.command ?? typed;
+    const ciName = command === null ? null : ciRunNameFromCommand(command);
+    return ciName === null || command === null ? null : { name: ciName, command };
   }, [name, args]);
   const call = useMemo<ToolCall>(
     () => ({ name, args, output, state }),

@@ -1,4 +1,4 @@
-import { FileTextIcon, XIcon } from "lucide-react";
+import { FileTextIcon, UnplugIcon, XIcon } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
@@ -6,6 +6,7 @@ import {
   CI_STATUS_LABEL,
   type CiRun,
   type CiRunStatus,
+  ciDisplayStatus,
   ciRunFailures,
   formatCiDuration,
 } from "@/lib/ciRuns";
@@ -15,10 +16,12 @@ import { CiCount, CiProgressBar, CiStatusTag, type CiTagKind, type CiTone } from
 
 /** Tone of a run: red as soon as anything failed, even while it still runs. */
 export function ciRunTone(run: Pick<CiRun, "status" | "failed" | "errors">): CiTone {
+  if (ciRunFailures(run) || run.status === "stalled") return "destructive";
+  if (run.status === "no_tests") return "neutral";
   if (run.status === "passed") return "success";
   if (run.status === "failed" || run.status === "error") return "destructive";
   if (run.status === "cancelled") return "neutral";
-  return ciRunFailures(run) > 0 ? "destructive" : "info";
+  return "info";
 }
 
 const TAG_KIND: Record<CiRunStatus, CiTagKind> = {
@@ -27,6 +30,8 @@ const TAG_KIND: Record<CiRunStatus, CiTagKind> = {
   failed: "failed",
   error: "failed",
   cancelled: "idle",
+  no_tests: "idle",
+  stalled: "failed",
 };
 
 /** Unix seconds, ticking every second while *live*. */
@@ -69,16 +74,29 @@ function OpenLogButton({ path }: { path: string }) {
  * with a way into the log.
  */
 export function CiRunCard({
-  run,
+  run: reported,
   compact = false,
+  notConnected = null,
   className,
 }: {
   run: CiRun;
   /** Popover rows: no card chrome. */
   compact?: boolean;
+  /** Why the run's reports do not reach the session, when they do not. */
+  notConnected?: string | null;
   className?: string;
 }) {
-  const running = run.status === "running";
+  const run = {
+    ...reported,
+    status: ciDisplayStatus(reported),
+    percent:
+      reported.status === "running" && reported.percent !== null
+        ? Math.min(99, reported.percent)
+        : reported.percent,
+  };
+  // A run nobody reports on is not "running" here: it would spin forever.
+  const unreported = notConnected !== null && run.status === "running";
+  const running = run.status === "running" && !unreported;
   const now = useNowSeconds(running);
   const tone = ciRunTone(run);
   const end = run.finishedAt ?? (running ? Math.max(now, run.updatedAt) : run.updatedAt);
@@ -89,8 +107,11 @@ export function CiRunCard({
       ? Math.max(0, run.etaSeconds - Math.max(0, now - run.updatedAt))
       : null;
   const failures = ciRunFailures(run);
-  const tagLabel =
-    running && run.percent !== null ? `${run.percent}%` : CI_STATUS_LABEL[run.status];
+  const tagLabel = unreported
+    ? "Not connected"
+    : running && run.percent !== null
+      ? `${run.percent}%`
+      : CI_STATUS_LABEL[run.status];
   const timing = [
     formatCiDuration(elapsed),
     eta !== null && eta > 0 ? `~${formatCiDuration(eta)} left` : null,
@@ -105,6 +126,7 @@ export function CiRunCard({
     <div
       data-testid="ci-run-card"
       data-status={run.status}
+      data-connected={notConnected === null ? "true" : "false"}
       className={cn(
         "not-prose flex min-w-0 flex-col gap-2 text-sm",
         !compact && "rounded-lg border border-border/70 bg-card p-3 shadow-xs",
@@ -113,17 +135,26 @@ export function CiRunCard({
       )}
     >
       <div className="flex min-w-0 items-center gap-2">
-        <CiStatusTag label={tagLabel} tone={tone} kind={TAG_KIND[run.status]} />
-        <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={run.name}>
+        <CiStatusTag
+          label={tagLabel}
+          tone={unreported ? "warning" : tone}
+          kind={unreported ? "idle" : TAG_KIND[run.status]}
+        />
+        <span
+          className="min-w-0 flex-1 truncate font-medium text-foreground"
+          title={run.command ?? run.name}
+        >
           {run.name}
         </span>
         <span className="shrink-0 text-muted-foreground text-xs tabular-nums">{timing}</span>
       </div>
-      <CiProgressBar
-        value={run.status === "passed" ? 100 : running ? run.percent : (run.percent ?? 100)}
-        tone={tone}
-        label={progressLabel}
-      />
+      {!unreported && run.status !== "no_tests" && (
+        <CiProgressBar
+          value={run.status === "passed" ? 100 : running ? run.percent : (run.percent ?? 100)}
+          tone={tone}
+          label={progressLabel}
+        />
+      )}
       <div className="-mx-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
         <CiCount value={run.passed} label="passed" tone="success" />
         <CiCount
@@ -152,6 +183,18 @@ export function CiRunCard({
             {run.firstFailure ?? `${failures} failed — see the log`}
           </span>
           {run.logPath !== null && <OpenLogButton path={run.logPath} />}
+        </div>
+      )}
+      {notConnected !== null && (
+        <div
+          data-testid="ci-not-connected"
+          className="flex min-w-0 items-start gap-2 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5 text-foreground text-xs"
+        >
+          <UnplugIcon className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden />
+          <span className="min-w-0 [overflow-wrap:anywhere]">
+            <span className="font-medium">Not connected.</span> This session does not receive the
+            run&apos;s progress: {notConnected}
+          </span>
         </div>
       )}
       <span className="sr-only" role="status" aria-live="polite">

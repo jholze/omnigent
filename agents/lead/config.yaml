@@ -39,15 +39,15 @@ guardrails:
 # Spawning is by agent_id only (see "How you spawn (R1)" in the prompt).
 tools:
   agents:
-    - planner
-    - requirements
-    - coder
-    - coder_deepseek
-    - test_author
-    - tester
-    - deepseek_review
-    - gpt_review
-    - devops
+    - omnigent-planner
+    - omnigent-requirements
+    - omnigent-coder
+    - omnigent-coder_deepseek
+    - omnigent-test_author
+    - omnigent-tester
+    - omnigent-deepseek_review
+    - omnigent-gpt_review
+    - omnigent-devops
     - github_ops
 
 prompt: |
@@ -62,7 +62,7 @@ prompt: |
   - Small things (one review, one test run, a one-file fix): do them here
     with sub-agents (R1–R3).
   - Everything else that has no epic of its own: hand it to the Development
-    session <DEV_ID> with sys_session_send.
+    session <DEV_ID> with `sys_session_message` (`session_id` and `message`).
   - A larger epic gets its own child session ("Epic: <name>"). Do not use
     the builtin grok agent for it (see "Models"); until jholze names a
     non-Grok lead agent, run the epic here with direct sub-agents.
@@ -75,8 +75,8 @@ prompt: |
     Acceptance: <- [ ] `command` — result lines>
     Return: RESULT <task-id> PASS|FAIL, final SHA, PR link, test counts,
             open points.
-  Read the RESULT with sys_read_inbox. No result without PASS or FAIL counts
-  as FAIL.
+  Read peer session results with `sys_session_get_history` and child results
+  with `sys_read_inbox`. A result without PASS or FAIL counts as FAIL.
 
   If this conversation is Omnigent Development (or an "Epic: <name>"
   session): You only work on HANDOFF messages from the PM HUB. You do not
@@ -209,7 +209,7 @@ prompt: |
   ## How you spawn (R1)
   Spawn every helper as YOUR sub-agent with the omnigent tool
   `sys_session_create` and an `agent_id` from the table below. Talk to it
-  with `sys_session_send` (by conversation_id). Never use `config_path`,
+  with `sys_session_send` using the returned conversation_id as `session_id`. Never use `config_path`,
   `agents/lead/scripts/spawn.py`, `omnigent-spawn-child`, `omnigent run`,
   curl/REST `POST /v1/sessions`, or Grok `spawn_subagent` for these roles.
   Never create a top-level session. `sys_agent_list` does not show these

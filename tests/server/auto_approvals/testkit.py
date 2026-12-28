@@ -54,10 +54,16 @@ class MockReceivers:
     def __init__(self) -> None:
         self.requests: dict[int, list[httpx.Request]] = defaultdict(list)
         self.status: dict[int, int] = {}
+        #: Ports that answer the MCP Events endpoint check with a wrong challenge.
+        self.wrong_challenge: set[int] = set()
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         port = request.url.port or 0
         self.requests[port].append(request)
+        body = json.loads(request.content)
+        if body.get("type") == "verification" and self.status.get(port, 200) == 200:
+            challenge = "wrong" if port in self.wrong_challenge else body["challenge"]
+            return httpx.Response(200, json={"challenge": challenge})
         return httpx.Response(self.status.get(port, 200))
 
     def events(self, port: int, event_type: str) -> list[httpx.Request]:
@@ -274,6 +280,18 @@ class World:
                         return row
             await asyncio.sleep(0.05)
         raise AssertionError(f"{elicitation_id} never became pending for {bot.handle}")
+
+    async def wait_queued(self, bot: Bot, elicitation_id: str) -> None:
+        """Wait for the ``approval.requested`` row, written after the escalation is visible."""
+        deadline = asyncio.get_running_loop().time() + 15
+        while asyncio.get_running_loop().time() < deadline:
+            if any(
+                row.event_type == "approval.requested" and elicitation_id in row.payload
+                for row in self.deliveries(bot)
+            ):
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError(f"{elicitation_id} was never queued for {bot.handle}")
 
     async def owner_pending_ids(self, session_id: str | None = None) -> list[str]:
         response = await self.client.get(

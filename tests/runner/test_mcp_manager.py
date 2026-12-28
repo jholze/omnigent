@@ -42,6 +42,7 @@ from omnigent.runner.mcp_manager import (
     compute_spec_hash,
 )
 from omnigent.spec.types import AgentSpec, MCPServerConfig
+from tests._helpers.polling import poll_until_async
 
 
 def _make_spec(*configs: MCPServerConfig) -> AgentSpec:
@@ -598,6 +599,59 @@ async def test_lru_eviction_at_pool_capacity(
     assert "server-0" in closed_names, (
         f"evicted spec's MCP must be closed; close()d names: {closed_names}"
     )
+
+
+@pytest.mark.asyncio
+async def test_session_servers_outlive_the_pool_limit_until_their_session_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Many sessions keep their own browser and leave the shared servers in the pool."""
+    from omnigent.chrome_devtools_mcp import chrome_devtools_server, server_session_id
+
+    connected: list[str] = []
+    closed: list[str] = []
+
+    class _OwnedConn:
+        def __init__(self, *, config: MCPServerConfig, cwd: Any = None, **_kwargs: Any) -> None:
+            self._name = server_session_id(config) or config.name
+
+        async def connect(self) -> list[McpToolDef]:
+            connected.append(self._name)
+            return [_make_tool_def("ping")]
+
+        async def close(self) -> None:
+            closed.append(self._name)
+
+        async def call_tool(self, name: str, arguments: dict[str, Any], **_kw: Any) -> str:
+            return self._name
+
+    monkeypatch.setattr(_mcp_manager_module, "McpServerConnection", _OwnedConn)
+    manager = RunnerMcpManager()
+    sessions = [f"s{index}" for index in range(_POOL_SPEC_CAPACITY + 4)]
+    playwright = _make_config("playwright")
+    specs = {
+        # Only the first session's agent also uses a shared server.
+        session: _make_spec(
+            *([playwright] if session == "s0" else []), chrome_devtools_server(session)
+        )
+        for session in sessions
+    }
+    try:
+        for spec in specs.values():
+            await manager.schemas_for(spec)
+        assert closed == [] and not manager._evict_tasks
+        for session, spec in specs.items():
+            assert await manager.call_tool(spec, "chrome-devtools__ping", {}) == session
+        assert await manager.call_tool(specs["s0"], "playwright__ping", {}) == "playwright"
+        assert sorted(connected) == sorted([*sessions, "playwright"])
+
+        await manager.release_session("s0")
+        await manager.release_session("unknown")
+        await poll_until_async(lambda: closed == ["s0"], timeout_s=5)
+        assert await manager.call_tool(specs["s1"], "chrome-devtools__ping", {}) == "s1"
+    finally:
+        await manager.shutdown()
+    assert sorted(closed) == sorted([*sessions, "playwright"])
 
 
 @pytest.mark.asyncio

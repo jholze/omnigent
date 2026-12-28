@@ -5,18 +5,24 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from omnigent.runtime.routing_settings import RoutingSettings
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from omnigent.server.model_availability import ProviderMonitor
     from omnigent.server.routing_backend import RoutingBackends
-    from omnigent.server.smart_routing import RoutingClient, RoutingSettings
+    from omnigent.server.smart_routing import RoutingClient
     from omnigent.spec.types import LLMConfig, PolicySpec
 
 
 def _default_routing_settings() -> RoutingSettings:
-    """Build the default :class:`RoutingSettings` (imported lazily)."""
-    from omnigent.server.smart_routing import RoutingSettings
+    """Build the default :class:`RoutingSettings`.
 
+    Read from the import-light routing_settings module, not
+    omnigent.server.smart_routing: importing the server module here would
+    pull ``omnigent.db`` (SQLAlchemy) into runner processes at session init.
+    """
     return RoutingSettings()
 
 
@@ -118,6 +124,7 @@ class RuntimeCaps:
     # YAML (router name, extraction model, scenario menus, subagent fail mode).
     # Always present so consumers read one value object instead of re-parsing
     # config; the defaults describe an unconfigured deployment.
+    provider_monitor: ProviderMonitor | None = None
     routing_settings: RoutingSettings = field(default_factory=_default_routing_settings)
     # Per-request so a managed deployment can resolve it per workspace.
     native_hook_allow_cache_seconds: Callable[[], float] | None = None

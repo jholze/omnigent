@@ -269,7 +269,13 @@ def _build_openai_agents_sdk_executor() -> Executor:
         ReasoningItemIdPolicy | None,
         os.environ.get(_ENV_REASONING_ITEM_ID_POLICY) or None,
     )
-    return OpenAIAgentsSDKExecutor(
+    from omnigent.spec.types import RetryPolicy
+
+    raw = os.environ.get("HARNESS_OPENAI_AGENTS_FALLBACK")
+    # The turn controller owns retries while the fallback plan is active.
+    retry = {"retry_policy": RetryPolicy(max_retries=0)} if raw else {}
+    executor = OpenAIAgentsSDKExecutor(
+        **retry,
         profile=profile,
         api_key=api_key,
         use_responses=use_responses,
@@ -279,6 +285,33 @@ def _build_openai_agents_sdk_executor() -> Executor:
         gateway_auth_command=os.environ.get(_ENV_GATEWAY_AUTH_COMMAND) or None,
         reasoning_item_id_policy=reasoning_item_id_policy,
     )
+
+    if raw:
+        from omnigent.fallback import TurnPlan
+        from omnigent.inner.provider_fallback import TurnFallback
+
+        plan = TurnPlan.model_validate_json(raw)
+
+        def build(index: int) -> OpenAIAgentsSDKExecutor:
+            prefix = f"FALLBACK_{index}_"
+            key = os.environ.get(prefix + _ENV_API_KEY)
+            command = os.environ.get(prefix + _ENV_GATEWAY_AUTH_COMMAND)
+            if not key and not command:
+                raise ValueError("Missing fallback provider credentials")
+            return OpenAIAgentsSDKExecutor(
+                retry_policy=RetryPolicy(max_retries=0),
+                api_key=key,
+                model=plan.alternatives[index - 1].model,
+                base_url_override=os.environ[prefix + _ENV_GATEWAY_BASE_URL],
+                gateway_host=os.environ.get(prefix + _ENV_GATEWAY_HOST),
+                gateway_auth_command=command,
+                use_responses=_parse_truthy(prefix + _ENV_USE_RESPONSES, default=True),
+                reasoning_item_id_policy=reasoning_item_id_policy,
+            )
+
+        executor.fallback = TurnFallback(plan)
+        executor.build_alternate = build
+    return executor
 
 
 def create_app() -> FastAPI:

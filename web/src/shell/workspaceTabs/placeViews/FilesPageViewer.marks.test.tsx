@@ -142,7 +142,7 @@ it("opens a comment's thread from a click on its mark in the editor", async () =
   const { container, onOpenComment } = renderCommentedFile();
   await waitFor(() => expect(container.querySelector(".cm-comment")).not.toBeNull());
   const mark = container.querySelector<HTMLElement>(".cm-comment")!;
-  expect(mark).toHaveTextContent(ANCHOR);
+  expect(markedText(container)).toBe(ANCHOR);
   const view = EditorView.findFromDOM(mark)!;
   clickAt(view, mark, view.posAtDOM(mark) + 1);
   expect(onOpenComment).toHaveBeenCalledWith("c1");

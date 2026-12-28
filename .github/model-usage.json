@@ -21,6 +21,10 @@
       "pipeline": "flake-stress-e2e",
       "transport": "Live test fixtures; native Claude/Codex, OpenAI Agents SDK, DatabricksExecutor and policy adapters -> protocol-specific gateway"
     },
+    "fork-ticket-quality.yml": {
+      "pipeline": "fork-ticket-quality",
+      "transport": "urllib solver and grader -> OpenAI v1/chat/completions"
+    },
     "issue-prioritization-v2.yml": {
       "pipeline": "${{ inputs.pipeline }}",
       "transport": "Authenticated Databricks SDK API client -> mlflow/v1/chat/completions; required caller input keeps issue-triage and needs-info-response separate"
@@ -88,6 +92,11 @@
     "flake-stress.yml",
     "fork-ci-linux.yml",
     "fork-ci.yml",
+    "fork-labels.yml",
+    "fork-release-drafter.yml",
+    "fork-stale.yml",
+    "fork-ticket-request.yml",
+    "fork-triage.yml",
     "github-release.yml",
     "homebrew-tap-pr.yml",
     "kustomize-validate.yml",

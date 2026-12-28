@@ -421,7 +421,7 @@ def publish(conversation_id: str, event: dict[str, Any]) -> int:
         for subscriber in subs:
             if _schedule_delivery(conversation_id, subscriber, live_event):
                 scheduled += 1
-    for conv_id, recovered in stall_progress.drain_pending_publishes():
+    for conv_id, recovered in stall_progress.drain_pending_publishes(conversation_id):
         publish(conv_id, recovered)
     return scheduled
 
@@ -613,10 +613,10 @@ async def subscribe(
                 except TimeoutError:
                     # Queue was idle past the heartbeat deadline. Emit
                     # a synthetic keepalive. Its wire bytes give the
-                    # route's ``request.is_disconnected()`` check and
-                    # the client's SSE read-timeout something to fire
-                    # against if the socket has gone half-open (e.g.
-                    # after a laptop sleep).
+                    # server's disconnect detection and the client's
+                    # SSE read-timeout something to fire against if
+                    # the socket has gone half-open (e.g. after a
+                    # laptop sleep).
                     yield {"type": "session.heartbeat"}
                     continue
             if item is _DONE:

@@ -23,6 +23,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.mcp_endpoint import tool_definitions
+from omnigent.server.mcp_extensions import bot_push_tool_definitions
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -31,6 +32,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.chat_testkit import result_json
 from tests.server.conftest import _app_client
 from tests.server.helpers import create_test_agent
 from tests.server.test_mcp_endpoint import _rpc_body, _sync_app, _tool_text
@@ -43,36 +45,39 @@ _WRITE_ARGS = {
     "answer_elicitation": {"elicitation_id": "elicit_dry", "action": "accept"},
     "bot_push_retry": {"event_id": "event_dry"},
     "bot_push_rotate_secret": {},
-    "session_files": {"action": "delete", "file_id": "file_dry"},
-    "session_workspace": {"action": "delete", "path": "notes.txt"},
-    "session_github": {"action": "attach_pr", "url": "https://github.com/example/repo/pull/1"},
-    "manage_session": {"action": "delete"},
-    "session_comments": {"action": "delete", "comment_id": "cmt_dry"},
-    "host_fs": {"action": "mkdir", "host_id": "host_dry", "path": "/tmp/oa-dry"},
-    "project": {"action": "delete", "project_id": "ab" * 16},
-    "policy": {"action": "delete", "scope": "session", "policy_id": "pol_dry"},
-    "session_mcp": {"action": "delete", "name": "remote"},
-    "session_access": {"action": "revoke", "user_id": "alice@example.com"},
-    "sharing": {"action": "set", "sharing_mode": "read_only"},
+    "session_file_delete": {"file_id": "file_dry"},
+    "session_workspace_write": {"action": "delete", "path": "notes.txt"},
+    "session_github_write": {
+        "action": "attach_pr",
+        "url": "https://github.com/example/repo/pull/1",
+    },
+    "manage_session_write": {"action": "delete"},
+    "session_comments_write": {"action": "delete", "comment_id": "cmt_dry"},
+    "host_fs_mkdir": {"host_id": "host_dry", "path": "/tmp/oa-dry"},
+    "project_write": {"action": "delete", "project_id": "ab" * 16},
+    "policy_write": {"action": "delete", "scope": "session", "policy_id": "pol_dry"},
+    "session_mcp_write": {"action": "delete", "name": "remote"},
+    "session_access_write": {"action": "revoke", "user_id": "alice@example.com"},
+    "sharing_set": {"sharing_mode": "read_only"},
 }
 
 _NO_SESSION = {
     "create_session",
-    "project",
-    "host_fs",
-    "sharing",
+    "project_write",
+    "host_fs_mkdir",
+    "sharing_set",
     "bot_push_retry",
     "bot_push_rotate_secret",
 }
 _LOSS = {
-    "session_files",
-    "session_workspace",
-    "manage_session",
-    "session_comments",
-    "project",
-    "policy",
-    "session_mcp",
-    "session_access",
+    "session_file_delete",
+    "session_workspace_write",
+    "manage_session_write",
+    "session_comments_write",
+    "project_write",
+    "policy_write",
+    "session_mcp_write",
+    "session_access_write",
 }
 
 
@@ -104,8 +109,8 @@ async def mcp_client(mcp_app: FastAPI, mock_llm: Any, tmp_path: Path) -> httpx.A
 
 
 def test_manage_session_schema_includes_workspace() -> None:
-    """tools/list offers an optional absolute workspace on manage_session update."""
-    tool = next(item for item in tool_definitions() if item["name"] == "manage_session")
+    """tools/list offers an optional absolute workspace on manage_session_write update."""
+    tool = next(item for item in tool_definitions() if item["name"] == "manage_session_write")
     workspace = tool["inputSchema"]["properties"]["workspace"]
     assert workspace["type"] == "string"
     assert "Absolute" in workspace["description"]
@@ -115,7 +120,7 @@ def test_manage_session_schema_includes_workspace() -> None:
 def _write_names() -> set[str]:
     return {
         tool["name"]
-        for tool in tool_definitions()
+        for tool in [*tool_definitions(), *bot_push_tool_definitions()]
         if "confirm" in tool["inputSchema"]["properties"]
     }
 
@@ -162,9 +167,10 @@ def _record_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Any]]
         body: Any = _UNSET,
         *,
         timeout: float = 30.0,
+        raw: bool = False,
     ) -> Any:
         seen.append((method, path, None if body is _UNSET else body))
-        return await original(self, method, path, body, timeout=timeout)
+        return await original(self, method, path, body, timeout=timeout, raw=raw)
 
     original_transport = _Api._transport_request
 
@@ -222,7 +228,7 @@ def _assert_upstream(
         assert expected is not None, (method, path)
         assert text == expected, text
         return
-    parsed = json.loads(text)
+    parsed = result_json(result)
     assert isinstance(parsed, dict | list | str)
 
 

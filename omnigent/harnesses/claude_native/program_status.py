@@ -62,6 +62,7 @@ class ClaudeProgramStatusPoller:
         # Claude reports working for a background agent that outlives its turn.
         self._background_agents_after_turn = background_agents_after_turn
         self._holding_background_agents = False
+        self._shell_only = False
         self._omnigent_session_id = omnigent_session_id
         self._terminal_instance_id = terminal_instance_id
         self._terminal_launch_id = terminal_launch_id
@@ -121,7 +122,9 @@ class ClaudeProgramStatusPoller:
         report = self._reader.status
         if report is None:
             return self._fallback.reports_idle
-        return report.state not in _RUNNING_STATES
+        return report.state not in _RUNNING_STATES or (
+            report.state == "working" and self._shell_only
+        )
 
     def tick(self) -> None:
         """Publish changed reports; never interpret silence as completion."""
@@ -155,23 +158,35 @@ class ClaudeProgramStatusPoller:
                 and self._background_agents_after_turn is not None
                 and self._background_agents_after_turn()
             )
-            changed = report != self._last or holding != self._holding_background_agents
+            # Claude can keep OSC at working after Stop while only a shell remains.
+            # A new turn takes precedence even before the file changes to busy.
+            self._fallback.observe()
+            shell_only = (
+                report.state == "working"
+                and not holding
+                and self._fallback.reports_shell
+                and self._turn_is_active is not None
+                and not self._turn_is_active()
+            )
+            changed = (
+                report != self._last
+                or holding != self._holding_background_agents
+                or shell_only != self._shell_only
+            )
             if changed:
                 self._observation_version += 1
             if changed or requested:
                 self._last = report
                 self._holding_background_agents = holding
+                self._shell_only = shell_only
                 # The StopFailure hook owns the failed edge and carries the API
                 # error text; an error report here would fail the turn first, bare.
                 if not is_error:
-                    working = report.state in _RUNNING_STATES
+                    working = report.state in _RUNNING_STATES and not shell_only
                     status = "waiting" if holding else "running" if working else "idle"
                     publish = self._on_status if changed else self._on_replay
                     publish(status, blocked_reason(report))
             self._fail_if_hook_overdue(report)
-            # OSC reports ``done`` while a background shell still runs; only the
-            # file says ``shell``, so keep reading it for that one signal.
-            self._fallback.observe()
         else:
             if self._last is not None:
                 self._observation_version += 1
@@ -179,6 +194,7 @@ class ClaudeProgramStatusPoller:
                 self._fallback.resync()
             self._using_osc = False
             self._holding_background_agents = False
+            self._shell_only = False
             self._last = None
             self._fail_if_hook_overdue(None)
             self._fallback.tick()

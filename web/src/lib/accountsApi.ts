@@ -195,19 +195,23 @@ export interface GoogleStatus {
  * and no bind panel is shown.
  */
 export async function getGoogleStatus(): Promise<GoogleStatus> {
-  let res: Response;
   try {
-    res = await fetch(withBasePath("/auth/google/status"), { cache: "no-store" });
+    const response = await fetch(withBasePath("/auth/google/status"), { cache: "no-store" });
+    if (response.ok) {
+      const data = (await response.json()) as {
+        configured?: boolean;
+        bind_email?: string | null;
+      } | null;
+      const email = data?.bind_email;
+      return {
+        configured: data?.configured === true,
+        bindEmail: typeof email === "string" && email.length > 0 ? email : null,
+      };
+    }
   } catch {
-    return { configured: false, bindEmail: null };
+    // Older servers can return the SPA document for this route.
   }
-  if (!res.ok) return { configured: false, bindEmail: null };
-  const data = (await res.json()) as { configured?: boolean; bind_email?: string | null };
-  const email = data.bind_email;
-  return {
-    configured: data.configured === true,
-    bindEmail: typeof email === "string" && email.length > 0 ? email : null,
-  };
+  return { configured: false, bindEmail: null };
 }
 
 /**

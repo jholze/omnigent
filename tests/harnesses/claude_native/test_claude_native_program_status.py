@@ -292,8 +292,12 @@ def test_reports_idle_follows_the_osc_report(tmp_path: Path) -> None:
     assert poller.reports_idle is False
 
 
-def test_osc_owns_status_while_the_file_reports_background_shells(tmp_path: Path) -> None:
-    """OSC says ``done`` once a turn ends with a shell still running; only the file says so."""
+@pytest.mark.parametrize("shell_state", ["done", "working"])
+def test_osc_owns_status_while_the_file_reports_background_shells(
+    tmp_path: Path, shell_state: str
+) -> None:
+    """Claude versions differ on whether OSC stays working after Stop."""
+    active = False
     path = tmp_path / "program-status.json"
     sessions = tmp_path / "sessions"
     sessions.mkdir()
@@ -326,16 +330,28 @@ def test_osc_owns_status_while_the_file_reports_background_shells(tmp_path: Path
             on_background=background.append,
         ),
         on_status,
+        turn_is_active=lambda: active,
         on_replay=lambda status, _reason: replays.append((status, poller.observation_version)),
     )
     _write_report(path, {"state": "working", "app": "claude-code"})
     write_file("busy")
     poller.tick()
-    _write_report(path, {"state": "done", "app": "claude-code"})
+    _write_report(path, {"state": shell_state, "app": "claude-code"})
     write_file("shell")
     poller.tick()
     assert statuses == ["running", "idle"]
     assert background == [True]
+
+    assert poller.reports_idle
+    if shell_state == "working":
+        poller.resync()
+        poller.tick()
+        assert replays[-1][0] == "idle"
+        active = True
+        poller.tick()
+        assert statuses == ["running", "idle", "running"]
+        assert not poller.reports_idle
+        return
 
     # The shell's completion starts a follow-up turn; the file's busy and idle
     # publish no status edge of their own while OSC is live.

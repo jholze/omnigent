@@ -36,10 +36,13 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     ExecutorWait,
+    FallbackDecision,
     InjectionDeliveryAmbiguous,
     LiveMcpHarnessNotRunning,
     LiveMcpServerStatus,
     Message,
+    ModelOptionsReported,
+    QuotaSignal,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -50,6 +53,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
 from omnigent.native.input_diagnostics import (
     INPUT_FIELDS,
@@ -290,8 +294,21 @@ class ExecutorAdapter(HarnessApp):
             effort = request.reasoning.get("effort")
             if effort:
                 extra["reasoning_effort"] = effort
+                # Some executors hand ``extra`` to their API unfiltered.
+                if getattr(executor, "accepts_effort_marks", False):
+                    for mark in ("routed", "changed"):
+                        if request.reasoning.get(mark) == "true":
+                            extra[f"reasoning_effort_{mark}"] = True
         if request.max_output_tokens is not None:
             extra["max_tokens"] = int(request.max_output_tokens)
+        # FR-005 Only executors with a fallback plan read the shared health snapshot.
+        if request.provider_health is not None and getattr(
+            executor, "accepts_provider_health", False
+        ):
+            extra["provider_health"] = request.provider_health
+        # AC-6, AC-7, AC-17 The server's decision about this turn's chain and switching.
+        if request.fallback is not None and getattr(executor, "accepts_provider_health", False):
+            extra["fallback"] = request.fallback
         # model_override is the per-request override; takes precedence over the spec default.
         config = ExecutorConfig(model=request.model_override, extra=extra)
         tools = _normalize_tool_schemas(request.tools or [])
@@ -331,6 +348,11 @@ class ExecutorAdapter(HarnessApp):
             )
         if getattr(executor, "_policy_evaluator", None) is None:
             executor._policy_evaluator = self._stable_policy_evaluator  # type: ignore[attr-defined]
+        # The claude-sdk executor reports retries it waits out inside the harness.
+        if (
+            hasattr(executor, "_tool_retry_notifier") and executor._tool_retry_notifier is None  # type: ignore[attr-defined]
+        ):
+            executor._tool_retry_notifier = self._stable_tool_retry_notifier  # type: ignore[attr-defined]
         self._current_ctx = ctx
         self._current_agent = request.model
         # Clear per-turn state so stale entries from an errored prior turn don't bleed through.
@@ -369,8 +391,6 @@ class ExecutorAdapter(HarnessApp):
         _skill_calls: list[tuple[str, float]] = []
         _seen_tool_call_ids: set[str] = set()
         _turn_outcome: str | None = None
-
-        user_message = _extract_last_user_message(request.input)
 
         turn_finished = asyncio.Event()
         self._turn_finished = turn_finished
@@ -413,7 +433,7 @@ class ExecutorAdapter(HarnessApp):
                 if tctx is not None:
                     agent_span = tctx.start_agent_span(
                         agent_name=request.model or "unknown",
-                        user_message=user_message,
+                        user_message=_extract_last_user_message(request.input),
                         model=request.model_override or request.model,
                     )
 
@@ -1169,6 +1189,36 @@ class ExecutorAdapter(HarnessApp):
         # Dismissing a question is an answer, not a cancel: the turn continues.
         return "The user dismissed the question without answering."
 
+    def _stable_tool_retry_notifier(
+        self,
+        tool_name: str,
+        attempt: int,
+        max_attempts: int,
+        delay_seconds: float,
+        code: str,
+        message: str,
+    ) -> None:
+        """Stable bridge that shows a harness-internal tool retry as ``response.retry``.
+
+        Reads ``_current_ctx`` at call time; a retry with no active turn is not shown.
+        """
+        ctx = self._current_ctx
+        if ctx is None:
+            return
+        from omnigent.server.schemas import RetryErrorDetail, RetryEvent
+
+        ctx.emit(
+            RetryEvent(
+                type="response.retry",
+                source="tool",
+                tool_name=tool_name,
+                attempt=attempt,
+                max_attempts=max_attempts,
+                delay_seconds=delay_seconds,
+                error=RetryErrorDetail(code=code, message=message),
+            )
+        )
+
     async def _stable_policy_evaluator(
         self,
         phase: str,
@@ -1434,6 +1484,30 @@ class ExecutorAdapter(HarnessApp):
                     summary=event.summary,
                     summary_model=event.model,
                     compacted_messages=event.compacted_messages,
+                )
+            )
+        # AC-13
+        elif isinstance(event, FallbackDecision):
+            ctx.emit(OutputItemDoneEvent(type="response.output_item.done", item=dict(event.item)))
+        # FR-007
+        elif isinstance(event, QuotaSignal):
+            from omnigent.server.schemas import ProviderQuotaEvent
+
+            ctx.emit(
+                ProviderQuotaEvent(
+                    type="provider.quota",
+                    pool=event.pool,
+                    used_percent=event.used_percent,
+                    resets_at=event.resets_at,
+                )
+            )
+        elif isinstance(event, ModelOptionsReported):
+            from omnigent.server.schemas import HarnessModelOptionsEvent, NativeModelOption
+
+            ctx.emit(
+                HarnessModelOptionsEvent(
+                    type="harness.model_options",
+                    models=[NativeModelOption.model_validate(row) for row in event.models],
                 )
             )
         elif isinstance(event, SubAgentStarted):
@@ -1769,27 +1843,26 @@ def _extract_last_user_message(
     if isinstance(input_value, str):
         return input_value
     # Conversation-history shape: find last user message
-    last_user_text = ""
-    for item in input_value:
+    for item in reversed(input_value):
         role = item.get("role")
         if role == "user":
             content = item.get("content")
             if isinstance(content, str):
-                last_user_text = content
-            elif isinstance(content, list):
+                return content
+            if isinstance(content, list):
                 parts = []
                 for block in content:
                     text = block.get("text")
                     if isinstance(text, str):
                         parts.append(text)
                 if parts:
-                    last_user_text = "\n".join(parts)
+                    return "\n".join(parts)
         # Single-turn content-block shape (no role key)
         elif role is None:
             text = item.get("text")
             if isinstance(text, str):
-                last_user_text = text
-    return last_user_text
+                return text
+    return ""
 
 
 def _extract_injection_content(
@@ -1964,7 +2037,8 @@ def _normalize_message_content(
         return content
 
     has_multimodal = any(
-        isinstance(block, dict) and block.get("type") in _MULTIMODAL_BLOCK_TYPES
+        isinstance(block, dict)
+        and block.get("type") in {*_MULTIMODAL_BLOCK_TYPES, FRAMEWORK_NOTICE_BLOCK_TYPE}
         for block in content
     )
     if has_multimodal:

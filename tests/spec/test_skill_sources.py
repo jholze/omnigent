@@ -6,13 +6,15 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.chrome_devtools_mcp import CHROME_DEVTOOLS_SKILLS
 from omnigent.spec.skill_sources import (
     SkillSourceContext,
     _harness_family,
+    framework_skill_names,
     framework_skills,
     resolve_harness_skills,
 )
-from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
 
 
 def _write_skill(skills_dir: Path, name: str, *, user_invocable: bool | None = None) -> None:
@@ -677,6 +679,14 @@ def test_codex_provider_surfaces_home_codex_skills(tmp_path: Path) -> None:
     assert "using-superpowers" in [s.name for s in out]
 
 
+def test_codex_provider_surfaces_nested_home_codex_skills(tmp_path: Path) -> None:
+    """A skill grouped under a host directory is listed in the Codex skill menu."""
+    home = tmp_path / "home"
+    _write_skill(home / ".codex" / "skills" / "shared", "example-skill")
+    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "codex-native")
+    assert "example-skill" in [s.name for s in out]
+
+
 def test_codex_provider_respects_none_filter(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _write_skill(home / ".codex" / "skills", "using-superpowers")
@@ -715,17 +725,41 @@ def test_cursor_provider_respects_none_filter(tmp_path: Path) -> None:
     assert resolve_harness_skills(ctx, "cursor") == []
 
 
-def test_pi_provider_is_bundle_only_noop(tmp_path: Path) -> None:
-    """
-    Pi loads skills from the bundle (already carried by ``spec.skills``,
-    the base layer) and auto-discovers host skills internally — but
-    omnigent can't enumerate Pi's host-skill layout to name/resolve them,
-    so the provider surfaces nothing extra (under-report rather than list
-    a command that won't resolve).
-    """
+def test_pi_provider_discovers_host_skills_and_honors_filters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi delegates host skill discovery to ``discover_pi_host_skills`` and honors filters."""
+    from omnigent.spec import pi_skill_sources
+    from omnigent.spec.types import SkillSpec
+
     home = tmp_path / "home"
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
-    assert out == []
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    discovered = [
+        SkillSpec(
+            name="skill:review",
+            description="Review code",
+            content="Review body",
+            user_invocable=True,
+        ),
+        SkillSpec(
+            name="skill:internal",
+            description="Hidden skill",
+            content="Hidden body",
+            user_invocable=False,
+        ),
+    ]
+    monkeypatch.setattr(
+        pi_skill_sources,
+        "discover_pi_host_skills",
+        lambda ctx: discovered if ctx.skills_filter == "all" else [],
+    )
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
+    assert [s.name for s in out] == ["skill:review"]
+    assert resolve_harness_skills(_ctx(workspace, home, skills_filter="none"), "pi-native") == []
+    assert (
+        resolve_harness_skills(_ctx(workspace, home, skills_filter=["review"]), "pi-native") == []
+    )
 
 
 def test_pi_session_does_not_inherit_generic_claude_host_walk(
@@ -736,10 +770,15 @@ def test_pi_session_does_not_inherit_generic_claude_host_walk(
     belong to Claude). Proves Pi has an explicit provider rather than
     falling through to the generic host walk.
     """
+    from omnigent.spec import pi_skill_sources
+
     home = tmp_path / "home"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
     _write_skill(home / ".claude" / "skills", "claude-only-skill")
     monkeypatch.setattr("pathlib.Path.home", lambda: home)
-    out = resolve_harness_skills(_ctx(tmp_path / "ws", home), "pi-native")
+    monkeypatch.setattr(pi_skill_sources, "resolve_cli_binary", lambda _: None)
+    out = resolve_harness_skills(_ctx(workspace, home), "pi-native")
     assert "claude-only-skill" not in [s.name for s in out]
 
 
@@ -1975,12 +2014,18 @@ def test_claude_personal_commands_follow_config_dir_and_skip_home(
     assert names(_ctx(workspace, home, claude_config_dir=config)) == {"config-cmd", "scratch-cmd"}
 
 
+_ECC_ALWAYS_ON = {"santa-method", "loop-design-check", "canary-watch"}
+
+
 @pytest.mark.parametrize("memory_on", [False, True])
 @pytest.mark.parametrize("workflows_enabled", [False, True])
 def test_framework_skills_gate_each_on_its_own_tool_group(
     memory_on: bool, workflows_enabled: bool
 ) -> None:
-    """Workflow skills need the workflows flag; the memory skill needs only its tool group."""
+    """Workflow skills need the workflows flag; the memory skill needs only its tool group.
+
+    Non-claude-native specs do not get ECC advisory skills; those are gated on harness.
+    """
     spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False))
 
     names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
@@ -1989,6 +2034,102 @@ def test_framework_skills_gate_each_on_its_own_tool_group(
         {"import-memory"} if memory_on else set()
     )
     assert names == expected
+
+
+def _claude_native_spec(harness: str = "claude-native", **tool_groups: bool) -> AgentSpec:
+    """Build a Claude native spec with the given harness spelling and tool groups."""
+    return AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(config={"harness": harness}),
+        tool_groups=ToolGroupsConfig(**tool_groups),
+    )
+
+
+@pytest.mark.parametrize("harness", ["claude-native", "native-claude"])
+def test_ecc_skills_in_framework_skill_names_for_claude_native(harness: str) -> None:
+    """ECC advisory skills appear in framework_skill_names for claude-native agents."""
+    spec_cn = _claude_native_spec(harness, memory=False, journal=False, spaces=False)
+    assert set(framework_skill_names(spec_cn)) >= _ECC_ALWAYS_ON
+
+
+def test_framework_skill_cleanup_includes_all_shipped_framework_skills() -> None:
+    assert framework_skill_names(None) == [
+        "workflow",
+        "save-workflow",
+        "import-memory",
+        "space",
+        *CHROME_DEVTOOLS_SKILLS,
+        "orchestrator",
+        "setup-project",
+        *sorted(_ECC_ALWAYS_ON),
+    ]
+
+
+def test_ecc_skills_absent_from_non_claude_native_framework_skill_names() -> None:
+    """ECC advisory skills are NOT in framework_skill_names for non-claude-native agents."""
+    spec_sdk = AgentSpec(
+        spec_version=1, tool_groups=ToolGroupsConfig(memory=False, journal=False, spaces=False)
+    )
+    names = set(framework_skill_names(spec_sdk))
+    assert names.isdisjoint(_ECC_ALWAYS_ON), (
+        f"ECC skills leaked into non-claude-native: {names & _ECC_ALWAYS_ON}"
+    )
+
+
+@pytest.mark.parametrize("memory_on", [False, True])
+@pytest.mark.parametrize("workflows_enabled", [False, True])
+def test_ecc_skills_in_framework_skills_for_claude_native(
+    memory_on: bool, workflows_enabled: bool
+) -> None:
+    """ECC advisory skills appear in framework_skills for claude-native agents."""
+    spec_cn = _claude_native_spec(memory=memory_on, journal=False, spaces=False)
+    names = {s.name for s in framework_skills(spec_cn, workflows_enabled=workflows_enabled)}
+    missing = _ECC_ALWAYS_ON - names
+    assert not missing, f"ECC skills missing from framework_skills(claude-native): {missing}"
+
+
+@pytest.mark.parametrize("scheduled_tasks_on", [False, True])
+@pytest.mark.parametrize("session_triggers_enabled", [False, True])
+def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
+    scheduled_tasks_on: bool, session_triggers_enabled: bool
+) -> None:
+    """``orchestrator`` needs both the session_triggers feature and scheduled_tasks tools."""
+    spec = AgentSpec(
+        spec_version=1,
+        tool_groups=ToolGroupsConfig(
+            memory=False, spaces=False, scheduled_tasks=scheduled_tasks_on
+        ),
+    )
+
+    skills = framework_skills(
+        spec,
+        workflows_enabled=False,
+        session_triggers_enabled=session_triggers_enabled,
+    )
+    names = {s.name for s in skills}
+    want = scheduled_tasks_on and session_triggers_enabled
+    assert ("orchestrator" in names) is want
+    if want:
+        [skill] = [s for s in skills if s.name == "orchestrator"]
+        assert skill.user_invocable is True
+        for tool_name in (
+            "sys_scheduled_task_create",
+            "sys_trigger_subscription_update",
+            "sys_user_inbox_post",
+            "sys_journal_write_note",
+            "memory_write",
+            "sys_session_message",
+        ):
+            assert tool_name in skill.content
+
+
+def test_setup_project_is_only_for_a_session_its_init_offers_it_to() -> None:
+    """``setup-project`` follows no tool group; only the session's own init offers it."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=False, spaces=False))
+
+    assert framework_skills(spec) == []
+    [skill] = framework_skills(spec, session_skills=frozenset({"setup-project"}))
+    assert skill.name == "setup-project" and skill.user_invocable is True
 
 
 def test_claude_commands_follow_symlinks_and_load_each_file_once(

@@ -389,6 +389,14 @@ def resolve_named_provider(name: str, explicit_config: dict[str, object]) -> Pro
     :returns: The named :class:`ProviderEntry`, or ``None`` when no explicit
         or detected provider has that name.
     """
+    # AC-5 The managed overlay must not resurrect a denied local provider.
+    fallback = explicit_config.get("fallback")
+    if (
+        isinstance(fallback, dict)
+        and fallback.get("enabled") is True
+        and name in fallback.get("deny_providers", [])
+    ):
+        return None
     entry = load_providers(explicit_config).get(name)
     if entry is not None:
         return entry

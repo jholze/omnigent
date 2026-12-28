@@ -38,12 +38,14 @@ def test_frozen_skips_unreaped_child_and_resumes_parent() -> None:
     program = """
 import json
 import os
+import signal
 
 child = os.fork()
 if child == 0:
-    os.read(0, 1)
-    os._exit(0)
+    signal.pause()
 print(json.dumps({"child": child}), flush=True)
+# Wait for stdin first: macOS lets a stopped parent blocked in waitpid reap.
+os.read(0, 1)
 os.waitpid(child, 0)
 print(json.dumps({"reaped": True}), flush=True)
 os.read(0, 1)
@@ -61,8 +63,7 @@ os.read(0, 1)
         parent_process = psutil.Process(parent.pid)
         events = EventLog()
         with frozen([parent_process], events):
-            parent.stdin.write("x")
-            parent.stdin.flush()
+            os.kill(child.pid, signal.SIGKILL)
             poll_until(
                 lambda: child.status() == psutil.STATUS_ZOMBIE,
                 timeout_s=2,
@@ -73,6 +74,8 @@ os.read(0, 1)
                 assert time.monotonic() - started < 2
                 assert parent_process.status() == psutil.STATUS_STOPPED
                 assert child.status() == psutil.STATUS_ZOMBIE
+        parent.stdin.write("x")
+        parent.stdin.flush()
         assert read_json_line(parent.stdout, timeout_s=2) == {"reaped": True}
         assert parent_process.status() != psutil.STATUS_STOPPED
     finally:
@@ -187,7 +190,6 @@ def test_host_startup_waits_for_rpc_when_online_row_precedes_tunnel(
                 monkeypatch.setattr("tests.e2e.resilience.lab.lab._STARTUP_TIMEOUT_S", 1.0)
             start_host = lab._start_host
         else:
-            monkeypatch.setattr("tests._helpers.server_runner.find_free_port", lambda: 1)
             stack = ServerRunner(
                 tmp_path / "stack",
                 resources,

@@ -36,6 +36,7 @@ from omnigent.db.utils import (
 )
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.planes.routes import iter_effective_routes, original_route
 from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
@@ -572,12 +573,12 @@ def _context_text(
 
 def _find_post_event(app: Any) -> Any:
     """Return the existing session-event endpoint, without an HTTP self-call."""
-    pending = list(getattr(app, "routes", []))
+    pending = list(iter_effective_routes(getattr(app, "routes", [])))
     while pending:
         route = pending.pop()
         nested = getattr(route, "routes", None)
         if nested:
-            pending.extend(list(nested))
+            pending.extend(iter_effective_routes(list(nested)))
         path = getattr(route, "path", "")
         methods = getattr(route, "methods", None) or set()
         if (
@@ -585,7 +586,7 @@ def _find_post_event(app: Any) -> Any:
             and path.endswith("/sessions/{session_id}/events")
             and "POST" in methods
         ):
-            return getattr(route, "endpoint", None)
+            return getattr(original_route(route), "endpoint", None)
     return None
 
 
@@ -690,7 +691,7 @@ def _stores(request: Any, chat_store: ChatStore) -> tuple[Any, Any, Any, Any, An
 
 async def _post_first_message(request: Any, session_id: str, text: str) -> None:
     """Send the thread context through the existing session-event handler."""
-    from omnigent.server.mcp_chat import untrusted_text
+    from omnigent.server.mcp_untrusted import untrusted_text
     from omnigent.server.schemas import SessionEventInput
 
     endpoint = _find_post_event(request.app)
@@ -1212,10 +1213,10 @@ async def retry_forward(
     if channel is None:
         raise OmnigentError("Message not found", code=ErrorCode.NOT_FOUND)
     await asyncio.to_thread(require_read, chat_store, channel, principal_id)
-    acting = await _acting_principal(chat_store, principal_id)
-    author_owner = await _acting_principal(chat_store, message.author_id)
-    if principal_id != message.author_id and (acting is None or acting != author_owner):
-        raise OmnigentError("only the author may retry this forward", code=ErrorCode.FORBIDDEN)
+    if principal_id != message.author_id:
+        author_owner = await _acting_principal(chat_store, message.author_id)
+        if principal_kind(principal_id) != "user" or principal_id != author_owner:
+            raise OmnigentError("only the author may retry this forward", code=ErrorCode.FORBIDDEN)
     if state == "forwarded":
         return state
     if state != "failed" or message.thread_root_id is None:

@@ -11,6 +11,7 @@ name: Fork CI (Linux)
 # -n 4 grew past the hosted runner's memory after ~65 minutes and was killed
 # ("runner received a shutdown signal"), never printing a summary; fresh
 # workers per group keep each job bounded and mirror upstream's isolation.
+# The server-rest group is split in two below for the same reason.
 #
 # GitHub-hosted runner: pull requests to main/epic/** and pushes to main only.
 # Same gate as fork-ci.yml: jholze's same-repo pull requests (fork pull
@@ -43,6 +44,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ticket-tests:
+    needs: matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git archive HEAD | docker build -f .github/fork/ticket.Dockerfile -t ticket-quality:local -
+      - run: python3 .github/fork/scripts/ticket_quality_test.py
+
   matrix:
     name: Linux pytest groups
     if: ${{ (github.event_name == 'push' && github.repository == 'jholze/omnigent') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true) }}
@@ -60,7 +72,22 @@ jobs:
       - name: Select groups without extras
         id: groups
         run: |
-          groups="$(jq -c '[.[] | select(.extra == null and .markexpr == null)]' .github/scripts/ci/python-matrix.json)"
+          # server-rest (13.8k tests) outgrew the hosted runner: every run since
+          # late November ended with "runner received a shutdown signal" at 78-82%
+          # of the shard (see the header). Run it as two halves on separate
+          # runners, keeping upstream's own ignore list so files its
+          # server-rest-core group already runs are not run twice. The shared
+          # matrix file stays as upstream has it.
+          groups="$(jq -c '
+            [.[] | select(.extra == null and .markexpr == null)]
+            | [.[] | if .group == "server-rest" then
+                (.paths | sub("^tests/server --ignore=tests/server/integration tests/onboarding"; "")) as $ignores
+                | (. + {group: "server-rest-routes",
+                        paths: ("tests/server/routes tests/onboarding" + $ignores)}),
+                  (. + {group: "server-rest-base",
+                        paths: ("tests/server --ignore=tests/server/integration --ignore=tests/server/routes" + $ignores)})
+              else . end]
+          ' .github/scripts/ci/python-matrix.json)"
           test "$(jq length <<<"$groups")" -gt 0
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
@@ -120,6 +147,10 @@ jobs:
         run: |
           mkdir -p artifacts artifacts/progress
           unset OPENAI_API_KEY ANTHROPIC_API_KEY DATABRICKS_TOKEN
+          # A runner killed for memory or disk leaves no other trace; log both.
+          (while sleep 60; do
+            echo "[runner] $(date +%T) $(free -m | awk '/^Mem/ {print "mem_used_mb=" $3 " mem_avail_mb=" $7}') disk_used=$(df -h / | awk 'NR==2 {print $5}')"
+          done) &
           xdist=()
           if [ "$GROUP_WORKERS" != "0" ]; then
             xdist=(-n "$GROUP_WORKERS" "--dist=$GROUP_DIST")
@@ -140,6 +171,49 @@ jobs:
         with:
           name: fork-pytest-linux-${{ matrix.group }}-${{ github.run_id }}
           path: artifacts/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  mcp-pin-check:
+    # Non-blocking: warn-only until all shipped example configs are pinned.
+    # The repo's own examples/aws_analyst/config.yaml uses @latest; this job
+    # surfaces the finding without failing the lane.
+    name: MCP pin check (warn-only)
+    if: ${{ (github.event_name == 'push' && github.repository == 'jholze/omnigent') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+
+      - name: Install package
+        run: uv sync -q
+
+      - name: Run MCP pin check (warn-only)
+        run: |
+          uv run omnigent mcp-check . --warn-only --json | tee mcp-check-results.json || true
+          [ -f mcp-check-results.json ] && echo "::notice::MCP pin check: $(jq -r .total mcp-check-results.json) finding(s)" || true
+
+      - name: Upload MCP pin check results
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: mcp-pin-check-${{ github.run_id }}
+          path: mcp-check-results.json
           retention-days: 7
           if-no-files-found: ignore
 

@@ -142,6 +142,8 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
     permission_mode = os.environ.get(_ENV_PERMISSION_MODE, "").strip() or _DEFAULT_PERMISSION_MODE
 
     config = AcpAgentConfig(
+        fallback_plan=os.environ.get("HARNESS_ACP_FALLBACK_PLAN"),
+        fallback_enabled=_env_enabled("HARNESS_ACP_FALLBACK_ENABLED", default=False),
         command=command,
         name=name,
         model=model,

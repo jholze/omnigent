@@ -51,6 +51,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+from tests._helpers.factory_key import sealed_settings_open_audit  # noqa: F401
 
 # ── Controllable mock LLM ─────────────────────────────
 
@@ -437,6 +438,14 @@ def mock_llm() -> Iterator[ControllableMockClient]:
     client = ControllableMockClient()
     yield client
     client.release_all()
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limits() -> None:
+    """Start every test with empty rate-limit windows; they are process-global."""
+    from omnigent.server.chat_rate_limit import reset_chat_rate_limits
+
+    reset_chat_rate_limits()
 
 
 @pytest.fixture(autouse=True)

@@ -15,7 +15,10 @@ from urllib.parse import parse_qs, urlsplit
 import jwt
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import delete
 
+from omnigent.db.db_models import SqlGoogleIdentityLink
+from omnigent.db.utils import get_or_create_engine
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.native_signin import NATIVE_APP_REDIRECT_URIS
 from omnigent.server.oidc import derive_code_challenge
@@ -28,6 +31,7 @@ from tests.server.test_accounts_google import (
     _install_google,
     _secret,
     _start,
+    _store,
 )
 from tests.server.test_accounts_google import google_app as google_app
 
@@ -303,6 +307,37 @@ def test_password_login_includes_native_redirect_only_with_the_cookie(
     assert urlsplit(native).path == "/callback"
     assert query["state"] == [_STATE]
     assert "ap_native=" in signed_in.headers.get("set-cookie", "")
+
+
+@pytest.mark.parametrize("sign_in", ["google", "password"])
+def test_native_code_needs_the_account_that_signed_in(
+    google_app: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sign_in: str
+) -> None:
+    """A code is not exchanged for a later account of the same name."""
+    if sign_in == "google":
+        name = "jens@example.com"
+        code = _native_code(google_app, tmp_path, monkeypatch)
+    else:
+        name = "jens"
+        _add_user(tmp_path, name, "jens-password")
+        google_app.get("/auth/login", params=_native_params(), follow_redirects=False)
+        response = google_app.post(
+            "/auth/login", json={"username": name, "password": "jens-password"}
+        )
+        native = response.json()["native_redirect"]
+        code = parse_qs(urlsplit(native).query)["code"][0]
+    store = _store(tmp_path)
+    assert store.delete_user(name) is True
+    # The linked email would keep the same name from being created again.
+    with get_or_create_engine(f"sqlite:///{tmp_path}/test.db").begin() as connection:
+        connection.execute(delete(SqlGoogleIdentityLink))
+    _add_user(tmp_path, name, "another-password")
+
+    google_app.cookies.clear()
+    exchanged = _exchange(google_app, code=code, code_verifier=_VERIFIER, redirect_uri=_REDIRECT)
+
+    assert exchanged.status_code == 400, exchanged.text  # type: ignore[attr-defined]
+    assert exchanged.json() == {"error": "invalid_grant"}  # type: ignore[attr-defined]
 
 
 def test_refresh_token_from_native_sign_in_redeems_at_oauth_token(
