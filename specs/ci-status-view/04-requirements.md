@@ -1,6 +1,6 @@
 # CI-Status-Ansicht – Requirements Spec (Quick Path, Stufe 4)
 
-Version: 0.3 · Datum: 2026-12-28 · Status: R1 umgesetzt (Review offen), siehe §14 · Owner: Jens Holze · Autor: Spec
+Version: 0.3 · Datum: 2026-12-28 · Status: R1 teilweise umgesetzt, siehe §14 · Owner: Jens Holze · Autor: Spec
 Vorstufe: `intake.md` v0.2 · Visuelle Referenz: `mockups/` (siehe §5.1) · Design-Optionen: `05-design-notes.md` · Nächster Schritt: spec-quality-review
 
 **Schreibkonventionen dieses Dokuments**
@@ -805,7 +805,7 @@ Die Spec wurde gegen den Code von 2026-10-19 geschrieben. Seitdem kam die Live-A
 | FR-003 | teilweise | Das Panel ist ein modaler Dialog. Solange es offen ist, ist die Eingabe nicht bedienbar (AC-005). |
 | FR-005 | teilweise | Zustand je PR in der Liste, die Checks nach dem Aufklappen. Keine Kurzlabels. |
 | FR-008 | teilweise | Öffnet die Session, scrollt nicht zur Karte. |
-| FR-020 | teilweise | Ein Push ohne PR bekommt ebenfalls eine Karte, wenn sein Branch Läufe hat (gegen AC-022). Vor dem ersten Lauf steht „No CI run started yet“ ohne Zeitpunkt des Pushs (AC-021). Ein `git push` auf einen anderen als den ersten PR der Session und Pushes, die mehr als sechs Commits zurückliegen, bekommen nur einen Link. |
+| FR-020 | teilweise | Ein Push ohne PR bekommt ebenfalls eine Karte, wenn sein Branch Läufe hat (gegen AC-022). Vor dem ersten Lauf steht „No CI run started yet“ ohne Zeitpunkt des Pushs (AC-021), nicht nach einem reinen `gh pr create` und nicht mehr ab sechs gelisteten Commits. Ein `git push` auf einen anderen als den ersten PR der Session und Pushes, die mehr als sechs Commits zurückliegen, bekommen nur einen Link, oder nichts, wenn die Ausgabe keinen Commit nennt. |
 | FR-022 | teilweise | Die typische Dauer steht je Commit, nicht je Check (AC-025). Wartende Checks zeigen „waiting for a runner“ und keinen Log-Link (AC-026). |
 | FR-023 bis FR-025 | umgesetzt | |
 | FR-021 | teilweise | Kein segmentierter Balken; Kurz-SHA, Zustand, Pflicht-Checks und Laufzeit als Text. PR-Titel, PR-Nummer, Branch und Startzeit fehlen auf der Karte. |
@@ -817,7 +817,7 @@ Die Spec wurde gegen den Code von 2026-10-19 geschrieben. Seitdem kam die Live-A
 | FR-043 bis FR-045 | umgesetzt | Siehe Q-2. Der Messzeitpunkt der Last wird nicht angezeigt (AC-045). |
 | FR-050 bis FR-052 | umgesetzt | MCP liefert die Daten je Session; die Übersicht gibt es nur über HTTP. Abweichende Form: `running` statt `in_progress`, Zeiten in Epoch-Sekunden, `error` als Objekt mit `reason` und `retry_at` (AC-052, AC-054). |
 | FR-053 | offen | Das Pflicht-Kennzeichen steht in der neuen Antwort, nicht in `session.github.info`. |
-| FR-060 bis FR-064, FR-066, FR-067 | umgesetzt | Die Limit-Pause gilt für alle CI-Abfragen über denselben Host. Nennt GitHub keinen Reset, wartet Omnigent 60 s, verdoppelt bis 15 Min. |
+| FR-060 bis FR-064, FR-066, FR-067 | umgesetzt | Die Limit-Pause gilt für alle Statusabfragen über denselben Host. Log-Auszüge fragen auch dann ab, wenn jemand sie öffnet, und die Übersicht rechnet ein Limit dem Host ihrer ersten Session zu. Nennt GitHub keinen Reset, wartet Omnigent 60 s, verdoppelt bis 15 Min. |
 | FR-065 | teilweise | Hinweis auf `gh auth login` auf dem Host statt Link in die Einstellungen. |
 | FR-007, FR-011, FR-032 (Could) | nicht umgesetzt | |
 | FR-026, FR-070, FR-071 | nicht begonnen | Team-Chat pausiert (Ticket #101). |
