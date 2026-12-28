@@ -131,6 +131,7 @@ the signing secret with `bot_push_rotate_secret` and the token with
 | No account has the handle | `created` |
 | Provisioned before | `existing`: nothing is changed and no secret is issued again |
 | An earlier run stopped before the file was written | `finished`: the token nobody received is replaced |
+| As before, but the owner rotated the token since | `existing`: that token stays valid and no file is written |
 | The handle belongs to an account that was not provisioned for this project, a revoked one, or another owner; or the credentials file is already there | `conflict`: the call stops before it creates anything |
 
 Accounts that were created another way are never changed.
@@ -142,15 +143,25 @@ The owner, or the delegated orchestrator, sets a bot's callback with
 `callback_type` and `events`). The server stores it, sends `bot_push.test`, and
 returns the result as `push_test`.
 
-For `grokbot_routine`, put the routine's Bearer value into
-`<credentials_dir>/<handle>.callback-auth` (`0600`, same user as the server)
-first. The server encrypts it, stores it, and deletes the file. The value is
-never an argument. Without the file the call returns `callback_auth_missing`
-and changes nothing.
+For `grokbot_routine`, first write the callback URL and the routine's Bearer
+value to `<credentials_dir>/<handle>.callback-auth` (`0600`, same user as the
+server):
+
+```json
+{"callback_url": "https://routine.example.com/hook", "callback_auth": "<bearer>"}
+```
+
+The server encrypts the value, stores it, and deletes the file. The value is
+never an argument. Without the file the call returns `callback_auth_missing`;
+with another URL than the one in the file it returns `callback_auth_mismatch`,
+so a bot cannot send the value elsewhere. Neither changes anything.
 
 `onboarding_delegate` with `action: grant` or `revoke` changes who may do this,
 for one `account` or for every provisioned account of the project. A revocation
-takes effect on the next call. Repeating the card does not bring it back; grant
+takes effect on the next call. A delegation also stops working while the
+orchestrator does not reach every project of the account, because a callback gets
+the events of all of them, or while its own onboarding in the project is
+`suspended`, `blocked`, or `access_failed`. Repeating the card does not bring it back; grant
 it again with `onboarding_delegate`.
 
 ### Approval needs a working callback
@@ -168,8 +179,9 @@ last `callback` test of the current callback, whether the `connector` was seen,
 and the `identity`.
 
 Each step is in the onboarding audit log with the bot principal and its owner:
-`provision`, `credentials_stored`, `delegate`, `delegate_revoke`,
-`callback_registered`, `callback_test`, `approve_held`.
+`provision`, `token_reissued`, `credentials_stored`, `delegate`,
+`delegate_revoke`, `callback_registered`, `callback_test`, `callback_repaired`,
+`approve_held`.
 
 ## Guide lookup order
 

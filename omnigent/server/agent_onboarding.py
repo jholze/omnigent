@@ -76,6 +76,8 @@ PROVISIONED = "provision"
 DELEGATED = "delegate"
 DELEGATION_REVOKED = "delegate_revoke"
 CALLBACK_TEST = "callback_test"
+# A delegate whose own onboarding has one of these states may not use its delegation.
+_DELEGATE_BLOCKED = frozenset({"suspended", "blocked", "access_failed"})
 WRITE_TOOLS = TOOL_NAMES - {"onboarding_get_guide", "onboarding_status"}
 CORE_WRITE_TOOLS = frozenset(
     {
@@ -551,7 +553,7 @@ class OnboardingService:
             raise OnboardingError("invalid_status")
         if self._provisioned(record):
             result = dict(push_test or {})
-            self._audit_push_test(caller, record, result, now)
+            self._audit_push_test(caller, account, record, result, now)
             if result.get("status") != "delivered":
                 return self._hold_for_callback(caller, account, record, guide, now, result)
         record.status = "active"
@@ -578,7 +580,12 @@ class OnboardingService:
         return self._store.latest_audit(record.id, {PROVISIONED}) is not None
 
     def _audit_push_test(
-        self, caller: Caller, record: OnboardingRecord, result: Mapping[str, Any], now: int
+        self,
+        caller: Caller,
+        account: AccountRef,
+        record: OnboardingRecord,
+        result: Mapping[str, Any],
+        now: int,
     ) -> None:
         self._audit(
             caller,
@@ -586,9 +593,12 @@ class OnboardingService:
             CALLBACK_TEST,
             now,
             {
-                key: result.get(key)
-                for key in ("status", "reason", "http_code", "error_code", "event_id")
-                if result.get(key) is not None
+                **audit_identity(account),
+                **{
+                    key: result.get(key)
+                    for key in ("status", "reason", "http_code", "error_code", "event_id")
+                    if result.get(key) is not None
+                },
             },
         )
 
@@ -613,7 +623,13 @@ class OnboardingService:
         ]
         record.updated_at = now
         saved = self._store.save(record)
-        self._audit(caller, saved, "approve_held", now, {"code": CALLBACK_TEST})
+        self._audit(
+            caller,
+            saved,
+            "approve_held",
+            now,
+            {**audit_identity(account), "code": CALLBACK_TEST},
+        )
         self._announce("onboarding.rework", account, saved)
         return self._view(caller, account, saved, guide)
 
@@ -990,11 +1006,14 @@ class OnboardingService:
     def _delegated(self, caller: Caller, account: AccountRef, record: OnboardingRecord) -> bool:
         """Whether *caller* holds the owner's live delegation for this account.
 
-        Owner and scope are compared on every call, so a moved account or a
-        narrowed orchestrator loses the right at once.
+        Owner, scope and suspension are checked on every call, so a moved account
+        or a narrowed or suspended orchestrator loses the right at once.
         """
         agent = self._same_owner_agent(caller, account, record.project_id)
-        if agent is None:
+        if agent is None or not scope_covers(agent, account, record.project_id):
+            return False
+        own = self._store.get(agent.id, record.project_id)
+        if own is not None and own.status in _DELEGATE_BLOCKED:
             return False
         entry = self._store.latest_audit(record.id, {DELEGATED, DELEGATION_REVOKED})
         return (
@@ -1255,6 +1274,24 @@ def _in_account_scope(account: AccountRef, project_id: str) -> bool:
     if account.project_ids is None:
         return True
     return project_id in account.project_ids
+
+
+def scope_covers(agent: AccountRef, account: AccountRef, project_id: str) -> bool:
+    """Whether *agent* reaches every project *account* does, *project_id* among them.
+
+    A callback gets the events of all of the account's projects, so setting it
+    needs access to each of them.
+    """
+    if not _in_account_scope(account, project_id):
+        return False
+    if agent.project_ids is None:
+        return True
+    return account.project_ids is not None and set(account.project_ids) <= set(agent.project_ids)
+
+
+def audit_identity(account: AccountRef) -> dict[str, object]:
+    """The bot and its owner, on every provisioning audit row."""
+    return {"principal_id": account.principal_id, "owner_id": account.owner_id}
 
 
 def _only_account_project(account: AccountRef) -> frozenset[str] | None:

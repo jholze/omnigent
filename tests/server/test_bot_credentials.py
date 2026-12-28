@@ -38,16 +38,17 @@ def test_callback_auth_must_be_a_private_regular_file(tmp_path: Path) -> None:
     path = tmp_path / "bot.callback-auth"
     assert read_callback_auth(path) is None
     real = tmp_path / "real"
-    real.write_text("value")
+    real.write_text(json.dumps({"callback_url": "https://bot.example.com", "callback_auth": "v"}))
     real.chmod(0o600)
     path.symlink_to(real)
     with pytest.raises(CredentialsError):
         read_callback_auth(path)
-    assert read_callback_auth(real) == "value"
+    assert read_callback_auth(real) == ("https://bot.example.com", "v")
     real.chmod(0o644)
     with pytest.raises(CredentialsError):
         read_callback_auth(real)
     real.chmod(0o600)
-    real.write_text("x" * 5000)
-    with pytest.raises(CredentialsError):
-        read_callback_auth(real)
+    for malformed in ("v", "[]", '{"callback_auth": "v"}', "x" * 5000):
+        real.write_text(malformed)
+        with pytest.raises(CredentialsError):
+            read_callback_auth(real)

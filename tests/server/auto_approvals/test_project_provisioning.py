@@ -19,6 +19,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import bot_push, project_provisioning
 from omnigent.server.agent_account_tokens import decrypt_callback_auth
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
@@ -33,6 +34,7 @@ from tests.server.chat_testkit import (
     build_chat_app,
     enable_provisioning,
     ensure_live_user,
+    headers_for,
     rpc,
     tools_call,
 )
@@ -366,11 +368,15 @@ async def test_ac_pv_03_a_routine_bearer_comes_from_the_host_file_only(
     assert stage.push_account("coder").webhook_url == ""
 
     drop = stage.directory / "coder.callback-auth"
-    drop.write_text(bearer + "\n")
+    url = HOOK.format(port=9430)
+    drop.write_text(json.dumps({"callback_url": url, "callback_auth": bearer}))
     drop.chmod(0o644)
     exposed = await stage.register("coder", project_id, 9430, **routine)
     assert exposed.code == "callback_auth_unreadable"
     drop.chmod(0o600)
+    redirected = await stage.register("coder", project_id, 9439, **routine)
+    assert redirected.code == "callback_auth_mismatch"
+    assert drop.exists() and not stage.receivers.requests[9439]
     with caplog.at_level(logging.DEBUG):
         registered = await stage.register("coder", project_id, 9430, **routine)
 
@@ -381,7 +387,6 @@ async def test_ac_pv_03_a_routine_bearer_comes_from_the_host_file_only(
     assert request.headers["authorization"] == f"Bearer {bearer}"
     stored = stage.push_account("coder").callback_auth
     account_id = stage.push_account("coder").account_id
-    url = HOOK.format(port=9430)
     assert stored is not None and bearer not in stored
     assert decrypt_callback_auth(account_id, stored, callback_url=url) == bearer
     assert bearer not in "\n".join(stage.said) + caplog.text
@@ -389,6 +394,48 @@ async def test_ac_pv_03_a_routine_bearer_comes_from_the_host_file_only(
     assert (await stage.register("coder", project_id, 9430, **routine)).ok
     moved = await stage.register("coder", project_id, 9431, **routine)
     assert moved.code == "callback_auth_missing"
+
+
+@pytest.mark.parametrize("scope", ["moved", "widened"])
+async def test_ac_pv_03_a_delegation_ends_when_the_bot_reaches_another_project(
+    stage: Stage, scope: str
+) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(stage.db_uri).create(other, "Other", JENS)
+    account_id = stage.push_account("coder").account_id
+    projects = [other] if scope == "moved" else [project_id, other]
+    changed = await stage.client.patch(
+        f"/v1/agent-accounts/{account_id}",
+        json={"project_ids": projects},
+        headers=headers_for(JENS),
+    )
+    assert changed.status_code == 200, changed.text
+
+    refused = await stage.register("coder", project_id, 9425, token=stage.token("lead"))
+    grant = {
+        "action": "grant",
+        "project_id": project_id,
+        "account": "coder",
+        "orchestrator": "lead",
+        "confirm": True,
+    }
+
+    assert refused.code == "delegation_required"
+    assert stage.push_account("coder").webhook_url == ""
+    assert (await stage.call("onboarding_delegate", grant)).code == "orchestrator_out_of_scope"
+
+
+async def test_ac_pv_03_a_suspended_orchestrator_loses_its_delegation(stage: Stage) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    lead = stage.token("lead")
+    suspend = {"account": "lead", "project_id": project_id, "reason": "stop", "confirm": True}
+    assert (await stage.call("onboarding_suspend", suspend)).ok
+
+    refused = await stage.register("coder", project_id, 9426, token=lead)
+
+    assert refused.code == "delegation_required"
+    assert stage.push_account("coder").webhook_url == ""
 
 
 # ── AC-PV-04 ─────────────────────────────────────────────────────────
@@ -407,6 +454,8 @@ async def test_ac_pv_04_approval_needs_a_delivered_ping(stage: Stage) -> None:
     assert held.payload["rework_count"] == 0
     (finding,) = held.payload["findings"]
     assert finding["code"] == "callback_test" and "no_callback" in finding["message"]
+    hold = next(e for e in stage.audits("coder", project_id) if e.action == "approve_held")
+    assert hold.detail["owner_id"] == JENS and hold.detail["principal_id"]
 
     stage.receivers.status[9440] = 500
     failing = await stage.register("coder", project_id, 9440, token=lead)
@@ -426,6 +475,17 @@ async def test_ac_pv_04_approval_needs_a_delivered_ping(stage: Stage) -> None:
     assert approved.payload["status"] == "active"
     assert approved.payload["push_test"]["status"] == "delivered"
     assert approved.payload["findings"] == []
+
+
+async def test_ac_pv_04_the_ping_is_required_with_provisioning_turned_off(stage: Stage) -> None:
+    project_id = (await stage.provision()).payload["project"]["id"]
+    assert (await stage.submit("coder", project_id)).ok
+    (stage.directory.parent / "provisioning-config.yaml").write_text("{}\n")
+
+    held = await stage.review_and_approve("coder", project_id)
+
+    assert held.payload["status"] == "rework"
+    assert held.payload["findings"][0]["code"] == "callback_test"
 
 
 async def test_a_working_callback_does_not_lift_a_reviewers_rework(stage: Stage) -> None:
@@ -534,6 +594,50 @@ async def test_ac_pv_05_a_run_that_could_not_hand_over_is_finished_by_the_next(
     assert (await stage.call("list_projects", {}, token=stage.token("coder"))).ok
 
 
+async def test_ac_pv_05_a_token_the_owner_rotated_meanwhile_is_kept(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def full_disk(path: Path, payload: dict[str, Any]) -> None:
+        raise OSError(28, "No space left on device")
+
+    card = {"bots": [bot("coder")]}
+    with monkeypatch.context() as patched:
+        patched.setattr(project_provisioning, "write_credentials", full_disk)
+        assert (await stage.provision(**card)).code == "credentials_not_stored"
+    account_id = stage.push_account("coder").account_id
+    rotated = await stage.client.post(
+        f"/v1/agent-accounts/{account_id}/rotate", headers=headers_for(JENS)
+    )
+
+    repeated = await stage.provision(**card)
+
+    (entry,) = repeated.payload["bots"]
+    assert entry["result"] == "existing" and "credentials_file" not in entry
+    assert "rotated elsewhere" in entry["hint"]
+    assert (await stage.call("list_projects", {}, token=rotated.json()["token"])).ok
+
+
+async def test_ac_pv_05_an_error_during_setup_does_not_strand_the_account(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise OmnigentError("database is locked", code=ErrorCode.INTERNAL_ERROR)
+
+    card = {"bots": [bot("coder")], "answers": {"integration_branch": "staging"}}
+    with monkeypatch.context() as patched:
+        patched.setattr(bot_push.BotPushStore, "prepare_account", broken)
+        assert not (await stage.provision(**card)).ok
+
+    finished = await stage.provision(**card)
+
+    (entry,) = finished.payload["bots"]
+    assert entry["result"] == "finished", finished
+    assert entry["events"] == sorted(project_provisioning.DEFAULT_EVENTS)
+    guide = {"project_id": finished.payload["project"]["id"]}
+    read = await stage.call("onboarding_get_guide", guide, token=stage.token("coder"))
+    assert read.payload["prefilled_answers"] == card["answers"]
+
+
 @pytest.mark.parametrize("obstacle", ["own", "foreign", "file"])
 async def test_ac_pv_05_a_conflict_leaves_existing_accounts_and_files_alone(
     stage: Stage, obstacle: str
@@ -598,6 +702,7 @@ async def test_ac_pv_06_every_step_is_audited_with_bot_and_owner(stage: Stage) -
         "credentials_stored",
         "delegate",
         "callback_registered",
+        "callback_test",
         "delegate_revoke",
     ):
         detail = by_action[action].detail

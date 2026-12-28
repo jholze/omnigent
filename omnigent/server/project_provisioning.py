@@ -48,6 +48,8 @@ from omnigent.server.agent_onboarding import (
     _string_map,
     _text,
     _tool,
+    audit_identity,
+    scope_covers,
     send_ping,
 )
 from omnigent.server.agent_onboarding_secrets import contains_secret
@@ -77,6 +79,7 @@ DEFAULT_EVENTS = (
 MAX_BOTS = 20
 _NO_PROJECT = "0" * 32
 _CREDENTIALS_STORED = "credentials_stored"
+_TOKEN_REISSUED = "token_reissued"
 _CARD_KEYS = {"project_name", "project_id", "bots", "orchestrator", "answers"}
 _BOT_KEYS = {"handle", "display_name", "mcp_preset", "events"}
 # One provisioning at a time in this process; the unique handle covers the rest.
@@ -239,12 +242,19 @@ class ProvisioningService(OnboardingService):
             )
         if not _in_account_scope(account, record.project_id) or account.project_ids is None:
             return BotPlan(bot, "existing", "the account is no longer scoped to this project")
-        if self._store.latest_audit(record.id, {_CREDENTIALS_STORED}) is None:
+        if not self._handed_over(account, record):
             path = credentials_path(self._directory, bot.handle)
             if path.exists() or path.is_symlink():
                 return BotPlan(bot, "finish", f"{path} is left from an interrupted run; delete it")
             return BotPlan(bot, "finish")
         return BotPlan(bot, "existing")
+
+    def _handed_over(self, account: AccountRef, record: OnboardingRecord) -> bool:
+        """Whether someone may hold the token: written to the file, or rotated elsewhere."""
+        if self._store.latest_audit(record.id, {_CREDENTIALS_STORED}) is not None:
+            return True
+        issued = self._store.latest_audit(record.id, {PROVISIONED, _TOKEN_REISSUED})
+        return issued is None or issued.detail.get("secret_version") != account.secret_version
 
     def _require_room(self, caller: Caller, needed: int) -> None:
         active = sum(
@@ -294,7 +304,7 @@ class ProvisioningService(OnboardingService):
                 if plan.action == "create":
                     self._create_bot(caller, card, plan.bot, project_id, project_created)
                 elif plan.action == "finish":
-                    self._finish_bot(caller, plan.bot, project_id)
+                    self._finish_bot(caller, card, plan.bot, project_id)
             if card.orchestrator is not None:
                 self._delegate_new(caller, card, project_id)
             return [self._bot_view(plan, project_id) for plan in plans]
@@ -318,37 +328,59 @@ class ProvisioningService(OnboardingService):
             if result.status is AccountStatus.PROJECT_NOT_FOUND:
                 raise OnboardingError("not_found", "project not found")
             raise OnboardingError(str(result.status), f"{bot.handle} was not created")
-        account = result.issue.account
-        self._pushes().prepare_account(account.id, push_events=bot.events)
+        account = self._require_account(result.issue.account.id, include_revoked=False)
         self.start(caller, account_ref=account.id, project_id=project_id)
-        record = self._require_record(account.id, project_id)
-        if card.answers:
-            record.answers = dict(card.answers)
-            record = self._store.save(record)
+        # Marked first: from here on, repeating the card can finish the account.
         self._audit(
             caller,
-            record,
+            self._require_record(account.id, project_id),
             PROVISIONED,
             self._now(None),
             {
-                **_identity(account.principal_id, account.owner_id),
+                **audit_identity(account),
                 "project_id": project_id,
                 "project_created": project_created,
                 "mcp_preset": bot.mcp_preset or "",
                 "events": list(bot.events),
                 "prefilled": sorted(card.answers),
+                "secret_version": account.secret_version,
             },
         )
-        self._store_credentials(caller, record, result.issue)
+        self._set_up(caller, card, bot, project_id, result.issue)
 
-    def _finish_bot(self, caller: Caller, bot: BotCard, project_id: str) -> None:
+    def _finish_bot(
+        self, caller: Caller, card: ProjectCard, bot: BotCard, project_id: str
+    ) -> None:
         """Issue a token again after a run stopped before it was handed over."""
         account = self._require_account(bot.handle, include_revoked=False)
         result = self._chat.rotate_agent_token(account.id, caller.principal_id)
         if result.issue is None:
             raise OnboardingError("not_found")
-        record = self._require_record(account.id, project_id)
-        self._store_credentials(caller, record, result.issue)
+        self._audit(
+            caller,
+            self._require_record(account.id, project_id),
+            _TOKEN_REISSUED,
+            self._now(None),
+            {**audit_identity(account), "secret_version": result.issue.account.secret_version},
+            supersedes=frozenset({PROVISIONED, _TOKEN_REISSUED}),
+        )
+        self._set_up(caller, card, bot, project_id, result.issue)
+
+    def _set_up(
+        self,
+        caller: Caller,
+        card: ProjectCard,
+        bot: BotCard,
+        project_id: str,
+        issue: AgentTokenIssue,
+    ) -> None:
+        """Store events and pre-filled answers, then hand over the secrets."""
+        self._pushes().prepare_account(issue.account.id, push_events=bot.events)
+        record = self._require_record(issue.account.id, project_id)
+        if card.answers and record.answers_hash is None:
+            record.answers = dict(card.answers)
+            record = self._store.save(record)
+        self._store_credentials(caller, record, issue)
 
     def _store_credentials(
         self, caller: Caller, record: OnboardingRecord, issue: AgentTokenIssue
@@ -385,7 +417,8 @@ class ProvisioningService(OnboardingService):
             _CREDENTIALS_STORED,
             self._now(None),
             {
-                **_identity(account.principal_id, account.owner_id),
+                "principal_id": account.principal_id,
+                "owner_id": account.owner_id,
                 "file": path.name,
                 "secret_version": account.secret_version,
             },
@@ -397,7 +430,9 @@ class ProvisioningService(OnboardingService):
         for bot in card.bots:
             account = self._require_account(bot.handle, include_revoked=False)
             record = self._require_record(account.id, project_id)
-            if self._delegation(record) is None:
+            if self._delegation(record) is None and scope_covers(
+                orchestrator, account, project_id
+            ):
                 self._record_delegation(caller, account, record, orchestrator)
 
     def _bot_view(self, plan: BotPlan, project_id: str) -> dict[str, Any]:
@@ -413,14 +448,20 @@ class ProvisioningService(OnboardingService):
             "result": {"create": "created", "finish": "finished"}.get(plan.action, "existing"),
             "mcp_preset": account.mcp_preset,
             "onboarding": record.status,
-            "credentials_file": str(credentials_path(self._directory, account.handle)),
             "events": events,
             "orchestrator": self._delegate_handle(record),
         }
+        hints = []
+        if self._store.latest_audit(record.id, {_CREDENTIALS_STORED}) is not None:
+            view["credentials_file"] = str(credentials_path(self._directory, account.handle))
+        else:
+            hints.append("the token was rotated elsewhere, so no credentials file was written")
         inactive = [event for event in events if event not in available]
         if inactive:
             view["inactive_events"] = inactive
-            view["hint"] = "inactive_events need mcp_events.enabled in the server config"
+            hints.append("inactive_events need mcp_events.enabled in the server config")
+        if hints:
+            view["hint"] = "; ".join(hints)
         return view
 
     # ── onboarding_delegate ──────────────────────────────────────
@@ -447,15 +488,13 @@ class ProvisioningService(OnboardingService):
                 rows.append((account, record))
         if not rows:
             raise OnboardingError("not_found", "no provisioned account of yours matches")
+        agents = [
+            None if revoke else self._delegate_for(account, orchestrator or "", project_id)
+            for account, _record in rows
+        ]
         changed: list[str] = []
-        for account, record in rows:
-            if revoke:
-                if self._delegate_id(record) is not None:
-                    self._record_delegation(caller, account, record, None)
-                    changed.append(account.handle)
-                continue
-            agent = self._orchestrator(account.owner_id, orchestrator or "", project_id)
-            if self._delegate_id(record) != agent.id:
+        for (account, record), agent in zip(rows, agents, strict=True):
+            if self._delegate_id(record) != (None if agent is None else agent.id):
                 self._record_delegation(caller, account, record, agent)
                 changed.append(account.handle)
         return {
@@ -467,6 +506,15 @@ class ProvisioningService(OnboardingService):
                 for account, record in rows
             ],
         }
+
+    def _delegate_for(self, account: AccountRef, ref: str, project_id: str) -> AccountRef:
+        agent = self._orchestrator(account.owner_id, ref, project_id)
+        if not scope_covers(agent, account, project_id):
+            raise OnboardingError(
+                "orchestrator_out_of_scope",
+                f"the orchestrator does not reach every project of {account.handle}",
+            )
+        return agent
 
     def _delegation(self, record: OnboardingRecord) -> Any | None:
         return self._store.latest_audit(record.id, {DELEGATED, DELEGATION_REVOKED})
@@ -490,7 +538,7 @@ class ProvisioningService(OnboardingService):
         record: OnboardingRecord,
         orchestrator: AccountRef | None,
     ) -> None:
-        detail: dict[str, object] = _identity(account.principal_id, account.owner_id)
+        detail: dict[str, object] = audit_identity(account)
         if orchestrator is not None:
             detail |= {
                 "orchestrator_id": orchestrator.id,
@@ -534,7 +582,7 @@ class ProvisioningService(OnboardingService):
             "callback_registered",
             self._now(None),
             {
-                **_identity(account.principal_id, account.owner_id),
+                **audit_identity(account),
                 "registered_by": caller.principal_id,
                 "callback_type": callback_type,
                 "callback_changed": bool(view.get("callback_changed")),
@@ -553,7 +601,9 @@ class ProvisioningService(OnboardingService):
                 raise OnboardingError("not_found")
             if record is None or not self._delegated(caller, account, record):
                 raise OnboardingError(
-                    "delegation_required", "the owner has not delegated this account to you"
+                    "delegation_required",
+                    "no usable delegation: the owner has not granted it, the account reaches "
+                    "a project you do not, or your own onboarding is suspended",
                 )
         if record is None or not self._provisioned(record):
             raise OnboardingError(
@@ -568,9 +618,14 @@ class ProvisioningService(OnboardingService):
         from omnigent.server.routes.agent_accounts import validate_callback_auth
 
         try:
-            raw = read_callback_auth(path)
-            if raw is not None:
-                return validate_callback_auth(raw)
+            left = read_callback_auth(path)
+            if left is not None:
+                url, auth = left
+                if url != callback.url:
+                    raise OnboardingError(
+                        "callback_auth_mismatch", f"{path} is for another callback_url"
+                    )
+                return validate_callback_auth(auth)
         except CredentialsError as exc:
             raise OnboardingError("callback_auth_unreadable", str(exc)) from None
         except OmnigentError as exc:
@@ -586,8 +641,8 @@ class ProvisioningService(OnboardingService):
             return None
         raise OnboardingError(
             "callback_auth_missing",
-            f"write the routine's Bearer value to {path} (0600) on the server's machine, "
-            "then repeat the call; never pass it as an argument",
+            f"write JSON with callback_url and callback_auth to {path} (0600) on the server's "
+            "machine, then repeat the call; never pass the Bearer value as an argument",
         )
 
     def record_callback_test(
@@ -596,7 +651,7 @@ class ProvisioningService(OnboardingService):
         """Audit a ping, and return a record held only for it to the owner's approval."""
         record = self._require_record(account.id, project_id)
         now = self._now(None)
-        self._audit_push_test(caller, record, result, now)
+        self._audit_push_test(caller, account, record, result, now)
         held = record.status == "rework" and [f.get("code") for f in record.findings] == [
             CALLBACK_TEST
         ]
@@ -605,7 +660,7 @@ class ProvisioningService(OnboardingService):
             record.findings = []
             record.updated_at = now
             record = self._store.save(record)
-            self._audit(caller, record, "callback_repaired", now, {})
+            self._audit(caller, record, "callback_repaired", now, audit_identity(account))
         return self._view(caller, account, record, self._guide(project_id))
 
     def _pushes(self) -> bot_push.BotPushStore:
@@ -613,11 +668,6 @@ class ProvisioningService(OnboardingService):
         if store is None:
             raise OnboardingError("unavailable")
         return store
-
-
-def _identity(principal_id: str, owner_id: str) -> dict[str, object]:
-    """The bot and its owner, on every provisioning audit row."""
-    return {"principal_id": principal_id, "owner_id": owner_id}
 
 
 def _require_human(caller: Caller) -> None:

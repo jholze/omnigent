@@ -62,10 +62,13 @@ def require_private_directory(directory: Path) -> None:
         raise CredentialsError(f"{directory} is not writable")
 
 
-def read_callback_auth(path: Path) -> str | None:
-    """Return the Bearer value left in *path*, or ``None`` when there is no file.
+def read_callback_auth(path: Path) -> tuple[str, str] | None:
+    """Return the callback URL and Bearer value left in *path*, ``None`` without a file.
 
-    :raises CredentialsError: When the file is a link, not private, or too large.
+    The file has the JSON body of ``PATCH .../callback-auth``. Its URL is the only
+    one the value may be sent to, so a bot cannot redirect it.
+
+    :raises CredentialsError: When the file is a link, not private, or malformed.
     """
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
@@ -82,9 +85,17 @@ def read_callback_auth(path: Path) -> str | None:
     if len(raw) > _MAX_CALLBACK_AUTH_FILE_BYTES:
         raise CredentialsError(f"{path} is too large")
     try:
-        return raw.decode("ascii").rstrip("\r\n")
-    except UnicodeDecodeError:
-        raise CredentialsError(f"{path} must contain only ASCII") from None
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    url, auth = (
+        (body.get("callback_url"), body.get("callback_auth"))
+        if isinstance(body, dict)
+        else (None, None)
+    )
+    if not isinstance(url, str) or not isinstance(auth, str):
+        raise CredentialsError(f"{path} must be JSON with callback_url and callback_auth")
+    return url, auth
 
 
 def _foreign(info: os.stat_result) -> bool:
