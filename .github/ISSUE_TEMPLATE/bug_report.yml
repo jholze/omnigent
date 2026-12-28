@@ -28,12 +28,9 @@ body:
     attributes:
       label: Steps to reproduce
       description: >
-        Give minimal steps to reproduce the issue. If direct steps aren't
-        available, provide other actionable evidence, such as a clear
-        intermittent observation, a controlled test, diagnostics, or concrete
-        analysis of the failing code path. For an intermittent crash or race,
-        write "N/A — cannot reproduce reliably" and describe what you observed
-        and when in as much detail as you can.
+        Give minimal steps and a controlled test that fails on the affected
+        revision. For intermittent failures, describe how to trigger the race
+        or simulate the failing condition deterministically.
       placeholder: |
         1. ...
         2. ...
@@ -48,7 +45,7 @@ body:
       description: Output of `omnigent --version` or the commit/tag you're running.
       placeholder: e.g. 0.5.2 or abc1234
     validations:
-      required: false
+      required: true
 
   - type: input
     id: os

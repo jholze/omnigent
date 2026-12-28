@@ -52,7 +52,7 @@ CONVENTIONAL_TYPES = {
 CONVENTIONAL_TITLE = re.compile(r"^(?P<kind>[a-z]+)(?:\([^)]*\))?!?:\s")
 UPSTREAM_SYNC_TITLE = re.compile(r"^(upstream-sync\b|sync upstream\b)", re.IGNORECASE)
 ISSUE_REFERENCE = re.compile(
-    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|part of|related to)\b:?\s+"
+    r"(?i)\b(?P<verb>close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|part of|related to)\b:?\s+"
     r"(?:#|https://github\.com/(?P<repo>[\w.-]+/[\w.-]+)/issues/)(?P<number>\d+)"
 )
 # Template guidance and examples must not count as a reference.
@@ -102,17 +102,35 @@ def is_upstream_sync(title: str, branch: str) -> bool:
     return bool(UPSTREAM_SYNC_TITLE.match(title.strip())) or branch.startswith("sync/upstream")
 
 
-def linked_issues(body: str | None, repo: str | None = None) -> list[int]:
+def linked_issues(
+    body: str | None, repo: str | None = None, *, closing_only: bool = False
+) -> list[int]:
     """Issue numbers the body references; URLs count only when they point at ``repo``."""
     text = NON_CONTENT.sub(" ", body or "")
     return sorted(
         {
             int(found.group("number"))
             for found in ISSUE_REFERENCE.finditer(text)
-            if found.group("repo") is None
-            or (repo is not None and found.group("repo").lower() == repo.lower())
+            if (not closing_only or found["verb"].lower().startswith(("close", "fix", "resolve")))
+            and (
+                found.group("repo") is None
+                or (repo is not None and found.group("repo").lower() == repo.lower())
+            )
         }
     )
+
+
+def inferred_labels(pr: dict) -> set[str]:
+    current = {label["name"] for label in pr.get("labels", [])}
+    wanted: set[str] = set()
+    title, branch = pr["title"], pr["head"]["ref"]
+    if is_upstream_sync(title, branch):
+        wanted.add(UPSTREAM_SYNC)
+    elif not current & set(TYPE_LABELS):
+        kind = type_label(title, branch)
+        if kind:
+            wanted.add(kind)
+    return wanted
 
 
 def pr_labels(pr: dict, filenames: list[str], size: str, areas: list[dict]) -> dict:
@@ -122,13 +140,7 @@ def pr_labels(pr: dict, filenames: list[str], size: str, areas: list[dict]) -> d
     """
     current = {label["name"] for label in pr.get("labels", [])}
     wanted = set(comp_labels(filenames, areas)) | {size}
-    title, branch = pr["title"], pr["head"]["ref"]
-    if is_upstream_sync(title, branch):
-        wanted.add(UPSTREAM_SYNC)
-    elif not current & set(TYPE_LABELS):
-        kind = type_label(title, branch)
-        if kind:
-            wanted.add(kind)
+    wanted.update(inferred_labels(pr))
     effective = current | wanted
     repo = pr.get("base", {}).get("repo", {}).get("full_name")
     linked = bool(linked_issues(pr.get("body"), repo) or effective & LINK_EXEMPT)

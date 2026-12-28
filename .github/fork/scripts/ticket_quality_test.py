@@ -1,6 +1,7 @@
 """Offline model fixture, real isolated replay."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -28,12 +29,83 @@ class TicketQualityTest(unittest.TestCase):
         self.source = self.root / "increment.py"
         self.source.write_text("print(1)\n")
 
+    def test_invalid_active_ids(self):
+        with patch.object(quality, "model") as model:
+            for line in ("- [ ] AC-2", "1. AC-2", "- AC-2a"):
+                with self.subTest(line=line), self.assertRaisesRegex(ValueError, "Malformed"):
+                    quality.verify({"body": BODY + line}, self.root)
+            model.assert_not_called()
+
+    def test_long_inspection(self):
+        result = quality.sandbox(self.root, "head -c 100000 /dev/zero", inspect=True)
+        self.assertIn("Truncated", result["output"])
+        self.assertLess(len(result["output"]), 16100)
+
+    def run_event(self, pull, *issues):
+        event = self.root / "event.json"
+        event.write_text(
+            json.dumps(
+                {
+                    "number": 7,
+                    "pull_request": {
+                        "head": {"sha": "current"},
+                        "base": {"sha": "HEAD"},
+                        "labels": [],
+                    },
+                }
+            )
+        )
+        live = {
+            "title": "fix: increment",
+            "body": "",
+            "labels": [],
+            "head": {"ref": "topic", "sha": "current"},
+            **pull,
+        }
+        with (
+            patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_REPOSITORY="owner/repo"),
+            patch.object(
+                quality, "gh", side_effect=[json.dumps(item) for item in (live, *issues)]
+            ) as api,
+        ):
+            quality.main()
+        return api
+
+    def test_live_exemptions(self):
+        for pull in (
+            {"title": "docs: example"},
+            {"labels": [{"name": "Docs"}]},
+            {"head": {"ref": "sync/upstream-main", "sha": "current"}},
+        ):
+            with self.subTest(pull=pull):
+                self.run_event(pull).assert_called_once_with("api", "repos/owner/repo/pulls/7")
+        with self.assertRaisesRegex(ValueError, "Expected one"):
+            self.run_event({})
+        with self.assertRaisesRegex(ValueError, "Expected one"):
+            self.run_event({"body": "Closes #1 Fixes #2"})
+
+    def test_live_closing_issue_and_offline_dependencies(self):
+        def check_export(ticket, root):
+            self.assertEqual(ticket, {"body": BODY})
+            for command in (
+                "pytest -q tests/server/test_mcp_idempotency.py",
+                "cd web && pnpm --version && vitest run src/lib/adminView.test.ts",
+            ):
+                result = quality.sandbox(root, command)
+                self.assertEqual(result["exit"], 0, result["output"])
+
+        issue = {"body": BODY, "title": "hidden"}
+        with patch.object(quality, "verify", side_effect=check_export) as verify:
+            api = self.run_event({"body": "Refs #1 Fixes #2"}, issue, issue)
+        verify.assert_called_once()
+        self.assertEqual(api.call_args_list[1].args, ("api", "repos/owner/repo/issues/2"))
+
     def test_isolated_replay(self):
         inspect = {"inspect": 'test ! -e .git && test -z "$GITHUB_EVENT_PATH" && cat increment.py'}
         with patch.object(quality, "model", side_effect=[inspect, FIX, {"AC-1": True}]) as model:
-            quality.verify({"body": BODY}, self.root)
+            quality.verify({"body": BODY + "- ~~AC-2 retired~~"}, self.root)
         messages = model.call_args_list[1].args[0]
-        self.assertEqual(messages[1], {"role": "user", "content": BODY})
+        self.assertEqual(messages[1], {"role": "user", "content": BODY + "- ~~AC-2 retired~~"})
         self.assertEqual(json.loads(messages[-1]["content"]), {"exit": 0, "output": "print(1)\n"})
         self.assertEqual(self.source.read_text(), "print(1 + 1)\n")
 

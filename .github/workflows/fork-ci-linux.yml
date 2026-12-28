@@ -44,6 +44,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  ticket-tests:
+    needs: matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git archive HEAD | docker build -f .github/fork/ticket.Dockerfile -t ticket-quality:local -
+      - run: python3 .github/fork/scripts/ticket_quality_test.py
+
   matrix:
     name: Linux pytest groups
     if: ${{ (github.event_name == 'push' && github.repository == 'jholze/omnigent') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze') && github.event.pull_request.draft != true) }}
