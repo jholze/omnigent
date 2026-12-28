@@ -268,6 +268,19 @@ async def test_info_disables_config_edit_for_unsupported_store(
     assert response.json()["agent_config_edit"] is False
 
 
+@pytest.mark.parametrize("secret", ["", "agent-account-test-secret"])
+async def test_info_advertises_agent_accounts_only_with_their_secret(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, secret: str
+) -> None:
+    """Without the signing secret the server cannot issue tokens, so clients hide the page."""
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", secret)
+
+    response = await client.get("/v1/info")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["agent_accounts"] is bool(secret)
+
+
 async def test_info_single_user_false_without_marker(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   singleUser: false,
   isAdmin: false,
   agentInstall: false,
+  agentAccounts: false,
   enabledConnections: [] as string[],
   nestedAgents: false,
   advisor: false,
@@ -39,6 +40,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
           login_url: mocks.loginUrl,
           single_user: mocks.singleUser,
           agent_install: mocks.agentInstall,
+          agent_accounts: mocks.agentAccounts,
           enabled_connections: mocks.enabledConnections,
           sibling_sessions: mocks.nestedAgents,
           proactive_agent_available: mocks.advisor,
@@ -77,6 +79,7 @@ beforeEach(() => {
   mocks.singleUser = false;
   mocks.isAdmin = false;
   mocks.agentInstall = false;
+  mocks.agentAccounts = false;
   mocks.enabledConnections = [];
   mocks.nestedAgents = false;
   mocks.advisor = false;
@@ -592,6 +595,15 @@ function routeHook(path: string) {
   );
   return renderHook(() => useSettingsRoute(), { wrapper: w }).result.current;
 }
+
+it.each([false, true])("gates the agent accounts nav and deep link: %s", (enabled) => {
+  mocks.agentAccounts = enabled;
+  renderBody();
+  expect(!!screen.queryByRole("link", { name: "Agent accounts" })).toBe(enabled);
+  expect(routeHook("/settings/agent-accounts").section).toBe(
+    enabled ? "agent-accounts" : "general",
+  );
+});
 
 describe("custom agent settings availability", () => {
   it.each(["agent/space %2F?#é", "a%percent", "simple-id"])(

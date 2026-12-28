@@ -17,11 +17,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy.exc import StatementError
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.util.uuid import InvalidUuidError
 
 _logger = logging.getLogger(__name__)
 
@@ -129,7 +131,7 @@ def session_in_scope(
     """Whether the root of *conversation_id* is filed in an allowed project.
 
     Sub-agent sessions follow their root session. A missing session, a
-    missing store, or an unfiled root is out of scope.
+    malformed id, a missing store, or an unfiled root is out of scope.
     """
     if not scope.project_ids:
         return False
@@ -138,7 +140,13 @@ def session_in_scope(
         return False
     conv = conversation
     if conv is None or conv.id != conversation_id:
-        conv = store.get_conversation(conversation_id)
+        try:
+            conv = store.get_conversation(conversation_id)
+        except StatementError as exc:
+            # An id no uuid column can hold names no session; a database failure stays one.
+            if not isinstance(exc.orig, InvalidUuidError):
+                raise
+            return False
     if conv is None:
         return False
     root = _root_conversation(store, conv)
@@ -192,12 +200,20 @@ def require_create_in_scope(
 
 
 def _session_subpath_denial(method: str, rest: str) -> str | None:
-    """Classify ``/v1/sessions/{id}/<rest>``. Session access is checked by the route."""
+    """Classify ``/v1/sessions/{id}/<rest>``; the middleware checks the session itself."""
     if rest.startswith("resources/environments/") and rest.endswith("/shell"):
         return "workspace_shell"
     if rest == "permissions" or rest.startswith("permissions/"):
         return None if method == "GET" else "sharing"
     return None
+
+
+def _path_session_id(path: str) -> str | None:
+    """Return the session that ``/v1/sessions/{id}[/...]`` names, or ``None``."""
+    trimmed = path.rstrip("/")
+    if not trimmed.startswith("/v1/sessions/") or trimmed == "/v1/sessions/projects":
+        return None
+    return trimmed.removeprefix("/v1/sessions/").partition("/")[0]
 
 
 def _bot_push_path(method: str, path: str) -> bool:
@@ -275,6 +291,8 @@ class AgentProjectScopeMiddleware:
     The account is re-read through the same ``ogc_`` resolution as
     authentication, so a list change, revoke, or rotate applies to the next
     request. A request without an ``ogc_`` bearer runs with no scope bound.
+    A session named in the path is checked here, before any route runs, so a
+    route that reads grants itself cannot reach outside the allow-list.
     The account's role preset is applied to direct ``/v1/chat`` calls here too.
     """
 
@@ -297,6 +315,20 @@ class AgentProjectScopeMiddleware:
             if reason is not None:
                 record_scope_denial(reason, project_scope)
                 await self._refuse(scope, receive, send)
+                return
+            session_id = _path_session_id(connection.url.path)
+            if session_id is not None and not await asyncio.to_thread(
+                session_in_scope, project_scope, session_id
+            ):
+                record_scope_denial("session_out_of_scope", project_scope)
+                await self._refuse(
+                    scope,
+                    receive,
+                    send,
+                    status_code=404,
+                    code=ErrorCode.NOT_FOUND,
+                    message="Conversation not found",
+                )
                 return
         with bind_project_scope(project_scope):
             await self._app(scope, receive, send)
@@ -346,17 +378,20 @@ class AgentProjectScopeMiddleware:
         return False
 
     @staticmethod
-    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
+    async def _refuse(
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        *,
+        status_code: int = 403,
+        code: str = ErrorCode.OUT_OF_SCOPE,
+        message: str = "Not allowed for this agent account",
+    ) -> None:
         if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 4403})
             return
         response = JSONResponse(
-            status_code=403,
-            content={
-                "error": {
-                    "code": ErrorCode.OUT_OF_SCOPE,
-                    "message": "Not allowed for this agent account",
-                }
-            },
+            status_code=status_code,
+            content={"error": {"code": code, "message": message}},
         )
         await response(scope, receive, send)

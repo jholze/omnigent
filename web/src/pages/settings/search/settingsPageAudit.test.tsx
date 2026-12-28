@@ -66,6 +66,7 @@ const SERVER_INFO: ServerInfo = {
   session_title_instructions: true,
   agent_install: true,
   agent_detail: true,
+  agent_accounts: true,
   features: { custom_agents_settings_ui: true },
 } as ServerInfo;
 
@@ -309,6 +310,8 @@ interface InlineAction {
   witness: Witness;
   /** The states the opened content puts its entries in, beside the scenario's own. */
   states?: Readonly<Record<string, readonly string[]>>;
+  /** The scenario's own states that opening it ends, by entry. */
+  leaves?: Readonly<Record<string, readonly string[]>>;
   close: () => Promise<void>;
 }
 
@@ -654,6 +657,69 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   ...NATIVE_HARNESS_IDS.filter((harness) => !isInventoryPageHarness(harness)).map(
     harnessPageScenario,
   ),
+  {
+    section: "agent-accounts",
+    scenario: "web",
+    routes: [
+      { url: "/v1/projects", body: { data: [{ id: "proj_alpha", name: "Alpha" }] } },
+      {
+        url: "/v1/agent-accounts",
+        body: [
+          {
+            id: "acct_release",
+            display_name: "Release bot",
+            handle: "release-bot",
+            project_ids: ["proj_alpha"],
+          },
+        ],
+      },
+      {
+        method: "POST",
+        url: "/v1/agent-accounts",
+        body: {
+          account: { id: "acct_new", display_name: "New", handle: "new-bot", project_ids: null },
+          token: "example-token",
+          webhook_secret: "example-secret",
+        },
+      },
+    ],
+    ready: ["Release bot", { label: "Alpha" }],
+    states: { "agent-account-create": ["editing"] },
+    inlineActions: [
+      {
+        name: "editing projects",
+        open: () => userEvent.click(screen.getByRole("button", { name: "Edit projects" })),
+        witness: "Save",
+        close: () => userEvent.click(screen.getByRole("button", { name: "Cancel" })),
+      },
+      {
+        name: "removing the scope",
+        open: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "Edit projects" }));
+          await userEvent.click(
+            screen.getByRole("button", { name: "Remove scope (full owner access)" }),
+          );
+        },
+        witness: "Give full owner access",
+        close: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "Keep scope" }));
+          await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        },
+      },
+      {
+        name: "account created",
+        open: async () => {
+          await userEvent.type(screen.getByRole("textbox", { name: "Display name" }), "New");
+          await userEvent.type(screen.getByRole("textbox", { name: "Handle" }), "new-bot");
+          await userEvent.click(screen.getByRole("button", { name: "Create account" }));
+        },
+        witness: { label: "Webhook secret" },
+        states: { "agent-account-create": ["account created"] },
+        leaves: { "agent-account-create": ["editing"] },
+        close: () => userEvent.click(screen.getByRole("button", { name: "Done" })),
+      },
+    ],
+  },
   { section: "custom-agents", scenario: "web", ready: ["my-reviewer"] },
   {
     section: "custom-agents",
@@ -1546,7 +1612,7 @@ async function auditScenario(
           catalog: SECTION_CATALOGS[section],
           entries,
           hides,
-          drivenStates: withStates(inline.states),
+          drivenStates: withStates(inline.states, inline.leaves),
         }),
       );
       observeRendered(entries, observedRows, observedParts);

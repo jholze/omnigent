@@ -10167,6 +10167,11 @@
             "title": "Admin View",
             "type": "boolean"
           },
+          "agent_accounts": {
+            "default": false,
+            "title": "Agent Accounts",
+            "type": "boolean"
+          },
           "agent_config_edit": {
             "default": false,
             "title": "Agent Config Edit",
