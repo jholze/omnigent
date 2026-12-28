@@ -22,7 +22,9 @@ def test_upgrade_and_downgrade_touch_only_provider_health(tmp_path: Path) -> Non
         command.downgrade(config, "mp1a2b3c4d5e")
         assert set(sa.inspect(engine).get_table_names()) == tables - {
             "provider_health",
-            "mcp_event_subscriptions",  # added by a later migration
+            # Added by later migrations.
+            "mcp_event_subscriptions",
+            "mcp_tool_signals",
         }
         command.upgrade(config, "head")
         assert set(sa.inspect(engine).get_table_names()) == tables
