@@ -365,6 +365,57 @@ async def test_a_gap_notice_is_kept_until_it_arrives(world: World) -> None:
     assert [event["data"]["response_id"] for event in page["events"]] == ["turn-1"]
 
 
+async def test_a_try_that_missed_the_endpoint_ends_in_a_gap_notice(world: World) -> None:
+    result = await subscribe(Events(world))
+    answers: list[int | None] = [500, None, 503, 503, 503]
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        answer = answers.pop(0) if answers else 200
+        if answer is None:
+            raise httpx.ConnectTimeout("unreachable")
+        return httpx.Response(answer) if answer != 200 else world.receivers.handle(request)
+
+    bot_push.set_transport_for_tests(httpx.MockTransport(_handle))
+    completed(world, "turn-1")
+    for _ in range(mcp_event_webhooks.MAX_ATTEMPTS):
+        make_due(world)
+        assert await mcp_event_webhooks.run_once(event_store(world)) == 1
+    assert answers == []
+    await deliver_events(world)
+    (notice,) = [json.loads(request.content) for request in sent(world)]
+    assert notice["type"] == "gap" and notice["cursor"] == result["cursor"]
+
+
+async def test_no_cursor_points_before_the_start_of_the_log(world: World) -> None:
+    result = await subscribe(Events(world))
+    assert result["cursor"] == "0"
+    status: int | None = None
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if status is None:
+            raise httpx.ConnectTimeout("unreachable")
+        if json.loads(request.content).get("type") == "gap":
+            return httpx.Response(status)
+        return world.receivers.handle(request)
+
+    bot_push.set_transport_for_tests(httpx.MockTransport(_handle))
+    completed(world, "turn-1")
+    for _ in range(mcp_event_webhooks.MAX_ATTEMPTS):
+        make_due(world)
+        assert await mcp_event_webhooks.run_once(event_store(world)) == 1
+    # The notice for the first event waits for its next try while a later event arrives.
+    status = 503
+    completed(world, "turn-2")
+    await deliver_events(world)
+    (body,) = [json.loads(request.content) for request in sent(world)]
+    assert body["data"]["response_id"] == "turn-2"
+    refreshed = await subscribe(Events(world))
+    assert body["cursor"] == refreshed["cursor"] == "0"
+    page = await Events(world).poll(body["cursor"])
+    assert page["truncated"] is False
+    assert [event["data"]["response_id"] for event in page["events"]] == ["turn-1", "turn-2"]
+
+
 async def test_too_many_waiting_events_become_a_gap_notice(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

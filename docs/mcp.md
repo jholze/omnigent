@@ -818,7 +818,7 @@ unknown method is HTTP 404. `events/*` requests need the `Mcp-Method` header, an
 | `events/poll` | Events after `cursor`, oldest first. Without a cursor it returns no events, only the cursor for "from now on" |
 | `events/subscribe` | Creates or refreshes a webhook subscription |
 | `events/unsubscribe` | Removes one |
-| `events/stream` | Not offered: `-32026`, `deliveryMode` `push` |
+| `events/stream` | Not implemented: `-32026`, `deliveryMode` `push` |
 
 | Event | When |
 | --- | --- |
@@ -833,7 +833,7 @@ unknown method is HTTP 404. `events/*` requests need the `Mcp-Method` header, an
 * An event keeps its `eventId`, so a repeated one can be dropped. Events can be replayed for 7 days. `truncated: true` means that events after the cursor are missing: they are too old, `maxAgeMs` skipped them, or the switch was off in between. If the server was also restarted while the switch was off, that gap is not reported.
 * One poll looks at 200 events and returns at most 100. `hasMore: true` says to poll again at once; otherwise wait `nextPollMs`.
 * **Rights** are those of `GET /v1/sessions/{id}` and are checked again for every event and every delivery. A project-scoped token sees only its projects, and nothing but its own onboarding events until its onboarding is active. Onboarding events are for the project owner, the project's bots, and the bot itself. To filter by `project_id`, a person has to own the project or be an admin.
-* `ci.pr_checks_settled` covers the pull request the session's host shows first. While its checks are open, the server asks the host again every minute, for up to 3 hours. A result counts once two reads at least 45 seconds apart agree, because checks register one after the other. Checks that finished earlier, also before MCP Events was turned on, are reported when someone opens the session while the pull request is still open. Each result is reported once per commit: checks that run again and end with the same `conclusion` send no second event.
+* `ci.pr_checks_settled` covers the pull request the session's host shows first. While its checks are open, the server asks the host again every minute, for up to 3 hours. A result counts once two reads at least 45 seconds apart agree, because checks register one after the other. Checks that finished earlier, also before MCP Events was turned on, are reported when someone opens the session while the pull request is still open. Each result is reported once per commit: checks that run again and end with the same `conclusion` send no second event. Only a pull request that stays open longer than the 7 days of the log can get the same result again, for example after a server restart; it then has the same `eventId`.
 
 **Webhooks.** `delivery` is `{"mode": "webhook", "url": "https://…", "secret": "whsec_…"}`. The
 secret is yours: 24 to 64 random bytes in base64 behind `whsec_`. The server first sends
@@ -843,10 +843,10 @@ address, which is checked again and pinned for every delivery. Redirects are not
 
 * A subscription lasts `ttlMs`: 1 hour by default, 1 minute to 24 hours. `ttlMs: null` also gets 24 hours. Repeat the same `events/subscribe` before `refreshBefore`. A new secret replaces the old one, which still signs next to it for 10 minutes.
 * A principal can hold 50 subscriptions (`-32025`). A read-only or `observer` caller can only poll. Webhooks need `OMNIGENT_CHAT_AGENT_SECRET`, which encrypts the stored secrets; without it, `events/list` offers only `poll`.
-* A failed delivery is tried 5 times, usually within 15 minutes; 410 and 413 end it at once. An event that got five HTTP errors is dropped without a notice. Each subscription gets one event at a time, and a failed one can arrive after later ones.
-* While an endpoint cannot be reached or does not answer within 5 seconds, its later events wait for the next try. After the fifth try, one `gap` replaces everything that waits. The same happens when more than 1000 events wait. Other subscribers are not held up.
+* A failed delivery is tried 5 times, usually within 15 minutes; 410 and 413 end it at once, without a notice. An event whose five tries all got an HTTP error is dropped without a notice too; if any of them did not reach the endpoint, a `gap` follows. Each subscription gets one event at a time, and a principal normally at most 4, counted over all servers. A failed one can arrive after later ones.
+* While an endpoint cannot be reached or does not answer within 5 seconds, its later events wait for the next try. If the fifth try fails too, one `gap` replaces everything that waits. The same happens when more than 1000 events wait. Other subscribers are not held up.
 * `cursor` in the body is safe to resume from: everything before it is settled.
-* Besides events, `{"type": "gap", "cursor": …}` says that events were missed; poll from its cursor to get those that are still in the log. `{"type": "terminated", "error": …}` says that the subscriber lost its access and the subscription is removed. That also happens after a password reset or a token rotation, when a bot becomes an `observer`, and when a password account it belongs to is replaced.
+* Besides events, `{"type": "gap", "cursor": …}` says that events were missed; poll from its cursor to get those that are still in the log. `{"type": "terminated", "error": …}` says that the subscriber lost its access and the subscription is removed. That also happens after a password change or reset, or a token rotation, when a bot becomes an `observer`, and when a password account it belongs to is replaced.
 
 **For existing webhook receivers.** Nothing changes for `bot_push` and manager webhook callbacks:
 same body, headers, secrets, and event names. The new event types reach a bot-push callback only

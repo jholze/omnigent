@@ -744,7 +744,10 @@ def _wants(subscription: Subscription, event: LoggedEvent) -> bool:
 def _watermark(
     session: Session, subscription_id: str, settled: int, *, before: int | None = None
 ) -> int:
-    """*settled*, or the position in front of the oldest delivery still open."""
+    """*settled*, or the position in front of the oldest delivery still open.
+
+    A notice that replaced the first event of the log stands at 0 itself.
+    """
     statement = select(func.min(SqlChatAgentOutbox.sequence)).where(
         SqlChatAgentOutbox.workspace_id == current_workspace_id(),
         SqlChatAgentOutbox.account_id == subscription_id,
@@ -752,7 +755,7 @@ def _watermark(
     if before is not None:
         statement = statement.where(SqlChatAgentOutbox.sequence < before)
     oldest = session.execute(statement).scalar_one()
-    return settled if oldest is None else min(settled, int(oldest) - 1)
+    return settled if oldest is None else min(settled, max(0, int(oldest) - 1))
 
 
 def _subscription_row(session: Session, subscription_id: str) -> SqlMcpEventSubscription | None:
