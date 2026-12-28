@@ -17,11 +17,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy.exc import StatementError
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.util.uuid import InvalidUuidError
 
 _logger = logging.getLogger(__name__)
 
@@ -129,7 +131,7 @@ def session_in_scope(
     """Whether the root of *conversation_id* is filed in an allowed project.
 
     Sub-agent sessions follow their root session. A missing session, a
-    missing store, or an unfiled root is out of scope.
+    malformed id, a missing store, or an unfiled root is out of scope.
     """
     if not scope.project_ids:
         return False
@@ -138,7 +140,13 @@ def session_in_scope(
         return False
     conv = conversation
     if conv is None or conv.id != conversation_id:
-        conv = store.get_conversation(conversation_id)
+        try:
+            conv = store.get_conversation(conversation_id)
+        except StatementError as exc:
+            # An id no uuid column can hold names no session; a database failure stays one.
+            if not isinstance(exc.orig, InvalidUuidError):
+                raise
+            return False
     if conv is None:
         return False
     root = _root_conversation(store, conv)

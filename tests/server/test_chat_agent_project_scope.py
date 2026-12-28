@@ -18,6 +18,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from starlette.responses import JSONResponse
 
@@ -33,7 +34,11 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.host.frames import HARNESS_NOT_CONFIGURED_ERROR_CODE, HostHelloFrame
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.agent_project_scope import AgentProjectScopeMiddleware
+from omnigent.server.agent_project_scope import (
+    AgentProjectScopeMiddleware,
+    ProjectScope,
+    session_in_scope,
+)
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
@@ -333,6 +338,52 @@ async def test_ac_105b_every_session_route_checks_the_scope_before_it_runs(world
         passed = await client.get(allowed, headers=headers_for(token=world.token))
         assert passed.status_code == 200
         assert reached == [allowed]
+
+
+@pytest.mark.parametrize("session_id", ["abc", "session-1"])
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("get_session", {}),
+        ("get_session_items", {}),
+        ("send_message", {"text": "hi", "confirm": True}),
+        ("manage_session", {"action": "delete", "confirm": True}),
+    ],
+)
+async def test_ac_105b_malformed_session_id_is_an_audited_not_found(
+    world, monkeypatch, tool: str, arguments: dict, session_id: str
+) -> None:
+    """No row can hold the id, so a scoped account gets the owner's answer, and an audit entry."""
+    denials: list[str] = []
+    real = debug_logging.add_audit_attrs
+
+    def spy(**attrs: object) -> None:
+        if "scope_denied" in attrs:
+            denials.append(str(attrs["scope_denied"]))
+        real(**attrs)
+
+    monkeypatch.setattr(debug_logging, "add_audit_attrs", spy)
+    arguments = {**arguments, "session_id": session_id}
+
+    owner = await tools_call(world.client, tool, arguments, user=JENS)
+    assert denials == []
+    bot = await tools_call(world.client, tool, arguments, token=world.token)
+
+    assert _outcome(bot) == _outcome(owner) == ("error", "not_found"), bot.text
+    assert "list_sessions" in bot.text
+    assert denials == ["session_out_of_scope"]
+
+
+def test_ac_105b_scope_check_reports_a_database_failure() -> None:
+    """Only a malformed id counts as out of scope; a failing database is not hidden as one."""
+
+    class FailingStore:
+        def get_conversation(self, conversation_id: str) -> None:
+            raise OperationalError("SELECT 1", {}, Exception("database is locked"))
+
+    scope = ProjectScope(account_id="acct", project_ids=frozenset({"proj"}))
+    with pytest.raises(OperationalError):
+        session_in_scope(scope, "a" * 32, FailingStore())
 
 
 async def test_ac_105c_allowed_session_read_and_post_succeed_at_owner_level(world) -> None:
