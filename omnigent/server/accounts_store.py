@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlInboxItem,
     SqlPreference,
     SqlProject,
+    SqlProjectShare,
     SqlScheduledTask,
     SqlSessionPermission,
     SqlUser,
@@ -228,19 +229,7 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
         )
         .values(state=encode_scheduled_task_state("deleted"), next_run_at=None, updated_at=now)
     )
-    session.execute(
-        update(SqlDeviceGrant)
-        .where(
-            SqlDeviceGrant.workspace_id == workspace_id,
-            SqlDeviceGrant.user_id == user_id,
-            SqlDeviceGrant.status != encode_device_grant_status("revoked"),
-        )
-        .values(
-            status=encode_device_grant_status("revoked"),
-            refresh_token_hash=None,
-            prev_refresh_token_hash=None,
-        )
-    )
+    revoke_device_grants(session, user_id)
     from omnigent.stores.host_store import delete_host_in_session
 
     hosts = (
@@ -258,7 +247,42 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
     )
     for host in hosts:
         delete_host_in_session(session, host)
+    drop_access_by_name(session, user_id)
+
+
+def revoke_device_grants(session: Session, user_id: str) -> int:
+    """Revoke the device sign-ins of *user_id*, returning how many were not revoked yet."""
+    result = cast(
+        CursorResult[tuple[object]],
+        session.execute(
+            update(SqlDeviceGrant)
+            .where(
+                SqlDeviceGrant.workspace_id == current_workspace_id(),
+                SqlDeviceGrant.user_id == user_id,
+                SqlDeviceGrant.status != encode_device_grant_status("revoked"),
+            )
+            .values(
+                status=encode_device_grant_status("revoked"),
+                refresh_token_hash=None,
+                prev_refresh_token_hash=None,
+            )
+        ),
+    )
+    return result.rowcount or 0
+
+
+def drop_access_by_name(session: Session, user_id: str) -> None:
+    """Drop what names *user_id* only by username: agent accounts, chats, project shares."""
+    from omnigent.stores.chat_store.sqlalchemy_store import release_principal_chats
+
     _revoke_agent_accounts(session, user_id)
+    release_principal_chats(session, user_id)
+    session.execute(
+        delete(SqlProjectShare).where(
+            SqlProjectShare.workspace_id == current_workspace_id(),
+            SqlProjectShare.user_id == user_id,
+        )
+    )
 
 
 def _revoke_agent_accounts(session: Session, user_id: str) -> None:
@@ -428,8 +452,7 @@ class SqlAlchemyAccountStore:
                     code=ErrorCode.CONFLICT,
                 )
             _drop_google_link(session, user_id)
-            if existing is not None:
-                _revoke_agent_accounts(session, user_id)
+            drop_access_by_name(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = is_admin
             row.password_hash = password_hash
@@ -636,7 +659,8 @@ class SqlAlchemyAccountStore:
         the user's ``session_permissions`` rows, marks their scheduled
         tasks ``deleted`` (so the scheduler never fires them again),
         revokes their device/refresh grants (so no further access tokens
-        can be minted) and their agent accounts, and deletes or
+        can be minted) and their agent accounts, takes them out of chats
+        and project shares, and deletes or
         tombstones their hosts (so an unattended run has nowhere to
         land). Because everything shares one transaction, a partial
         failure rolls back the whole delete rather than leaving
@@ -990,8 +1014,7 @@ class SqlAlchemyAccountStore:
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
             _drop_google_link(session, user_id)
-            if existing is not None:
-                _revoke_agent_accounts(session, user_id)
+            drop_access_by_name(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = False
             row.password_hash = None
@@ -1111,8 +1134,7 @@ class SqlAlchemyAccountStore:
             if existing is not None and existing.deleted_at is None:
                 return "conflict"
             _drop_google_link(session, email)
-            if existing is not None:
-                _revoke_agent_accounts(session, email)
+            drop_access_by_name(session, email)
             row = existing or SqlUser(id=email)
             row.is_admin = False
             row.password_hash = None

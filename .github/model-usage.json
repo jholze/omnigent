@@ -96,6 +96,7 @@
     "fork-labels.yml",
     "fork-release-drafter.yml",
     "fork-stale.yml",
+    "fork-ticket-request.yml",
     "fork-triage.yml",
     "github-release.yml",
     "homebrew-tap-pr.yml",

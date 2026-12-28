@@ -1,0 +1,16 @@
+name: Fork ticket request
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+
+permissions: {}
+
+jobs:
+  request:
+    if: github.repository == 'jholze/omnigent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Request ticket verification on the default branch'
