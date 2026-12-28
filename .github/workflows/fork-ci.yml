@@ -117,6 +117,8 @@ jobs:
       - name: Run pytest (SQLite, not databricks)
         shell: bash
         env:
+          # Rich needs a capable terminal for width and hyperlink tests.
+          TERM: xterm-256color
           PYTHONFAULTHANDLER: "1"
           OMNIGENT_TEST_TIMEOUT_SCALE: "4"
           # /tmp is a symlink on macOS, which the signer rejects. /private/tmp

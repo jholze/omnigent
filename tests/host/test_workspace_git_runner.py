@@ -750,10 +750,11 @@ async def test_a_watcher_that_fails_to_start_closes_its_descriptor(
     """With no watcher left, Git is unavailable, and its group is still killed and reaped."""
     _force_watcher(monkeypatch, watcher)
     pids = tmp_path / "pids"
+    # Close the pipes but keep Git alive so kqueue cannot report ESRCH before add_reader.
     root = _fake_git(
         tmp_path,
         monkeypatch,
-        f"sleep 60 </dev/null >/dev/null 2>&1 & echo $! >> {pids}\necho $$ >> {pids}\n",
+        f"exec >/dev/null 2>&1\nsleep 60 & echo $! >> {pids}\necho $$ >> {pids}\nwait\n",
     )
     repository = await _discover(root)
     if failure == "register":
