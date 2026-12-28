@@ -534,6 +534,7 @@ def publish_session_event(
 
     events_on = mcp_events.enabled()
     if not events_on:
+        mcp_events.note_skipped_event(event_type)
         active = settings()
         if not active.enabled or event_type in OPT_IN_EVENTS:
             return []

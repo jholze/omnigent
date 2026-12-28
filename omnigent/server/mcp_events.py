@@ -131,6 +131,12 @@ def store_for(location: str | None = None) -> McpEventStore | None:
         return found
 
 
+def note_skipped_event(event_type: str) -> None:
+    """Remember a gap while events are off, even when bot push skips project lookup."""
+    if _was_on and event_type in EVENTS_BY_NAME:
+        _missed.add(current_workspace_id())
+
+
 def record(
     *,
     event_type: str,
@@ -149,8 +155,7 @@ def record(
     if event_type not in EVENTS_BY_NAME:
         return
     if not enabled():
-        if _was_on:
-            _missed.add(workspace)
+        note_skipped_event(event_type)
         return
     try:
         store = store_for(location)
