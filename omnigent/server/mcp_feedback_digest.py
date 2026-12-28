@@ -264,12 +264,15 @@ def _call_arguments(data: Any) -> list[Any]:
 def _error_text(output: Any) -> str | None:
     """The message of an ``{"error": ...}`` tool output, in any form a harness stores it.
 
-    claude-sdk stores the JSON itself, claude-native the MCP text blocks around it; a
-    result may also sit in a ``{"result": ...}`` envelope.
+    claude-sdk stores the JSON itself, claude-native the MCP text blocks around it, and
+    OpenCode puts an ``[error] <type>`` line before a failure's own text; a result may
+    also sit in a ``{"result": ...}`` envelope.
     """
     payload = output
     for _layer in range(4):
         if isinstance(payload, str):
+            if payload.startswith("[error]"):
+                payload = payload.partition("\n")[2]
             try:
                 payload = json.loads(payload)
             except (ValueError, RecursionError):
@@ -282,8 +285,11 @@ def _error_text(output: Any) -> str | None:
             ]
             payload = texts[0] if len(texts) == 1 else None
         elif isinstance(payload, dict):
-            if isinstance(payload.get("error"), str):
-                return payload["error"]
+            error = payload.get("error")
+            if isinstance(error, dict):
+                error = error.get("message")
+            if isinstance(error, str):
+                return error
             payload = payload["result"] if set(payload) == {"result"} else None
         else:
             return None

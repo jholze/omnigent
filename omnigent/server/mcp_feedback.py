@@ -17,8 +17,8 @@ import logging
 import re
 import threading
 import time
-from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections import OrderedDict, deque
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -59,7 +59,9 @@ _INTENT_PROPERTY = {
 _SESSION_ID = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$")
 UNKNOWN_TOOL = "<unknown_tool>"
 UNKNOWN_ARG = "<unknown>"
-_OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
+# How harnesses store the name of an Omnigent MCP tool: Claude, Hermes, OpenCode.
+_MCP_TOOL_PREFIXES = ("mcp__omnigent__", "mcp_omnigent_", "omnigent_")
+_EXPIRED_KEY = ("", "", "")
 
 
 def feedback_enabled(app_state: Any) -> bool:
@@ -104,15 +106,23 @@ def safe_tool_name(name: str, declared: frozenset[str] | None) -> str:
 def sys_tool_name(name: Any) -> str | None:
     """The bare name when *name* is an in-session ``sys_*`` tool Omnigent ships, else ``None``.
 
-    claude-native sessions store ``mcp__omnigent__sys_session_send``, claude-sdk ones the
-    bare name. The first call imports the runner's tool list, so call it off the loop.
+    Sessions store the bare name (claude-sdk) or one with a prefix of
+    :data:`_MCP_TOOL_PREFIXES`. The first call imports the runner's tool list, so call it
+    off the loop.
     """
     from omnigent.runner.tool_dispatch import builtin_sys_tool_names
 
     if not isinstance(name, str):
         return None
-    bare = name.removeprefix(_OMNIGENT_MCP_PREFIX)
+    bare = _without_mcp_prefix(name)
     return bare if bare in builtin_sys_tool_names() else None
+
+
+def _without_mcp_prefix(name: str) -> str:
+    for prefix in _MCP_TOOL_PREFIXES:
+        if name.startswith(prefix):
+            return name.removeprefix(prefix)
+    return name
 
 
 def fingerprint(*parts: str | None) -> str:
@@ -202,14 +212,8 @@ class SignalCaller:
     account_id: str | None
 
 
-@dataclass(frozen=True)
-class _PendingDryRun:
-    at: int
-    signal: McpSignal
-
-
 class DryRunTracker:
-    """Write-tool dry runs waiting for a ``confirm:true`` call to the same tool.
+    """Write-tool dry runs, each waiting for a ``confirm:true`` call to the same tool.
 
     Best effort, in memory per process: a restart drops pending entries, and with
     several server processes a dry run and its confirm on different processes still
@@ -218,36 +222,46 @@ class DryRunTracker:
 
     def __init__(self, window_s: int = DRY_RUN_CONFIRM_WINDOW_S) -> None:
         self._window_s = window_s
-        self._pending: OrderedDict[tuple[str, str, str], _PendingDryRun] = OrderedDict()
+        self._pending: deque[tuple[tuple[str, str, str], McpSignal]] = deque()  # oldest first
         self._lock = threading.Lock()
 
     def note(self, caller: SignalCaller, tool: str, signal: McpSignal) -> None:
-        """Remember an unconfirmed dry run, replacing an older one for the same tool."""
-        key = _dry_run_key(caller, tool)
+        """Remember an unconfirmed dry run; a repeated one keeps its own 10 minutes."""
         with self._lock:
-            self._pending.pop(key, None)
-            self._pending[key] = _PendingDryRun(signal.created_at, signal)
+            self._pending.append((_dry_run_key(caller, tool), signal))
 
     def confirm(self, caller: SignalCaller, tool: str, now: int) -> None:
-        """A confirmed call within the window clears that caller's pending dry run."""
-        key = _dry_run_key(caller, tool)
+        """A confirmed call clears that caller's dry runs of the tool within the window."""
+        confirmed = _dry_run_key(caller, tool)
         with self._lock:
-            pending = self._pending.get(key)
-            if pending is not None and now - pending.at < self._window_s:
-                self._pending.pop(key)
+            self._pending = deque(
+                (key, signal)
+                for key, signal in self._pending
+                if key != confirmed or now - signal.created_at >= self._window_s
+            )
 
     def expired(self, now: int) -> list[McpSignal]:
         """Pop dry runs older than the window, plus the oldest beyond the size cap."""
         out: list[McpSignal] = []
         with self._lock:
             while self._pending:
-                key, pending = next(iter(self._pending.items()))
+                _key, signal = self._pending[0]
                 over_cap = len(self._pending) > MAX_PENDING_DRY_RUNS
-                if not over_cap and now - pending.at < self._window_s:
+                if not over_cap and now - signal.created_at < self._window_s:
                     break
-                self._pending.pop(key)
-                out.append(pending.signal)
+                self._pending.popleft()
+                out.append(signal)
         return out
+
+    def put_back(self, signals: Iterable[McpSignal]) -> None:
+        """Return popped dry runs that could not be stored; a confirm no longer clears them.
+
+        While storing keeps failing, the size cap drops the ones returned last.
+        """
+        with self._lock:
+            room = max(0, MAX_PENDING_DRY_RUNS - len(self._pending))
+            returned = [(_EXPIRED_KEY, signal) for signal in signals][:room]
+            self._pending.extendleft(reversed(returned))
 
 
 class WriteThrottle:
@@ -298,10 +312,26 @@ def dry_run_tracker(app_state: Any) -> DryRunTracker:
 
 
 async def flush_dry_runs(app_state: Any, *, now: int | None = None) -> None:
-    """Store the dry runs whose time to confirm has passed, so a digest includes them."""
+    """Store the dry runs whose time to confirm has passed, so a digest includes them.
+
+    Never raises for a failed insert: it ends the pass, and the rest waits for the next
+    one, with the failed row last so that it cannot hold up the others.
+    """
     stamp = int(time.time()) if now is None else now
-    for signal in dry_run_tracker(app_state).expired(stamp):
-        await asyncio.to_thread(app_state.mcp_signal_store.record, signal)
+    tracker = dry_run_tracker(app_state)
+    waiting = deque(tracker.expired(stamp))
+    try:
+        while waiting:
+            await asyncio.to_thread(app_state.mcp_signal_store.record, waiting[0])
+            waiting.popleft()
+    except asyncio.CancelledError:
+        waiting.popleft()  # its insert goes on in the thread
+        raise
+    except Exception:
+        _logger.warning("mcp feedback: storing a dry run failed", exc_info=True)
+        waiting.rotate(-1)
+    finally:
+        tracker.put_back(waiting)
 
 
 async def observe_call(
@@ -323,8 +353,8 @@ async def observe_call(
     """Record what one ``tools/call`` says about friction. Never raises.
 
     A failed call writes a ``call_error`` row; a successful write-tool dry run
-    waits in the tracker; any ``confirm:true`` call clears it. Expired dry runs
-    are written as ``dry_run_only`` rows first, before a new dry run replaces them.
+    waits in the tracker; a ``confirm:true`` call within the window clears it.
+    Expired dry runs are written as ``dry_run_only`` rows on every pass.
 
     :param declared_args: The tool's declared argument names; ``None`` for a tool
         the server does not declare, whose agent-chosen name is not stored.
@@ -437,7 +467,7 @@ async def send_feedback(
     """
     from omnigent.server.mcp_endpoint import ToolFailure
 
-    raw_tool = _required_text(args, "tool").strip().removeprefix(_OMNIGENT_MCP_PREFIX)
+    raw_tool = _without_mcp_prefix(_required_text(args, "tool").strip())
     if raw_tool in known_tools:
         tool = raw_tool
     else:

@@ -27,11 +27,20 @@ _MAX_ARGUMENT_CHARS = 64_000
 _PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z ]{0,40}-----|\Z)", re.DOTALL
 )
+# Headers whose whole value is a credential, whatever its scheme and number of words.
+_CREDENTIAL_HEADER = re.compile(
+    r"(?:authorization|cookie)[\w-]{0,20}(?:[ \t]+header)?[\\\"'`]{0,2}\s*(?:[:=]|%3a)\s*"
+    r"|authorization[ \t]+(?=(?:basic|bearer|digest|apikey|hmac|negotiate|ntlm)\b)",
+    re.IGNORECASE,
+)
+_DIGEST = re.compile(r"[\\\"'`]*digest\b", re.IGNORECASE)
+# "Basic" credentials without the header name; a digit or "=" tells them from prose.
+_BASIC = re.compile(r"\b([Bb]asic|BASIC)[ \t]+(?=[\w+/-]*[0-9=])[\w+/-]{6,}={0,2}")
 # Provider tokens that the shared log redaction does not know.
 _TOKEN = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"(?:AKIA|ASIA|AGPA|AIDA|AROA)[A-Z0-9]{12,}"
-    r"|(?:ogc_|github_pat_|gl[a-z]{2,6}-|npm_|pypi-|hf_|[spr]k_(?:live|test)_|whsec_|xapp-"
+    r"|(?:ogc_|oa_cred_|github_pat_|gl[a-z]{2,6}-|npm_|pypi-|hf_|[spr]k_(?:live|test)_|whsec_|xapp-"
     r"|ya29\.|SG\.|do[opr]_v1_|hv[sbr]\.|glsa_|gsk_|xai-|pplx-|tvly-|nvapi-|dckr_pat_"
     r"|shp[a-z]{2}_|lin_api_|ntn_|figd_|ATATT|PMAK-|sntry[su]_|AGE-SECRET-KEY-|r8_"
     r"|sq0[a-z]{3}-)[\w.=-]{8,}"
@@ -39,6 +48,10 @@ _TOKEN = re.compile(
 )
 # A run of letters and digits this long is a key or an id, not a word.
 _OPAQUE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z]*\d)(?=\d*[A-Za-z])[A-Za-z0-9]{20,}")
+# The same with "-", "_" and "+" inside, as in URL-safe base64, when all kinds are mixed.
+_OPAQUE_MIXED = re.compile(
+    r"(?<![\w+-])(?=[\w+-]*[a-z])(?=[\w+-]*[A-Z])(?=[\w+-]*\d)[\w+-]{22,}={0,2}"
+)
 # The lookbehind allows one start per run, which keeps a long run without "@" linear.
 _EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+")
 _URL = re.compile(r"(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s\"'<>`]*")
@@ -54,11 +67,21 @@ _WORD = re.compile(r"\w+")
 _QUOTED = re.compile(r"'[^'\n]{1,200}'|\"[^\"\n]{1,200}\"|`[^`\n]{1,200}`")
 _QUOTED_PHRASE = re.compile(r"(?<!\w)([\"'`])([^\"'`\n]{1,200})\1(?!\w)")
 _FILE_EXTENSION = re.compile(r"\.[A-Za-z]\w{0,7}$")
-_NEW_ROOT = re.compile(r"[/~<]|[A-Za-z]:[\\/]")
+_SEPARATOR = re.compile(r"[/\\]|%(?:25)*(?:2f|5c)", re.IGNORECASE)
+_ROOT = re.compile(r"[/\\~]|[A-Za-z]:[\\/]|%(?:25)*(?:2f|5c)", re.IGNORECASE)
+_API_ROUTE = re.compile(r"/(?:v\d+|mcp|health)(?:/|$)")
 _OPENING = "([{\"'`"
 _CLOSING = ")]}\"'`.,;:!?"
 #: How many words after a path may still belong to it ("/a/My Documents/b.txt").
 _PATH_WORDS = 4
+# A word that ends an unquoted path with spaces ("/a/my documents is gone").
+_SENTENCE_WORDS = (
+    "a an and are as at because but by can cannot could did do does error exists fail failed "
+    "fails for from gave gives had has have if in instead into is it missing no not of on or "
+    "returned returns said so that the then to was were when which while with would "
+    "aber auf das der die es fehlt für gibt im ist mit nicht oder und von war wird wurde zu"
+)
+_AFTER_PATH = frozenset(_SENTENCE_WORDS.split())
 
 
 def scrub_text(
@@ -94,6 +117,7 @@ def scrub_text(
     if argument_values is not None:
         text = _QUOTED.sub("<value>", text)
     text = _PRIVATE_KEY.sub("<token>", text)
+    text = _BASIC.sub(r"\1 <token>", _scrub_credential_headers(text))
     text = redact_log_text(text, include_whitespace_credentials=True)
     text = _TOKEN.sub("<token>", text)
     text = _URL.sub("<url>", text)
@@ -101,6 +125,7 @@ def scrub_text(
     text = _UUID.sub("<id>", text)
     text = _PREFIXED_ID.sub("<id>", text)
     text = _HEX_ID.sub("<id>", text)
+    text = _OPAQUE_MIXED.sub("<token>", text)
     text = _OPAQUE.sub("<token>", text)
     text = _QUOTED_PHRASE.sub(_scrub_quoted_path, text)
     text = _scrub_paths(text, was_cut=was_cut)
@@ -127,6 +152,43 @@ def _drop_split_tail(text: str) -> str:
         if kept.count(mark, line_start) % 2:
             kept = kept[: kept.rfind(mark)]
     return kept
+
+
+def _scrub_credential_headers(text: str) -> str:
+    """Replace the value of each credential header up to its closing quote or line end."""
+    parts: list[str] = []
+    cursor = 0
+    for header in _CREDENTIAL_HEADER.finditer(text):
+        if header.start() >= cursor:
+            start, end = _header_value(text, header)
+            parts += [text[cursor:start], "<token>"]
+            cursor = end
+    return "".join(parts) + text[cursor:]
+
+
+def _header_value(text: str, header: re.Match[str]) -> tuple[int, int]:
+    """Where the value of *header* starts and ends in *text*."""
+    start = header.end()
+    line_end = text.find("\n", start)
+    while 0 <= line_end < len(text) - 1 and text[line_end + 1] in " \t":
+        line_end = text.find("\n", line_end + 1)  # a folded header goes on, indented
+    if line_end < 0:
+        line_end = len(text)
+    # Digest values contain quotes themselves, so none of them is a safe end.
+    is_digest = _DIGEST.match(text, start) is not None
+    quote_mark = None
+    if text[start : start + 1] in ("'", '"', "`"):
+        quote_mark = text[start]
+        start += 1
+    elif header.start() and text[header.start() - 1] in "'\"`":
+        opening = text[header.start() - 1]
+        quote_mark = None if opening in header.group() else opening
+    if quote_mark is None or is_digest:
+        return start, line_end
+    end = text.find(quote_mark, start, line_end)
+    while end > 0 and text[end - 1] == "\\":
+        end = text.find(quote_mark, end + 1, line_end)
+    return start, end if end >= 0 else line_end
 
 
 def _argument_strings(values: Iterable[Any]) -> set[str] | None:
@@ -214,13 +276,14 @@ def _scrub_quoted_path(match: re.Match[str]) -> str:
 
 
 def _is_path(word: str) -> bool:
-    return ("/" in word or "\\" in word) and bool(word.strip("/\\"))
+    return _SEPARATOR.search(word) is not None and bool(word.strip("/\\"))
 
 
 def _scrub_paths(text: str, *, was_cut: bool) -> str:
     """Replace every word with a slash or backslash, and the words a path continues in.
 
-    This also hits phrases such as "and/or": a lost word is better than a stored path.
+    Also hits phrases such as "and/or" and some words after an absolute path: a lost word
+    is better than a stored path.
     """
     parts = _WHITESPACE.split(text)  # words at even positions, whitespace between them
     out: list[str] = []
@@ -242,24 +305,28 @@ def _path_end(parts: list[str], index: int, *, was_cut: bool) -> int:
     """Position of the last word of the path that starts at *index*.
 
     A path with spaces goes on when one of the next words has a separator or a file
-    extension, or directly follows with a capital ("/home/a/My Documents").
+    extension. Without either, an absolute path takes the words up to one of
+    :data:`_AFTER_PATH`, any other path only words with a capital ("a/My Documents").
     """
     first = parts[index]
     if first.rstrip(_CLOSING) != first or _FILE_EXTENSION.search(first):
         return index
     end = index
+    bare = first.lstrip(_OPENING)
+    absolute = _ROOT.match(bare) is not None and _API_ROUTE.match(bare) is None
     for position in range(index + 2, index + 2 + 2 * _PATH_WORDS, 2):
         if position >= len(parts):
             # The cut may have removed the part that shows where the path ends.
             return len(parts) - 1 if was_cut else end
         word = parts[position]
         core = word.rstrip(_CLOSING)
-        if not core or "\n" in parts[position - 1] or _NEW_ROOT.match(core):
+        if not core or "\n" in parts[position - 1] or core[0] == "<" or _ROOT.match(core):
             break
         directly_after = position == end + 2
         escaped_space = directly_after and parts[end].endswith("\\")
-        capital = directly_after and core[0].isupper()
-        if _is_path(core) or _FILE_EXTENSION.search(core) or escaped_space or capital:
+        goes_on = directly_after and core.lower() not in _AFTER_PATH and not core[0].isdigit()
+        name_word = goes_on and (absolute or core[0].isupper())
+        if _is_path(core) or _FILE_EXTENSION.search(core) or escaped_space or name_word:
             end = position
         if core != word or _FILE_EXTENSION.search(core):
             break

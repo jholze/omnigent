@@ -915,13 +915,14 @@ stays in the server's own database. Successful calls are never stored.
 * `send_feedback` reports friction: `tool`, `tried`, `happened`, and optional `severity` (`low`, `medium`, `high`, `blocker`), `suggestion`, and `session_id`. It writes at once, without `confirm`, and returns `{"id": …, "recorded": true}`. Each caller can send 20 reports a day. A `session_id` the caller cannot read is dropped.
 * Every tool accepts an optional `intent`, a string of at most 200 characters that says why it is called. It never reaches a route, and it is stored only with a failed call, an unconfirmed dry run, or a report.
 * Failed calls are recorded, also refused and rate-limited ones, unknown tool names, and watched turns that failed. The same failure of one caller is stored at most once a minute.
-* A dry run without a `confirm: true` call to the same tool within 10 minutes is recorded as `dry_run_only`. Waiting dry runs are kept in memory, so a restart drops them.
+* A dry run without a `confirm: true` call to the same tool within 10 minutes is recorded as `dry_run_only`, each repeated one too. Waiting dry runs are kept in memory, so a restart drops them.
 * `feedback_digest` (`days` 1–30, default 7) and `GET /v1/mcp-feedback/digest?days=7` return the top 10 groups with count, agents, first and last time, two samples, and a fix hint. A person sees their own calls, those of their bots, and `sys_*` tool errors from their sessions. A bot sees only its own calls.
 * Once a week, each owner with rows gets the digest as a new revision of their "MCP Feedback" space and as an Inbox card, where these features are on. The check runs after an `/mcp` call, at most once an hour. If one of the two fails, only that one is tried again. Rows older than 30 days are deleted then.
 
 Stored rows have the names of declared arguments, never their values, and only tool names that
 Omnigent ships. Tokens, emails, URLs, paths, ids, and argument values are replaced in every text.
-Each word with a slash counts as a path, so "and/or" is lost too. Only the first 4,000 characters of
+Each word with a slash counts as a path, so "and/or" is lost too, and so may be up to four words
+after a file path. `Authorization` and `Cookie` headers lose their whole value. Only the first 4,000 characters of
 a text are read. An `observer` token and `?read_only=true` store
 nothing, so their failures are not recorded; they can read the digest. A `lead` can use both tools.
 Deleting a user deletes the rows of that user and their bots.

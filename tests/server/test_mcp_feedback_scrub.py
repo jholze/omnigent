@@ -21,12 +21,19 @@ from omnigent.server.mcp_feedback_scrub import SCRUB_INPUT_MAX_CHARS, scrub_text
         ("at /home/sam/My Documents/pay roll.xlsx failed", "at <path> failed"),
         ("folder /home/sam/My Documents is gone", "folder <path> is gone"),
         (r"/home/sam/pay\ roll is gone", "<path> is gone"),
+        ("/home/sam/my documents", "<path>"),
+        ("/home/sam/my old documents is gone", "<path> is gone"),
+        ("%2Fhome%2Fsam%2Fpayroll.csv", "<path>"),
+        ("%252Fhome%252Fsam", "<path>"),
+        ("GET /v1/sessions call works", "GET <path> call works"),
         ("'/home/sam/pay roll' is gone", "'<path>' is gone"),
         ("wrote /tmp/a.txt and sent it", "wrote <path> and sent it"),
         ("GET https://example.com/t/s3cr3t/x failed", "GET <url> failed"),
         ("AKIAIOSFODNN7EXAMPLE", "<token>"),
         ("glpat-abcdefghij1234567890", "<token>"),
         ("npm_abcdefghijklmnopqrstuvwxyz0123456789", "<token>"),
+        ("oa_cred_ab-cd_ef-gh", "<token>"),
+        ("use Vb3_xY-k9Q_pLm-Zt7Rw_aa here", "use <token> here"),
         ("use abcdefghij0123456789 here", "use <token> here"),
         ("-----BEGIN RSA PRIVATE KEY-----\nabc\ndef", "<token>"),
         ("mail sam%40example.com", "mail <email>"),
@@ -39,7 +46,63 @@ def test_paths_tokens_and_addresses_are_replaced_in_any_text(
     assert scrub_text(raw, 300) == (raw if scrubbed is None else scrubbed)
 
 
-@pytest.mark.parametrize("unit", ["a.", "a-", "a/", "a@", "a%40", "/a A ", "'a", "token ", "aA1"])
+@pytest.mark.parametrize(
+    ("raw", "scrubbed"),
+    [
+        ("Authorization: Basic c2FtOnMzY3I=", "Authorization: [REDACTED]"),
+        ("Authorization: token ab-cd_ef gh\nnext line", "Authorization: [REDACTED] next line"),
+        (
+            'Authorization: Digest username="sam", realm="r", response="a-b"\nnext line',
+            "Authorization: [REDACTED] next line",
+        ),
+        (
+            'Authorization: Digest username="sam",\n  response="a-b"\nnext line',
+            "Authorization: [REDACTED] next line",
+        ),
+        (
+            """curl -H 'Authorization: Digest username="sam", response="a-b"' failed""",
+            "curl -H 'Authorization: [REDACTED]",
+        ),
+        (
+            "curl -H 'Authorization: Basic ab-cd' failed",
+            "curl -H 'Authorization: [REDACTED] failed",
+        ),
+        (
+            "{'Authorization': 'token ab-cd ef', 'x': 1}",
+            "{'Authorization': '[REDACTED]', 'x': 1}",
+        ),
+        (r'"Authorization": "Basic ab\"cd ef", "x": 1', '"Authorization": "[REDACTED]", "x": 1'),
+        ("Proxy-Authorization: Negotiate ab cd", "Proxy-Authorization: [REDACTED]"),
+        ("Authorization Basic ab-cd ef", "Authorization <token>"),
+        ("Cookie: id=ab-cd; theme=dark\nnext line", "Cookie: <token> next line"),
+        ("sent Basic c2FtOnMzY3I= there", "sent Basic <token> there"),
+        ("the basic functionality needs authorization", None),
+    ],
+)
+def test_the_whole_value_of_a_credential_header_is_removed(raw: str, scrubbed: str | None) -> None:
+    """AC-7: only ``Bearer`` has a one-word value; other schemes go on after the first word."""
+    assert scrub_text(raw, 300) == (raw if scrubbed is None else scrubbed)
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "cookie:",
+        "cookie:\n ",
+        "authorization",
+        "Basic ",
+        "aA1-",
+        "a.",
+        "a-",
+        "a/",
+        "a@",
+        "a%40",
+        "/a A ",
+        "'a",
+        "token ",
+        "aA1",
+    ],
+)
 def test_a_huge_text_costs_no_more_than_the_input_cap(unit: str) -> None:
     """Quadratic patterns needed minutes for this; the limit leaves room for a busy machine."""
     huge = unit * 500_000

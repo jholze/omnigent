@@ -12,14 +12,18 @@ from typing import Any
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
+from omnigent.harnesses.opencode_native.forwarder import opencode_tool_content_text
 from omnigent.inner.executor import ToolCallComplete, ToolCallStatus
 from omnigent.runtime.harnesses import _executor_adapter
+from omnigent.server import mcp_feedback
 from omnigent.server import mcp_feedback_digest as digest_module
 from omnigent.server.mcp_feedback import (
     DryRunTracker,
     SignalCaller,
     WriteThrottle,
     argument_names,
+    dry_run_tracker,
+    flush_dry_runs,
     observe_call,
     sys_tool_name,
     with_intent,
@@ -155,6 +159,92 @@ async def test_observe_call_writes_errors_and_expired_dry_runs(db_uri: str) -> N
     assert error.arg_keys == "session_id,title"
     assert error.error_code == "not_found"
     assert "private words" not in json.dumps([row.__dict__ for row in rows])
+
+
+async def _repeat_dry_run(state: Any, count: int, every: int, confirm_at: int | None) -> int:
+    """Dry runs from second 0 on, then maybe a confirm; returns the time of the last call."""
+    times = [(second * every, False) for second in range(count)]
+    if confirm_at is not None:
+        times.append((confirm_at, True))
+    for now, confirm in times:
+        await observe_call(
+            state,
+            _CALLER,
+            tool="stop_session",
+            args={},
+            intent=None,
+            outcome="ok",
+            error_code=None,
+            error_message=None,
+            confirm=confirm,
+            declared_args=frozenset({"confirm"}),
+            now=now,
+        )
+    return times[-1][0]
+
+
+@pytest.mark.asyncio
+async def test_a_loop_of_dry_runs_is_stored_while_it_runs(db_uri: str) -> None:
+    """AC-4: a repeated dry run does not restart the 10 minutes of the earlier ones."""
+    state = SimpleNamespace(mcp_signal_store=McpSignalStore(db_uri))
+    last = await _repeat_dry_run(state, count=20, every=540, confirm_at=None)
+
+    stored = [row.created_at for row in state.mcp_signal_store.list_since(_OWNER, 0)]
+    # All but the last two, whose 10 minutes are not over.
+    assert sorted(stored) == [540 * index for index in range(18)]
+    await flush_dry_runs(state, now=last + 600)
+    assert len(state.mcp_signal_store.list_since(_OWNER, 0)) == 20
+
+
+@pytest.mark.asyncio
+async def test_a_late_confirm_clears_only_dry_runs_of_the_last_ten_minutes(db_uri: str) -> None:
+    """AC-4: 20 dry runs, one every 5 minutes, and a confirm one minute after the last."""
+    state = SimpleNamespace(mcp_signal_store=McpSignalStore(db_uri))
+    last = await _repeat_dry_run(state, count=20, every=300, confirm_at=19 * 300 + 60)
+
+    await flush_dry_runs(state, now=last + 10_000)
+    stored = sorted(row.created_at for row in state.mcp_signal_store.list_since(_OWNER, 0))
+    assert stored == [300 * index for index in range(18)]
+
+
+class _FlakyStore:
+    """Refuses inserts of one tool, or all while ``down``."""
+
+    def __init__(self) -> None:
+        self.refused = "bad_tool"
+        self.down = False
+        self.tools: list[str] = []
+
+    def record(self, signal: McpSignal) -> str:
+        if self.down or signal.tool == self.refused:
+            raise RuntimeError("insert failed")
+        self.tools.append(signal.tool)
+        return "id"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_insert_loses_no_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _FlakyStore()
+    state = SimpleNamespace(mcp_signal_store=store)
+    tracker = dry_run_tracker(state)
+    for tool in ("bad_tool", "first", "second"):
+        tracker.note(_CALLER, tool, replace(_SIGNAL, tool=tool, created_at=0))
+
+    await flush_dry_runs(state, now=600)
+    assert store.tools == []
+    tracker.confirm(_CALLER, "first", 601)  # too late, also after a failed insert
+    await flush_dry_runs(state, now=602)
+    assert store.tools == ["first", "second"]
+    store.refused = ""
+    await flush_dry_runs(state, now=603)
+    assert store.tools == ["first", "second", "bad_tool"]
+
+    monkeypatch.setattr(mcp_feedback, "MAX_PENDING_DRY_RUNS", 3)
+    store.down = True
+    for second in range(10):
+        tracker.note(_CALLER, "stop_session", replace(_SIGNAL, created_at=second))
+        await flush_dry_runs(state, now=10_000)
+    assert len(tracker.expired(20_000)) == 3  # bounded while the database is gone
 
 
 @pytest.mark.asyncio
@@ -361,8 +451,9 @@ def _claude_sdk_items(tmp_path: Path, content: Any) -> list[Any]:
         json.dumps(_BUFFERED),
         [{"type": "text", "text": json.dumps(_BUFFERED)}],
         [{"type": "text", "text": json.dumps({"result": json.dumps(_BUFFERED)})}],
+        json.dumps({"error": {"code": "busy", "message": _BUFFERED["error"]}}),
     ],
-    ids=["string", "text-block", "result-envelope"],
+    ids=["string", "text-block", "result-envelope", "error-object"],
 )
 def test_sys_tool_errors_of_both_claude_harnesses_are_mined(
     tmp_path: Path, stored_by: Callable[[Path, Any], list[Any]], content: Any
@@ -381,6 +472,14 @@ def test_sys_tool_errors_of_both_claude_harnesses_are_mined(
     assert signal.error_template == "session is busy, message buffered"
 
 
+def test_a_failed_opencode_tool_call_is_mined() -> None:
+    """OpenCode's forwarder writes ``[error]`` before the tool's own text."""
+    text = [{"type": "text", "text": json.dumps(_BUFFERED)}]
+    for error in (None, {"type": "unknown", "message": ""}):
+        output = opencode_tool_content_text(text, error=error)
+        assert digest_module._error_text(output) == _BUFFERED["error"], output
+
+
 @pytest.mark.parametrize(
     "output", ["", "not json", "[]", '{"result": "ok"}', '{"error": null}', "[" * 50_000, "7"]
 )
@@ -391,6 +490,8 @@ def test_other_tool_outputs_are_no_errors(output: str) -> None:
 def test_only_sys_tools_omnigent_ships_count() -> None:
     assert sys_tool_name("mcp__omnigent__sys_session_send") == "sys_session_send"
     assert sys_tool_name("sys_terminal_launch") == "sys_terminal_launch"
+    assert sys_tool_name("omnigent_sys_session_list") == "sys_session_list"  # OpenCode
+    assert sys_tool_name("mcp_omnigent_sys_session_list") == "sys_session_list"  # Hermes
     for other in ("sys_acme_payroll_sam", "mcp__acme__sys_session_send", "web_search", None):
         assert sys_tool_name(other) is None
 
