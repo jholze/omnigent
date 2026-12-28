@@ -7,6 +7,7 @@ under `/releases`.
 
 ## Fork (jholze/omnigent) — unreleased
 
+- [Bug fix] Account cleanup also covers Google links, and the move from accounts to OIDC skips deleted users.
 - [Bug fix] Deleting a user also revokes the agent accounts that user owns.
 - [Feature] `/mcp`: `send_message` with `wait: true` streams its progress when the call has `Accept: text/event-stream` and `params._meta.progressToken`. The response is then an SSE stream with `notifications/progress` on every status change, on tool calls, and at least every 15 seconds, and the JSON-RPC result as the last event. Messages have only the status, the seconds, and counters. All other calls get the same JSON response as before. If the client disconnects, the agent's turn goes on. See `docs/mcp.md`. (#267)
 - [Feature] `/mcp`: `create_session`, `send_message`, `automation_create`, and `automation_run_now` accept an optional `idempotency_key`. A confirmed call repeated with the same key and arguments within 10 minutes runs once and returns the first result with `idempotent_replay: true`; the same key with other arguments is refused with `idempotency_conflict`. **Behavior change:** an identical confirmed `create_session` or `send_message` of the same caller without a key also runs only once within 60 seconds. To run it again, pass a new `idempotency_key`; `OMNIGENT_MCP_IMPLICIT_DEDUPE_SECONDS` sets the window and `0` turns it off. See `docs/mcp.md`. (#266)

@@ -108,6 +108,16 @@ def _linked_email_owner(session: Session, email: str) -> str | None:
     ).scalar_one_or_none()
 
 
+def _drop_google_link(session: Session, user_id: str) -> None:
+    """Remove the Google link of *user_id* before the username gets a new account."""
+    session.execute(
+        delete(SqlGoogleIdentityLink).where(
+            SqlGoogleIdentityLink.workspace_id == current_workspace_id(),
+            SqlGoogleIdentityLink.user_id == user_id,
+        )
+    )
+
+
 def _insert_google_link(
     session: Session,
     issuer: str,
@@ -417,6 +427,7 @@ class SqlAlchemyAccountStore:
                     "A deleted account's Inbox items are still being removed. Try again.",
                     code=ErrorCode.CONFLICT,
                 )
+            _drop_google_link(session, user_id)
             if existing is not None:
                 _revoke_agent_accounts(session, user_id)
             row = existing or SqlUser(id=user_id)
@@ -978,6 +989,7 @@ class SqlAlchemyAccountStore:
             existing = lock_account(session, user_id)
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
+            _drop_google_link(session, user_id)
             if existing is not None:
                 _revoke_agent_accounts(session, user_id)
             row = existing or SqlUser(id=user_id)
@@ -1025,6 +1037,7 @@ class SqlAlchemyAccountStore:
         """Attach a Google subject to ``user_id``. Returns ok or conflict."""
 
         def write(session: Session) -> str:
+            require_active_account(session, user_id)
             return _insert_google_link(session, issuer, subject, user_id, email)
 
         try:
@@ -1097,6 +1110,7 @@ class SqlAlchemyAccountStore:
             existing = lock_account(session, email)
             if existing is not None and existing.deleted_at is None:
                 return "conflict"
+            _drop_google_link(session, email)
             if existing is not None:
                 _revoke_agent_accounts(session, email)
             row = existing or SqlUser(id=email)
@@ -1139,6 +1153,7 @@ class SqlAlchemyAccountStore:
         """
 
         def write(session: Session) -> str:
+            require_active_account(session, user_id)
             link = session.execute(
                 select(SqlGoogleIdentityLink).where(
                     SqlGoogleIdentityLink.workspace_id == current_workspace_id(),

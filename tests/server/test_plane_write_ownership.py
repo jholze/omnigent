@@ -658,6 +658,8 @@ def test_model_ownership_rejects_unknown_tables():
     assert inventory.owner("project_tickets", chain) == "project"
     assert inventory.owner("projects", chain) == "project"
     assert inventory.owner("omnigent_conversation_metadata", chain) == "session"
+    # Subscriptions belong to a principal. project_id only filters matching events.
+    assert inventory.owner("mcp_event_subscriptions", chain) == "session"
     assert inventory.owner("unregistered_records", chain) == "unresolved"
 
 

@@ -107,6 +107,67 @@ def test_remap_moves_user_grant_and_admin(db_uri: str) -> None:
     assert perm_store.get("alice", conv_id) is None
 
 
+def test_domain_move_reports_deleted_users(db_uri: str) -> None:
+    """``--domain`` leaves a deleted user's row as it is and says so."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    for name in ("alice", "former"):
+        accounts.create_user_with_password(name, hash_password("password123"))
+    assert accounts.delete_user("former") is True
+
+    command = ["debug", "migrate-accounts-to-oidc", db_uri, "--domain", "example.com"]
+    result = CliRunner().invoke(cli, [*command, "--no-spaces", "--commit"])
+
+    assert result.exit_code == 0, result.output
+    assert "skipped (deleted user): former" in result.output
+    assert accounts.get_user("alice@example.com") is not None
+    with Session(get_or_create_engine(db_uri)) as session:
+        assert session.get(SqlUser, (0, "former@example.com")) is None
+        former = session.get(SqlUser, (0, "former"))
+        assert former is not None and former.deleted_at is not None
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_remap_refuses_a_deleted_target(db_uri: str, force: bool) -> None:
+    """A live user is not merged into a deleted one, also with ``force``."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    for name in ("sam", "sam@example.com"):
+        accounts.create_user_with_password(name, hash_password("password123"))
+    assert accounts.delete_user("sam@example.com") is True
+
+    report = remap_identities(
+        get_or_create_engine(db_uri), {"sam": "sam@example.com"}, dry_run=False, force=force
+    )
+
+    assert report.refused_deleted == ["sam -> sam@example.com"]
+    assert report.refused == []
+    assert accounts.get_user("sam") is not None
+    assert accounts.get_user("sam@example.com") is None
+
+
+def test_remap_removes_google_links(db_uri: str) -> None:
+    """A Google link follows neither the moved user nor the next holder of the name."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    for name in ("jens", "bob", "robert"):
+        accounts.create_user_with_password(name, hash_password("password123"))
+    assert accounts.link_google("issuer", "sub-jens", "jens", "jens@example.com") == "ok"
+    assert accounts.link_google("issuer", "sub-stale", "robert", "robert@example.com") == "ok"
+    # A link without a user row, as an earlier move leaves it.
+    with Session(engine) as session:
+        session.delete(session.get(SqlUser, (0, "robert")))
+        session.commit()
+
+    remap_identities(
+        engine,
+        {"jens": "robert", "bob": "jens"},
+        dry_run=False,
+    )
+
+    assert accounts.get_user("jens") is not None
+    assert accounts.google_user_for_subject("issuer", "sub-jens") is None
+    assert accounts.google_user_for_subject("issuer", "sub-stale") is None
+
+
 def _space_service(db_uri: str, store, user: str):  # type: ignore[no-untyped-def]
     """*user*'s space service, with the viewer the space routes would resolve."""
     from omnigent.spaces.access import PermissionStoreSpaceAccess

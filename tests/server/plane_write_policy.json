@@ -211,7 +211,7 @@
     "Fixed session namespaces win; task completion/account cleanup may include project rows."
   ],
   "ownership_exceptions": {
-    "session": "omnigent_conversation_metadata",
+    "session": "omnigent_conversation_metadata mcp_event_subscriptions",
     "project": "projects omnigent_conversation_metadata[project_id]"
   }
 }
