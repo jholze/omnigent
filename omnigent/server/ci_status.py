@@ -135,6 +135,10 @@ def _overall(checks: Sequence[Annotated], missing: Sequence[str]) -> str:
 def _run_checks(run: Mapping[str, Any], configured: Sequence[str]) -> list[Annotated]:
     """The run's jobs, or the run itself as one check while its jobs aren't known."""
     jobs = run.get("jobs")
+    # Its unread jobs may include a required one, so a failure can't pass for harmless.
+    unread_failure = (
+        jobs is None and check_state(run.get("status"), run.get("conclusion")) == "failed"
+    )
     if not jobs:
         jobs = [
             {
@@ -160,7 +164,7 @@ def _run_checks(run: Mapping[str, Any], configured: Sequence[str]) -> list[Annot
             **{key: value for key, value in job.items() if key not in ("status", "conclusion")},
             "workflow": run.get("name"),
             "state": check_state(job.get("status"), job.get("conclusion")),
-            "required": _is_required(str(job.get("name")), configured),
+            "required": unread_failure or _is_required(str(job.get("name")), configured),
         }
         for job in jobs
     ]

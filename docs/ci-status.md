@@ -62,6 +62,9 @@ OMNIGENT_CI_REQUIRED_CHECKS='["Python lint", "Pytest (SQLite, Linux)"]'
 Without it, every check counts as required except those whose name says "non-blocking",
 "warn-only" or "allowed to fail".
 
+Until a run's jobs are read, usually within one refresh, its own result stands in for them: a
+failed run counts as required, and no required check is called missing.
+
 ## API and MCP
 
 | Request | Returns |

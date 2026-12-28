@@ -229,6 +229,73 @@ def test_a_branch_reset_to_an_older_commit_shows_that_one(gh: FakeGitHub, tmp_pa
     assert sum(call.startswith("pulls?") for call in gh.calls) == 2
 
 
+def test_a_failure_off_the_repositorys_page_still_counts(gh: FakeGitHub, tmp_path: Path) -> None:
+    now = time.time()
+    triage = _run(500, path=".github/workflows/triage.yml", started=now - 60)
+    others = [
+        _run(number, head_branch="main", event="push", started=now - 100)
+        for number in range(1, 100)
+    ]
+    gh.answers["actions/runs?per_page"] = {"workflow_runs": [triage, *others]}
+    gh.answers["actions/runs?status"] = {"workflow_runs": []}
+    gh.answers["actions/runs?head_sha"] = {
+        "workflow_runs": [triage, _run(400, conclusion="failure", started=now - 20_000)]
+    }
+    gh.answers["pulls?"] = [{**gh.answers["pulls/7"], "number": 7}]
+
+    for _ in range(2):
+        overview = github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)
+        assert [(run["id"], run["pr_number"]) for run in overview["head_runs"]] == [
+            (500, 7),
+            (400, 7),
+        ]
+    assert sum(call.startswith("actions/runs?head_sha") for call in gh.calls) == 1
+
+    # The failed run is redone: listed while it runs, off the page again when it passed.
+    # Unfinished runs are kept for a minute, so each step is a minute later.
+    github_ci._minute_kept.clear()
+    redone = _run(400, status="in_progress", started=now - 20_000)
+    gh.answers["actions/runs?status=in_progress"] = {"workflow_runs": [redone]}
+    github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)
+    github_ci._minute_kept.clear()
+    gh.answers["actions/runs?status=in_progress"] = {"workflow_runs": []}
+    gh.answers["actions/runs?head_sha"] = {
+        "workflow_runs": [triage, _run(400, started=now - 20_000)]
+    }
+    overview = github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)
+    assert [run["conclusion"] for run in overview["head_runs"]] == ["success", "success"]
+
+
+def test_more_open_pull_requests_than_one_read_looks_up_all_follow(
+    gh: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github_ci, "_MAX_HEAD_READS", 2)
+    pull = gh.answers["pulls/7"]
+    gh.answers["actions/runs?per_page"] = {
+        "workflow_runs": [
+            _run(number, head_branch=f"b{min(number, 3)}", head_sha=f"{min(number, 3)}" * 40)
+            for number in range(1, 101)
+        ]
+    }
+    gh.answers["actions/runs?status"] = {"workflow_runs": []}
+    gh.answers["actions/runs?head_sha"] = {"workflow_runs": []}
+    gh.answers["pulls?"] = [
+        {**pull, "number": n, "head": {**pull["head"], "ref": f"b{n}", "sha": f"{n}" * 40}}
+        for n in (1, 2, 3)
+    ]
+
+    known = [
+        {
+            run["pr_number"]
+            for run in github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)[
+                "head_runs"
+            ]
+        }
+        for _ in range(2)
+    ]
+    assert len(known[0]) == 2 and known[1] == {1, 2, 3}
+
+
 def test_a_skipped_run_does_not_hide_the_failure_before_it(gh: FakeGitHub, tmp_path: Path) -> None:
     now = time.time()
     gh.answers["actions/runs?"] = {

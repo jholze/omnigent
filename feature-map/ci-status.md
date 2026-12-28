@@ -23,6 +23,10 @@ the session host's `gh`. Nothing is ever changed on GitHub.
 
 ## Driving it with the repro environment
 
+Preconditions: an isolated instance from the verify-omnigent skill started with
+`OMNIGENT_FEATURES=ci_status`, a host with `gh` signed in, and a session whose pull request has
+workflow runs. The tests below fake GitHub and need none of this.
+
 - Reading GitHub: `tests/runner/test_github_ci.py`.
 - Required checks, states, overview and cache: `tests/server/test_ci_status.py`.
 - Flag, access and older hosts: `tests/server/routes/test_ci_status_routes.py`.

@@ -45,6 +45,8 @@ _LOG_CONTEXT_CHARS = 4000
 _MAX_COMMITS = 6
 #: Runs whose jobs one read fetches; the rest keep their run-level result.
 _MAX_JOB_READS = 12
+#: Pull request heads one read looks up on their own; the next read takes the rest.
+_MAX_HEAD_READS = 8
 #: GitHub drops a job no runner took within a day; a run queued longer never starts.
 _QUEUE_LIMIT_SECONDS = 24 * 3600
 _READ_DEADLINE_SECONDS = 18.0
@@ -53,6 +55,7 @@ _OPENING_SECONDS = 120
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.+$)[A-Za-z0-9_.-]+")
 _DEFAULT_BRANCHES = frozenset({"main", "master"})
 
+_Item = TypeVar("_Item")
 _Result = TypeVar("_Result")
 
 
@@ -119,6 +122,10 @@ def _repository(root: str, host: str, name: str) -> Repository:
 
 # Finished runs and jobs never change, so their reads are kept; the rest go stale quickly.
 _jobs_kept: LRUCache[tuple[Any, ...], list[dict[str, Any]]] = LRUCache(maxsize=512)
+# By commit: the listed runs it was read for, and all of its runs. Expires, as runs can be redone.
+_heads_kept: TTLCache[tuple[Any, ...], tuple[frozenset[Any], list[dict[str, Any]]]] = TTLCache(
+    maxsize=256, ttl=300.0
+)
 _logs_kept: LRUCache[tuple[Any, ...], dict[str, Any]] = LRUCache(maxsize=32)
 _minute_kept: TTLCache[tuple[Any, ...], Any] = TTLCache(maxsize=256, ttl=60.0)
 _kept_lock = threading.Lock()
@@ -127,7 +134,7 @@ _kept_lock = threading.Lock()
 def forget_reads() -> None:
     """Drop every kept read."""
     with _kept_lock:
-        for cache in (_jobs_kept, _logs_kept, _minute_kept):
+        for cache in (_jobs_kept, _heads_kept, _logs_kept, _minute_kept):
             cache.clear()
 
 
@@ -262,6 +269,28 @@ def _read_jobs(repository: Repository, run: dict[str, Any]) -> list[dict[str, An
     return _kept(_jobs_kept, _jobs_key(repository, run), read)
 
 
+def _side_by_side(
+    read: Callable[[_Item], _Result], items: Sequence[_Item]
+) -> list[_Result | None]:
+    """*read* of each item, a few at a time; ``None`` for one GitHub didn't answer.
+
+    :raises CiReadError: When GitHub limits the reads, so the caller pauses them.
+    """
+    results: list[_Result | None] = []
+    if not items:
+        return results
+    with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, read, item) for item in items]
+        for future in futures:
+            try:
+                results.append(future.result())
+            except CiReadError as exc:
+                if exc.reason == "rate_limited":
+                    raise
+                results.append(None)
+    return results
+
+
 def _add_jobs(repository: Repository, runs: Sequence[dict[str, Any]]) -> None:
     """Fill in each run's jobs, side by side; a run whose jobs can't be read keeps ``None``.
 
@@ -273,19 +302,10 @@ def _add_jobs(repository: Repository, runs: Sequence[dict[str, Any]]) -> None:
             run["jobs"] = _jobs_kept.get(_jobs_key(repository, run))
         if run["jobs"] is None and len(chosen) < _MAX_JOB_READS:
             chosen.append(run)
-    if not chosen:
-        return
-    with ThreadPoolExecutor(max_workers=min(4, len(chosen))) as pool:
-        futures = [
-            pool.submit(contextvars.copy_context().run, _read_jobs, repository, run)
-            for run in chosen
-        ]
-        for run, future in zip(chosen, futures, strict=True):
-            try:
-                run["jobs"] = future.result()
-            except CiReadError as exc:
-                if exc.reason == "rate_limited":
-                    raise
+    for run, jobs in zip(
+        chosen, _side_by_side(lambda run: _read_jobs(repository, run), chosen), strict=True
+    ):
+        run["jobs"] = jobs
 
 
 def _pull_request(repository: Repository, number: int, *, fresh: bool = False) -> dict[str, Any]:
@@ -456,6 +476,47 @@ def _head_runs(
     return heads
 
 
+def _complete_heads(
+    repository: Repository, heads: Sequence[list[dict[str, Any]]]
+) -> list[list[dict[str, Any]]]:
+    """Each head's runs with those off the repository's page; a head not read yet is left out."""
+
+    def kept(head: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+        with _kept_lock:
+            ids, runs = _heads_kept.get(_head_key(repository, head), (None, None))
+        # A run that started, ended or was redone since changes which ones are listed.
+        return runs if ids == frozenset(run["id"] for run in head) else None
+
+    def read(head: list[dict[str, Any]]) -> None:
+        query = urllib.parse.urlencode({"head_sha": head[0]["sha"], "per_page": 100})
+        answer = repository.get(f"actions/runs?{query}")
+        runs = [_shape_run(run) for run in _entries(answer, "workflow_runs")]
+        with _kept_lock:
+            ids = frozenset(run["id"] for run in head)
+            _heads_kept[_head_key(repository, head)] = (ids, runs)
+
+    _side_by_side(read, [head for head in heads if kept(head) is None][:_MAX_HEAD_READS])
+    complete = []
+    for head in heads:
+        runs = kept(head)
+        if runs is None:
+            continue
+        ids = {run["id"] for run in head}
+        others = [
+            {**run, "pr_number": head[0]["pr_number"]}
+            for run in runs
+            if run["id"] not in ids
+            and run["branch"] == head[0]["branch"]
+            and not (_active(run) or _skipped(run))
+        ]
+        complete.append(_latest_per_workflow([*head, *others]))
+    return complete
+
+
+def _head_key(repository: Repository, head: Sequence[dict[str, Any]]) -> tuple[Any, ...]:
+    return repository.host, repository.name, head[0]["branch"], head[0]["sha"]
+
+
 def _older_unfinished(repository: Repository) -> list[dict[str, Any]]:
     """Runs that still wait or run although newer ones fill the first page."""
 
@@ -546,7 +607,11 @@ def repository_ci(root: str, host: str, name: str) -> dict[str, Any]:
             # Kept from before the last push, or the branch went back to an older commit.
             pull_requests = _recent_pull_requests(repository, fresh=True)
             heads = _head_runs(latest, listed, pull_requests)
-        head_runs = [run for head, _ in heads.values() for run in head]
+        known = [head for head, _ in heads.values() if head]
+        if len(page) == 100:
+            # A partly listed commit could look green although its failed run is off the page.
+            known = _complete_heads(repository, known)
+        head_runs = [run for head in known for run in head]
         # Unfinished runs first: their jobs name the busy runners and the queue.
         _add_jobs(
             repository,

@@ -345,8 +345,9 @@ def test_a_green_pull_request_is_green_whatever_is_read_or_recent(
         view = ci_status.repository_view(payload, {})
         return view["entries"][0]["state"], view["pull_requests"][0]["state"]
 
-    # Jobs that aren't read yet are unknown, not missing.
+    # Jobs that aren't read yet are unknown, not missing, and a failure may be required.
     assert states(unread, lint) == ("passed", "passed")
+    assert states({**unread, "conclusion": "failure"}, lint) == ("failed", "failed")
     tests = _run([_job("Tests")], id=1, pr_number=7, sha="new")
     assert states(tests, lint) == ("passed", "passed")
     failed = _run([_job("Tests", *FAILED)], id=1, pr_number=7, sha="new")
