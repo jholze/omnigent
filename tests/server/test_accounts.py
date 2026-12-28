@@ -2086,6 +2086,32 @@ def test_delete_user_revokes_durable_authority(accounts_app: TestClient, db_uri:
     assert alice.get("/auth/me").status_code == 401
 
 
+def test_agent_account_needs_the_account_that_requested_it(
+    accounts_app: TestClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request that outlives its account creates no agent account for a later one."""
+    from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
+
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", "test-chat-agent-secret")
+    accounts = SqlAlchemyAccountStore(db_uri)
+    accounts.create_user_with_password("alice", hash_password("alice-pw-1234"))
+    alice = _login(accounts_app, "alice", "alice-pw-1234")
+    create = SqlAlchemyChatStore.create_agent_account
+
+    def replace_account_then_create(self: SqlAlchemyChatStore, *args: Any, **kwargs: Any) -> Any:
+        assert accounts.delete_user("alice") is True
+        accounts.create_user_with_password("alice", "hash")
+        return create(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyChatStore, "create_agent_account", replace_account_then_create)
+    response = alice.post(
+        "/v1/agent-accounts", json={"display_name": "Helper", "handle": "alice-helper"}
+    )
+
+    assert response.status_code == 401, response.text
+    assert SqlAlchemyChatStore(db_uri).list_active_agent_accounts() == ()
+
+
 def test_agent_accounts_end_with_their_owner(
     accounts_app: TestClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

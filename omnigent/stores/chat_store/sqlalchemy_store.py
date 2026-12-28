@@ -12,6 +12,7 @@ from sqlalchemy import Select, and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlChatAgentAccount,
     SqlChatChannel,
@@ -750,6 +751,7 @@ class SqlAlchemyChatStore(ChatStore):
         created_at = now_epoch_us()
 
         def _write(session: Session) -> AccountWriteResult:
+            require_active_account(session, owner_id)
             active = session.scalar(
                 select(func.count())
                 .select_from(SqlChatAgentAccount)
