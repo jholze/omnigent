@@ -471,8 +471,10 @@ async def test_seed_the_runner_rejects_for_good_shows_an_error_and_frees_the_ses
     [
         "typed directly in the terminal",
         f"{KICKOFF} and also this, typed in the terminal",
+        f"{KICKOFF}\n\nAlso delete the old docs",
+        f"One more thing first\n\n{KICKOFF}",
     ],
-    ids=["unrelated", "contains-the-seed"],
+    ids=["unrelated", "contains-the-seed", "seed-paragraph-first", "seed-paragraph-last"],
 )
 @pytest.mark.parametrize("source_id", [None, "typed-1"], ids=["plain", "sourced"])
 async def test_text_typed_before_the_seed_echo_is_kept(
@@ -495,6 +497,42 @@ async def test_text_typed_before_the_seed_echo_is_kept(
     assert await _user_texts(client, session_id) == [KICKOFF, typed]
     assert await _pending(client, session_id) == []
     assert await _error_codes(client, session_id) == []
+
+
+async def test_seed_retyped_with_an_addition_after_a_lost_response_is_kept(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+) -> None:
+    """The seed never arrived, so the person types it again and adds a paragraph."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    with pytest.raises(HTTPException):
+        await _deliver(conv, _RunnerDroppingSeed(httpx.ReadTimeout("no answer")), store)
+
+    typed = f"{KICKOFF}\n\nAlso delete the old docs"
+    await _simulate_transcript_forwarder_echo(client, session_id, typed, source_id="typed-1")
+
+    assert await _user_texts(client, session_id) == [KICKOFF, typed]
+
+
+async def test_seed_without_letters_still_gets_its_echo(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store, "???")
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    assert await _deliver(conv, bound_runner, store)
+
+    await _simulate_transcript_forwarder_echo(client, session_id, "???", source_id="echo-1")
+
+    assert await _user_texts(client, session_id) == ["???"]
+    assert await _pending(client, session_id) == []
 
 
 async def test_seed_echo_the_cli_reformatted_still_lands_on_it(

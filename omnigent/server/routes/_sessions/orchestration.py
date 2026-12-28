@@ -4182,7 +4182,7 @@ async def _persist_external_conversation_item_unlocked(
                 # The mirror's true owner may be any entry still queued, so none
                 # of them can be declared undelivered later.
                 pending_inputs.mark_uncertain(session_id)
-        if drained is not None and not _mirror_may_settle(session_id, drained, match_method, text):
+        if drained is not None and not _mirror_may_settle(session_id, drained, text):
             # Someone else's text, e.g. typed in the terminal: the seed keeps waiting for its echo.
             _restore_drained_inputs(
                 session_id, [*skipped_pending, *uncertain_pending, *held_older], drained
@@ -4233,7 +4233,7 @@ async def _persist_external_conversation_item_unlocked(
             command_line = f"/{spelling} {item.data.arguments}".strip()
             matched = pending_inputs.resolve_matching_text(session_id, command_line, hold=True)
             if matched.matched is not None and not _mirror_may_settle(
-                session_id, matched.matched, matched.match_method, command_line
+                session_id, matched.matched, command_line
             ):
                 _restore_drained_inputs(
                     session_id, [*matched.skipped, *matched.uncertain], matched.matched
@@ -10808,23 +10808,17 @@ def _seed_awaiting_echo(
     return seed if seed is not None and not seed.echoed else None
 
 
-def _mirror_may_settle(
-    session_id: str, entry: pending_inputs.DrainedInput, match_method: str | None, text: str
-) -> bool:
+def _mirror_may_settle(session_id: str, entry: pending_inputs.DrainedInput, text: str) -> bool:
     """
     Whether a mirrored *text* may settle the queued *entry* it was matched to.
 
     Settling a seed folds the mirror into the stored message, which would silently
-    drop any other text. So a match by position or containment settles a seed only
-    when the text is the seed's own, as the CLI may have rewritten it.
+    drop any other text. A match may rest on position, one paragraph or a contained
+    part, so for a seed the whole text must be its own.
     """
-    if _seed_awaiting_echo(session_id, entry) is None:
-        return True
-    if match_method != "fifo_fallback" and not (match_method or "").endswith(
-        "unique_contained_text"
-    ):
-        return True
-    return pending_inputs.is_rewritten_text(entry.content, text)
+    return _seed_awaiting_echo(session_id, entry) is None or pending_inputs.carries_only_content(
+        entry.content, text
+    )
 
 
 def _seed_may_have_reached_runner(seed: _SeedDispatch, exc: BaseException) -> bool:

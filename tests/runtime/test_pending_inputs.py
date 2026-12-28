@@ -1490,13 +1490,23 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [
         ([{"type": "input_text", "text": "Don't  stop"}], "Don\u2019t stop", True),
         ([{"type": "input_text", "text": "Fix it"}], "Fix it now", False),
+        ([{"type": "input_text", "text": "Fix it"}], "Fix it\n\nAnd the docs", False),
+        ([{"type": "input_text", "text": "???"}], " ???\n", True),
         ([{"type": "input_text", "text": "???"}], "!!!", False),
         ([{"type": "input_image", "file_id": "f"}], "[Attached: /tmp/x.png]", True),
         ([{"type": "input_image", "file_id": "f"}], "typed instead", False),
     ],
-    ids=["punctuation", "more-text", "no-letters", "image-only", "image-vs-text"],
+    ids=[
+        "punctuation",
+        "more-text",
+        "more-paragraphs",
+        "no-letters-same",
+        "no-letters",
+        "image-only",
+        "image-vs-text",
+    ],
 )
-def test_rewritten_text_must_carry_the_queued_content_only(
+def test_mirror_must_carry_the_queued_content_only(
     content: list[dict[str, Any]], mirror: str, same: bool
 ) -> None:
-    assert pending_inputs.is_rewritten_text(content, mirror) is same
+    assert pending_inputs.carries_only_content(content, mirror) is same
