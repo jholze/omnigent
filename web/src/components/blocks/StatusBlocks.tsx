@@ -3,7 +3,8 @@
 //
 // - ErrorBanner: centered destructive pill with an expandable message body;
 //   `level="info"` renders it as a neutral notice instead.
-// - RetryIndicator: muted one-liner about an in-flight retry.
+// - RetryIndicator: muted one-liner about an in-flight retry, with a
+//   dedicated waiting state for an unavailable safety check.
 // - CompactionMarker: permanent marker shown after compaction completes.
 //   The in-progress state renders as a Shimmer in ChatPage, mirroring
 //   the "Working…" indicator.
@@ -18,6 +19,7 @@ import {
   Loader2Icon,
   RotateCcwIcon,
   RotateCwIcon,
+  ShieldEllipsisIcon,
   ShieldXIcon,
   ShrinkIcon,
   SplitIcon,
@@ -43,6 +45,9 @@ import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
 import {
   type RoutingDecisionExtras,
+  fallbackChainExhausted,
+  fallbackDecisionTitle,
+  fallbackEndStateText,
   harnessDisplayLabel,
   subagentScopeLabel,
 } from "@/lib/routingDecision";
@@ -130,6 +135,8 @@ const RETRYABLE_ERROR_CODES = new Set([
   "runner_failed_to_start",
   "runner_process_crash",
   "runner_unavailable",
+  // A send refused while the sandbox started: Retry once it is up, like runner_unavailable.
+  "sandbox_starting",
   "rate_limit_exceeded",
   "transient_upstream_error",
   "connection_error",
@@ -393,7 +400,12 @@ export function ErrorBanner({
   const actionableError = [
     { itemId, message, source, code, level, title, cause, remediation },
     ...relatedErrors,
-  ].find((error) => RETRYABLE_ERROR_CODES.has(error.code));
+  ].find(
+    (error) =>
+      RETRYABLE_ERROR_CODES.has(error.code) &&
+      // The chat's own "Waiting for sandbox" notice is a hold the queue resends, not a failure.
+      !(error.code === "sandbox_starting" && error.level === "info"),
+  );
   const retryable = !workspaceMissing && onRetry !== undefined && actionableError !== undefined;
   const retryLabel =
     actionableError && CONTINUE_TURN_ERROR_CODES.has(actionableError.code)
@@ -929,7 +941,15 @@ interface RetryIndicatorProps {
   attempt: number;
   maxAttempts: number;
   delaySeconds: number;
+  /** Tool being retried when `source` is "tool". */
+  toolName?: string;
+  /** Classified failure being retried, e.g. "safety_check_unavailable". */
+  errorCode?: string;
+  errorMessage?: string;
 }
+
+/** A harness waiting for its auto-mode safety check to answer before running a tool. */
+export const SAFETY_CHECK_UNAVAILABLE_CODE = "safety_check_unavailable";
 
 /**
  * Compact line that signals "we hit a transient failure and the server
@@ -940,9 +960,36 @@ export function RetryIndicator({
   attempt,
   maxAttempts,
   delaySeconds,
+  toolName,
+  errorCode,
+  errorMessage,
 }: RetryIndicatorProps) {
+  if (errorCode === SAFETY_CHECK_UNAVAILABLE_CODE) {
+    return (
+      <div
+        className="flex min-w-0 items-center gap-2 text-muted-foreground text-sm"
+        title={errorMessage || undefined}
+      >
+        <ShieldEllipsisIcon className="size-3 shrink-0" />
+        {/* The tool name comes last so a narrow column truncates it first. */}
+        <span className="min-w-0 truncate">
+          Waiting for the safety check · attempt {attempt}/{maxAttempts}
+          {delaySeconds > 0 ? ` · retrying in ${delaySeconds.toFixed(1)}s` : ""}
+          {toolName ? (
+            <>
+              {" · "}
+              <span className="font-mono">{toolName}</span>
+            </>
+          ) : null}
+        </span>
+      </div>
+    );
+  }
   return (
-    <div className="flex items-center gap-2 text-muted-foreground text-sm">
+    <div
+      className="flex items-center gap-2 text-muted-foreground text-sm"
+      title={errorMessage || undefined}
+    >
       <RotateCcwIcon className="size-3" />
       <span>
         Retrying {source} · attempt {attempt}/{maxAttempts}
@@ -1060,6 +1107,7 @@ export function RoutingDecisionCard({
       routerSource,
     ],
   );
+  const endStateText = routerSource === "fallback" ? fallbackEndStateText(routing) : null;
   return (
     <Collapsible
       defaultOpen={false}
@@ -1070,16 +1118,17 @@ export function RoutingDecisionCard({
       data-testid="routing-decision-card"
       data-applied={applied ? "true" : "false"}
     >
-      <div className="flex items-center gap-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-sm">
         <BrainCircuitIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">
           {/* AC-13 */}
-          {routerSource === "fallback"
-            ? applied
-              ? "Provider switched"
-              : "Fallback preview"
-            : "Smart routing"}
+          {routerSource === "fallback" ? fallbackDecisionTitle(applied, routing) : "Smart routing"}
         </span>
+        {routerSource === "fallback" && routing?.skippedBeforeRequest && routing.reason ? (
+          <span className="text-muted-foreground" data-testid="routing-decision-skipped">
+            · skipped before request · {routing.reason}
+          </span>
+        ) : null}
         {routerSource === "databricks-aigw" ? (
           <span
             className="text-muted-foreground"
@@ -1091,7 +1140,28 @@ export function RoutingDecisionCard({
             <DatabricksIcon className="size-3 shrink-0" />
           </span>
         ) : null}
-        <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        {routerSource === "learned" ? (
+          <span
+            className="rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground"
+            title="Routed by the learned model router"
+            data-testid="routing-decision-source-learned"
+          >
+            learned
+          </span>
+        ) : null}
+        {routerSource === "oss-llm" ? (
+          <span
+            className="rounded bg-muted px-1 py-0.5 text-xs text-muted-foreground"
+            title="Routed by the built-in judge"
+            data-testid="routing-decision-source-judge"
+          >
+            judge
+          </span>
+        ) : null}
+        {routerSource === "fallback" &&
+        (fallbackChainExhausted(applied, routing) || endStateText) ? null : (
+          <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        )}
         {harnessLabel ? (
           <span className="text-muted-foreground" data-testid="routing-decision-harness">
             · {harnessLabel}
@@ -1110,6 +1180,11 @@ export function RoutingDecisionCard({
           <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
         </CollapsibleTrigger>
       </div>
+      {endStateText ? (
+        <p className="text-sm text-foreground" data-testid="routing-decision-end-state">
+          {endStateText}
+        </p>
+      ) : null}
       <div className="flex items-center gap-2 text-sm">
         {taskDescription ? (
           // Name the work even when sibling spawns share a type and rationale.

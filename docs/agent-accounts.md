@@ -40,6 +40,12 @@ Every create/revoke action appends a JSON line to
 `<data_dir>/admin-audit.jsonl` (mode `0600`): action, account id, owner, OS
 user, outcome. Tokens and secrets are never logged.
 
+### From a project card
+
+The `project_provision` MCP tool creates a project together with its scoped
+accounts and writes their credentials files on the server's machine. See
+[Provision a project and its bots](agent-onboarding.md#provision-a-project-and-its-bots).
+
 ### Via the REST API
 
 Agent accounts are served at `/v1/agent-accounts` (ungated) and, when
@@ -61,6 +67,7 @@ curl -X POST https://<server>/v1/agent-accounts \
 | `display_name` | yes | 1–40 characters |
 | `webhook_url` | no | HTTPS endpoint for bot-push deliveries |
 | `project_ids` | no | List of project ids for project scope (see below) |
+| `mcp_preset` | no | MCP role preset: `lead`, `observer`, or `admin` (see below) |
 
 ## REST API reference
 
@@ -71,7 +78,7 @@ when calling through the gated path).
 |---|---|---|
 | `GET` | `/agent-accounts` | List your accounts |
 | `POST` | `/agent-accounts` | Create an account (201) |
-| `PATCH` | `/agent-accounts/{id}` | Update display name, handle, webhook URL, or project scope |
+| `PATCH` | `/agent-accounts/{id}` | Update project scope, MCP role preset, or both; an omitted field keeps its value |
 | `POST` | `/agent-accounts/{id}/revoke` | Revoke the account (204) |
 | `DELETE` | `/agent-accounts/{id}` | Delete the account (204) |
 | `POST` | `/agent-accounts/{id}/rotate` | Rotate the token; returns new credentials |
@@ -97,6 +104,19 @@ the scope answer `403 out_of_scope`. Out-of-scope sessions and projects answer
 An unscoped account (no `project_ids`) has the same rights as its owner across
 the whole server.
 
+In the web app, **Settings → Agent accounts** creates accounts and edits their
+projects. An empty selection can't be saved; giving a scoped account full owner
+access back takes a separate confirmation. The page shows only when the server
+has `OMNIGENT_CHAT_AGENT_SECRET`.
+
+## MCP role preset
+
+`mcp_preset` limits which MCP tools the token can list and call: `lead`,
+`observer` (read-only), or `admin` (full catalog). Without a preset nothing is
+limited. Set it on create, with `PATCH`, or with
+`omnigent admin agent-account create --mcp-preset <preset>`. See
+[docs/mcp.md](mcp.md#toolset-profiles-and-role-presets) for the tools of each preset.
+
 ## Rate limits
 
 | Variable | Default | Meaning |
@@ -104,6 +124,7 @@ the whole server.
 | `OMNIGENT_AGENT_ACCOUNT_LIMIT` | (none) | Maximum agent accounts per owner |
 | `OMNIGENT_AGENT_MCP_RPM` | 120 | MCP + `/v1/chat/*` requests per account per minute |
 | `OMNIGENT_AGENT_CHAT_POST_RPM` | 30 | Chat posts per account per channel per minute |
+| `OMNIGENT_MCP_LIMIT_*_RPM`, `OMNIGENT_MCP_MAX_CONCURRENT_WAITS` | per tool | Limits of expensive MCP write tools, see [docs/mcp.md](mcp.md#rate-limits-per-tool) |
 | `OMNIGENT_BOT_SESSION_QUOTA` | (none) | Sessions an account may start per 24 hours |
 
 Limits are per process and use in-process sliding windows.

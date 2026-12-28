@@ -1,4 +1,4 @@
-# DEPRECATED: do not install or spawn. Replaced by omnigent-reviewer (agent-configs/omnigent-reviewer.yaml, agent_id 3a5652c2f083c0622d00dc38755ba769).
+# Deprecated. Install the reviewer from agent-configs/omnigent-reviewer/.
 spec_version: 1
 name: reviewer
 description: >-

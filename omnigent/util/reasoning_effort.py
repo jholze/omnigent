@@ -12,6 +12,12 @@ EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ult
 EFFORT_VALUES = frozenset(EFFORT_ORDER)
 EFFORT_CLEAR_VALUES = frozenset({"default", "off", "reset"})
 
+#: Who chose a session's effort: Smart Routing, anything explicit, or nobody
+#: (a terminal reported the level it runs at by default).
+EFFORT_SOURCE_SMART_ROUTING = "smart_routing"
+EFFORT_SOURCE_CALLER = "caller"
+EFFORT_SOURCE_DEFAULT = "default"
+
 # Fold a value to a canonical one, but only where the target ladder lacks it:
 # ``validate_effort`` applies an alias only when the raw value is unsupported
 # but the canonical one is. On the SDK/Responses codex ladder (``CODEX_EFFORTS``,
@@ -254,6 +260,49 @@ def clamp_effort_for_model(
     if unsupported is not None and effort in unsupported:
         return resolved.fallback.get(key, effort)
     return effort
+
+
+def clamp_effort_to_target(
+    effort: object,
+    *,
+    harness: str | None,
+    model: str | None,
+    caps: ModelEffortCaps | None = None,
+) -> str | None:
+    """Fit *effort* to the harness and model a turn is about to run on.
+
+    Never raises: a value outside the harness ladder folds to its alias, else to
+    the next lower rung, and the model's cap applies last. ``None`` means "send
+    no effort", so the target keeps its own default.
+
+    :param effort: The recommended or stored effort, in any spelling.
+    :param harness: Harness the turn runs on, e.g. ``"codex"``. One this process
+        does not know has no ladder to check, so only the model's cap applies.
+    :param model: Model the turn runs on, e.g. ``"databricks-glm-5-2"``.
+    :param caps: Effort ceilings; ``None`` uses this deployment's.
+    :returns: An effort the target accepts, or ``None``.
+    """
+    if not isinstance(effort, str):
+        return None
+    value = effort.strip().lower()
+    if value not in EFFORT_VALUES:
+        return None
+    ladder = efforts_for_harness(harness)
+    supported = EFFORT_VALUES if ladder is None else ladder
+    if value not in supported:
+        value = EFFORT_ALIASES.get(value, value)
+    if value not in supported:
+        lower = [rung for rung in EFFORT_ORDER[: EFFORT_ORDER.index(value)] if rung in supported]
+        if not lower:
+            return None
+        value = lower[-1]
+    clamped = clamp_effort_for_model(value, model, caps=caps)
+    barred = (
+        model_effort_caps(caps).unsupported.get(_bare_model(model), frozenset())
+        if model is not None
+        else frozenset()
+    )
+    return clamped if clamped in supported and clamped not in barred else None
 
 
 def effort_for_model_switch(

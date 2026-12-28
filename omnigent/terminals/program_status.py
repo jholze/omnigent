@@ -365,8 +365,16 @@ def relay(path: Path, app: str, command: list[str]) -> int:
                 else:
                     unsent_input.extend(data)
             if unsent_input:
-                with contextlib.suppress(BlockingIOError):
+                try:
                     del unsent_input[: os.write(master, unsent_input)]
+                except BlockingIOError:
+                    pass
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    # The slave closed during a write. Keep draining its buffered output.
+                    stdin_open = False
+                    unsent_input.clear()
             if exit_status is None:
                 child, result = os.waitpid(pid, os.WNOHANG)
                 if child:

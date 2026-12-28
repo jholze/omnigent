@@ -87,7 +87,7 @@ _PY_EXACT_RE = re.compile(r"^[A-Za-z0-9._-]+(?:\[.*\])?==\d+(?:\.\d+)*$")
 _PY_RANGE_RE = re.compile(r"[><!~]|==\d+\.*\*")
 
 # Docker SHA-256 digest
-_DOCKER_DIGEST_RE = re.compile(r"@sha256:[a-fA-F0-9]{64}")
+_DOCKER_DIGEST_RE = re.compile(r"[^@\s]+@sha256:[a-fA-F0-9]{64}")
 
 
 def classify_npm_selector(selector: str) -> tuple[PinResult, str]:
@@ -143,7 +143,7 @@ def classify_docker_image(image: str) -> tuple[PinResult, str]:
     """Classify a Docker image reference."""
     if not image:
         return PinResult.REVIEW, "empty image reference"
-    if _DOCKER_DIGEST_RE.search(image):
+    if _DOCKER_DIGEST_RE.fullmatch(image):
         return PinResult.SAFE, "image pinned by SHA-256 digest"
     return PinResult.HIGH, "image tag (or no tag) can move to different image content"
 
@@ -168,7 +168,11 @@ def classify_command(command: str, args: list[str]) -> tuple[str, PinResult, str
     Inspect a stdio command+args tuple and return (selector, result, reason),
     or None if the runner is not a recognised package runner.
     """
-    if not command:
+    if (
+        not isinstance(command, str)
+        or not command
+        or not all(isinstance(arg, str) for arg in args)
+    ):
         return None
 
     cmd = Path(command).name.lower()
@@ -360,10 +364,12 @@ def _parse_mcp_json(
 ) -> list[Finding]:
     """Parse a .mcp.json / Claude Desktop-style JSON file."""
     try:
-        data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (json.JSONDecodeError, OSError):
         return []
 
+    if not isinstance(data, dict):
+        return []
     servers: dict[str, Any] = data.get("mcpServers", {})
     if not isinstance(servers, dict):
         return []

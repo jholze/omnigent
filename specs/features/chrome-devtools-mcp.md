@@ -39,3 +39,4 @@ credentialed remote services and was not used.
 - Added `omnigent/chrome_devtools_mcp.py`, the `chrome_devtools` tool group and the runner hook.
 - Vendored five official skills at `chrome-devtools-mcp@1.16.0` with `scripts/sync_chrome_devtools_skills.py`.
 - Added `docs/chrome-devtools-mcp.md` and tests in `tests/test_chrome_devtools_mcp.py`.
+- The server drops a `chrome_devtools` opt-out from bundles sent to runners and hosts that do not know the group (`NEGOTIATED_TOOL_GROUPS`).

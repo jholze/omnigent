@@ -262,6 +262,22 @@ def local_single_user_enabled() -> bool:
     return env_var_is_truthy(_LOCAL_SINGLE_USER_ENV)
 
 
+def canonical_owner(user_id: str | None) -> str | None:
+    """The owner a project's rows are kept under: its owner, or the local
+    user on a single-user server.
+
+    Creation and deletion both need the same person, and an owner-less
+    (local-server) project keeps its rows under the reserved local user,
+    never under nobody.
+
+    :param user_id: The project's owner, or ``None`` when it has none.
+    :returns: The owner to write and to look up rows by.
+    """
+    if user_id is None and local_single_user_enabled():
+        return RESERVED_USER_LOCAL
+    return user_id
+
+
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -808,6 +824,7 @@ class UnifiedAuthProvider(AuthProvider):
 
 
 _NOT_AN_AGENT_TOKEN = object()
+_AGENT_PRINCIPAL_KEY = "omnigent.resolved_agent_principal"
 
 
 def _bearer_token(request: HTTPConnection) -> str | None:
@@ -828,10 +845,23 @@ def _agent_account_principal(request: HTTPConnection) -> str | object | None:
     ``/v1/chat/*``. An in-process call marked on the ASGI scope (never via a
     header) authenticates on any path and returns the owner as the effective
     principal, narrowed by the account's project allow-list when it has one.
-    The actor, owner, and allow-list are re-read from the account row on every
-    call. A deactivated or deleted owner, or an unknown or revoked token,
-    is ``None`` (401).
+    Authentication and project checks share one snapshot per ASGI request.
+    A deactivated or deleted owner, or an unknown or revoked token, is
+    ``None`` (401).
     """
+    inprocess = request.scope.get("mcp_inprocess") is True
+    identity = request.scope.get(_AGENT_PRINCIPAL_KEY)
+    if isinstance(identity, tuple) and identity[0] == inprocess:
+        return identity[1]
+    principal = _resolve_agent_account_principal(request, inprocess)
+    if principal is not _NOT_AN_AGENT_TOKEN:
+        request.scope[_AGENT_PRINCIPAL_KEY] = (inprocess, principal)
+    return principal
+
+
+def _resolve_agent_account_principal(
+    request: HTTPConnection, inprocess: bool
+) -> str | object | None:
     from omnigent.server.agent_account_tokens import (
         agent_token_path_allowed,
         hash_agent_token,
@@ -841,7 +871,6 @@ def _agent_account_principal(request: HTTPConnection) -> str | object | None:
     token = _bearer_token(request)
     if token is None or not is_agent_token(token):
         return _NOT_AN_AGENT_TOKEN
-    inprocess = request.scope.get("mcp_inprocess") is True
     if not inprocess and not agent_token_path_allowed(request.url.path):
         return None
     app = request.scope.get("app")
@@ -867,6 +896,8 @@ def _agent_account_principal(request: HTTPConnection) -> str | object | None:
     # enforced per request by AgentProjectScopeMiddleware and the session checks.
     project_ids = getattr(account, "project_ids", None)
     request.scope["mcp_project_scope"] = tuple(project_ids) if project_ids is not None else None
+    request.scope["mcp_preset"] = getattr(account, "mcp_preset", None)
+    request.scope["mcp_token_version"] = getattr(account, "secret_version", None)
     if inprocess:
         request.scope["mcp_effective_principal"] = account.owner_id
         return account.owner_id

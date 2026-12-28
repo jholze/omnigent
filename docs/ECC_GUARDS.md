@@ -27,7 +27,7 @@ unattended:
 | `git -c core.hooksPath=…` global option | `git -c core.hooksPath=/dev/null commit` |
 | `git config [--global/--local/--system] core.hooksPath` | `git config core.hooksPath /evil` |
 | `git config --unset core.hooksPath` | (removes hooks protection) |
-| `GIT_CONFIG_KEY_N=core.hooksPath` environment variable | `GIT_CONFIG_KEY_0=core.hooksPath … git commit` |
+| `core.hooksPath` in `GIT_CONFIG_KEY_N` or `GIT_CONFIG_PARAMETERS` | `GIT_CONFIG_KEY_0=core.hooksPath … git commit` |
 
 Covered subcommands for `--no-verify`: **commit**, **push**, **merge**,
 **rebase**, **cherry-pick**, **am**.
@@ -46,12 +46,9 @@ This aligns with the repository's own CLAUDE.md rule: "Never pass
 
 ### Limitations
 
-- Abbreviated `--no-verify` prefixes (`--no-veri`) that git accepts are **not**
-  detected. The full flag `--no-verify` must appear in the command text.
-- `GIT_CONFIG_*` overrides are only detected when at least one token in the
-  segment matches `GIT_CONFIG_KEY_N=core.hooksPath`. An obfuscated form such
-  as `eval "GIT_CONFIG_KEY_0=core.hooksPath git commit"` is not detected
-  (the `eval` path is already R2 or R3 as an unresolved invocation).
+- Other `GIT_*` overrides (`GIT_CONFIG_GLOBAL`, `GIT_DIR`, `diff.external` in
+  `GIT_CONFIG_KEY_N`) are R2 (`r2.command_environment`), also when the config
+  they point to sets `core.hooksPath`.
 - `git config --remove-section core` is **not** blocked; it removes the entire
   `[core]` section and is too coarse to attribute reliably to hook bypass.
 

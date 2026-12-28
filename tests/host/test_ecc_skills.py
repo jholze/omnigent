@@ -1,8 +1,14 @@
 """ECC-adapted skills load correctly with valid frontmatter and attribution."""
 
+import json
+import re
 from pathlib import Path
 
 import pytest
+from jsonschema import validate
+
+from omnigent.tools.builtins.spawn import SysSessionCreateTool
+from omnigent.tools.builtins.timer import SysTimerSetTool
 
 SKILLS_DIR = Path(__file__).parent.parent.parent / "omnigent" / "resources" / "skills"
 
@@ -118,3 +124,18 @@ def test_ecc_skills_names() -> None:
     # Check all ECC skills are present
     for skill in expected_names:
         assert skill in actual_dirs, f"ECC skill {skill} not found in {SKILLS_DIR}"
+
+
+@pytest.mark.parametrize(
+    ("skill_name", "example_heading", "tool"),
+    [
+        ("canary-watch", "Integration with Omnigent", SysTimerSetTool()),
+        ("santa-method", "Working Example in Omnigent", SysSessionCreateTool()),
+    ],
+)
+def test_ecc_skill_tool_example_matches_runtime_schema(skill_name, example_heading, tool) -> None:
+    skill = (SKILLS_DIR / skill_name / "SKILL.md").read_text(encoding="utf-8")
+    section = skill.split(f"## {example_heading}\n", 1)[1].split("\n## ", 1)[0]
+    example = re.search(r"^```json\n(.+?)\n```$", section, re.MULTILINE | re.DOTALL)
+    assert example is not None
+    validate(json.loads(example[1]), tool.get_schema()["function"]["parameters"])

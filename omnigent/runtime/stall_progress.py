@@ -317,17 +317,17 @@ def observe_published_event(
             clock.pending_recovered = True
 
 
-def drain_pending_publishes() -> list[tuple[str, dict[str, Any]]]:
-    """Take queued recovery events and tell the listener once per session."""
+def drain_pending_publishes(session_id: str | None = None) -> list[tuple[str, dict[str, Any]]]:
+    """Take queued recoveries for one session, or all sessions in this workspace."""
     listener = _recovered_listener
     with _lock:
         queued: list[tuple[str, int]] = []
-        for session_id in _clocks:
-            clock = _clocks.get(session_id)
+        for candidate in (session_id,) if session_id is not None else _clocks:
+            clock = _clocks.get(candidate)
             if clock is None or not clock.pending_recovered:
                 continue
             clock.pending_recovered = False
-            queued.append((session_id, clock.pending_anchor_ms))
+            queued.append((candidate, clock.pending_anchor_ms))
     events: list[tuple[str, dict[str, Any]]] = []
     for session_id, anchor_ms in queued:
         if listener is not None:

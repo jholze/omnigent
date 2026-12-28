@@ -45,27 +45,6 @@ function pressesControl(control: Element, target: EventTarget | null): boolean {
 const CARD_LAYERS =
   '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
 
-/**
- * Whether a batch of DOM records changed anything besides the cards' armed marker. React 19
- * rewrites a radio's name and type (dropping, then restoring them) on every render; an
- * attribute that ends the batch with the value it started with is no change.
- */
-function changedSomething(records: MutationRecord[], cards: Element | null): boolean {
-  const first = new Map<Node, Map<string, string | null>>();
-  for (const record of records) {
-    if (record.type !== "attributes" || !record.attributeName) return true;
-    if (record.target === cards) continue;
-    const seen = first.get(record.target) ?? new Map<string, string | null>();
-    if (!seen.has(record.attributeName)) seen.set(record.attributeName, record.oldValue);
-    first.set(record.target, seen);
-  }
-  for (const [target, seen] of first) {
-    if (!(target instanceof Element)) return true;
-    for (const [name, oldValue] of seen) if (target.getAttribute(name) !== oldValue) return true;
-  }
-  return false;
-}
-
 /** Host-owned approval UI for a space's pending session, beside the element the space named. */
 export function SpacePendingInputPopover({
   spaceName,
@@ -194,11 +173,25 @@ export function SpacePendingInputPopover({
       typeof MutationObserver === "undefined"
         ? null
         : new MutationObserver((records) => {
+            const seen = new Map<Node, Set<string>>();
             if (
-              records.some(
-                (record) => record.type !== "attributes" || record.target !== cardsRef.current,
-              ) &&
-              changedSomething(records, cardsRef.current)
+              records.some((record) => {
+                if (record.type !== "attributes") return true;
+                if (record.target === cardsRef.current) return false;
+                // Compare the first value: an attribute may be rewritten and restored in one batch.
+                const key = JSON.stringify([record.attributeNamespace, record.attributeName]);
+                const attributes = seen.get(record.target) ?? new Set<string>();
+                if (attributes.has(key)) return false;
+                attributes.add(key);
+                seen.set(record.target, attributes);
+                return (
+                  record.oldValue !==
+                  (record.target as Element).getAttributeNS(
+                    record.attributeNamespace,
+                    record.attributeName!,
+                  )
+                );
+              })
             )
               rearm();
           });

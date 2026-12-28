@@ -124,6 +124,23 @@ class FallbackDecision(ExecutorEvent):
     item: dict[str, str | bool]
 
 
+# FR-007
+@dataclass
+class QuotaSignal(ExecutorEvent):
+    """Provider-reported quota usage: numbers only, never the raw payload.
+
+    Not model progress, so it does not refresh the idle watchdog.
+
+    :param pool: Quota pool the usage belongs to, e.g. ``"codex"``.
+    :param used_percent: Highest used percentage across the reported windows.
+    :param resets_at: Epoch seconds when that window resets, or ``None``.
+    """
+
+    pool: str
+    used_percent: float
+    resets_at: float | None = None
+
+
 @dataclass
 class ExecutorWait(ExecutorEvent):
     """A checked external prerequisite is still pending before input delivery.
@@ -302,6 +319,17 @@ class CompactionComplete(ExecutorEvent):
     token_count: int
     model: str | None = None
     compacted_messages: CompactedMessages | None = None
+
+
+@dataclass
+class ModelOptionsReported(ExecutorEvent):
+    """The models the agent itself offers in this session, for the model picker.
+
+    :param models: One row per model, ``{"id", "displayName", "isDefault"}``;
+        ``isDefault`` marks the model a reset returns to.
+    """
+
+    models: list[dict[str, object]]
 
 
 @dataclass

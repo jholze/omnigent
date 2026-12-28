@@ -75,6 +75,7 @@ def test_plugin_events_replace_text_counts() -> None:
         {"event": "report", "outcome": "passed", "nodeid": "t.py::a"},
         {"event": "report", "outcome": "errors", "nodeid": "t.py::b"},
         {"event": "report", "outcome": "bogus"},
+        {"event": "report", "outcome": []},
     ]
     for event in events:
         progress.feed_plugin_event(json.dumps(event))
@@ -84,3 +85,13 @@ def test_plugin_events_replace_text_counts() -> None:
     assert (progress.passed, progress.errors, progress.total) == (1, 1, 4)
     assert progress.first_failure == "t.py::b"
     assert progress.percent == 50
+
+
+def test_out_of_range_text_progress_stays_valid() -> None:
+    assert _feed([". [101%]"]).percent == 100
+
+
+def test_final_counts_ignore_delayed_plugin_reports() -> None:
+    progress = _feed(["1 failed, 1 error in 0.2s"])
+    assert not progress.feed_plugin_event('{"event":"report","outcome":"passed"}')
+    assert (progress.done, progress.failed, progress.errors) == (2, 1, 1)

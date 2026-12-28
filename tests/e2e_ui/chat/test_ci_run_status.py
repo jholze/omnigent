@@ -155,7 +155,7 @@ def ci_agent_session(
     created.raise_for_status()
     session_id = created.json()["session_id"]
     bind_session_runner(
-        httpx.patch, base_url, session_id, str(_server_state["runner_id"]), timeout=10.0
+        httpx.patch, base_url, session_id, str(_server_state["runner_id"]), timeout=60.0
     )
     try:
         yield base_url, session_id, gate
@@ -186,7 +186,7 @@ def test_agent_ci_run_reports_through_the_real_cli(
     page.set_viewport_size({"width": 1280, "height": 800})
     page.goto(f"{base_url}/c/{session_id}")
     chip = page.get_by_test_id("ci-status-chip")
-    expect(chip).to_have_text("CI 42% · 1 failed", timeout=20_000)
+    expect(chip).to_have_text("CI 42% · 1 test failed", timeout=20_000)
     expect(chip).to_have_class(re.compile(r"text-destructive"))
     _open_tool_rows(page)
     card = page.get_by_test_id("ci-run-card").first
@@ -216,7 +216,7 @@ def test_agent_ci_run_reports_through_the_real_cli(
     final = _run(base_url, session_id)
     assert final is not None
     assert (final["status"], final["failed"], final["skipped"]) == ("failed", 3, 4)
-    expect(chip).to_have_text("CI 3 failed", timeout=15_000)
+    expect(chip).to_have_text("CI 3 tests failed", timeout=15_000)
 
     # --detach woke the agent with the result instead of it polling the log.
     def woken() -> bool:

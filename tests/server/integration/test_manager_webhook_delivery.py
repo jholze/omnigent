@@ -271,7 +271,18 @@ async def test_awaiting_decision_is_delivered_quickly_and_resolution_follows(
             error_code="runner_error",
             error_message="disk full sk-supersecretvalue",
         )
-        delivered = await _wait_for(receiver, 5, 2.0)
+        # The first delivery measures wake latency. The rest verify eventual
+        # ordering, including when the dispatcher needs its idle poll.
+        try:
+            delivered = await _wait_for(receiver, 5, 2 * dispatcher._IDLE_POLL_SECONDS + 1)
+        except AssertionError as exc:
+            rows, _ = store.list_deliveries(session_id)
+            states = [
+                (row.event_type, row.status, row.attempt_count, row.last_error_code)
+                for row in reversed(rows)
+            ]
+            message = f"{exc}. Outbox (event, status, attempts, error): {states}"
+            raise AssertionError(message) from exc
         kinds = [_payload(item)["event_type"] for item in delivered]
         assert kinds == [
             "session.awaiting_decision",

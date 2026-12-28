@@ -46,3 +46,28 @@ describe("CiRunCard", () => {
     expect(screen.getByRole("status")).toHaveTextContent("unit passed");
   });
 });
+
+it.each(["failed", "errors"] as const)("overrides legacy passed status with %s", (field) => {
+  render(<CiRunCard run={ciRun({ status: "passed", [field]: 1 })} />);
+  expect(screen.getByTestId("ci-status-tag")).toHaveTextContent("Failed");
+  expect(screen.getByTestId("ci-progress-fill").className).toContain("bg-destructive");
+});
+
+it.each(["passed", "no_tests"] as const)("shows empty %s without progress", (status) => {
+  render(<CiRunCard run={ciRun({ status, passed: 0, skipped: 0, percent: 100 })} />);
+  expect(screen.getByTestId("ci-status-tag")).toHaveTextContent("No tests reported");
+  expect(screen.queryByRole("progressbar")).toBeNull();
+});
+
+it("caps the bar and badge until exit and exposes the command", () => {
+  render(<CiRunCard run={ciRun({ percent: 100, command: "pytest -q" })} />);
+  expect(screen.getByTitle("pytest -q")).toHaveTextContent("unit");
+  expect(screen.getByTestId("ci-status-tag")).toHaveTextContent("99%");
+  expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "99");
+});
+
+it("stops elapsed time at the last heartbeat", () => {
+  render(<CiRunCard run={ciRun({ status: "stalled", finishedAt: 1060 })} />);
+  expect(screen.getByTestId("ci-status-tag")).toHaveTextContent("Stalled");
+  expect(screen.getByText("1m00s")).toBeInTheDocument();
+});

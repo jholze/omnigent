@@ -14,6 +14,8 @@ from typing import Literal
 
 import httpx
 
+from omnigent.server_rejection import send_waiting_out_rate_limits
+
 SESSION_SERVER_ENV = "RUNNER_SERVER_URL"
 NOT_CONNECTED = "NOT CONNECTED"
 # A server that keeps failing is given up on, so reports do not stall the run.
@@ -79,7 +81,9 @@ class SessionReporter:
     def check(self) -> bool:
         """Read the session once, so a wrong server or missing login shows before the run."""
         try:
-            self.client.get(f"/v1/sessions/{self.session_id}").raise_for_status()
+            send_waiting_out_rate_limits(
+                lambda: self.client.get(f"/v1/sessions/{self.session_id}"), method="GET"
+            ).raise_for_status()
         except httpx.HTTPError as exc:
             self.error = _describe(exc)
             # A wrong server or missing login will not fix itself; a timeout might.
@@ -93,9 +97,12 @@ class SessionReporter:
             self.lost += 1
             return False
         try:
-            self.client.post(
-                f"/v1/sessions/{self.session_id}/events",
-                json={"type": event_type, "data": data},
+            send_waiting_out_rate_limits(
+                lambda: self.client.post(
+                    f"/v1/sessions/{self.session_id}/events",
+                    json={"type": event_type, "data": data},
+                ),
+                method="POST",
             ).raise_for_status()
         except httpx.HTTPError as exc:
             self.lost += 1

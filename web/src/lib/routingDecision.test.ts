@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
+  fallbackDecisionTitle,
+  fallbackEndStateText,
   harnessDisplayLabel,
   isSessionScopedDecision,
   routingExtras,
@@ -183,5 +185,48 @@ describe("harnessDisplayLabel", () => {
     expect(harnessDisplayLabel(null)).toBeNull();
     expect(harnessDisplayLabel(undefined)).toBeNull();
     expect(harnessDisplayLabel("  ")).toBeNull();
+  });
+});
+
+// FR-018
+describe("provider fallback decisions", () => {
+  it("reads the skip flag and names the exhausted chain", () => {
+    const skipped = routingExtrasFromWire({
+      router_source: "fallback",
+      reason: "credit",
+      from_target: "primary/small",
+      would_switch_to: "reserve/small",
+      skipped_before_request: true,
+    });
+    expect(skipped).toMatchObject({
+      reason: "credit",
+      fromTarget: "primary/small",
+      wouldSwitchTo: "reserve/small",
+      skippedBeforeRequest: true,
+    });
+    expect(routingExtras(skipped)).toEqual(skipped);
+    expect(fallbackDecisionTitle(true, skipped)).toBe("Provider switched");
+    const exhausted = routingExtrasFromWire({ reason: "credit", from_target: "reserve/small" });
+    expect(fallbackDecisionTitle(false, exhausted)).toBe("No provider left · credit");
+    expect(fallbackDecisionTitle(false, skipped)).toBe("Fallback preview");
+  });
+
+  // AC-14
+  it("says how a turn without a provider ends", () => {
+    const waiting = routingExtrasFromWire({
+      reason: "credit",
+      end_state: "wait",
+      resume_at: "2026-12-26T14:05:00+00:00",
+    });
+    expect(routingExtras(waiting)).toEqual(waiting);
+    expect(fallbackEndStateText(waiting)).toMatch(/^Continues automatically at .*26.*:05/);
+    expect(fallbackEndStateText({ endState: "wait" })).toBe("Continues automatically.");
+    expect(fallbackEndStateText({ endState: "ask" })).toContain("Choose another model");
+    expect(fallbackEndStateText({ endState: "stop" })).toContain("Stopped");
+    expect(fallbackEndStateText({ reason: "credit" })).toBeNull();
+    expect(routingExtrasFromWire({ end_state: "later" })).toEqual({});
+    expect(fallbackDecisionTitle(false, { ...waiting, wouldSwitchTo: "reserve/small" })).toBe(
+      "Turn stopped · credit",
+    );
   });
 });

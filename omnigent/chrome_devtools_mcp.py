@@ -88,8 +88,8 @@ def project_opted_out(workspace: Path | None) -> bool:
     return False
 
 
-# Built-in headless agents that never browse. Their bundle is served to older runners that reject
-# unknown tool groups, so the group cannot be turned off in YAML; the runner skips them by name.
+# Built-in headless agents that never browse. The runner skips them by name, so their bundle
+# names no tool group that an older runner's parser would refuse.
 NO_BROWSER_AGENT_NAMES = frozenset({"proactive"})
 
 

@@ -487,7 +487,9 @@ async def test_resume_effort_update_times_out_and_closes_client(
             bridge_dir=tmp_path,
         )
     )
-    done, _ = await asyncio.wait({task}, timeout=0.5)
+    # The outer watchdog also covers worker-thread config reads and CI scheduling.
+    # Each mocked handshake still stalls forever unless its own 10 ms deadline fires.
+    done, _ = await asyncio.wait({task}, timeout=10)
     if not done:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

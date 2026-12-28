@@ -205,6 +205,55 @@ async def test_session_new_success_skips_authenticate_despite_auth_methods() -> 
 
 
 @pytest.mark.asyncio
+async def test_reset_returns_to_the_agents_starting_model_without_a_configured_one() -> None:
+    """A builtin row with no launch or default model resets to the agent's own model."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_session_models(
+        {"currentModelId": "a", "availableModels": [{"modelId": "a"}, {"modelId": "b"}]}
+    )
+    ex._initial_model = "a"
+    switches: list[str] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        switches.append(params["modelId"])
+        return {"result": {}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_model_override("sid", "b")
+    await ex._apply_model_override("sid", None)
+    assert switches == ["b", "a"]
+    assert [row["id"] for row in ex._model_options() if row["isDefault"]] == ["a"]
+
+
+def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
+    """An agent with only a ``model`` config option still fills the picker."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "fast",
+                "options": [
+                    {
+                        "group": "g1",
+                        "name": "Group",
+                        "options": [{"value": "fast", "name": "Fast"}],
+                    },
+                    {"value": "large"},
+                ],
+            }
+        ]
+    )
+    ex._initial_model = ex._active_model
+    # A later update that omits ``options`` keeps the list.
+    ex._note_config_options([{"id": "model", "currentValue": "fast"}])
+    assert ex._model_options() == [
+        {"id": "fast", "displayName": "Fast", "isDefault": True},
+        {"id": "large", "displayName": "large", "isDefault": False},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_initialize_skips_authenticate_without_auth_methods() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     calls: list[str] = []
@@ -886,6 +935,14 @@ def test_claimed_completion_frame_emits_no_spurious_parent_card() -> None:
                 "title": "omnigent: sys session get info",
                 "rawInput": {"session_id": ""},
                 "_meta": {"goose": {"toolCall": {"toolName": "omnigent__sys_session_get_info"}}},
+            },
+            True,
+        ),
+        (
+            {
+                "name": "mcp_omnigent_sys_session_get_info",
+                "title": "Run mcp_omnigent_sys_session_get_info",
+                "rawInput": {"toolSummary": "Get session info"},
             },
             True,
         ),
@@ -3114,8 +3171,8 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
 
 # AC-2
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_acp_capacity_error_is_transient(enabled):
+@pytest.mark.parametrize("enabled, binding", [(False, False), (True, False), (False, True)])
+async def test_acp_capacity_error_is_transient(enabled, binding):
     from omnigent.server.model_availability import classify_failure
 
     executor = AcpExecutor(
@@ -3124,10 +3181,17 @@ async def test_acp_capacity_error_is_transient(enabled):
     executor._proc = Mock(returncode=None)
     executor._initialized = True
     executor._session_id = "acp-session"
+    if binding:
+        executor._fallback = Mock()
 
     async def send(message):
         executor._pending[message["id"]].set_result(
-            {"error": {"message": "429 resource-exhausted / model at capacity"}}
+            {
+                "error": {
+                    "message": "429 resource-exhausted / model at capacity",
+                    "data": {"retry_after": 15, "status_code": 429},
+                }
+            }
         )
 
     executor._send = send
@@ -3137,7 +3201,9 @@ async def test_acp_capacity_error_is_transient(enabled):
     ]
     error = events[-1]
     assert isinstance(error, ExecutorError) and error.retryable
-    assert error.code == ("transient_upstream_error" if enabled else None)
+    assert error.code == ("transient_upstream_error" if enabled or binding else None)
+    assert error.retry_after == (15 if enabled or binding else None)
+    assert error.status_code == (429 if enabled or binding else None)
     assert classify_failure(error.message) == "rate_limit"
 
 
@@ -3230,6 +3296,64 @@ async def test_acp_rebind_and_recover(monkeypatch, fault, partial):
     await turn()
     await turn()
     assert calls[-2:] == ["first", "first"]
+
+
+# FR-005 (quota pre-check) A primary the server knows is exhausted gets no request.
+@pytest.mark.asyncio
+async def test_acp_precheck_starts_on_the_next_chain_entry(monkeypatch):
+    from omnigent.fallback import configure_acp_fallback
+    from omnigent.inner.executor import ExecutorConfig, FallbackDecision
+
+    env = {"HARNESS_ACP_OMNIGENT_MCP": "0"}
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "other"}]
+    configure_acp_fallback(
+        {
+            "fallback": {"enabled": True, "chains": {"pool": chain}},
+            "acp": {
+                "agents": [
+                    {"name": "reserve", "command": "alternate", "model": "other"}
+                    | {"omnigent_mcp": False}
+                ]
+            },
+        },
+        env,
+        "primary",
+        "small",
+    )
+    executor = AcpExecutor(
+        AcpAgentConfig(
+            command="first",
+            name="primary",
+            omnigent_mcp=False,
+            fallback_enabled=True,
+            fallback_plan=env["HARNESS_ACP_FALLBACK_PLAN"],
+        )
+    )
+    calls = []
+
+    finished = []
+
+    async def attempt(self, *args):
+        calls.append(self._config.command)
+        try:
+            yield TurnComplete(response="ok")
+        finally:
+            finished.append(self._config.command)
+
+    monkeypatch.setattr(AcpExecutor, "_attempt", attempt)
+    health = [{"provider": "primary", "model": "small", "reason": "credit", "open_for_s": 900}]
+    turn = executor.run_turn([], [], "", ExecutorConfig(extra={"provider_health": health}))
+    try:
+        decision = await anext(turn)
+        assert isinstance(decision, FallbackDecision)
+        assert decision.item["skipped_before_request"] and decision.item["reason"] == "credit"
+    finally:
+        await turn.aclose()
+    assert calls == ["alternate"]
+    assert finished == ["alternate"]
+    # The server reset the row: the next turn starts on the primary again.
+    [_ async for _ in executor.run_turn([], [], "", ExecutorConfig(extra={"provider_health": []}))]
+    assert calls == ["alternate", "first"]
 
 
 # AC-1, AC-11

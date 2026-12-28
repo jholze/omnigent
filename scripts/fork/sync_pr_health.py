@@ -1,6 +1,6 @@
 """Classify the open upstream-sync PR for ``scripts/fork/upstream-sync.sh``.
 
-Reads ``gh pr list --json number,headRefName,createdAt,mergeable,
+Reads ``gh pr list --json number,headRefName,isCrossRepository,createdAt,mergeable,
 statusCheckRollup,url`` on stdin. When a ``sync/upstream-*`` PR is open, prints
 one line ``<state>\\t<summary>\\t<pr json>`` for the oldest one, where state is
 ``blocked`` (older than the stale limit, conflicting, or a required check
@@ -55,7 +55,12 @@ def classify(
     :param required: Check names that block a merge.
     :returns: ``(state, summary, details)`` or ``None`` when no sync PR is open.
     """
-    sync = [p for p in prs if str(p.get("headRefName", "")).startswith("sync/upstream")]
+    sync = [
+        pr
+        for pr in prs
+        if not pr.get("isCrossRepository")
+        and str(pr.get("headRefName", "")).startswith("sync/upstream-")
+    ]
     if not sync:
         return None
     pr = min(sync, key=lambda p: (p.get("createdAt") or "", p.get("number") or 0))

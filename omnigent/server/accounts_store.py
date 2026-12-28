@@ -28,6 +28,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import (
     SqlAccountToken,
+    SqlAgent,
     SqlConnection,
     SqlConversationMetadata,
     SqlDeviceGrant,
@@ -35,8 +36,11 @@ from omnigent.db.db_models import (
     SqlGoogleIdentityLink,
     SqlHost,
     SqlInboxItem,
+    SqlMcpToolSignal,
+    SqlMemory,
     SqlPreference,
     SqlProject,
+    SqlProjectShare,
     SqlScheduledTask,
     SqlSessionPermission,
     SqlUser,
@@ -47,7 +51,9 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import (
     decode_account_token_kind,
     encode_account_token_kind,
+    encode_agent_kind,
     encode_device_grant_status,
+    encode_memory_actor_type,
     encode_scheduled_task_state,
 )
 from omnigent.db.keyset import keyset_after
@@ -106,6 +112,16 @@ def _linked_email_owner(session: Session, email: str) -> str | None:
             SqlGoogleIdentityLink.email == email.strip().lower(),
         )
     ).scalar_one_or_none()
+
+
+def _drop_google_link(session: Session, user_id: str) -> None:
+    """Remove the Google link of *user_id* before the username gets a new account."""
+    session.execute(
+        delete(SqlGoogleIdentityLink).where(
+            SqlGoogleIdentityLink.workspace_id == current_workspace_id(),
+            SqlGoogleIdentityLink.user_id == user_id,
+        )
+    )
 
 
 def _insert_google_link(
@@ -218,19 +234,7 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
         )
         .values(state=encode_scheduled_task_state("deleted"), next_run_at=None, updated_at=now)
     )
-    session.execute(
-        update(SqlDeviceGrant)
-        .where(
-            SqlDeviceGrant.workspace_id == workspace_id,
-            SqlDeviceGrant.user_id == user_id,
-            SqlDeviceGrant.status != encode_device_grant_status("revoked"),
-        )
-        .values(
-            status=encode_device_grant_status("revoked"),
-            refresh_token_hash=None,
-            prev_refresh_token_hash=None,
-        )
-    )
+    revoke_device_grants(session, user_id)
     from omnigent.stores.host_store import delete_host_in_session
 
     hosts = (
@@ -248,6 +252,81 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
     )
     for host in hosts:
         delete_host_in_session(session, host)
+    _release_username(session, user_id)
+
+
+def revoke_device_grants(session: Session, user_id: str) -> int:
+    """Revoke the device sign-ins of *user_id*, returning how many were not revoked yet."""
+    result = cast(
+        CursorResult[tuple[object]],
+        session.execute(
+            update(SqlDeviceGrant)
+            .where(
+                SqlDeviceGrant.workspace_id == current_workspace_id(),
+                SqlDeviceGrant.user_id == user_id,
+                SqlDeviceGrant.status != encode_device_grant_status("revoked"),
+            )
+            .values(
+                status=encode_device_grant_status("revoked"),
+                refresh_token_hash=None,
+                prev_refresh_token_hash=None,
+            )
+        ),
+    )
+    return result.rowcount or 0
+
+
+def _release_username(session: Session, user_id: str) -> None:
+    """Leave nothing under *user_id* that its next holder could use or read.
+
+    The user's agents lose their owner instead of being deleted, as other people's
+    sessions may still run them; only an admin can change them then. Memories kept in
+    another backend are not reached.
+    """
+    drop_access_by_name(session, user_id)
+    session.execute(
+        delete(SqlMcpToolSignal).where(
+            SqlMcpToolSignal.workspace_id == current_workspace_id(),
+            SqlMcpToolSignal.owner_key == user_id,
+        )
+    )
+    session.execute(
+        delete(SqlMemory).where(
+            SqlMemory.workspace_id == current_workspace_id(),
+            SqlMemory.actor_type == encode_memory_actor_type("user"),
+            SqlMemory.actor_id == user_id,
+        )
+    )
+    session.execute(
+        update(SqlAgent)
+        .where(
+            SqlAgent.workspace_id == current_workspace_id(),
+            SqlAgent.kind == encode_agent_kind("user"),
+            SqlAgent.created_by == user_id,
+        )
+        .values(created_by=None)
+    )
+
+
+def drop_access_by_name(session: Session, user_id: str) -> None:
+    """Drop what names *user_id* only by username: agent accounts, chats, project shares."""
+    from omnigent.stores.chat_store.sqlalchemy_store import release_principal_chats
+
+    _revoke_agent_accounts(session, user_id)
+    release_principal_chats(session, user_id)
+    session.execute(
+        delete(SqlProjectShare).where(
+            SqlProjectShare.workspace_id == current_workspace_id(),
+            SqlProjectShare.user_id == user_id,
+        )
+    )
+
+
+def _revoke_agent_accounts(session: Session, user_id: str) -> None:
+    """Revoke the agent accounts *user_id* owns."""
+    from omnigent.stores.chat_store.sqlalchemy_store import revoke_owner_agent_accounts
+
+    revoke_owner_agent_accounts(session, user_id)
 
 
 def _carry_registration_work(session: Session, user_id: str, *, old: str, new: str) -> None:
@@ -409,6 +488,8 @@ class SqlAlchemyAccountStore:
                     "A deleted account's Inbox items are still being removed. Try again.",
                     code=ErrorCode.CONFLICT,
                 )
+            _drop_google_link(session, user_id)
+            _release_username(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = is_admin
             row.password_hash = password_hash
@@ -615,10 +696,13 @@ class SqlAlchemyAccountStore:
         the user's ``session_permissions`` rows, marks their scheduled
         tasks ``deleted`` (so the scheduler never fires them again),
         revokes their device/refresh grants (so no further access tokens
-        can be minted), and deletes or tombstones their hosts (so an
-        unattended run has nowhere to land). Because everything shares
-        one transaction, a partial failure rolls back the whole delete
-        rather than leaving authority behind. After it commits, the
+        can be minted) and their agent accounts, takes them out of chats
+        and project shares, deletes their memories in this database, leaves
+        their agents without an owner, and deletes or
+        tombstones their hosts (so an unattended run has nowhere to
+        land). Because everything shares one transaction, a partial
+        failure rolls back the whole delete rather than leaving
+        authority behind. After it commits, the
         scheduled task grants the user held, those on their tasks, saved
         workflows and Inbox items are deleted in bounded batches, and then their
         spaces when :meth:`attach_spaces` was called.
@@ -967,6 +1051,8 @@ class SqlAlchemyAccountStore:
             existing = lock_account(session, user_id)
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
+            _drop_google_link(session, user_id)
+            _release_username(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = False
             row.password_hash = None
@@ -1012,6 +1098,7 @@ class SqlAlchemyAccountStore:
         """Attach a Google subject to ``user_id``. Returns ok or conflict."""
 
         def write(session: Session) -> str:
+            require_active_account(session, user_id)
             return _insert_google_link(session, issuer, subject, user_id, email)
 
         try:
@@ -1084,6 +1171,8 @@ class SqlAlchemyAccountStore:
             existing = lock_account(session, email)
             if existing is not None and existing.deleted_at is None:
                 return "conflict"
+            _drop_google_link(session, email)
+            _release_username(session, email)
             row = existing or SqlUser(id=email)
             row.is_admin = False
             row.password_hash = None
@@ -1124,6 +1213,7 @@ class SqlAlchemyAccountStore:
         """
 
         def write(session: Session) -> str:
+            require_active_account(session, user_id)
             link = session.execute(
                 select(SqlGoogleIdentityLink).where(
                     SqlGoogleIdentityLink.workspace_id == current_workspace_id(),

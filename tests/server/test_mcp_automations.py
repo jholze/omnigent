@@ -55,6 +55,7 @@ from tests.server.chat_testkit import (
     create_account,
     ensure_live_user,
     headers_for,
+    result_json,
     rpc,
     tools_call,
 )
@@ -168,7 +169,7 @@ def _ok(response: httpx.Response) -> Any:
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
         return structured
-    return json.loads(result["content"][0]["text"])
+    return result_json(result)
 
 
 def _fail(response: httpx.Response) -> dict[str, Any]:
@@ -338,7 +339,10 @@ async def test_ac_aut_004_get_shared_automation_is_viewer_with_owner_name(
     )
     assert granted.status_code == 200, granted.text
 
-    task = _ok(await _call(client, "automation_get", {"automation_id": shared["id"]}))
+    response = await _call(client, "automation_get", {"automation_id": shared["id"]})
+    text = _result(response)["content"][0]["text"]
+    assert text.startswith("UNTRUSTED CONTENT")  # another user's prompt
+    task = _ok(response)
 
     assert task["id"] == shared["id"]
     assert task["viewer_role"] == "viewer"
@@ -742,6 +746,30 @@ async def test_ac_aut_023_run_now_on_paused_task_returns_202_payload_and_records
     assert payload["id"] == task["id"]
     runs = _ok(await _call(client, "automation_runs_list", {"automation_id": task["id"]}))["runs"]
     assert [run["id"] for run in runs] == [payload["run_id"]]
+
+
+async def test_run_now_is_limited_per_project_of_the_automation(
+    client: httpx.AsyncClient, agent_id: str, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_LIMIT_AUTOMATION_RUN_RPM", "1")
+    projects = SqlAlchemyProjectStore(db_uri)
+    tasks = []
+    for name, owner_project in (("a1", "a"), ("a2", "a"), ("b1", "b")):
+        project_id = owner_project * 32
+        if projects.get(project_id, user_id=JENS) is None:
+            projects.create(project_id, owner_project, JENS)
+        tasks.append(await _rest_create(client, agent_id, name=name, project_id=project_id))
+    first, same_project, other_project = (
+        {"automation_id": task["id"], "confirm": True} for task in tasks
+    )
+
+    _ok(await _call(client, "automation_run_now", first))
+    error = _fail(await _call(client, "automation_run_now", same_project))
+    assert error["code"] == "rate_limited"
+    assert "per project" in error["hint"]
+    missing = {"automation_id": "f" * 32, "confirm": True}
+    assert _fail(await _call(client, "automation_run_now", missing))["http_status"] == 404
+    _ok(await _call(client, "automation_run_now", other_project))
 
 
 async def test_ac_aut_023_run_now_session_is_new_top_level_with_the_tasks_agent(

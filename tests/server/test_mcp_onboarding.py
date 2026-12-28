@@ -34,10 +34,13 @@ from omnigent.stores.onboarding_store import OnboardingStore
 from tests.server.chat_testkit import (
     AGENT_SECRET,
     JENS,
+    agent_row,
     build_chat_app,
     ensure_live_user,
+    headers_for,
     rpc,
     tool_payload,
+    tool_result,
     tools_call,
 )
 
@@ -291,8 +294,9 @@ def test_happy_path_reaches_active_without_storing_a_secret(
     assert _FAKE_SECRET not in detail
 
 
+@pytest.mark.parametrize("status", [None, "suspended", "blocked", "active"])
 def test_secret_submit_stores_nothing_and_can_be_replaced(
-    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    status: str | None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
     monkeypatch.setenv("OMNIGENT_ONBOARDING_ALLOW_CLOCK", "1")
@@ -305,6 +309,14 @@ def test_secret_submit_stores_nothing_and_can_be_replaced(
     service.start(_owner(), account_ref=bot.handle, project_id=project_id, now_us=_NOW)
     service.status(_agent(bot), account_ref=None, project_id=project_id, now_us=_NOW)
     guide = service.get_guide(_agent(bot), project_id)
+    if status:
+        store = OnboardingStore(db_uri)
+        record = store.get(bot.id, project_id)
+        assert record is not None
+        record.status = status
+        record.answers = _answers()
+        record.answers_hash = "previous"
+        store.save(record)
     with pytest.raises(OnboardingError, match="secret_detected"):
         service.submit(
             _agent(bot),
@@ -315,8 +327,9 @@ def test_secret_submit_stores_nothing_and_can_be_replaced(
         )
     stored = OnboardingStore(db_uri).get(bot.id, project_id)
     assert stored is not None
-    assert stored.status == "rejected_auto"
-    assert stored.answers is None
+    assert stored.status == (status or "rejected_auto")
+    assert stored.answers == (_answers() if status else None)
+    assert stored.answers_hash == ("previous" if status else None)
     owner_view = service.status(
         _owner(), account_ref=bot.handle, project_id=project_id, now_us=_NOW + 1
     )
@@ -326,6 +339,17 @@ def test_secret_submit_stores_nothing_and_can_be_replaced(
         _agent(bot), account_ref=None, project_id=project_id, now_us=_NOW + 1
     )
     assert "owner_notices" not in bot_view
+    if status:
+        if status == "suspended":
+            with pytest.raises(OnboardingError, match="invalid_status"):
+                service.submit(
+                    _agent(bot),
+                    project_id=project_id,
+                    guide_hash=guide["guide_hash"],
+                    answers=_answers(),
+                    now_us=_NOW + 2,
+                )
+        return
     replaced = service.submit(
         _agent(bot),
         project_id=project_id,
@@ -850,6 +874,7 @@ async def test_flag_off_hides_onboarding_tools(
 
 async def test_mcp_flow_gates_writes_until_the_owner_approves(
     onboarding_client: tuple[httpx.AsyncClient, str, str, str, str],
+    db_uri: str,
 ) -> None:
     client, project_id, bot_token, orch_token, idle_token = onboarding_client
     listed = await rpc(client, "tools/list", user=JENS, protocol="2025-11-25")
@@ -908,6 +933,36 @@ async def test_mcp_flow_gates_writes_until_the_owner_approves(
         )
     )
     assert started["status"] == "invited"
+    store = OnboardingStore(db_uri)
+    account = store.account_by_ref("onboarding-testbot")
+    assert account is not None
+    last_seen = agent_row(db_uri, account.id).last_seen_at
+    readonly = await client.post(
+        "/mcp?read_only=true&read_only=false",
+        headers=headers_for(token=bot_token),
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "onboarding_status", "arguments": {"project_id": project_id}},
+        },
+    )
+    assert tool_payload(readonly)["status"] == "access_ok"
+    assert tool_result(readonly)["content"][0]["text"].startswith("UNTRUSTED CONTENT")
+    stored = store.get(account.id, project_id)
+    assert stored is not None and stored.status == "invited"
+    assert agent_row(db_uri, account.id).last_seen_at == last_seen
+    # An observer preset stores nothing either, without the query parameter.
+    chat_store = SqlAlchemyChatStore(db_uri)
+    chat_store.update_agent_account_limits(account.id, JENS, mcp_preset="observer")
+    observed = await tools_call(
+        client, "onboarding_status", {"project_id": project_id}, token=bot_token
+    )
+    assert tool_payload(observed)["status"] == "access_ok"
+    stored = store.get(account.id, project_id)
+    assert stored is not None and stored.status == "invited"
+    assert agent_row(db_uri, account.id).last_seen_at == last_seen
+    chat_store.update_agent_account_limits(account.id, JENS, mcp_preset=None)
     current = tool_payload(
         await tools_call(
             client,
@@ -1127,7 +1182,9 @@ def _gate_code(response: httpx.Response) -> str | None:
     return (result.get("structuredContent") or {}).get("code")
 
 
+@pytest.mark.parametrize("manage_tool", ["manage_session", "manage_session_write"])
 async def test_write_gate_follows_the_session_root_project(
+    manage_tool: str,
     db_uri: str,
     runtime_init: None,
     tmp_path: Path,
@@ -1233,7 +1290,7 @@ async def test_write_gate_follows_the_session_root_project(
         # manage_session update moving a P-root session; runs last since it may refile
         move_p_into_q = await code(
             client,
-            "manage_session",
+            manage_tool,
             {
                 "action": "update",
                 "session_id": root_p.id,
@@ -1243,7 +1300,7 @@ async def test_write_gate_follows_the_session_root_project(
         )
         move_p_into_p = await code(
             client,
-            "manage_session",
+            manage_tool,
             {
                 "action": "update",
                 "session_id": root_p.id,

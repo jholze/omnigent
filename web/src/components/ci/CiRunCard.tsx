@@ -6,6 +6,7 @@ import {
   CI_STATUS_LABEL,
   type CiRun,
   type CiRunStatus,
+  ciDisplayStatus,
   ciRunFailures,
   formatCiDuration,
 } from "@/lib/ciRuns";
@@ -15,10 +16,12 @@ import { CiCount, CiProgressBar, CiStatusTag, type CiTagKind, type CiTone } from
 
 /** Tone of a run: red as soon as anything failed, even while it still runs. */
 export function ciRunTone(run: Pick<CiRun, "status" | "failed" | "errors">): CiTone {
+  if (ciRunFailures(run) || run.status === "stalled") return "destructive";
+  if (run.status === "no_tests") return "neutral";
   if (run.status === "passed") return "success";
   if (run.status === "failed" || run.status === "error") return "destructive";
   if (run.status === "cancelled") return "neutral";
-  return ciRunFailures(run) > 0 ? "destructive" : "info";
+  return "info";
 }
 
 const TAG_KIND: Record<CiRunStatus, CiTagKind> = {
@@ -27,6 +30,8 @@ const TAG_KIND: Record<CiRunStatus, CiTagKind> = {
   failed: "failed",
   error: "failed",
   cancelled: "idle",
+  no_tests: "idle",
+  stalled: "failed",
 };
 
 /** Unix seconds, ticking every second while *live*. */
@@ -69,7 +74,7 @@ function OpenLogButton({ path }: { path: string }) {
  * with a way into the log.
  */
 export function CiRunCard({
-  run,
+  run: reported,
   compact = false,
   notConnected = null,
   className,
@@ -81,6 +86,14 @@ export function CiRunCard({
   notConnected?: string | null;
   className?: string;
 }) {
+  const run = {
+    ...reported,
+    status: ciDisplayStatus(reported),
+    percent:
+      reported.status === "running" && reported.percent !== null
+        ? Math.min(99, reported.percent)
+        : reported.percent,
+  };
   // A run nobody reports on is not "running" here: it would spin forever.
   const unreported = notConnected !== null && run.status === "running";
   const running = run.status === "running" && !unreported;
@@ -127,12 +140,15 @@ export function CiRunCard({
           tone={unreported ? "warning" : tone}
           kind={unreported ? "idle" : TAG_KIND[run.status]}
         />
-        <span className="min-w-0 flex-1 truncate font-medium text-foreground" title={run.name}>
+        <span
+          className="min-w-0 flex-1 truncate font-medium text-foreground"
+          title={run.command ?? run.name}
+        >
           {run.name}
         </span>
         <span className="shrink-0 text-muted-foreground text-xs tabular-nums">{timing}</span>
       </div>
-      {!unreported && (
+      {!unreported && run.status !== "no_tests" && (
         <CiProgressBar
           value={run.status === "passed" ? 100 : running ? run.percent : (run.percent ?? 100)}
           tone={tone}

@@ -17,8 +17,9 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Any
 
@@ -217,7 +218,7 @@ def schedule_outbox_write(fn: Callable[[], None]) -> None:
     except RuntimeError:
         _safe()
         return
-    loop.run_in_executor(_OUTBOX_WRITER, _safe)
+    loop.run_in_executor(_OUTBOX_WRITER, copy_context().run, _safe)
 
 
 def _notify() -> None:
@@ -402,6 +403,7 @@ def build_failed_data(
     error_code: str,
     error_message: str,
     summary_max_chars: int,
+    quota: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """``session.failed`` data.
 
@@ -416,6 +418,8 @@ def build_failed_data(
         payload["response_id"] = response_id
     if error_message:
         payload["summary"] = redact_summary(error_message, max_chars=summary_max_chars)
+    if quota is not None:
+        payload["quota"] = quota
     return payload
 
 
@@ -470,6 +474,27 @@ def _push_to_bots(
         )
     except Exception:  # bot push must not break the lifecycle write
         _logger.exception("bot push outbox write failed for %s", session_id)
+
+
+def record_provider_failover(session_id: str, decision: Mapping[str, Any]) -> None:
+    """Announce an applied fallback decision; other routing decisions are ignored.
+
+    :param decision: The fields of a ``routing_decision`` item.
+    """
+    if decision.get("router_source") != "fallback" or decision.get("applied") is not True:
+        return
+    _push_to_bots(
+        session_id=session_id,
+        event_type="provider.failover",
+        data={
+            "from_target": decision.get("from_target"),
+            "to_target": decision.get("would_switch_to"),
+            "reason": decision.get("reason"),
+            "chain_id": decision.get("chain_id"),
+        },
+        dedupe_key=f"failover:{decision.get('decision_id') or uuid.uuid4().hex}",
+        message="failover",
+    )
 
 
 def _final_message_has_result(session_id: str) -> bool:
@@ -542,8 +567,12 @@ def record_session_failed(
     response_id: str | None,
     error_code: str,
     error_message: str,
+    quota: dict[str, Any] | None = None,
 ) -> None:
     """Record ``session.failed``. The raw error is redacted before it is stored.
+
+    ``quota`` (FR-011) is ``{reason, target, retry_after_at}`` when the failure
+    was a credit, usage or rate limit; ``reason.code`` is unchanged.
 
     A turn id keeps the idempotent key ``turn:{response_id}:failed``. With
     no turn id, each failure gets its own key. A shared ``turn:none:failed``
@@ -557,6 +586,7 @@ def record_session_failed(
             "session_id": session_id,
             "response_id": response_id,
             "reason": {"code": str(error_code)[:64]},
+            **({"quota": quota} if quota is not None else {}),
         },
         dedupe_key=push_key,
         message="failed",
@@ -584,6 +614,7 @@ def record_session_failed(
             error_code=error_code,
             error_message=error_message,
             summary_max_chars=config.summary_max_chars,
+            quota=quota,
         ),
         now=now_epoch(),
     )

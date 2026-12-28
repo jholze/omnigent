@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 import yaml
 
 if TYPE_CHECKING:
+    from omnigent.fallback import EffortCap
     from omnigent.inner.claude_model_access import ClaudeModelAccess
 
     # Lazy: PolicyEngine + PolicyResult are pulled in at runtime via
@@ -53,7 +54,7 @@ from omnigent.inner.model_egress import (
     registered_model_provider_binding,
 )
 from omnigent.llms import Client as LLMClient
-from omnigent.models.model_catalog import resolve_catalog_model
+from omnigent.models.model_catalog import model_family_token, resolve_catalog_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.models.model_resolver import ModelResolutionError
 from omnigent.onboarding.ambient import claude_managed_gateway
@@ -393,9 +394,17 @@ def _configure_brokered_codex_with_ucode(
         )
         if spec.os_env is None:
             # Worker only: a spec without os_env has no OS tools to contain.
-            env["HARNESS_CODEX_OS_ENV"] = json.dumps(
-                dataclasses.asdict(OSEnvSpec(sandbox=sandbox))
-            )
+            worker_os_env = OSEnvSpec(sandbox=sandbox)
+            if sandbox.docker_build:
+                serialized = _serialize_os_env(worker_os_env)
+                assert serialized is not None
+            else:
+                payload = dataclasses.asdict(worker_os_env)
+                sandbox_payload = payload["sandbox"]
+                assert sandbox_payload is not None
+                sandbox_payload.pop("docker_build")
+                serialized = json.dumps(payload)
+            env["HARNESS_CODEX_OS_ENV"] = serialized
         else:
             # In place, so the session's OS tools share the worker's sandbox.
             spec.os_env.sandbox = sandbox
@@ -1819,6 +1828,44 @@ def _build_codex_spawn_env(
     return env
 
 
+def _build_genie_spawn_env(
+    spec: AgentSpec,
+    *,
+    cwd: Path | None = None,
+    workdir: Path | None = None,
+) -> dict[str, str]:
+    """
+    Build the env-var dict the genie harness wrap reads.
+
+    Keyed by the ``HARNESS_GENIE_*`` vars in ``omnigent/inner/genie_harness.py``.
+    Genie Code CLI reads its workspace, credential, and model from its own
+    ``~/.genie/config.toml``, so no Omnigent provider or model is resolved here.
+
+    :param spec: The agent spec.
+    :param cwd: Session workspace, threaded as ``HARNESS_GENIE_CWD``.
+    :param workdir: The bundle's on-disk path, threaded as
+        ``HARNESS_GENIE_BUNDLE_DIR`` so bundled skills are discovered.
+    :returns: A dict of env-var overrides for
+        :meth:`HarnessProcessManager.get_client(env=...)`.
+    """
+    env: dict[str, str] = {}
+    env["HARNESS_GENIE_SKILLS_FILTER"] = json.dumps(spec.skills_filter)
+    if spec.name:
+        env["HARNESS_GENIE_AGENT_NAME"] = spec.name
+    if cwd is not None:
+        env["HARNESS_GENIE_CWD"] = str(cwd)
+    if workdir is not None:
+        env["HARNESS_GENIE_BUNDLE_DIR"] = str(workdir)
+    os_env_payload = _serialize_os_env(spec.os_env)
+    if os_env_payload is not None:
+        env["HARNESS_GENIE_OS_ENV"] = os_env_payload
+    retry_payload = _serialize_retry_policy(_resolve_retry_policy(spec))
+    if retry_payload is not None:
+        env["HARNESS_GENIE_RETRY_POLICY"] = retry_payload
+    _apply_harness_path_override(env, "genie")
+    return env
+
+
 def _build_pi_spawn_env(
     spec: AgentSpec,
     *,
@@ -2352,12 +2399,37 @@ def _set_openai_agents_reasoning_item_id_policy_env(
     env["HARNESS_OPENAI_AGENTS_REASONING_ITEM_ID_POLICY"] = value
 
 
+def _fallback_effort_caps(config: dict[str, Any]) -> dict[str, EffortCap] | None:
+    """Read ``routing.effort_caps`` for a harness that switches models itself."""
+    from omnigent.fallback import EffortCap
+    from omnigent.server.smart_routing import parse_routing_tables
+
+    caps = parse_routing_tables(config.get("routing"))["model_effort_caps"]
+    if caps is None:
+        return None
+    return {
+        model: EffortCap(
+            fallback=caps.fallback.get(model),
+            unsupported=sorted(caps.unsupported.get(model, ())),
+        )
+        for model in {*caps.fallback, *caps.unsupported}
+    }
+
+
 def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     config = load_config()
     raw = config.get("fallback")
     if not isinstance(raw, dict) or raw.get("enabled") is not True:
         return
-    from omnigent.fallback import Fallback, TurnPlan, candidates
+    from omnigent.fallback import (
+        Fallback,
+        TurnPlan,
+        candidates,
+        extra_targets,
+        plan_chains,
+        primary_pool,
+        target_window,
+    )
     from omnigent.onboarding.provider_config import load_providers
 
     settings = Fallback.model_validate(raw)
@@ -2368,11 +2440,13 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
     model = env["HARNESS_OPENAI_AGENTS_MODEL"]
     # AC-1, AC-9
     chain_id, entries = candidates(settings, primary, model)
-    if not entries:
+    targets = [*entries, *extra_targets(settings, primary, model, entries)]
+    if not targets:
         return
     catalog = load_providers(config)
     alternatives = []
-    for entry in entries:
+    default = 0
+    for position, entry in enumerate(targets):
         provider = catalog.get(entry.provider)
         if not provider or provider.kind not in ("key", "gateway", "local"):
             continue
@@ -2384,19 +2458,28 @@ def _configure_sdk_fallback(env: dict[str, str], primary: str) -> None:
             continue
         binding = {"HARNESS_OPENAI_AGENTS_MODEL": entry.model}
         _apply_provider_to_openai_agents(binding, family)
-        alternatives.append(entry)
+        alternatives.append(entry.model_copy(update={"context_window": target_window(entry)}))
+        default += position < len(entries)
         for name, value in binding.items():
             env[f"FALLBACK_{len(alternatives)}_{name}"] = value
     if not alternatives:
         return
+    effort_caps = _fallback_effort_caps(config)
     env["HARNESS_OPENAI_AGENTS_FALLBACK"] = TurnPlan(
         chain_id=chain_id,
         primary=primary,
         model=model,
+        quota_pool=primary_pool(settings, primary, model),
         cooldown=settings.cooldown,
         switches=settings.max_switches_per_turn,
+        max_attempts=settings.max_attempts_per_turn,
+        retry_window_s=settings.retry_window_s,
         alternatives=alternatives,
-    ).model_dump_json()
+        default=default,
+        chains=plan_chains(settings, primary),
+        needs_directive=bool(settings.provider_allowlist),
+        effort_caps=effort_caps,
+    ).model_dump_json(exclude={"effort_caps"} if effort_caps is None else None)
 
 
 def _build_openai_agents_sdk_spawn_env(spec: AgentSpec) -> dict[str, str]:
@@ -2819,19 +2902,27 @@ def _build_antigravity_spawn_env(spec: AgentSpec) -> dict[str, str]:
 # Copilot's Unity Gateway transport, read by ``omnigent/inner/copilot_harness.py``.
 _COPILOT_GATEWAY_ENV = "HARNESS_COPILOT_GATEWAY"
 _COPILOT_DATABRICKS_PROFILE_ENV = "HARNESS_COPILOT_DATABRICKS_PROFILE"
+# Copilot's compatible-endpoint transport, read by the same harness module.
+_COPILOT_PROVIDER_BASE_URL_ENV = "HARNESS_COPILOT_PROVIDER_BASE_URL"
+_COPILOT_PROVIDER_TYPE_ENV = "HARNESS_COPILOT_PROVIDER_TYPE"
+_COPILOT_PROVIDER_AUTH_COMMAND_ENV = "HARNESS_COPILOT_PROVIDER_AUTH_COMMAND"
+_COPILOT_PROVIDER_WIRE_API_ENV = "HARNESS_COPILOT_PROVIDER_WIRE_API"
+# Provider ``wire_api`` values mapped to the Copilot SDK's names.
+_COPILOT_WIRE_API = {CHAT_WIRE_API: "completions", RESPONSES_WIRE_API: "responses"}
 
 
-def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
-    """Return the Databricks provider that should route a Copilot launch, if any.
+def _copilot_provider(spec: AgentSpec) -> ProviderEntry | None:
+    """Return the provider that should route a Copilot launch, if any.
 
     Precedence, most explicit first:
 
     1. ``executor.auth`` api_key → ``None`` (the key is a GitHub token).
-    2. ``executor.auth`` naming a provider → that provider; only a
-       ``databricks``-kind provider can serve Copilot.
+    2. ``executor.auth`` naming a provider → that provider; a ``databricks``,
+       ``key``, ``gateway`` or ``local`` provider can serve Copilot.
     3. ``executor.auth: {type: databricks}`` or a legacy ``executor.profile``.
     4. A backend chosen in ``omnigent setup`` (``copilot.backend``): ``github``
-       → ``None``; ``databricks`` → the picked provider (ahead of any stored
+       → ``None``; ``provider`` → the provider named by ``copilot.provider``;
+       ``databricks`` → the picked provider (ahead of any stored
        GitHub token) when the model is unset or a Databricks model id.
     5. A Copilot token stored by ``omnigent setup`` → ``None``.
     6. The default Databricks provider (or global ``auth: databricks``), when
@@ -2844,14 +2935,19 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
     With none of these, Copilot keeps GitHub's backend and an ambient token.
 
     :param spec: The agent spec.
-    :returns: A ``databricks``-kind provider, or ``None`` for GitHub's backend.
-    :raises HarnessConfigurationError: If ``executor.auth`` names a missing or
-        non-Databricks provider.
+    :returns: A ``databricks``-kind or compatible provider, or ``None`` for
+        GitHub's backend.
+    :raises HarnessConfigurationError: If ``executor.auth`` names a missing
+        provider or one of a kind Copilot cannot use.
+    :raises OmnigentError: If ``copilot.backend: provider`` names no usable
+        provider.
     """
     from omnigent.onboarding.copilot_auth import (
         COPILOT_BACKEND_GITHUB,
+        COPILOT_COMPATIBLE_PROVIDER_KINDS,
         copilot_backend,
         copilot_databricks_provider_for_default_model,
+        copilot_selected_provider,
         resolve_copilot_github_token,
     )
 
@@ -2870,13 +2966,14 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
                 diagnostic=f"executor.auth references provider {auth.name!r}, which is not "
                 "configured under 'providers:' in ~/.omnigent/config.yaml.",
             )
-        if entry.kind != DATABRICKS_KIND:
+        if entry.kind != DATABRICKS_KIND and entry.kind not in COPILOT_COMPATIBLE_PROVIDER_KINDS:
             raise HarnessConfigurationError(
-                "The Copilot harness supports Databricks providers or a GitHub token. "
-                "Select a Databricks provider, or set executor.auth to an api_key "
-                "holding a GitHub token.",
+                "The Copilot harness supports Databricks, key, gateway or local providers, "
+                "or a GitHub token. Select one of those providers, or set executor.auth to "
+                "an api_key holding a GitHub token.",
                 diagnostic=f"provider {entry.name!r} has kind {entry.kind!r}; the copilot "
-                "harness only routes through 'databricks' providers.",
+                "harness routes only through 'databricks', 'key', 'gateway' or 'local' "
+                "providers.",
             )
         return entry
     if isinstance(auth, DatabricksAuth):
@@ -2888,6 +2985,9 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
     databricks_model = model is not None and is_databricks_model_id(model)
     if copilot_backend() == COPILOT_BACKEND_GITHUB:
         return None
+    selected = copilot_selected_provider()
+    if selected is not None:
+        return selected
     if model is None or databricks_model:
         # Shared with the setup displays: picked provider, else (no stored
         # token) the default Databricks provider.
@@ -2962,6 +3062,61 @@ def _configure_copilot_databricks_gateway(env: dict[str, str], provider: Provide
         )
 
 
+def _configure_copilot_compatible_provider(env: dict[str, str], provider: ProviderEntry) -> None:
+    """Emit Copilot's compatible-endpoint env for a key / gateway / local provider.
+
+    A Claude model uses the provider's ``anthropic`` family and any other model
+    its ``openai`` family. A provider with only one of the two serves every
+    model through it, as an OpenAI-compatible gateway does for Claude ids. A
+    family that defines the model as an alias, or has a default when no model is
+    set, is preferred.
+
+    :param env: Mutable spawn-env dict, modified in place.
+    :param provider: The provider routing this launch.
+    :raises HarnessConfigurationError: If the provider has neither family, or
+        no model is set and the family has no default.
+    :raises OmnigentError: If the family's credential does not resolve.
+    """
+    model = env.get("HARNESS_COPILOT_MODEL")
+    is_claude = model is not None and model_family_token(model) == "claude"
+    candidates = (
+        (ANTHROPIC_FAMILY, OPENAI_FAMILY) if is_claude else (OPENAI_FAMILY, ANTHROPIC_FAMILY)
+    )
+    configured = [name for name in candidates if name in provider.families]
+
+    def names_no_model(family_name: str) -> bool:
+        raw_family = provider.families[family_name]
+        if model is None:
+            return raw_family.default_model is None
+        return raw_family.resolve_model_tier(model) == model
+
+    # A family with a default (no model set) or an alias for the model goes first.
+    configured.sort(key=names_no_model)
+    family_name = configured[0] if configured else None
+    family = provider.family(family_name) if family_name is not None else None
+    if family_name is None or family is None:
+        raise HarnessConfigurationError(
+            "The Copilot harness needs a provider with an anthropic or openai endpoint. "
+            "Add one to the provider in ~/.omnigent/config.yaml and retry.",
+            diagnostic=f"provider {provider.name!r} has no anthropic or openai family.",
+        )
+    model = model or family.default_model
+    if model is not None:
+        model = family.resolve_model_tier(model)
+    if model is None:
+        raise HarnessConfigurationError(
+            "Copilot is set to use a model provider but no model is set. Set the agent's "
+            "model or the provider's models.default and retry.",
+            diagnostic=f"provider {provider.name!r} family {family_name!r} has no default model.",
+        )
+    env["HARNESS_COPILOT_MODEL"] = model
+    env[_COPILOT_PROVIDER_BASE_URL_ENV] = family.base_url
+    env[_COPILOT_PROVIDER_TYPE_ENV] = family_name
+    env[_COPILOT_PROVIDER_AUTH_COMMAND_ENV] = _provider_auth_command(family)
+    if family_name == OPENAI_FAMILY and family.wire_api in _COPILOT_WIRE_API:
+        env[_COPILOT_PROVIDER_WIRE_API_ENV] = _COPILOT_WIRE_API[family.wire_api]
+
+
 def _build_copilot_spawn_env(
     spec: AgentSpec,
     *,
@@ -2973,9 +3128,10 @@ def _build_copilot_spawn_env(
 
     Maps spec.executor fields → the ``HARNESS_COPILOT_*`` env vars defined in
     ``omnigent/inner/copilot_harness.py``. Copilot talks to GitHub's Copilot
-    backend with a GitHub token, or, when a Databricks provider is selected
-    (see :func:`_copilot_databricks_provider`), to the Databricks Unity Gateway
-    through the Copilot SDK's bring-your-own-provider mode. Copilot is absent
+    backend with a GitHub token, or, when a provider is selected (see
+    :func:`_copilot_provider`), to the Databricks Unity Gateway or an
+    Anthropic- or OpenAI-compatible endpoint through the Copilot SDK's
+    bring-your-own-provider mode. Copilot is absent
     from :data:`AgentHarnessType` because its gateway transport differs from the
     single-URL transport the shared provider machinery emits.
 
@@ -3001,12 +3157,21 @@ def _build_copilot_spawn_env(
     # ``HARNESS_COPILOT_CWD`` in ``omnigent/inner/copilot_harness.py``.
     if cwd is not None:
         env["HARNESS_COPILOT_CWD"] = str(cwd)
-    databricks_provider = _copilot_databricks_provider(spec)
-    # Explicitly off unless a provider turns it on, so an inherited gateway flag
-    # can't override GitHub auth.
+    provider = _copilot_provider(spec)
+    # Explicitly off unless a provider turns them on, so an inherited gateway
+    # flag or endpoint can't override GitHub auth.
     env[_COPILOT_GATEWAY_ENV] = ""
-    if databricks_provider is not None:
-        _configure_copilot_databricks_gateway(env, databricks_provider)
+    for key in (
+        _COPILOT_PROVIDER_BASE_URL_ENV,
+        _COPILOT_PROVIDER_TYPE_ENV,
+        _COPILOT_PROVIDER_AUTH_COMMAND_ENV,
+        _COPILOT_PROVIDER_WIRE_API_ENV,
+    ):
+        env[key] = ""
+    if provider is not None and provider.kind == DATABRICKS_KIND:
+        _configure_copilot_databricks_gateway(env, provider)
+    elif provider is not None:
+        _configure_copilot_compatible_provider(env, provider)
     elif isinstance(spec.executor.auth, ApiKeyAuth):
         env["HARNESS_COPILOT_GITHUB_TOKEN"] = spec.executor.auth.api_key
     elif spec.executor.auth is None:

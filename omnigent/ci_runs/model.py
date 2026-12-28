@@ -8,8 +8,10 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 CI_RUN_EVENT_TYPE = "ci_run"
-CiRunStatus = Literal["running", "passed", "failed", "error", "cancelled"]
-FINAL_STATUSES: frozenset[str] = frozenset({"passed", "failed", "error", "cancelled"})
+CiRunStatus = Literal["running", "passed", "failed", "error", "cancelled", "no_tests", "stalled"]
+FINAL_STATUSES: frozenset[str] = frozenset(
+    {"passed", "failed", "error", "cancelled", "no_tests", "stalled"}
+)
 _RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -27,7 +29,7 @@ class CiRun(BaseModel):
     :param eta_seconds: Estimated seconds left, from progress and elapsed time.
     """
 
-    model_config = ConfigDict(extra="ignore")
+    model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
     run_id: str
     name: str = Field(min_length=1, max_length=120)
@@ -50,7 +52,7 @@ class CiRun(BaseModel):
     @field_validator("run_id")
     @classmethod
     def _check_run_id(cls, value: str) -> str:
-        if not _RUN_ID_PATTERN.match(value):
+        if not _RUN_ID_PATTERN.fullmatch(value):
             raise ValueError("run_id must be 1-64 letters, digits, '_' or '-'")
         return value
 

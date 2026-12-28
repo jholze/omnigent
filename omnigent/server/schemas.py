@@ -12,7 +12,8 @@ delineator further down:
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, Literal, Self, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, get_args
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -89,7 +90,9 @@ class MCPServerSummary(BaseModel):
 
     Header values are redacted (``"[REDACTED]"``) so callers can see
     which headers are configured without leaking the actual secrets.
-    ``env`` is still fully excluded.
+    ``env`` is still fully excluded. Build it with :func:`mcp_server_summary`,
+    which also reduces ``url`` to its origin and empties ``args`` for callers
+    who can't edit the agent.
 
     :param name: Server name as declared in the agent spec,
         e.g. ``"github"``.
@@ -116,6 +119,59 @@ class MCPServerSummary(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     command: str | None = None
     args: list[str] = Field(default_factory=list)
+
+
+if TYPE_CHECKING:
+    from omnigent.spec.types import MCPServerConfig
+
+
+def _mcp_url_origin(url: str | None) -> str | None:
+    """
+    Reduce an MCP server URL to ``scheme://host[:port]``.
+
+    Credentials ride in the userinfo, path or query (``?api_key=...``), and the
+    server expands ``${VAR}`` in operator agents before this runs.
+
+    :param url: Configured URL, e.g. ``"https://u:p@mcp.example.com/v1?key=k"``.
+    :returns: The origin, e.g. ``"https://mcp.example.com"``, or ``None``.
+    """
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.scheme or not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
+    """
+    Build the API summary of one MCP server.
+
+    Header values are always masked and ``env`` is never included. The URL and
+    ``args`` can carry credentials, or operator ``${VAR}`` values the server
+    expanded, so only callers who may edit this agent's MCP configuration see
+    them; everyone else gets the URL origin and no args.
+
+    :param server: Parsed MCP server config.
+    :param reveal_endpoint: Whether the caller may see the full URL and args.
+    :returns: The summary for the API response.
+    """
+    return MCPServerSummary(
+        name=server.name,
+        transport=server.transport,
+        description=server.description,
+        url=server.url if reveal_endpoint else _mcp_url_origin(server.url),
+        headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
+        command=server.command,
+        args=list(server.args or []) if reveal_endpoint else [],
+    )
 
 
 _MCP_SERVER_NAME_RE = r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$"
@@ -182,7 +238,8 @@ class LiveMCPServerStatus(BaseModel):
     :param name: Server name as the harness reports it, e.g. ``"docs"`` or
         ``"plugin:tools:docs"``.
     :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``,
-        ``"pending"``, or ``"disabled"``; other harness values pass through.
+        ``"pending"``, ``"disabled"``, or ``"enabled"`` (on, connection unknown);
+        other harness values pass through.
     :param error: The harness's reason for a failed connection, or ``None``.
     :param scope: Where the harness loaded the server from, e.g. ``"user"``.
     """
@@ -204,6 +261,11 @@ class SessionLiveMCPServers(BaseModel):
         not answer). ``None`` when ``live`` is true.
     :param detail: Readable explanation for ``"unavailable"``, or ``None``.
     :param servers: The harness's servers; empty unless ``live``.
+    :param partial: ``True`` when ``servers`` lists only some servers, e.g.
+        claude-native's disabled ones and those it has already seen enabled; an
+        omitted server is then enabled with no known connection state, not unloaded.
+    :param can_toggle: ``True`` when the harness can enable and disable servers
+        in place.
     :param reconnect_error: On a reconnect response, the harness's reason the
         reconnect failed, or ``None`` when it succeeded.
     """
@@ -212,6 +274,8 @@ class SessionLiveMCPServers(BaseModel):
     reason: Literal["not_running", "unsupported", "unavailable"] | None = None
     detail: str | None = None
     servers: list[LiveMCPServerStatus] = Field(default_factory=list)
+    partial: bool = False
+    can_toggle: bool = False
     reconnect_error: str | None = None
 
 
@@ -222,6 +286,15 @@ class ReconnectLiveMCPServerRequest(BaseModel):
 
     # A blank name can never match a server, so reject it before asking the runner.
     name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+
+
+class SetLiveMCPServerEnabledRequest(BaseModel):
+    """Body for enabling or disabling one MCP server in a session's running harness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    enabled: bool
 
 
 class MCPServerPatch(BaseModel):
@@ -1270,6 +1343,11 @@ class CreateResponseRequest(BaseModel):
     # Per-request LLM model override (distinct from ``model``, which
     # carries the agent name). See class docstring for semantics.
     model_override: str | None = None
+    # Shared provider health from the server (FR-004): open, unexpired targets
+    # as {provider, model, quota_pool, reason, open_for_s}. None from older servers.
+    provider_health: list[dict[str, Any]] | None = None
+    # The server's failover decision for this turn (see ``TurnDirective``).
+    fallback: dict[str, Any] | None = None
     # Compaction strategy objects, e.g. [{"type": "compaction", ...}]
     context_management: list[dict[str, Any]] | None = None
     # Ignored fields — agent controls these; silently dropped.
@@ -1782,6 +1860,10 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         when the session starts on Smart Routing, and otherwise leaves
         the session on Default. An explicit value always wins. Mutable
         mid-session via ``PATCH /v1/sessions/{id}``.
+    :param model_fallback_override: Per-session provider failover
+        switch: ``"on"`` allows a switch even on a manually chosen model,
+        ``"off"`` never switches. Unset keeps manually chosen models and
+        fails over otherwise. No effect while fallback is disabled.
     :param harness_override: Optional per-session brain-harness
         override to persist at create time, e.g. ``"pi"`` or
         ``"openai-agents"``. Set by the web UI's new-chat harness
@@ -1793,6 +1875,20 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         the spec's declared harness. Create-time only — there is no
         PATCH path, since the harness process spawns on the first
         turn.
+    :param automatic_approval: Whether a top-level session starts in its
+        harness's automatic-review mode (Claude Code ``auto``, Codex
+        ``approve-for-me``, Cursor ``auto-review``, Devin ``smart``), applied
+        after the harness is resolved. ``None`` (the default) turns it on only
+        for a Smart Routing create, in the routed harness's mode, and ``true``
+        asks for it on any other create. ``false`` starts a Smart Routing create
+        in the routed harness's explicit manual mode (Claude Code ``default``,
+        Codex ``ask-for-approval``; harnesses without such a flag keep their
+        default) and changes nothing on any other create.
+        ``terminal_launch_args``, ``permission_mode`` and an agent spec's own
+        mode win. Ignored for child, worker, automation and Factory role
+        sessions, which keep their own permission rules, and for harnesses
+        without such a mode. A CLI that refuses the mode at launch, as Claude
+        Code does when its settings turn auto mode off, starts in its default.
     :param smart_routing_message: The user's first-message text, used to
         route the harness at create time. Only read on the top-level
         Smart Routing path (``harness_override: "auto"`` on a native
@@ -1834,10 +1930,12 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     git: SessionGitOptions | None = None
     terminal_launch_args: list[str] | None = None
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
+    automatic_approval: Annotated[bool, Strict()] | None = None
     model_override: str | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    model_fallback_override: str | None = None
     harness_override: str | None = None
     smart_routing_message: str | None = None
 
@@ -2420,10 +2518,11 @@ class SessionResponse(BaseModel):
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
         ``None`` when the session has no ``host_id`` (CLI/local).
-        Used only to choose what the open view shows when
+        Used to choose what the open view shows when
         ``runner_online`` is ``False`` — host alive ⇒ "send a
         message to wake the runner"; host dead ⇒ "reconnect /
-        fork". Never participates in the reachability decision.
+        fork". The web client also uses it to time releasing sends held
+        for an offline host. Never participates in the reachability decision.
     :param host_resumable: Whether this session is bound to a dormant
         managed host the server can wake in place (its provider sets
         :attr:`SandboxLauncher.can_resume`). The open view reads it only
@@ -2498,6 +2597,10 @@ class SessionResponse(BaseModel):
         a row created before this became explicit inherits nothing.
         Stamped ``"on"`` at create for Smart Routing sessions; also set
         via ``PATCH /v1/sessions/{id}``.
+    :param model_fallback_override: Per-session provider failover
+        switch: ``"on"`` allows a switch even on a manually chosen model,
+        ``"off"`` never switches. Unset keeps manually chosen models and
+        fails over otherwise. No effect while fallback is disabled.
     :param share_workspace_files: Whether the owner opted into letting
         view-level collaborators browse the workspace (Files/Changes/GitHub
         surfaces). ``False`` by default — read grants share the conversation
@@ -2584,6 +2687,9 @@ class SessionResponse(BaseModel):
         Ordinary native sends use the in-memory
         :mod:`omnigent.runtime.pending_inputs` index; startup inputs also
         survive server restart in the conversation store.
+    :param dropped_pending_inputs: Waiting messages the in-memory index dropped
+        past its per-session cap, as counted by the replica that served the
+        read. ``0`` when none were dropped.
     :param failed_inputs: Durable managed-startup inputs that were never
         delivered, e.g. because the sandbox host did not come online. Same
         shape as ``pending_inputs``, in submission order; their file blocks
@@ -2611,6 +2717,11 @@ class SessionResponse(BaseModel):
     :param todos: Current native Plan items reported by a harness. Each has
         ``content``, ``status``, and ``activeForm``. Persisted in conversation
         metadata; empty before the first report or after an explicit clear.
+    :param background_work_running: Whether work outlives the session's turn,
+        as the session list reports it.
+    :param blocked_on: Why a ``running`` session's agent is parked on a terminal
+        prompt, e.g. ``"permission prompt"``, as the session list reports it.
+        ``None`` when it isn't parked.
     :param model_options: Runner-owned model-picker options for native
         sessions. Claude supplies launch-time gateway aliases; Codex includes
         each model's supported reasoning efforts. Empty while unavailable.
@@ -2668,6 +2779,11 @@ class SessionResponse(BaseModel):
     host_online: bool | None = None
     host_resumable: bool = False
     reasoning_effort: str | None = None
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
+    reasoning_effort_source: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
     sub_agent_name: str | None = None
@@ -2680,6 +2796,7 @@ class SessionResponse(BaseModel):
     model_override: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    model_fallback_override: str | None = None
     share_workspace_files: bool = False
     context_window: int | None = None
     last_total_tokens: int | None = None
@@ -2696,12 +2813,16 @@ class SessionResponse(BaseModel):
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
+    # Additive: older clients ignore it. Per process, like pending_inputs.
+    dropped_pending_inputs: int = 0
     # Startup inputs that were never delivered, shown as undelivered messages.
     failed_inputs: list[dict[str, Any]] = Field(default_factory=list)
     workspace: str | None = None
     git_branch: str | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    background_work_running: bool = False
+    blocked_on: str | None = None
     model_options: list[NativeModelOption] = Field(default_factory=list)
     inference_configured: bool = False
     inference_error: str | None = None
@@ -2824,6 +2945,10 @@ class UpdateSessionRequest(BaseModel):
         presence-is-the-clear-signal rule as
         ``cost_control_mode_override``). Effective on the next spawn, so
         it can be changed at any point in a session.
+    :param model_fallback_override: Per-session provider failover
+        switch: ``"on"`` allows a switch even on a manually chosen model,
+        ``"off"`` never switches. Unset keeps manually chosen models and
+        fails over otherwise. No effect while fallback is disabled.
     :param share_workspace_files: Opt-in that lets people with *view*
         (read-only) access browse the session's workspace files. ``True``
         turns sharing on, ``False`` turns it off (back to edit-only, the
@@ -2901,6 +3026,7 @@ class UpdateSessionRequest(BaseModel):
     approval_mode: str | None = None
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
+    model_fallback_override: str | None = None
     share_workspace_files: bool | None = None
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
@@ -4106,6 +4232,10 @@ class SessionListItem(BaseModel):
     :param viewer_unread: Whether the *requesting user* explicitly
         marked this session unread. Per-viewer; lifts the active-row
         dot suppression on the client. ``False`` by default.
+    :param viewer_read_state_revision: Epoch-microsecond revision of the
+        *requesting user's* latest read-state write for this session, or
+        ``None``. Increases with every write on the serving replica;
+        in-memory only.
     :param search_snippet: Excerpt of the chat content that matched the
         request's ``search_query``, centered on the match with ``…``
         marking elided ends, so the search UI can show *where* a session
@@ -4134,6 +4264,11 @@ class SessionListItem(BaseModel):
     runner_online: bool | None = None
     host_online: bool | None = None
     reasoning_effort: str | None = None
+    #: ``"smart_routing"`` when routing chose the effort, ``"caller"`` when it was
+    #: set explicitly, ``"default"`` when a terminal reported its own default.
+    reasoning_effort_source: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     permission_level: int | None = None
     owner: str | None = None
     external_session_id: str | None = None
@@ -4152,6 +4287,7 @@ class SessionListItem(BaseModel):
     comments_updated_at: int | None = None
     viewer_last_seen: int | None = None
     viewer_unread: bool = False
+    viewer_read_state_revision: int | None = None
     search_snippet: str | None = None
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
@@ -4514,6 +4650,21 @@ class UsageReport(BaseModel):
     total_cost_usd: float = 0.0
     daily_costs: list[DailyCost] = Field(default_factory=list)
     sessions: list[SessionUsage] = Field(default_factory=list)
+
+
+class ModelAvailability(BaseModel):
+    """Provider failover health for ``GET /v1/model-availability``.
+
+    :param enabled: Whether this server runs with ``fallback.enabled``.
+    :param mode: ``"observe"`` or ``"enforce"``; ``None`` while disabled.
+    :param targets: One row per provider and model: ``state``, ``reason``, ``open_until``,
+        ``last_success``, ``last_failure`` and ``last_probe`` (epoch seconds).
+    """
+
+    object: Literal["model_availability"] = "model_availability"
+    enabled: bool = False
+    mode: Literal["observe", "enforce"] | None = None
+    targets: list[dict[str, str | int | float | None]] = Field(default_factory=list)
 
 
 # ── Permissions ────────────────────────────────────────────────────
@@ -5320,7 +5471,7 @@ class SessionCreatedEvent(_SSEEventBase):
 
 
 # Why a session's work moved to another session (``session.superseded``).
-SupersessionReason = Literal["clear", "rewind"]
+SupersessionReason = Literal["clear", "rewind", "role_restart"]
 
 
 class SessionSupersededEvent(_SSEEventBase):
@@ -5353,7 +5504,8 @@ class SessionSupersededEvent(_SSEEventBase):
     :param target_conversation_id: The conversation to follow to, e.g.
         ``"conv_new"``.
     :param reason: Why the session was superseded: ``"clear"`` (a
-        ``/clear``) or ``"rewind"`` (a ``/rewind`` onto a truncated fork).
+        ``/clear``), ``"rewind"`` (a ``/rewind`` onto a truncated fork),
+        or ``"role_restart"`` (a teammate replacement keeping its history).
     """
 
     type: Literal["session.superseded"]
@@ -5631,8 +5783,8 @@ class SessionHeartbeatEvent(_SSEEventBase):
     client's SSE read-timeout can leave a half-open stream
     undetected for minutes after a network event (laptop sleep,
     Wi-Fi handoff). The heartbeat puts a regular byte on the wire
-    so the client's read-timeout and the server's
-    ``request.is_disconnected()`` check both fire promptly.
+    so the client's read-timeout and the server's disconnect
+    detection both fire promptly.
 
     Consumers MAY ignore the payload entirely (the bytes crossing
     the wire are sufficient). The optional ``server_time`` mirrors
@@ -6582,6 +6734,25 @@ class PolicyEvaluationRequestEvent(_SSEEventBase):
     data: dict[str, Any]
 
 
+class ProviderQuotaEvent(_SSEEventBase):
+    """
+    Runner-internal quota usage reported by a harness provider (FR-007).
+
+    Numbers only: the raw provider payload never leaves the executor. The
+    server relay consumes it to mark a quota pool low and never persists it.
+
+    :param type: Always ``"provider.quota"``.
+    :param pool: Quota pool, e.g. ``"codex"``.
+    :param used_percent: Highest used percentage across the reported windows.
+    :param resets_at: Epoch seconds when that window resets, or ``None``.
+    """
+
+    type: Literal["provider.quota"]
+    pool: str
+    used_percent: float
+    resets_at: float | None = None
+
+
 class SubagentStartedEvent(_SSEEventBase):
     """
     Runner-internal marker: the harness agent spawned a sub-agent.
@@ -6654,17 +6825,44 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class HarnessModelOptionsEvent(_SSEEventBase):
+    """
+    Runner-internal marker: the models the harness agent itself offers.
+
+    Emitted by the adapter from a
+    :class:`~omnigent.inner.executor.ModelOptionsReported`. The runner POSTs it to
+    the server as ``external_model_options`` so the session's model picker lists
+    them. **Never** relayed to external clients.
+
+    :param type: Always ``"harness.model_options"``.
+    :param models: Picker rows; ``isDefault`` marks the model a reset returns to.
+    """
+
+    type: Literal["harness.model_options"]
+    models: list[NativeModelOption]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | HarnessModelOptionsEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
+    | ProviderQuotaEvent
 )
 
 
 # ── User settings ─────────────────────────────────────────────────
+
+
+class ManagedMemorySettings(BaseModel):
+    """The caller's workspace-wide choice, independent of service availability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
 
 
 class SessionTitleInstructionsRequest(BaseModel):
@@ -6738,6 +6936,7 @@ class SharedProjectObject(ProjectObject):
 
     shared: Literal[True] = True
     permission_level: int
+    owner_id: str | None = None
 
 
 class ProjectList(BaseModel):

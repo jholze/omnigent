@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 
@@ -197,5 +199,160 @@ async def test_inactive_plan_is_identical(monkeypatch, block):
     executor = _build_openai_agents_sdk_executor()
     try:
         assert executor.fallback is None and executor._retry_policy == RetryPolicy()
+    finally:
+        await executor.close()
+
+
+# AC-001, AC-005 A primary the server knows is exhausted gets no request at all.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caps", "effort", "sent", "routed"),
+    [
+        (None, None, None, False),
+        (None, "max", "xhigh", True),
+        ({"small": {"fallback": "medium", "unsupported": ["high"]}}, "high", "medium", False),
+        ({"small": {"unsupported": ["high"]}}, "high", None, False),
+    ],
+)
+async def test_sdk_precheck_skips_known_exhausted_primary(monkeypatch, caps, effort, sent, routed):
+    from omnigent.inner.executor import ExecutorConfig, FallbackDecision, TurnComplete
+    from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
+    from omnigent.runtime.workflow import _configure_sdk_fallback
+
+    chain = [{"provider": name, "model": "small"} for name in ["first", "reserve"]]
+    config = {
+        "fallback": {"enabled": True, "chains": {"economy": chain}},
+        "providers": {
+            name: {
+                "kind": "key",
+                "openai": {
+                    "base_url": f"https://{name}.example/v1",
+                    "api_key": "unused",
+                    "models": {"default": "small"},
+                },
+            }
+            for name in ["first", "reserve"]
+        },
+    }
+    if caps is not None:
+        config["routing"] = {"effort_caps": caps}
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", lambda: config)
+    env = {
+        "HARNESS_OPENAI_AGENTS_MODEL": "small",
+        "HARNESS_OPENAI_AGENTS_API_KEY": "unused",
+        "HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL": "https://first.example/v1",
+    }
+    _configure_sdk_fallback(env, "first")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
+    calls = []
+    efforts = []
+    transport = httpx.ASGITransport(app=app)
+
+    async def send(self, request):
+        calls.append(request.url.host)
+        efforts.append((json.loads(request.content).get("reasoning") or {}).get("effort"))
+        return await transport.handle_async_request(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    async with httpx.AsyncClient(transport=transport, base_url="https://x.example") as client:
+        await client.post(
+            "/mock/configure", json={"key": "small", "responses": [{"text": "ok"}] * 2}
+        )
+    health = [
+        {"provider": "first", "model": "small", "quota_pool": None}
+        | {"reason": "credit", "open_for_s": 840}
+    ]
+    executor = _build_openai_agents_sdk_executor()
+    try:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hello"}],
+                [],
+                "",
+                ExecutorConfig(
+                    extra={"provider_health": health}
+                    | ({"reasoning_effort": effort} if effort else {})
+                    | ({"reasoning_effort_routed": True} if routed else {})
+                ),
+            )
+        ]
+        assert calls == ["reserve.example"]
+        assert isinstance(events[-1], TurnComplete) and events[-1].response == "ok"
+        (decision,) = [event.item for event in events if isinstance(event, FallbackDecision)]
+        assert decision["reason"] == "credit" and decision["skipped_before_request"]
+        assert decision["would_switch_to"] == "reserve/small"
+        # The effort is refitted to the fallback model, and recorded when it changed.
+        assert efforts == [sent]
+        assert decision.get("reasoning_effort") == sent
+        source = "smart_routing" if routed else "caller"
+        assert decision.get("reasoning_effort_source") == (source if sent else None)
+    finally:
+        await executor.close()
+
+
+# AC-11
+@pytest.mark.asyncio
+async def test_policy_is_checked_again_before_the_alternate_runs(monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.inner.executor import ExecutorError
+    from omnigent.inner.openai_agents_sdk_harness import _build_openai_agents_sdk_executor
+    from omnigent.runtime.workflow import _configure_sdk_fallback
+
+    names = ["first", "reserve"]
+    config = {
+        "fallback": {
+            "enabled": True,
+            "chains": {"pool": [{"provider": name, "model": "small"} for name in names]},
+        },
+        "providers": {
+            name: {
+                "kind": "key",
+                "openai": {
+                    "base_url": f"https://{name}.example/v1",
+                    "api_key": "unused",
+                    "models": {"default": "small"},
+                },
+            }
+            for name in names
+        },
+    }
+    monkeypatch.setattr("omnigent.runtime.workflow.load_config", lambda: config)
+    env = {
+        "HARNESS_OPENAI_AGENTS_MODEL": "small",
+        "HARNESS_OPENAI_AGENTS_API_KEY": "unused",
+        "HARNESS_OPENAI_AGENTS_GATEWAY_BASE_URL": "https://first.example/v1",
+    }
+    _configure_sdk_fallback(env, "first")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("OPENAI_AGENTS_DISABLE_TRACING", "1")
+    calls = []
+    transport = httpx.ASGITransport(app=app)
+
+    async def send(self, request):
+        calls.append(request.url.host)
+        return await transport.handle_async_request(request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    async with httpx.AsyncClient(transport=transport, base_url="https://x.example") as client:
+        fault = {"error": "request rejected", "status_code": 402}
+        await client.post("/mock/configure", json={"key": "small", "responses": [fault]})
+    verdicts = iter(["POLICY_ACTION_ALLOW", "POLICY_ACTION_DENY"])
+
+    async def evaluate(phase, data):
+        return SimpleNamespace(action=next(verdicts), reason="not allowed there", data=None)
+
+    executor = _build_openai_agents_sdk_executor()
+    executor._policy_evaluator = evaluate
+    try:
+        messages = [{"role": "user", "content": "hello"}]
+        events = [event async for event in executor.run_turn(messages, [], "")]
+        assert calls == ["first.example"]
+        assert isinstance(events[-1], ExecutorError)
+        assert "not allowed there" in events[-1].message
     finally:
         await executor.close()

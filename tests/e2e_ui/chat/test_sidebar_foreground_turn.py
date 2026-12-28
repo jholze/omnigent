@@ -39,6 +39,7 @@ def sidebar_claude_session(
         live_server,
         mock_llm_server_url,
         tmp_path_factory,
+        workspace=tmp_path_factory.mktemp("sidebar_workspace"),
         terminal_launch_args=["--allowedTools", "Bash"],
     ) as session:
         yield session

@@ -30,7 +30,7 @@ from tests.server.auto_approvals.testkit import (
     Outcome,
     World,
 )
-from tests.server.chat_testkit import JENS, tools_call
+from tests.server.chat_testkit import JENS, headers_for, tools_call
 from tests.server.test_mcp_onboarding import _answers, _write_guide
 
 pytestmark = pytest.mark.asyncio
@@ -165,6 +165,7 @@ async def test_ac_aap_039_full_onboarding_flow_through_pushed_escalation_and_ans
 
     eid, task = world.post_hook("Bash", CURL)
     row = await world.wait_pending(bot, eid)
+    await world.wait_queued(bot, eid)
     await world.deliver()
     answered = await world.resolve(bot, eid, "accept")
     hook_response = await asyncio.wait_for(task, 20)
@@ -186,6 +187,7 @@ async def test_ac_aap_036_active_bot_sees_pushes_and_answers_within_its_project(
     bot, _submitted, _approved = await flow.onboard("fresh-bot", 9302)
     eid, task = world.post_hook("Bash", CURL)
     await world.wait_pending(bot, eid)
+    await world.wait_queued(bot, eid)
     await world.deliver()
     answered = await world.resolve(bot, eid, "decline")
     await task
@@ -225,7 +227,8 @@ async def test_ac_aap_019_invalid_callback_url_is_rejected_and_not_stored(
 
 
 async def test_ac_aap_026_callback_type_auth_and_events_are_validated(flow: Flow) -> None:
-    """AC-AAP-026: unknown type/events and a routine target without auth are refused."""
+    """AC-AAP-026: unknown type/events are refused; grokbot_routine without bearer is allowed
+    but reports callback_auth_stored:false with a hint to use the REST route."""
     bot = flow.world.make_bot("validate-bot", callback=False)
     await flow.start(bot)
     url = HOOK.format(port=9304)
@@ -237,45 +240,74 @@ async def test_ac_aap_026_callback_type_auth_and_events_are_validated(flow: Flow
 
     assert unknown_type.code == "invalid_callback_type"
     assert unknown_event.code == empty_events.code == "invalid_events"
-    assert no_auth.code == "callback_auth_required"
+    # grokbot_routine without a bearer is now accepted; deliveries will fail until set.
+    assert no_auth.ok, no_auth
+    bp = no_auth.payload["bot_push"]
+    assert bp["callback_auth_stored"] is False
+    assert "callback_auth_hint" in bp
+    assert "/callback-auth" in bp["callback_auth_hint"]
 
 
 async def test_ac_aap_026_callback_auth_is_encrypted_at_rest_and_never_returned_or_logged(
     flow: Flow, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """AC-AAP-026: Bearer value is AES-GCM sealed in the DB; responses and logs never hold it."""
+    """AC-AAP-026: Bearer is AES-GCM sealed via REST route; never returned, logged, or echoed."""
     plaintext = "routine-bearer-value-xyz"
     bot = flow.world.make_bot("auth-bot", callback=False)
     await flow.start(bot)
+    url = HOOK.format(port=9305)
 
+    # Submit without bearer — now allowed; callback_auth_stored is false until owner sets it.
+    submitted = await flow.submit(
+        bot,
+        callback_url=url,
+        callback_type="grokbot_routine",
+    )
+    assert submitted.ok, submitted
+    assert submitted.payload["bot_push"]["callback_auth_stored"] is False
+
+    # Owner stores the bearer via the REST route.
     with caplog.at_level(logging.DEBUG):
-        submitted = await flow.submit(
-            bot,
-            callback_url=HOOK.format(port=9305),
-            callback_type="grokbot_routine",
-            callback_auth=plaintext,
+        rest = await flow.world.client.patch(
+            f"/v1/agent-accounts/{bot.account_id}/callback-auth",
+            json={"callback_url": url, "callback_auth": plaintext},
+            headers=headers_for(JENS),
         )
+        assert rest.status_code == 200, rest.text
+        assert rest.json()["callback_auth_stored"] is True
         status = await flow.call(
             "onboarding_status", {"project_id": flow.world.project_id, "account": bot.handle}
         )
         guide = await flow.guide(bot)
 
     stored = _account_row(flow.world, bot).callback_auth
-    assert submitted.ok and submitted.payload["bot_push"]["callback_auth_stored"] is True
-    assert stored and stored.startswith("v1:") and plaintext not in stored
-    assert decrypt_callback_auth(bot.account_id, stored) == plaintext
-    assert decrypt_callback_auth("another-account", stored) is None
-    everything = json.dumps([submitted.payload, status.payload, guide]) + caplog.text
+    assert stored and stored.startswith("v2:") and plaintext not in stored
+    assert decrypt_callback_auth(bot.account_id, stored, callback_url=url) == plaintext
+    assert decrypt_callback_auth("another-account", stored, callback_url=url) is None
+    moved_url = HOOK.format(port=9306)
+    assert decrypt_callback_auth(bot.account_id, stored, callback_url=moved_url) is None
+    everything = json.dumps([submitted.payload, rest.json(), status.payload, guide]) + caplog.text
     assert plaintext not in everything
+    assert plaintext not in rest.text
+    moved = await flow.submit(bot, callback_url=moved_url, callback_type="grokbot_routine")
+    assert moved.ok
+    assert moved.payload["bot_push"]["callback_auth_stored"] is False
+    assert not flow.world.push_store.set_callback_auth(
+        bot.account_id, callback_url=url, callback_auth=stored
+    )
+    assert _account_row(flow.world, bot).callback_auth is None
 
 
 async def test_ac_aap_026_dry_run_preview_never_echoes_callback_auth(flow: Flow) -> None:
-    """AC-AAP-026: the unconfirmed preview drops callback_auth from its body."""
+    """AC-AAP-026: callback_auth sent to MCP is rejected as unknown; value never echoed."""
     bot = flow.world.make_bot("preview-bot", callback=False)
     await flow.start(bot)
     guide = await flow.guide(bot)
+    secret = "preview-secret-value"
 
-    preview = await flow.call(
+    # callback_auth was removed from the MCP schema; callers that still send it get
+    # invalid_arguments so the value is never processed, echoed, or logged.
+    rejected = await flow.call(
         "onboarding_submit_answers",
         {
             "project_id": flow.world.project_id,
@@ -283,13 +315,13 @@ async def test_ac_aap_026_dry_run_preview_never_echoes_callback_auth(flow: Flow)
             "answers": _answers(),
             "callback_url": HOOK.format(port=9306),
             "callback_type": "grokbot_routine",
-            "callback_auth": "preview-secret-value",
+            "callback_auth": secret,
         },
         bot=bot,
     )
 
-    assert preview.payload["dry_run"] is True
-    assert "preview-secret-value" not in preview.text
+    assert rejected.code == "invalid_arguments", rejected
+    assert secret not in rejected.text
 
 
 async def test_ac_aap_032_events_subscription_filters_pushes_and_default_is_all(
@@ -521,3 +553,73 @@ async def test_ac_aap_032_idempotent_resubmit_with_a_new_callback_is_audited_wit
     changed = [a for a in store.audits(record.id) if a.action == "callback_changed"]
     assert [a.detail.get("callback_changed") for a in changed] == [True]
     assert "9352" not in json.dumps([a.detail for a in store.audits(record.id)])
+
+
+# ── MCP Events ───────────────────────────────────────────────────────
+
+
+async def test_a_bot_learns_the_outcome_of_its_onboarding(flow: Flow, events_on: None) -> None:
+    from tests.server.auto_approvals.mcp_events_kit import Events
+
+    bot = flow.world.make_bot("applicant", callback=False)
+    other = flow.world.make_bot("bystander", project_ids=(), callback=False)
+    applicant, bystander = (Events(flow.world, token=item.token) for item in (bot, other))
+    cursor = (await applicant.poll(name="onboarding.rework"))["cursor"]
+
+    async def outcomes(caller: Events) -> list[tuple[str, dict[str, Any]]]:
+        pages = [
+            await caller.poll(cursor, name=name)
+            for name in ("onboarding.rework", "onboarding.approved")
+        ]
+        return [(event["name"], event["data"]) for page in pages for event in page["events"]]
+
+    assert (await flow.start(bot)).ok
+    assert (await flow.submit(bot)).ok
+    reviewed = await flow.call(
+        "onboarding_review",
+        {
+            "account": bot.handle,
+            "project_id": flow.world.project_id,
+            "verdict": "REWORK",
+            "findings": ["a finding only the status tool shows"],
+            "confirm": True,
+        },
+        bot=flow.orchestrator,
+    )
+    assert reviewed.ok, reviewed
+    fields = {
+        "project_id": flow.world.project_id,
+        "session_id": None,
+        "account_id": bot.account_id,
+        "handle": bot.handle,
+        "rework_count": 1,
+    }
+    assert await outcomes(applicant) == [("onboarding.rework", {**fields, "status": "rework"})]
+
+    assert (await flow.submit(bot)).ok
+    assert (await flow.approve(bot)).ok
+    assert (
+        await flow.call(
+            "onboarding_approve",
+            {"account": bot.handle, "project_id": flow.world.project_id, "confirm": True},
+        )
+    ).ok
+    assert (await outcomes(applicant))[1:] == [
+        ("onboarding.approved", {**fields, "status": "active"})
+    ]
+    assert await outcomes(bystander) == []
+
+
+async def test_new_event_names_are_accepted_only_with_mcp_events(
+    flow: Flow, config_file: Path
+) -> None:
+    from omnigent.server import mcp_events
+
+    bot = flow.world.make_bot("chooser", callback=False)
+    assert (await flow.start(bot)).ok
+    wanted = {"callback_url": HOOK.format(port=9190), "events": ["provider.failover"]}
+    refused = await flow.submit(bot, **wanted)
+    assert refused.code == "invalid_events"
+    config_file.write_text("mcp_events:\n  enabled: true\n")
+    mcp_events.reset_for_tests()
+    assert (await flow.submit(bot, **wanted)).ok

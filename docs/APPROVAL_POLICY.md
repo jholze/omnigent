@@ -69,6 +69,35 @@ Local git commands that throw work away are R2 (`r2.git_discard`):
 `git checkout -- .`, `git checkout -f`, `git restore`, `git reset --hard`,
 `git clean` (not `-n`), `git stash drop`/`clear`, `git branch -D`.
 
+Commit messages, search patterns and the arguments of read, git and gh commands
+are data, so they may name a protected port or a deploy. The port, deploy and send
+rules still apply to what is run or contacted: assignments and wrappers before the
+command, options that take a program (`rg --pre`, `find -exec`, `git rebase -x`,
+`git -c`), remote hosts, and text that is piped into a shell or another program.
+
+Assignments that can start a program or load other config are R2
+(`r2.command_environment`): `GIT_*` except author, committer and similar plain
+settings, `LESS*`, `PATH`, `LD_PRELOAD`, and pagers or editors other than `cat` and
+`true`. Git pointed at another repository (`--git-dir`, `--bare`, `-C` into a bare
+repository) is R2 (`r2.git_repository_override`).
+
+`.git/hooks`, `.git/modules`, the git config files and `.git` itself are protected
+(R3), also as the target directory of `cp`, `mv`, `ln` or `rm`. Protected and secret
+names are compared without regard to case.
+
+`.omnigent` itself is protected in the same way, because copying into it or
+replacing it can replace the policy file. `cd` into `.git` or `.omnigent` is R2.
+
+`HOME`, `XDG_*`, `BROWSER`, `PS4` and shell startup files (`bash --rcfile`) are R2
+too, unless the command loads no settings or runs the workspace's tests. A script
+with arguments (`bash x.sh -c ls`) is judged as a script. Files that git reads into
+a commit or its output (`git commit -F`, `git blame --contents`) are checked like
+`cat`, and `> /dev/tcp/host/port` is checked like a network target.
+
+A known command named by a path outside the usual program directories (`./cat`,
+`sub/git`) is R2 (`r2.other_program`), as is `env -P`. `time -o FILE` is checked as a
+write to `FILE`.
+
 ### Known limitations
 
 The classifier errs towards escalation. These cases escalate (R2) although they
@@ -98,6 +127,9 @@ approval_policy:
   escalation_timeout_seconds: 900  # overrides the policy file
   policy_file: /srv/omnigent/approval-policy.yaml  # only this file may change R3
 ```
+
+Setting `settings.enabled` to `false` in the global policy file also routes every
+card to the session owner. Project overrides cannot disable the gate.
 
 A project may override `classes` (R0–R2), `rules`, and
 `settings.escalation_timeout_seconds`. The first file that exists wins:
@@ -132,6 +164,12 @@ An invalid project file is logged as an error and the global policy applies.
 Members of project P are agent accounts that are not revoked, have P in
 `project_ids`, and whose onboarding row for P is `active` (or that have no
 onboarding row). Bots of different owners are included.
+
+An unscoped account (`project_ids` is null) is not a member: it does not make
+the gate escalate and cannot answer an escalation. It still receives
+[bot pushes](#bot-push) for the projects its owner owns, once its callback is
+usable: a URL plus a signing secret (`omnigent_signed`, also when no type is
+set) or a stored `callback_auth` (`grokbot_routine`).
 
 An R2 call in a project with members creates an escalation in state
 `pending_bot`. No human card is shown. Every member is notified:
@@ -203,6 +241,11 @@ and a claim takes only as many rows as fit in that lease.
 Payloads carry ids, the class, `rule_id`, the tool name, and a structured
 argument summary. They never carry model text.
 
+With [MCP Events](mcp.md#mcp-events) turned on, a callback can also ask for
+`provider.failover`, `chat.mention`, `ci.pr_checks_settled`, `onboarding.approved`,
+and `onboarding.rework`. It gets them only if `events` names them. A mention goes
+only to the mentioned bot, never to a server-level target.
+
 ### Callback setup (onboarding)
 
 Pass the callback to `onboarding_submit_answers`:
@@ -211,8 +254,15 @@ Pass the callback to `onboarding_submit_answers`:
 | --- | --- |
 | `callback_url` | `https` URL on a public host (FR-065). Also accepted as an answer. |
 | `callback_type` | `omnigent_signed` (default) or `grokbot_routine` |
-| `callback_auth` | Bearer value for `grokbot_routine`. Encrypted at rest, never returned or logged. |
-| `events` | Event subscriptions. Omitted means every event. |
+| `events` | Event subscriptions. Omitted means every event in the table above. |
+
+For `grokbot_routine`, a human account owner or admin sets the Bearer token
+with `PATCH /v1/agent-accounts/{id}/callback-auth`. Send a JSON object with
+one string field, `callback_auth`. Set it before approving onboarding so the
+`bot_push.test` delivery can authenticate. The server encrypts the token and
+returns only the account ID and storage status. Delivery attempts report
+`callback_auth_missing` until it is set. MCP rejects `callback_auth` on
+`onboarding_submit_answers` with `invalid_arguments`.
 
 The first `omnigent_signed` callback returns `bot_push.signing_secret` once.
 Store it. `bot_push_rotate_secret` issues a new one, also shown once; the old
@@ -221,6 +271,11 @@ server sends one `bot_push.test` to that bot only and returns the result as
 `push_test` in the approve response.
 
 `onboarding_get_guide` repeats these steps under `bot_push`.
+
+For an account that `project_provision` created, the owner or a delegated
+orchestrator can set the callback with `onboarding_register_callback`, and
+approval needs a delivered `bot_push.test`. See
+[Provision a project and its bots](agent-onboarding.md#provision-a-project-and-its-bots).
 
 The URL is checked (FR-065) when it is stored and again before each delivery. At
 delivery the host name is resolved once, every address must be public, and the

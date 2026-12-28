@@ -1,0 +1,73 @@
+name: Fork ticket quality
+
+# Only the default branch handles credentials. Never consume PR artifacts.
+on:
+  workflow_run:
+    workflows: [Fork ticket request]
+    types: [completed]
+
+permissions: {}
+
+env:
+  OMNIGENT_CI_PIPELINE: fork-ticket-quality
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+
+concurrency:
+  group: ticket-quality-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: true
+
+jobs:
+  pending:
+    permissions:
+      statuses: write
+    if: >-
+      github.repository == 'jholze/omnigent' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/fork-ticket-request.yml' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Mark head pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f context=ticket-quality -f state=pending
+
+  verify:
+    needs: pending
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      # Only trusted base code runs on the host. Never check out the PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - run: git archive HEAD | docker build -f .github/fork/ticket.Dockerfile -t ticket-quality:local -
+      - name: Reproduce and replay
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TICKET_MODEL_KEY: ${{ secrets.TICKET_MODEL_KEY }}
+          TICKET_MODEL: ${{ vars.TICKET_MODEL }}
+        run: python3 .github/fork/scripts/ticket_quality.py
+
+  report:
+    needs: [pending, verify]
+    if: ${{ !cancelled() && needs.pending.result != 'skipped' }}
+    permissions:
+      statuses: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Report result on PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATE: ${{ needs.verify.result == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" -f context=ticket-quality -f state="$STATE" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

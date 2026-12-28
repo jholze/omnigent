@@ -51,6 +51,7 @@ describe("ciRunNameFromCommand", () => {
     expect(isDetachedCiCommand("omnigent ci run --detach --name a -- x")).toBe(true);
     expect(isDetachedCiCommand("omnigent ci run --name a -- x --detach")).toBe(false);
     expect(ciRunIdFromOutput("Started CI run ci_ab12 (a) in the background.")).toBe("ci_ab12");
+    expect(ciRunIdFromOutput("Started CI run ci_ab12 (a).")).toBe("ci_ab12");
   });
 });
 
@@ -108,7 +109,8 @@ describe("summarizeCi", () => {
       state: "running",
       percent: 63,
       failures: 1,
-      label: "CI 63% · 1 failed",
+      failingChecks: 0,
+      label: "CI 63% · 1 test failed",
     });
   });
 
@@ -121,8 +123,50 @@ describe("summarizeCi", () => {
     expect(summary?.label).toBe("CI passed");
   });
 
+  it("keeps zero-test progress finite", () => {
+    expect(summarizeCi([ciRun({ total: 0, percent: 42 })])?.percent).toBe(42);
+  });
+
+  it("gives correct labels for cancellation and command errors", () => {
+    expect(summarizeCi([ciRun({ status: "cancelled" })])).toMatchObject({
+      state: "idle",
+      label: "CI cancelled",
+    });
+    expect(summarizeCi([ciRun({ status: "error" })])).toMatchObject({
+      state: "failed",
+      label: "CI failed",
+    });
+  });
+
   it("turns red on failing PR checks", () => {
     const summary = summarizeCi([ciRun({ status: "passed" })], [{ failing: 2, pending: 0 }]);
-    expect(summary).toMatchObject({ state: "failed", failures: 2, label: "CI 2 failed" });
+    expect(summary).toMatchObject({
+      state: "failed",
+      failures: 0,
+      failingChecks: 2,
+      label: "CI 2 checks failing",
+    });
+  });
+});
+
+it.each(["no_tests", "stalled"])("accepts %s on the wire and in transcript summaries", (status) => {
+  expect(parseCiRun({ run_id: "x", name: "unit", status, started_at: 1 })?.status).toBe(status);
+  expect(ciRunFromSummary(`CI unit: ${status} — no tests reported in 2s`)?.status).toBe(status);
+});
+
+it("distinguishes tests and checks even while finishing", () => {
+  expect(
+    summarizeCi([ciRun({ percent: 100, errors: 1 })], [{ failing: 3, pending: 1 }])?.label,
+  ).toBe("CI 99% · 1 test failed · 3 checks failing");
+});
+
+it("never declares empty or stalled runs successful", () => {
+  expect(summarizeCi([ciRun({ status: "passed", passed: 0, skipped: 0 })])?.label).toBe(
+    "CI no tests reported",
+  );
+  expect(summarizeCi([ciRun({ status: "stalled", percent: 100 })])).toMatchObject({
+    state: "failed",
+    label: "CI stalled",
+    percent: null,
   });
 });

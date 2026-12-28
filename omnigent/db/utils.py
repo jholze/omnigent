@@ -1456,7 +1456,7 @@ def builtin_agent_id(name: str) -> str:
     return digest[:32]
 
 
-def installed_agent_id(owner: str | None, name: str) -> str:
+def installed_agent_id(owner: str | None, name: str, attempt: int = 0) -> str:
     """
     Deterministic id for an installed user agent, derived from owner and name.
 
@@ -1465,10 +1465,12 @@ def installed_agent_id(owner: str | None, name: str) -> str:
 
     :param owner: Installing user, or ``None`` on an auth-less server.
     :param name: The agent's name, e.g. ``"orion"``.
+    :param attempt: ``0`` first; the next attempt when the row at an earlier id
+        belongs to someone else, such as an earlier holder of the username.
     :returns: A deterministic bare 32-char hex id.
     """
-    digest = hashlib.sha256(f"installed:{owner or ''}\0{name}".encode()).hexdigest()
-    return digest[:32]
+    key = f"installed:{owner or ''}\0{name}" + (f"\0{attempt}" if attempt else "")
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
 def uploaded_agent_id(owner: str | None, name: str, content_digest: str, attempt: int = 0) -> str:

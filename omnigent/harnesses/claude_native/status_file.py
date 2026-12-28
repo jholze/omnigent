@@ -627,6 +627,12 @@ class SessionStatusPoller:
         return self._holding_background_agents and not self._exhausted
 
     @property
+    def reports_shell(self) -> bool:
+        """Whether the latest file observation explicitly reports only a shell."""
+        status = self._last_status
+        return not self._exhausted and status is not None and status.raw_status == "shell"
+
+    @property
     def reports_idle(self) -> bool:
         """Whether the last read mapped Claude to :data:`IDLE`.
 

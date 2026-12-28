@@ -139,6 +139,8 @@ def register_ci_commands(cli: click.Group) -> None:
         log_path = (log_path or default_log_path(run_id)).expanduser().resolve()
         session_id = session_id or session_from_environment()
         reporter = _connect(server, session_id)
+        if reporter is not None:
+            click.get_current_context().call_on_close(reporter.client.close)
         if detach:
             extra = [
                 *(["--session", session_id] if session_id else []),
@@ -157,7 +159,9 @@ def register_ci_commands(cli: click.Group) -> None:
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            if reporter is not None and reporter.connected and notify is not False:
+            if notify is False:
+                after = "Session notification is disabled."
+            elif reporter is not None and reporter.connected:
                 after = "You get a message with the result when it ends; no need to poll the log."
             else:
                 after = f"A message may not arrive when it ends; check the log. {NOT_CONNECTED}."
@@ -165,6 +169,8 @@ def register_ci_commands(cli: click.Group) -> None:
                 f"Started CI run {run_id} ({name}) in the background. Log: {log_path}. {after}"
             )
             return
+        if session_id is not None and not quiet:
+            click.echo(f"Started CI run {run_id} ({name}).")
         exit_code, final = run_and_report(
             name=name,
             command=command,

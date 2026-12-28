@@ -1325,6 +1325,10 @@ if TYPE_CHECKING:
 class OpenAIAgentsSDKExecutor(Executor):
     """Execute turns using the OpenAI Agents SDK."""
 
+    #: Reads the server's ``provider_health`` snapshot from ``config.extra`` (FR-005).
+    accepts_provider_health = True
+    accepts_effort_marks = True
+
     def __init__(
         self,
         *,
@@ -1823,11 +1827,20 @@ class OpenAIAgentsSDKExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
         fallback = self.fallback
         if fallback is None or self.build_alternate is None:
-            async for event in self._attempt(messages, tools, system_prompt, config):
-                yield event
+            from omnigent.inner.provider_fallback import strict_chain_error
+
+            refused = strict_chain_error(config.extra if config else None)
+            if refused is not None:
+                yield refused
+                return
+            async with contextlib.aclosing(
+                self._attempt(messages, tools, system_prompt, config)
+            ) as events:
+                async for event in events:
+                    yield event
             return
         build = self.build_alternate
 
@@ -1852,14 +1865,34 @@ class OpenAIAgentsSDKExecutor(Executor):
                 worker._tool_executor = self._tool_executor
                 worker.fallback = fallback
                 worker._policy_evaluator = self._policy_evaluator
-                turn_config = replace(
-                    config or ExecutorConfig(), model=fallback.plan.alternatives[index - 1].model
-                )
-            async for event in worker._attempt(messages, tools, system_prompt, turn_config):
-                yield event
+                base_config = config or ExecutorConfig()
+                alternate_model = fallback.plan.alternatives[index - 1].model
+                extra = dict(base_config.extra)
+                if extra.get("reasoning_effort"):
+                    extra["reasoning_effort"] = fallback.fit_effort(
+                        extra["reasoning_effort"],
+                        harness="openai-agents",
+                        model=alternate_model,
+                        routed=extra.get("reasoning_effort_routed") is True,
+                    )
+                turn_config = replace(base_config, model=alternate_model, extra=extra)
+            async with contextlib.aclosing(
+                worker._attempt(messages, tools, system_prompt, turn_config)
+            ) as events:
+                async for event in events:
+                    yield event
 
-        async for event in fallback.run(attempt):
-            yield event
+        # FR-005
+        fallback.begin_turn(
+            config.extra if config else None,
+            model=config.model if config else None,
+            messages=messages,
+            tools=tools,
+            system_prompt=system_prompt,
+        )
+        async with contextlib.aclosing(fallback.run(attempt)) as events:
+            async for event in events:
+                yield event
 
     async def _attempt(
         self,
@@ -1867,7 +1900,7 @@ class OpenAIAgentsSDKExecutor(Executor):
         tools: list[ToolSpec],
         system_prompt: str,
         config: ExecutorConfig | None = None,
-    ) -> AsyncIterator[ExecutorEvent]:
+    ) -> AsyncGenerator[ExecutorEvent]:
         cfg = config or ExecutorConfig()
         # cfg.model (per-request /model override; agent name no longer
         # leaks here) wins over the spec default
