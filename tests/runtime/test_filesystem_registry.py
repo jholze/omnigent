@@ -2124,7 +2124,7 @@ def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Pat
     ],
 )
 def test_multi_repo_entries_git_cannot_read_are_plain_folders(
-    tmp_path: Path, entry_kind: str
+    tmp_path: Path, entry_kind: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A sibling git cannot read as a repository must not fail every repository's listing."""
     if entry_kind == "unreadable" and os.geteuid() == 0:
@@ -2150,6 +2150,10 @@ def test_multi_repo_entries_git_cannot_read_are_plain_folders(
     try:
         reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
         reader.record_change("tooling/notes.txt", "modified", "session")
+        # Discovery deadlines are covered separately. Only the marker matters here.
+        monkeypatch.setattr(
+            "omnigent.runtime.filesystem_registry.time", SimpleNamespace(monotonic=lambda: 0)
+        )
         rows = {
             r["path"]: r.get("repository_root")
             for r in reader.list_changed_files("session", limit=100)
