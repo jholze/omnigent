@@ -216,7 +216,8 @@ class OnboardingService:
             "display_name": name,
         }
         callback: dict[str, Any] = {"name": "callback", "result": "not_configured"}
-        pushes = bot_push.store_for(self._store.storage_location)
+        location_uri = self._store.storage_location
+        pushes = bot_push.store_for(location_uri)
         target = None if pushes is None else pushes.get_account(account.id)
         if pushes is not None and target is not None and target.webhook_url:
             from omnigent.server.agent_account_tokens import webhook_host

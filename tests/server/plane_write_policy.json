@@ -113,6 +113,7 @@
     "omnigent.stores.session_lifecycle_store:SessionLifecycleStore": "omnigent.stores.session_lifecycle_store.sqlalchemy_store:SqlAlchemySessionLifecycleStore"
   },
   "receivers": {
+    "mcp_signal_store": "omnigent.stores.mcp_signal_store:McpSignalStore",
     "host_store _host_store": "omnigent.stores.host_store:HostStore",
     "proactive_agent_settings_store _proactive_agent_settings_store": "omnigent.stores.proactive_agent_settings_store:ProactiveAgentSettingsStore",
     "conversation_store _conversation_store _sessions conv_store": "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore",
