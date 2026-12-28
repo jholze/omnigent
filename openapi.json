@@ -28907,6 +28907,16 @@
               "title": "Include Usage",
               "type": "boolean"
             }
+          },
+          {
+            "in": "query",
+            "name": "include_agent",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Agent",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
