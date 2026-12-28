@@ -128,3 +128,31 @@ all` and both self-hosted runners are online, yet a manual dispatch returns
 not clear it, and other repositories of the same account still run. The block
 is on GitHub's side for this repository; the owner sees its reason as a banner
 on the repository's Actions tab and clears it there or through GitHub Support.
+
+## Ticket quality
+
+Follow the [versioned standard](ticket-quality.md). The `Fork ticket quality`
+workflow runs trusted base code on a hosted runner for PRs to main. It resolves
+one local issue with the triage parser. Only unlinked PRs with a link-exempt
+label skip the challenge. Use `## Acceptance criteria` or the form's level-three
+heading and one `- **AC-1:** ...` bullet per active ID. Strike removed IDs.
+
+Configure the Actions secret `TICKET_MODEL_KEY` for OpenAI Chat Completions
+and set the Actions variable `TICKET_MODEL` to an accessible JSON-mode model.
+Require the `ticket-quality` commit status on main.
+The workflow needs read access to contents and issues and write access to commit
+statuses. A missing key fails linked runs. Model requests transmit the body,
+selected base source and generated evidence to the provider. Limit spend on the
+key because PR events trigger paid requests. No credentials enter Docker.
+
+The solver can inspect a Git archive in disposable offline Python 3.11 slim
+containers. It submits exact text edits and one shell assertion per AC. Checks
+must work with that image, using `/tmp` for scratch space. At least one check
+must exit 1 on base, others may exit 0. All must exit 0 on the edited archive.
+A separate stateless model call evaluates the diff and both sets of results
+against the body. Any missing proof fails. The candidate is disposable and
+never applied to the PR. After editing a ticket, rerun the workflow for the
+current head because editing the issue alone does not trigger a PR event.
+
+Run `python3 .github/fork/scripts/ticket_quality_test.py` with Docker available
+for deterministic model fixtures and real replay without a key.

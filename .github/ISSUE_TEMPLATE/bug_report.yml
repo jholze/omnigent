@@ -12,7 +12,8 @@ body:
         [REMOVED vX YYYY-MM-DD: reason], and add a row to the changelog table.
         Keep the old text struck through below a changed AC; a removed AC
         keeps its ID as struck text.
-        See .github/fork/README.md.
+        Give one observable result per AC. Include enough detail to
+        reproduce the problem from the body alone. See .github/fork/ticket-quality.md and .github/fork/README.md.
 
   - type: textarea
     id: description
