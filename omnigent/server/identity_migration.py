@@ -25,6 +25,9 @@ User-id-bearing columns rewritten (the full set as of this schema):
 - ``policies.created_by``
 - ``hosts.user_id`` (unique-constraint part)
 
+Google links (``google_identity_links``) are removed instead of rewritten; OIDC does not
+use them. Deleted users are never moved, and nobody is moved onto one.
+
 Spaces are not moved: their ownership, shelves and authorship live in the space store
 under the old username's registration, outside these tables. A user who holds space data
 (owned spaces or a shelf) is refused before anything of
@@ -45,13 +48,14 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import cast
 
-from sqlalchemy import Engine, and_, select, text, update
+from sqlalchemy import Engine, and_, delete, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, aliased
 
 from omnigent.db.db_models import (
     SqlAccountToken,
     SqlComment,
+    SqlGoogleIdentityLink,
     SqlHost,
     SqlPolicy,
     SqlSessionPermission,
@@ -109,6 +113,8 @@ class RemapReport:
     :param refused: ``old -> new`` pairs skipped because ``new`` already
         existed as a distinct user and ``force`` was not set, e.g.
         ``["alice -> bob@example.com"]``.
+    :param refused_deleted: ``old -> new`` pairs skipped because ``new`` is a
+        deleted user, also with ``force``.
     :param refused_spaces: ``old -> new`` pairs skipped because ``old`` holds space
         data the remap cannot move, e.g. ``["alice -> alice@example.com"]``.
     :param committed: ``True`` if the transaction was committed,
@@ -120,6 +126,7 @@ class RemapReport:
     skipped_missing: list[str] = field(default_factory=list)
     skipped_deleted: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
+    refused_deleted: list[str] = field(default_factory=list)
     refused_spaces: list[str] = field(default_factory=list)
     committed: bool = False
 
@@ -139,7 +146,8 @@ def build_domain_mapping(engine: Engine, domain: str) -> dict[str, str]:
     Reads every ``users`` row and maps each bare username (no ``@``) to
     ``username@domain``. Rows whose id already contains ``@`` (already
     an email) and the reserved sentinels (``"local"``, ``"__public__"``)
-    are skipped — they need no remap. Deleted users are skipped too.
+    are skipped — they need no remap. Deleted users are included, so that
+    :func:`remap_identities` can report them as skipped.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :param domain: Email domain to append, e.g. ``"example.com"``
@@ -154,10 +162,7 @@ def build_domain_mapping(engine: Engine, domain: str) -> dict[str, str]:
     ):
         ids = (
             session.execute(
-                select(SqlUser.id).where(
-                    SqlUser.workspace_id == current_workspace_id(),
-                    SqlUser.deleted_at.is_(None),
-                )
+                select(SqlUser.id).where(SqlUser.workspace_id == current_workspace_id())
             )
             .scalars()
             .all()
@@ -283,10 +288,11 @@ def remap_identities(
        / timestamps. If ``new`` already exists as a *distinct* user, the
        pair is **refused** unless ``force`` is set (avoids silently
        merging two people / privilege levels); with ``force`` the rows
-       merge and ``is_admin`` becomes ``old OR new``.
+       merge and ``is_admin`` becomes ``old OR new``. A deleted ``new``
+       user is always refused (``refused_deleted``).
     3. Repoint every user-id-bearing child column from ``old`` to ``new``
        (grants merge by max level on a conversation collision).
-    4. Delete the ``old`` ``users`` row.
+    4. Delete the ``old`` ``users`` row and Google links that name it.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :param mapping: ``old -> new`` identity map, e.g.
@@ -318,11 +324,15 @@ def remap_identities(
                 report.skipped_deleted.append(old_id)
                 continue
 
+            new_user = session.get(SqlUser, (current_workspace_id(), new_id))
+            if new_user is not None and new_user.deleted_at is not None:
+                report.refused_deleted.append(f"{old_id} -> {new_id}")
+                continue
+
             if _holds_space_data(old_user, space_store, prune=not dry_run):
                 report.refused_spaces.append(f"{old_id} -> {new_id}")
                 continue
 
-            new_user = session.get(SqlUser, (current_workspace_id(), new_id))
             if new_user is not None:
                 if not force:
                     report.refused.append(f"{old_id} -> {new_id}")
@@ -331,6 +341,19 @@ def remap_identities(
             if _lock_host_collisions_and_check_tombstones(session, old_id, new_id):
                 report.refused.append(f"{old_id} -> {new_id}")
                 continue
+
+            # Google links do not move. One that names an id without a row is stale too.
+            unlinked = [old_id] if new_user is not None else [old_id, new_id]
+            links = cast(
+                CursorResult[tuple[object]],
+                session.execute(
+                    delete(SqlGoogleIdentityLink).where(
+                        SqlGoogleIdentityLink.workspace_id == current_workspace_id(),
+                        SqlGoogleIdentityLink.user_id.in_(unlinked),
+                    )
+                ),
+            )
+            report._bump(SqlGoogleIdentityLink.__tablename__, links.rowcount or 0)
 
             if new_user is not None:
                 # Merge: the surviving (new) row gains admin if either had it.

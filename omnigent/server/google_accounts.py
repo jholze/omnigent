@@ -311,9 +311,12 @@ def register_google_routes(
             samesite="strict",
         )
 
-    def _set_session(response: Response, user_id: str) -> bool:
+    def _set_session(response: Response, user_id: str, google_sub: str) -> bool:
         generation = account_store.ensure_account_generation(user_id)
         if not isinstance(generation, str):
+            return False
+        # Read after the generation, so both belong to the same account.
+        if account_store.google_user_for_subject(GOOGLE_ISSUER, google_sub) != user_id:
             return False
         bind_account_authority(user_id, generation)
         now = int(time.time())
@@ -343,7 +346,7 @@ def register_google_routes(
             codes=native_codes,
         )
 
-    def _logged_in(request: Request, user_id: str) -> Response:
+    def _logged_in(request: Request, user_id: str, google_sub: str) -> Response:
         # The session cookie is still set. The desktop exchanges the one-time
         # code; a person who finishes in this tab stays signed in too.
         native_url = _native_url(request, user_id)
@@ -351,7 +354,7 @@ def register_google_routes(
             response: Response = RedirectResponse(native_url, status_code=302)
         else:
             response = RedirectResponse("/", status_code=302)
-        if not _set_session(response, user_id):
+        if not _set_session(response, user_id, google_sub):
             failed = JSONResponse(status_code=401, content=_INVALID_LOGIN)
             _clear_state(failed)
             return failed
@@ -363,7 +366,7 @@ def register_google_routes(
             )
         return response
 
-    def _json_session(request: Request, user_id: str) -> Response:
+    def _json_session(request: Request, user_id: str, google_sub: str) -> Response:
         generation = account_store.ensure_account_generation(user_id)
         user = account_store.get_user(user_id)
         if user is None or not isinstance(generation, str):
@@ -377,7 +380,7 @@ def register_google_routes(
         if native_url is not None:
             content["native_redirect"] = native_url
         response = JSONResponse(status_code=200, content=content)
-        if not _set_session(response, user_id):
+        if not _set_session(response, user_id, google_sub):
             return JSONResponse(status_code=401, content=_INVALID_LOGIN)
         _clear_bind(response)
         if native_url is not None:
@@ -521,7 +524,7 @@ def register_google_routes(
 
         linked = account_store.google_user_for_subject(GOOGLE_ISSUER, google_sub)
         if linked is not None:
-            return _logged_in(request, linked)
+            return _logged_in(request, linked, google_sub)
 
         password_hash = account_store.get_password_hash(email)
         email_user = account_store.get_user(email)
@@ -531,7 +534,7 @@ def register_google_routes(
                 failed = JSONResponse(status_code=409, content={"error": "already linked"})
                 _clear_named(failed, _STATE_COOKIE, "/", secure, "lax")
                 return failed
-            return _logged_in(request, email)
+            return _logged_in(request, email, google_sub)
 
         if account_store.google_user_for_email(email) is not None:
             failed = JSONResponse(status_code=409, content={"error": "already linked"})
@@ -545,7 +548,7 @@ def register_google_routes(
                 failed = JSONResponse(status_code=409, content={"error": "already linked"})
                 _clear_named(failed, _STATE_COOKIE, "/", secure, "lax")
                 return failed
-            return _logged_in(request, current)
+            return _logged_in(request, current, google_sub)
 
         return _issue_bind(email, google_sub, secure, secret, account_store)
 
@@ -577,7 +580,7 @@ def register_google_routes(
             return failed
         if result != "ok":
             return JSONResponse(status_code=409, content={"error": "already linked"})
-        return _json_session(request, username)
+        return _json_session(request, username, str(payload["sub"]))
 
     @router.post("/google/create")
     async def google_create(request: Request) -> Response:
@@ -599,7 +602,7 @@ def register_google_routes(
             return failed
         if result != "ok":
             return JSONResponse(status_code=409, content={"error": "already linked"})
-        return _json_session(request, str(payload["email"]))
+        return _json_session(request, str(payload["email"]), str(payload["sub"]))
 
     @router.post("/google/cancel")
     async def google_cancel(request: Request) -> Response:
@@ -768,16 +771,19 @@ def _password_ok(account_store: SqlAlchemyAccountStore, username: str, password:
 
     Unknown users, wrong passwords, and passwordless usernames all fail
     after one password verify, so the three responses take similar time.
+    Success binds the verified account for the writes that follow.
     """
     from omnigent.server.passwords import InvalidPasswordError, verify_password
     from omnigent.server.routes.accounts_auth import _DUMMY_HASH
 
-    password_hash, _generation = account_store.login_snapshot(username)
+    password_hash, generation = account_store.login_snapshot(username)
     try:
         if password_hash is None:
             verify_password(password, _DUMMY_HASH)
             return False
         verify_password(password, password_hash)
-        return True
     except InvalidPasswordError:
         return False
+    if generation is not None:
+        bind_account_authority(username, generation)
+    return True

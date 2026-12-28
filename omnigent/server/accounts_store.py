@@ -1153,6 +1153,7 @@ class SqlAlchemyAccountStore:
         """
 
         def write(session: Session) -> str:
+            require_active_account(session, user_id)
             link = session.execute(
                 select(SqlGoogleIdentityLink).where(
                     SqlGoogleIdentityLink.workspace_id == current_workspace_id(),

@@ -1118,6 +1118,57 @@ def test_google_link_needs_the_account_that_started_it(
     assert refused.value.code == ErrorCode.UNAUTHORIZED
     assert store.linked_email("jens") is None
 
+    assert store.link_google(GOOGLE_ISSUER, "later", "jens", "jens@example.com") == "ok"
+    with account_authority_scope("jens", earlier), pytest.raises(OmnigentError) as refused:
+        store.unlink_google("jens")
+    assert refused.value.code == ErrorCode.UNAUTHORIZED
+    assert store.linked_email("jens") == "jens@example.com"
+
+
+def _replace_account_before(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str) -> None:
+    """Delete and re-create jens right before the first call of *method*."""
+    original = getattr(SqlAlchemyAccountStore, method)
+
+    def replace_then_call(self: SqlAlchemyAccountStore, *args: object, **kwargs: object) -> object:
+        monkeypatch.setattr(SqlAlchemyAccountStore, method, original)
+        with account_authority_scope(None, None):
+            assert _store(tmp_path).delete_user("jens") is True
+            _add_user(tmp_path, "jens", "another-password")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyAccountStore, method, replace_then_call)
+
+
+def test_bind_needs_the_account_whose_password_was_checked(
+    google_app: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account that is replaced after the password check is not linked."""
+    _add_user(tmp_path, "jens", _JENS_PASSWORD)
+    _prepare(google_app, monkeypatch, _Identity())
+    _replace_account_before(monkeypatch, tmp_path, "consume_bind_and_link")
+
+    response = _bind(google_app, "jens", _JENS_PASSWORD)
+
+    assert response.status_code == 401, response.text
+    assert _issued(response, "ap_session") is None
+    assert _store(tmp_path).linked_email("jens") is None
+
+
+def test_google_sign_in_needs_the_linked_account(
+    google_app: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An account that is replaced after the link was read gets no session."""
+    _add_user(tmp_path, "jens", _JENS_PASSWORD)
+    _prepare(google_app, monkeypatch, _Identity())
+    assert _bind(google_app, "jens", _JENS_PASSWORD).status_code == 200
+    google_app.cookies.clear()
+    _replace_account_before(monkeypatch, tmp_path, "ensure_account_generation")
+
+    response = _prepare(google_app, monkeypatch, _Identity())
+
+    assert response.status_code == 401
+    assert _issued(response, "ap_session") is None
+
 
 def test_username_cannot_collide_with_linked_email(
     google_app: TestClient,

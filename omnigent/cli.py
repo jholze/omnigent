@@ -14516,6 +14516,11 @@ def debug_migrate_accounts_to_oidc(
             "  REFUSED (NEW id already exists — re-run with --force to merge): "
             + ", ".join(report.refused)
         )
+    if report.refused_deleted:
+        click.echo(
+            "  REFUSED (NEW id belongs to a deleted user — pick another one): "
+            + ", ".join(report.refused_deleted)
+        )
     if report.refused_spaces:
         click.echo(
             "  REFUSED (has spaces this remap can't move — delete or hand them off, then "
