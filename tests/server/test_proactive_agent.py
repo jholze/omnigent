@@ -106,7 +106,7 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     assert groups.pop("user_inbox") is True
     # Spaces stay on as a group for older runners' sake; a policy denies their tools instead.
     assert groups.pop("spaces") is True
-    # Same for Chrome DevTools: the runner skips this agent by name (see below).
+    # Same for Chrome DevTools: the runner skips this agent by id (see below).
     assert groups.pop("chrome_devtools") is True
     assert not any(groups.values()), groups
     raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
@@ -116,7 +116,7 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
 def test_bundle_gets_no_chrome_devtools_server() -> None:
     from omnigent.chrome_devtools_mcp import with_chrome_devtools
 
-    spec = with_chrome_devtools(load(_BUNDLE), "sess-1")
+    spec = with_chrome_devtools(load(_BUNDLE), "sess-1", agent_id=PROACTIVE_AGENT_ID)
 
     assert [server.name for server in spec.mcp_servers] == []
 

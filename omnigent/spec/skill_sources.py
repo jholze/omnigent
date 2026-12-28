@@ -26,7 +26,7 @@ from typing import Literal, cast
 
 import yaml
 
-from omnigent.chrome_devtools_mcp import CHROME_DEVTOOLS_SKILLS
+from omnigent.chrome_devtools_mcp import CHROME_DEVTOOLS_SKILLS, offers_chrome_devtools
 from omnigent.errors import OmnigentError
 from omnigent.spec.parser import (
     _FRONTMATTER_RE,
@@ -327,6 +327,9 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
         for name, group in _FRAMEWORK_SKILL_GROUPS.items()
         if spec is None or group is None or getattr(spec.tool_groups, group)
     ]
+    if spec is not None and not offers_chrome_devtools(spec):
+        # Without the server the skills would name tools the agent does not have.
+        group_gated = [name for name in group_gated if name not in CHROME_DEVTOOLS_SKILLS]
     if spec is None or native_terminal_name(spec.executor.harness_kind) == "claude":
         group_gated.extend(sorted(_ALWAYS_ON_FRAMEWORK_SKILLS))
     return group_gated

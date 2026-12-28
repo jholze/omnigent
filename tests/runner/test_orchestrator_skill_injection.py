@@ -75,18 +75,13 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
     # Memory is off so that only the workflow skills vary; the memory skill has its own test.
     with_journal, without = tmp_path / "with", tmp_path / "without"
     # Without the space and memory tools, so only the workflow skills depend on these settings.
-    spec = AgentSpec(
-        spec_version=1,
-        tool_groups=ToolGroupsConfig(spaces=False, memory=False, chrome_devtools=False),
-    )
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(spaces=False, memory=False))
     _ensure_orchestrator_skills_in_bundle(with_journal, spec, workflows_enabled=workflows_enabled)
     _ensure_orchestrator_skills_in_bundle(
         without,
         AgentSpec(
             spec_version=1,
-            tool_groups=ToolGroupsConfig(
-                journal=False, spaces=False, memory=False, chrome_devtools=False
-            ),
+            tool_groups=ToolGroupsConfig(journal=False, spaces=False, memory=False),
         ),
         workflows_enabled=workflows_enabled,
     )
@@ -103,9 +98,7 @@ def test_native_workflow_skills_require_server_flag_and_journal_tools(
         if disabled_by == "missing_spec"
         else AgentSpec(
             spec_version=1,
-            tool_groups=ToolGroupsConfig(
-                journal=False, spaces=False, memory=False, chrome_devtools=False
-            ),
+            tool_groups=ToolGroupsConfig(journal=False, spaces=False, memory=False),
         )
         if disabled_by == "journal"
         else spec
@@ -132,10 +125,7 @@ def test_native_space_skill_follows_the_space_tools(
     from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
     with_spaces, without = tmp_path / "with", tmp_path / "without"
-    spec = AgentSpec(
-        spec_version=1,
-        tool_groups=ToolGroupsConfig(journal=False, memory=False, chrome_devtools=False),
-    )
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False, memory=False))
     _ensure_orchestrator_skills_in_bundle(with_spaces, spec, workflows_enabled=workflows_enabled)
     assert (with_spaces / "skills" / "space" / "SKILL.md").is_file()
 
@@ -158,10 +148,7 @@ def test_native_memory_skill_follows_only_the_memory_tool_group(
     """``import-memory`` is linked only when the memory group is on, never by workflows."""
     from omnigent.spec.types import AgentSpec, ToolGroupsConfig
 
-    spec = AgentSpec(
-        spec_version=1,
-        tool_groups=ToolGroupsConfig(journal=False, memory=memory_on, chrome_devtools=False),
-    )
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(journal=False, memory=memory_on))
     _ensure_orchestrator_skills_in_bundle(tmp_path, spec, workflows_enabled=workflows_enabled)
 
     assert (tmp_path / "skills" / "import-memory" / "SKILL.md").is_file() is memory_on

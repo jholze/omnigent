@@ -915,7 +915,8 @@ class ToolGroupsConfig:
     :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
         The runner also drops them unless the server enables the ``spaces`` feature.
     :param chrome_devtools: The pinned, headless, per-session Chrome DevTools MCP server
-        and its skills (see ``omnigent.chrome_devtools_mcp``).
+        and its skills, for agents whose ``os_env`` is unsandboxed (see
+        ``omnigent.chrome_devtools_mcp``).
     """
 
     browser: bool = True

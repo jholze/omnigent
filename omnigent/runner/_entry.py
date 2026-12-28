@@ -2129,12 +2129,18 @@ async def _resolve_agent_spec_from_server(
     resolved = await spec_cache.resolve(resp, agent_id)
     # Per-session copy: the cached spec is shared, and each session needs its own Chrome.
     from dataclasses import replace
+    from urllib.parse import unquote
 
-    from omnigent.chrome_devtools_mcp import with_chrome_devtools
+    from omnigent.chrome_devtools_mcp import SESSION_WORKSPACE_HEADER, with_chrome_devtools
 
+    # Older servers don't name the session's workspace; the runner's own is the best guess.
+    session_workspace = unquote(resp.headers.get(SESSION_WORKSPACE_HEADER, "")).strip()
+    workspace = (
+        Path(session_workspace).expanduser() if session_workspace else _runner_workspace_from_env()
+    )
     return replace(
         resolved,
-        spec=with_chrome_devtools(resolved.spec, session_id, _runner_workspace_from_env()),
+        spec=with_chrome_devtools(resolved.spec, session_id, workspace, agent_id=agent_id),
     )
 
 

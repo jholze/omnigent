@@ -43,6 +43,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import TypeAdapter, ValidationError
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
+from omnigent.chrome_devtools_mcp import without_confined_chrome_devtools
 from omnigent.debug_logging import (
     debug_event,
     phase_scope,
@@ -277,6 +278,9 @@ _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="run
 
 # Allow process termination and forwarder cleanup to finish before DELETE proceeds.
 _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
+# Turns that list a session's MCP tools again after a failed listing, so a broken server
+# does not delay every turn.
+_MCP_LISTING_ATTEMPTS = 3
 
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
@@ -1974,6 +1978,7 @@ def create_runner_app(
     # session_id → the routing availability its built-in schemas were built under.
     _session_tool_schemas_routing: dict[str, bool] = {}
     _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
+    _session_mcp_listing_failures: dict[str, int] = {}  # session_id → failed listings in a row
     _session_comment_relays: dict[str, _CommentRelayBinding] = {}
 
     # Process-lifetime monotonic fill-generation counter per session id.
@@ -5007,6 +5012,8 @@ def create_runner_app(
             await process_manager.release(session_id)
 
         await resource_registry.cleanup_session(session_id)
+        if mcp_manager is not None:
+            await mcp_manager.release_session(session_id)
 
         _disarm_native_completion(session_id)
         await _delete_native_bridge_dirs(
@@ -5055,6 +5062,8 @@ def create_runner_app(
         _session_agent_ids.pop(session_id, None)
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)
+        _session_mcp_spec_hash.pop(session_id, None)
+        _session_mcp_listing_failures.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
@@ -7577,7 +7586,17 @@ def create_runner_app(
                         if not _is_mcp_tool_schema(t)
                     ]
                     _session_tool_schemas[conv] = _builtin_tools + list(mcp_result.schemas)
-                    _session_mcp_spec_hash[conv] = _mcp_hash
+                    # A slow first start can outlast the listing, so later turns try again.
+                    failed_listings = (
+                        _session_mcp_listing_failures.get(conv, 0) + 1
+                        if mcp_result.failures
+                        else 0
+                    )
+                    if 0 < failed_listings < _MCP_LISTING_ATTEMPTS:
+                        _session_mcp_listing_failures[conv] = failed_listings
+                    else:
+                        _session_mcp_listing_failures.pop(conv, None)
+                        _session_mcp_spec_hash[conv] = _mcp_hash
                 except (
                     httpx.HTTPError,
                     RuntimeError,
@@ -10876,6 +10895,7 @@ def create_runner_app(
         _session_tool_schemas.pop(session_id, None)
         _session_tool_schemas_routing.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
+        _session_mcp_listing_failures.pop(session_id, None)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
 
@@ -11976,6 +11996,7 @@ async def _apply_agent_start_gate(
     if start_data is not None:
         spec = dataclasses.replace(spec, os_env=copy.deepcopy(spec.os_env))
         _apply_sandbox_override_from_start_data(spec, start_data)
+        spec = without_confined_chrome_devtools(spec)
     return spec
 
 

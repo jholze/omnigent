@@ -2026,10 +2026,7 @@ def test_framework_skills_gate_each_on_its_own_tool_group(
 
     Non-claude-native specs do not get ECC advisory skills; those are gated on harness.
     """
-    spec = AgentSpec(
-        spec_version=1,
-        tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False, chrome_devtools=False),
-    )
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False))
 
     names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
 
@@ -2128,10 +2125,7 @@ def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
 
 def test_setup_project_is_only_for_a_session_its_init_offers_it_to() -> None:
     """``setup-project`` follows no tool group; only the session's own init offers it."""
-    spec = AgentSpec(
-        spec_version=1,
-        tool_groups=ToolGroupsConfig(memory=False, spaces=False, chrome_devtools=False),
-    )
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=False, spaces=False))
 
     assert framework_skills(spec) == []
     [skill] = framework_skills(spec, session_skills=frozenset({"setup-project"}))
