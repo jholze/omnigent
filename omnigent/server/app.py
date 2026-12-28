@@ -124,6 +124,7 @@ from omnigent.server.activity_logging import (
     ServerActivityObserver,
     install_server_activity_observer,
 )
+from omnigent.server.agent_account_tokens import agent_account_secret
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -521,6 +522,8 @@ class ServerInfoResponse(BaseModel):
     agent_detail: bool = False
     # Owner configuration reads and conditional PATCH updates.
     agent_config_edit: bool = False
+    # /v1/agent-accounts can issue tokens; clients hide its settings otherwise.
+    agent_accounts: bool = False
     # Client event types POST /v1/sessions/{id}/events accepts; empty on older servers.
     session_event_types: list[str] = []
     # A claude-sdk ``clear`` continues in a new session; older servers only clear native
@@ -5895,6 +5898,8 @@ def create_app(
                 "agent_detail": True,
                 "agent_config_edit": agent_store.supports_config_edit
                 and artifact_store is not None,
+                "agent_accounts": team_chat_store is not None
+                and agent_account_secret() is not None,
                 "session_event_types": sorted(CLIENT_SESSION_EVENT_TYPES),
                 "session_claude_sdk_clear": True,
                 "codex_nonblocking_decline": True,

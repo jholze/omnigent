@@ -5,6 +5,7 @@ import type { SettingsSectionId } from "@/shell/settingsNav";
 
 import { ACCOUNT_SETTINGS } from "./account";
 import { ADMIN_SETTINGS } from "./admin";
+import { AGENT_ACCOUNT_SETTINGS } from "./agentAccounts";
 import { APPEARANCE_SETTINGS } from "./appearance";
 import { ARCHIVED_SETTINGS } from "./archived";
 import { CLI_SETTINGS } from "./cli";
@@ -28,6 +29,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   appearance: APPEARANCE_SETTINGS,
   harnesses: HARNESS_SETTINGS,
   "custom-agents": CUSTOM_AGENTS_SETTINGS,
+  "agent-accounts": AGENT_ACCOUNT_SETTINGS,
   general: GENERAL_SETTINGS,
   git: GIT_SETTINGS,
   integrations: INTEGRATION_SETTINGS,

@@ -409,6 +409,8 @@ export interface ServerInfo {
   agent_detail?: boolean;
   /** Owner-only configuration reads and conditional PATCH updates. */
   agent_config_edit?: boolean;
+  /** True when the server can issue agent accounts; absent on older servers (off). */
+  agent_accounts?: boolean;
   /** Types the session events route accepts; empty on older servers. */
   session_event_types?: readonly string[];
   /**
@@ -801,6 +803,10 @@ export function customAgentsSettingsEnabled(info: ServerInfo | "loading"): boole
   return info !== "loading" && info.agent_install === true;
 }
 
+export function agentAccountsSettingsEnabled(info: ServerInfo | "loading"): boolean {
+  return info !== "loading" && info.agent_accounts === true;
+}
+
 let cachedServerInfo: ServerInfo | null = null;
 let pendingServerInfo: Promise<ServerInfo> | null = null;
 let serverInfoUpdatedAt = 0;
@@ -1019,6 +1025,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,
+        agent_accounts: data.agent_accounts === true,
         session_event_types: Array.isArray(data.session_event_types)
           ? data.session_event_types.filter((t): t is string => typeof t === "string")
           : [],

@@ -17,6 +17,7 @@ import {
   DownloadIcon,
   GitBranchIcon,
   KeyboardIcon,
+  KeyRoundIcon,
   PaletteIcon,
   PanelRightOpenIcon,
   PlugIcon,
@@ -34,6 +35,7 @@ import { Button } from "@/components/ui/button";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
   adminGeneralSettingsAvailable,
+  agentAccountsSettingsEnabled,
   customAgentsSettingsEnabled,
   isSingleUserMode,
 } from "@/lib/capabilities";
@@ -47,6 +49,7 @@ export type SettingsSectionId =
   | "appearance"
   | "harnesses"
   | "custom-agents"
+  | "agent-accounts"
   | "general"
   | "git"
   | "integrations"
@@ -68,6 +71,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "appearance",
   "harnesses",
   "custom-agents",
+  "agent-accounts",
   "general",
   "git",
   "integrations",
@@ -125,6 +129,7 @@ export function settingsNavGroups(
   harnessesOffered = true,
   isMacDesktop = false,
   memoryEnabled = false,
+  agentAccountsEnabled = false,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "harnesses",
@@ -152,6 +157,9 @@ export function settingsNavGroups(
   }
   if (mcpEnabled) {
     general.splice(2, 0, { id: "mcp", label: "MCP", icon: PlugIcon });
+  }
+  if (agentAccountsEnabled) {
+    general.push({ id: "agent-accounts", label: "Agent accounts", icon: KeyRoundIcon });
   }
   if (hasAuthSession) {
     // Account leads the group when present — it's the most-visited section
@@ -259,6 +267,7 @@ export function useSettingsRoute(): {
     !(singleUser && (next === "members" || next === "sharing")) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
     !(next === "custom-agents" && !customAgentsSettingsEnabled(info)) &&
+    !(next === "agent-accounts" && !agentAccountsSettingsEnabled(info)) &&
     !(next === "managed-memory" && (info === "loading" || info.memory !== true));
   const section = isValidSection ? (next as SettingsSectionId) : defaultSection;
   const harness = section === "harnesses" ? segments[idx + 2] : undefined;
@@ -322,6 +331,7 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     harnessesOffered,
     isMacElectronShell(),
     info !== "loading" && info.memory === true,
+    agentAccountsSettingsEnabled(info),
   );
 }
 

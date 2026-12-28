@@ -773,6 +773,9 @@ describe("custom agents settings capability", () => {
       expect((await probe({ agent_config_edit: edit })).agent_config_edit).toBe(edit === true);
     },
   );
+  it.each([undefined, false, "true", true])("parses agent_accounts strictly: %s", async (on) => {
+    expect((await probe({ agent_accounts: on })).agent_accounts).toBe(on === true);
+  });
   it.each([undefined, false, "true", true])("parses agent_detail strictly: %s", async (detail) => {
     const parsed = await probe({ agent_detail: detail });
     expect(parsed.agent_detail).toBe(detail === true);
