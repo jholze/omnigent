@@ -1432,8 +1432,11 @@ def _revoke_account(session: Session, row: SqlChatAgentAccount) -> None:
     )
 
 
-def revoke_owner_agent_accounts(session: Session, owner_id: str) -> None:
-    """Revoke every active agent account of *owner_id* in the caller's transaction."""
+def revoke_owner_agent_accounts(session: Session, owner_id: str) -> int:
+    """Revoke every active agent account of *owner_id* in the caller's transaction.
+
+    :returns: How many were revoked.
+    """
     rows = session.scalars(
         select(SqlChatAgentAccount).where(
             SqlChatAgentAccount.workspace_id == current_workspace_id(),
@@ -1443,6 +1446,7 @@ def revoke_owner_agent_accounts(session: Session, owner_id: str) -> None:
     ).all()
     for row in rows:
         _revoke_account(session, row)
+    return len(rows)
 
 
 def _to_cursor(row: SqlChatRead) -> ReadCursor:

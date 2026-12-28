@@ -428,8 +428,7 @@ class SqlAlchemyAccountStore:
                     code=ErrorCode.CONFLICT,
                 )
             _drop_google_link(session, user_id)
-            if existing is not None:
-                _revoke_agent_accounts(session, user_id)
+            _revoke_agent_accounts(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = is_admin
             row.password_hash = password_hash
@@ -990,8 +989,7 @@ class SqlAlchemyAccountStore:
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
             _drop_google_link(session, user_id)
-            if existing is not None:
-                _revoke_agent_accounts(session, user_id)
+            _revoke_agent_accounts(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = False
             row.password_hash = None
@@ -1111,8 +1109,7 @@ class SqlAlchemyAccountStore:
             if existing is not None and existing.deleted_at is None:
                 return "conflict"
             _drop_google_link(session, email)
-            if existing is not None:
-                _revoke_agent_accounts(session, email)
+            _revoke_agent_accounts(session, email)
             row = existing or SqlUser(id=email)
             row.is_admin = False
             row.password_hash = None

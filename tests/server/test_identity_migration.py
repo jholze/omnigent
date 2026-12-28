@@ -144,6 +144,27 @@ def test_remap_refuses_a_deleted_target(db_uri: str, force: bool) -> None:
     assert accounts.get_user("sam@example.com") is None
 
 
+def test_remap_revokes_agent_accounts(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Agent accounts end with the move, for the old name and for a name without a user row."""
+    from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
+
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", "test-chat-agent-secret")
+    accounts = SqlAlchemyAccountStore(db_uri)
+    chat = SqlAlchemyChatStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    for name in ("jens", "robert", "carol"):
+        accounts.create_user_with_password(name, hash_password("password123"))
+        chat.create_agent_account(name, "Helper", f"{name}-helper")
+    with Session(engine) as session:
+        session.delete(session.get(SqlUser, (0, "robert")))
+        session.commit()
+
+    report = remap_identities(engine, {"jens": "robert"}, dry_run=False)
+
+    assert report.per_table["chat_agent_accounts"] == 2
+    assert [account.owner_id for account in chat.list_active_agent_accounts()] == ["carol"]
+
+
 def test_remap_removes_google_links(db_uri: str) -> None:
     """A Google link follows neither the moved user nor the next holder of the name."""
     accounts = SqlAlchemyAccountStore(db_uri)

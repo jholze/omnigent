@@ -678,6 +678,9 @@ spaces instead of cutting them off. A `--config` whose file sets
 never kept any. Without any of these it checks only this machine's default
 space directory, and warns when there is none.
 
+Agent accounts of the moved users are revoked; their owners create new ones
+after the switch.
+
 For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
 generic OIDC), see
 [`docker/README.md#multi-user-mode-oidc`](docker/README.md#multi-user-mode-oidc).

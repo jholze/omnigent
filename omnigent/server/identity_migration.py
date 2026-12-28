@@ -26,7 +26,8 @@ User-id-bearing columns rewritten (the full set as of this schema):
 - ``hosts.user_id`` (unique-constraint part)
 
 Google links (``google_identity_links``) are removed instead of rewritten; OIDC does not
-use them. Deleted users are never moved, and nobody is moved onto one.
+use them. Agent accounts of moved users are revoked, and their owners create new ones.
+Deleted users are never moved, and nobody is moved onto one.
 
 Spaces are not moved: their ownership, shelves and authorship live in the space store
 under the old username's registration, outside these tables. A user who holds space data
@@ -54,6 +55,7 @@ from sqlalchemy.orm import Session, aliased
 
 from omnigent.db.db_models import (
     SqlAccountToken,
+    SqlChatAgentAccount,
     SqlComment,
     SqlGoogleIdentityLink,
     SqlHost,
@@ -292,7 +294,8 @@ def remap_identities(
        user is always refused (``refused_deleted``).
     3. Repoint every user-id-bearing child column from ``old`` to ``new``
        (grants merge by max level on a conversation collision).
-    4. Delete the ``old`` ``users`` row and Google links that name it.
+    4. Delete the ``old`` ``users`` row and Google links that name it, and
+       revoke its agent accounts.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :param mapping: ``old -> new`` identity map, e.g.
@@ -304,6 +307,8 @@ def remap_identities(
         have a shelf (see the module docstring). ``None`` skips that check.
     :returns: A :class:`RemapReport` describing the outcome.
     """
+    from omnigent.stores.chat_store.sqlalchemy_store import revoke_owner_agent_accounts
+
     report = RemapReport(mapping=dict(mapping))
 
     with (
@@ -342,8 +347,12 @@ def remap_identities(
                 report.refused.append(f"{old_id} -> {new_id}")
                 continue
 
-            # Google links do not move. One that names an id without a row is stale too.
+            # Google links and agent accounts do not move. Those that name an id
+            # without a row are stale too.
             unlinked = [old_id] if new_user is not None else [old_id, new_id]
+            for owner_id in unlinked:
+                revoked = revoke_owner_agent_accounts(session, owner_id)
+                report._bump(SqlChatAgentAccount.__tablename__, revoked)
             links = cast(
                 CursorResult[tuple[object]],
                 session.execute(

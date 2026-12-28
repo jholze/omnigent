@@ -14439,6 +14439,9 @@ def debug_migrate_accounts_to_oidc(
     checks this machine's default space directory, or warns that spaces
     went unchecked when there is none.
 
+    Agent accounts of moved users are revoked. Their owners create new
+    ones after the switch.
+
     \b
     IMPORTANT: always back up your database before running with
     --commit. The remap runs in one transaction but rewrites primary

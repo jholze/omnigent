@@ -311,14 +311,17 @@ def register_google_routes(
             samesite="strict",
         )
 
-    def _set_session(response: Response, user_id: str, google_sub: str) -> bool:
+    def _signed_in_generation(user_id: str, google_sub: str) -> str | None:
         generation = account_store.ensure_account_generation(user_id)
         if not isinstance(generation, str):
-            return False
+            return None
         # Read after the generation, so both belong to the same account.
         if account_store.google_user_for_subject(GOOGLE_ISSUER, google_sub) != user_id:
-            return False
+            return None
         bind_account_authority(user_id, generation)
+        return generation
+
+    def _set_session(response: Response, user_id: str, generation: str) -> None:
         now = int(time.time())
         token = mint_accounts_session_jwt(
             user_id=user_id,
@@ -336,28 +339,30 @@ def register_google_routes(
             samesite="lax",
             path="/",
         )
-        return True
 
-    def _native_url(request: Request, user_id: str) -> str | None:
+    def _native_url(request: Request, user_id: str, generation: str) -> str | None:
         return take_native_redirect(
             request,
             secret=secret,
             user_id=user_id,
+            account_generation=generation,
             codes=native_codes,
         )
 
     def _logged_in(request: Request, user_id: str, google_sub: str) -> Response:
+        generation = _signed_in_generation(user_id, google_sub)
+        if generation is None:
+            failed = JSONResponse(status_code=401, content=_INVALID_LOGIN)
+            _clear_state(failed)
+            return failed
         # The session cookie is still set. The desktop exchanges the one-time
         # code; a person who finishes in this tab stays signed in too.
-        native_url = _native_url(request, user_id)
+        native_url = _native_url(request, user_id, generation)
         if native_url is not None:
             response: Response = RedirectResponse(native_url, status_code=302)
         else:
             response = RedirectResponse("/", status_code=302)
-        if not _set_session(response, user_id, google_sub):
-            failed = JSONResponse(status_code=401, content=_INVALID_LOGIN)
-            _clear_state(failed)
-            return failed
+        _set_session(response, user_id, generation)
         _clear_state(response)
         _clear_bind(response)
         if native_url is not None:
@@ -367,21 +372,20 @@ def register_google_routes(
         return response
 
     def _json_session(request: Request, user_id: str, google_sub: str) -> Response:
-        generation = account_store.ensure_account_generation(user_id)
+        generation = _signed_in_generation(user_id, google_sub)
         user = account_store.get_user(user_id)
-        if user is None or not isinstance(generation, str):
+        if user is None or generation is None:
             return JSONResponse(status_code=401, content=_INVALID_LOGIN)
         content: dict[str, object] = {
             "user": {"id": user.id, "is_admin": user.is_admin},
             "expires_in": session_max_age,
         }
         # Same cookie choice as _logged_in: the SPA also follows native_redirect.
-        native_url = _native_url(request, user_id)
+        native_url = _native_url(request, user_id, generation)
         if native_url is not None:
             content["native_redirect"] = native_url
         response = JSONResponse(status_code=200, content=content)
-        if not _set_session(response, user_id, google_sub):
-            return JSONResponse(status_code=401, content=_INVALID_LOGIN)
+        _set_session(response, user_id, generation)
         _clear_bind(response)
         if native_url is not None:
             clear_native_cookie(
