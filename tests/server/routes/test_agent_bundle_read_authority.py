@@ -431,12 +431,15 @@ def test_fork_agent_copy_is_redacted_only_for_read(tmp_path: Path, level: int) -
 def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An author's ``tool_groups.spaces: false`` stays in every export, sys_agent_download
-    included; only a runner that loads the spec without naming the group gets it dropped,
-    since its parser would refuse the key and it has no space tools anyway."""
+    """An author's ``tool_groups`` opt-outs stay in every export, sys_agent_download included;
+    a runner that loads the spec gets only the groups it does not name dropped, since its
+    parser would refuse those keys and it has none of their tools anyway."""
+    from urllib.parse import unquote
+
     import yaml
 
     from omnigent.automations_availability import ACCEPTED_TOOL_GROUPS_HEADER
+    from omnigent.chrome_devtools_mcp import SESSION_WORKSPACE_HEADER
     from omnigent.mcp_selection import MCP_SELECTION_HEADER
     from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN, RUNNER_TUNNEL_TOKEN_HEADER
 
@@ -453,7 +456,7 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
             "name": agent.name,
             "instructions": "Help.",
             "executor": {"type": "omnigent", "config": {"harness": "cursor"}},
-            "tool_groups": {"spaces": False},
+            "tool_groups": {"spaces": False, "chrome_devtools": False},
         }
     ).encode()
     source = io.BytesIO()
@@ -463,7 +466,9 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
         archive.addfile(member, io.BytesIO(config))
     bundle = source.getvalue()
     artifacts.put(agent.bundle_location, bundle)
-    conversation = conversations.create_conversation(agent_id=agent.id)
+    conversation = conversations.create_conversation(
+        agent_id=agent.id, workspace="/srv/my projéct"
+    )
     permissions.grant("author@example.com", conversation.id, LEVEL_EDIT)
 
     router = APIRouter()
@@ -489,8 +494,15 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
         with TestClient(app, headers={"X-Forwarded-Email": "author@example.com"}) as client:
             exported = client.get(path)
             older_runner = client.get(path, headers={MCP_SELECTION_HEADER: "1"})
-            current_runner = client.get(
+            spaces_only_runner = client.get(
                 path, headers={MCP_SELECTION_HEADER: "1", ACCEPTED_TOOL_GROUPS_HEADER: "spaces"}
+            )
+            current_runner = client.get(
+                path,
+                headers={
+                    MCP_SELECTION_HEADER: "1",
+                    ACCEPTED_TOOL_GROUPS_HEADER: "chrome_devtools,spaces",
+                },
             )
             # A host reading the session's skills parses the spec too: one from before the
             # group sends neither header, only its first-party Origin.
@@ -499,7 +511,7 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
                 path,
                 headers={
                     "Origin": OMNIGENT_INTERNAL_WS_ORIGIN,
-                    ACCEPTED_TOOL_GROUPS_HEADER: "spaces",
+                    ACCEPTED_TOOL_GROUPS_HEADER: "chrome_devtools,spaces",
                 },
             )
             # A runner's own tool calls (sys_agent_download) carry its tunnel token, and a
@@ -520,8 +532,12 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
             )
         assert exported.status_code == 200, exported.text
         assert exported.content == bundle
+        # Only a runner loading the spec learns the session's own workspace.
+        assert unquote(current_runner.headers[SESSION_WORKSPACE_HEADER]) == "/srv/my projéct"
+        assert SESSION_WORKSPACE_HEADER not in exported.headers
         assert current_runner.content == bundle
         assert tool_groups(older_runner.content) is None
+        assert tool_groups(spaces_only_runner.content) == {"spaces": False}
         assert older_host.status_code == 200, older_host.text
         assert tool_groups(older_host.content) is None
         assert current_host.content == bundle
@@ -549,7 +565,10 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
             return json.loads(result)
 
         downloaded = asyncio.run(download_via_tool())
-        assert tool_groups(Path(str(downloaded["path"])).read_bytes()) == {"spaces": False}
+        assert tool_groups(Path(str(downloaded["path"])).read_bytes()) == {
+            "spaces": False,
+            "chrome_devtools": False,
+        }
     finally:
         clear_engine_cache()
 

@@ -16510,6 +16510,68 @@ async def test_a_session_start_saying_host_chrome_is_off_stops_its_watches_then(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("failing", "expected_cache_fills"), [(1, 2), (99, 3)])
+async def test_failed_mcp_listing_is_retried_on_later_turns_within_a_limit(
+    monkeypatch, failing, expected_cache_fills
+):
+    """A server that was too slow to start is listed again; a broken one only a few times."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+    from omnigent.spec.types import MCPServerConfig
+
+    sid = "conv_listing_retry"
+    spec = AgentSpec(
+        spec_version=1,
+        name="retry",
+        mcp_servers=[MCPServerConfig(name="tracker", transport="registry")],
+    )
+    listings: list[int] = []
+
+    async def resolver(agent_id, session_id=None):
+        return spec
+
+    async def schemas(self, _spec):
+        listings.append(1)
+        if len(listings) <= failing:
+            return SimpleNamespace(schemas=[], tool_names=set(), failures={"proxy": "timeout"})
+        tool = {"type": "function", "name": "tracker__ping", "parameters": {"type": "object"}}
+        return SimpleNamespace(schemas=[tool], tool_names={"tracker__ping"}, failures={})
+
+    monkeypatch.setattr(ProxyMcpManager, "schemas_for", schemas)
+    recording = _RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)
+    mcp_manager = SimpleNamespace(release_session=AsyncMock())
+    process_manager = _FakeProcessManager(recording)
+    process_manager.forward_cancel = AsyncMock()
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, process_manager),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+        mcp_manager=mcp_manager,
+    )
+    message = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "ag_retry",
+        "harness": "hermes",
+        "content": [],
+    }
+    async with _runner_test_client(app) as http:
+        turns = 5
+        for _turn in range(turns):
+            response = await http.post(f"/v1/sessions/{sid}/events?stream=false", json=message)
+            assert response.status_code == 202, response.text
+            await _await_bg_turn_task(sid)
+        assert (await http.delete(f"/v1/sessions/{sid}")).status_code == 200
+
+    # Each turn also lists once for itself; the rest fill the session's cached tools.
+    assert len(listings) - turns == expected_cache_fills
+    advertised = {tool.get("name") for tool in recording.posted_bodies[-1].get("tools", [])}
+    assert ("tracker__ping" in advertised) is (failing == 1)
+    mcp_manager.release_session.assert_awaited_once_with(sid)
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monkeypatch):
     """A routing change reaches the advertised tools and keeps the MCP tools.
 
