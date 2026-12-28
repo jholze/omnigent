@@ -28,6 +28,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import (
     SqlAccountToken,
+    SqlAgent,
     SqlConnection,
     SqlConversationMetadata,
     SqlDeviceGrant,
@@ -35,6 +36,7 @@ from omnigent.db.db_models import (
     SqlGoogleIdentityLink,
     SqlHost,
     SqlInboxItem,
+    SqlMemory,
     SqlPreference,
     SqlProject,
     SqlProjectShare,
@@ -48,7 +50,9 @@ from omnigent.db.db_models import (
 from omnigent.db.enum_codecs import (
     decode_account_token_kind,
     encode_account_token_kind,
+    encode_agent_kind,
     encode_device_grant_status,
+    encode_memory_actor_type,
     encode_scheduled_task_state,
 )
 from omnigent.db.keyset import keyset_after
@@ -247,7 +251,7 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
     )
     for host in hosts:
         delete_host_in_session(session, host)
-    drop_access_by_name(session, user_id)
+    _release_username(session, user_id)
 
 
 def revoke_device_grants(session: Session, user_id: str) -> int:
@@ -269,6 +273,32 @@ def revoke_device_grants(session: Session, user_id: str) -> int:
         ),
     )
     return result.rowcount or 0
+
+
+def _release_username(session: Session, user_id: str) -> None:
+    """Leave nothing under *user_id* that its next holder could use or read.
+
+    The user's agents lose their owner instead of being deleted, as other people's
+    sessions may still run them; only an admin can change them then. Memories kept in
+    another backend are not reached.
+    """
+    drop_access_by_name(session, user_id)
+    session.execute(
+        delete(SqlMemory).where(
+            SqlMemory.workspace_id == current_workspace_id(),
+            SqlMemory.actor_type == encode_memory_actor_type("user"),
+            SqlMemory.actor_id == user_id,
+        )
+    )
+    session.execute(
+        update(SqlAgent)
+        .where(
+            SqlAgent.workspace_id == current_workspace_id(),
+            SqlAgent.kind == encode_agent_kind("user"),
+            SqlAgent.created_by == user_id,
+        )
+        .values(created_by=None)
+    )
 
 
 def drop_access_by_name(session: Session, user_id: str) -> None:
@@ -452,7 +482,7 @@ class SqlAlchemyAccountStore:
                     code=ErrorCode.CONFLICT,
                 )
             _drop_google_link(session, user_id)
-            drop_access_by_name(session, user_id)
+            _release_username(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = is_admin
             row.password_hash = password_hash
@@ -660,7 +690,8 @@ class SqlAlchemyAccountStore:
         tasks ``deleted`` (so the scheduler never fires them again),
         revokes their device/refresh grants (so no further access tokens
         can be minted) and their agent accounts, takes them out of chats
-        and project shares, and deletes or
+        and project shares, deletes their memories in this database, leaves
+        their agents without an owner, and deletes or
         tombstones their hosts (so an unattended run has nowhere to
         land). Because everything shares one transaction, a partial
         failure rolls back the whole delete rather than leaving
@@ -1014,7 +1045,7 @@ class SqlAlchemyAccountStore:
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
             _drop_google_link(session, user_id)
-            drop_access_by_name(session, user_id)
+            _release_username(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = False
             row.password_hash = None
@@ -1134,7 +1165,7 @@ class SqlAlchemyAccountStore:
             if existing is not None and existing.deleted_at is None:
                 return "conflict"
             _drop_google_link(session, email)
-            drop_access_by_name(session, email)
+            _release_username(session, email)
             row = existing or SqlUser(id=email)
             row.is_admin = False
             row.password_hash = None

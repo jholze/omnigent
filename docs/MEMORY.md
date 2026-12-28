@@ -155,6 +155,9 @@ entry IDs and cross-session memories in its partitions. Only Omnigent should
 write those partitions; this does not import or share a user's Managed Omnigent
 memories. Backend selection does not migrate existing SQLAlchemy or Hindsight data.
 
+Deleting a user deletes that user's memories only with the default SQLAlchemy backend.
+With Hindsight or Databricks, delete them there before the username is used again.
+
 Enable the existing memory feature and start the server:
 
 ```sh

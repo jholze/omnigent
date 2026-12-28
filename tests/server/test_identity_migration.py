@@ -44,6 +44,7 @@ from omnigent.db.db_models import (
     SqlProjectShare,
     SqlProjectTicket,
     SqlScheduledTask,
+    SqlScheduledTaskRun,
     SqlScheduledTaskShare,
     SqlUser,
     SqlUserDailyCost,
@@ -51,14 +52,19 @@ from omnigent.db.db_models import (
     SqlWorkflowShare,
 )
 from omnigent.db.enum_codecs import (
+    decode_scheduled_task_run_status,
     decode_scheduled_task_state,
     encode_account_token_kind,
+    encode_agent_kind,
     encode_comment_status,
     encode_device_grant_status,
     encode_host_status,
     encode_memory_actor_type,
     encode_policy_scope,
     encode_policy_type,
+    encode_scheduled_task_run_status,
+    encode_scheduled_task_run_trigger_kind,
+    encode_scheduled_task_state,
 )
 from omnigent.db.utils import get_or_create_engine
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
@@ -253,7 +259,12 @@ def _owned_rows(user_id: str, *, name: str) -> list[Any]:
             updated_at=1,
         ),
         SqlAgent(
-            id=_new_id(), created_at=1, name=name, bundle_location="b", kind=1, created_by=user_id
+            id=_new_id(),
+            created_at=1,
+            name=name,
+            bundle_location="b",
+            kind=encode_agent_kind("user"),
+            created_by=user_id,
         ),
         _automation(user_id, None, name),
         SqlWorkflow(
@@ -369,6 +380,117 @@ def test_remap_keeps_only_the_users_own_automations_running(db_uri: str, merge: 
         assert tasks["own"].account_generation == user.account_generation
         host = session.scalars(select(SqlHost)).one()
         assert (host.user_id, host.account_generation) == ("robert", user.account_generation)
+
+
+def _waiting_run(task: SqlScheduledTask) -> SqlScheduledTaskRun:
+    """A "Run now" request that has not started."""
+    return SqlScheduledTaskRun(
+        id=_new_id(),
+        scheduled_task_id=task.id,
+        status=encode_scheduled_task_run_status("scheduled"),
+        trigger_kind=encode_scheduled_task_run_trigger_kind("manual"),
+        scheduled_at=1,
+    )
+
+
+def test_remap_skips_waiting_runs_of_unbound_automations(db_uri: str) -> None:
+    """A waiting request starts only for an automation of the moved account."""
+    jens = SqlAlchemyAccountStore(db_uri).create_user_with_password(
+        "jens", hash_password("password123")
+    )
+    engine = get_or_create_engine(db_uri)
+    own = _automation("jens", jens.account_generation, "own")
+    unbound = _automation("jens", None, "unbound")
+    stopped = _automation("jens", None, "stopped")
+    stopped.state = encode_scheduled_task_state("paused")
+    tasks = {task.id: task.name for task in (own, unbound, stopped)}
+    with Session(engine) as session:
+        session.add_all([_waiting_run(task) for task in (own, unbound, stopped)])
+        session.add_all([own, unbound, stopped])
+        session.commit()
+
+    report = remap_identities(engine, {"jens": "jens@example.com"}, dry_run=False)
+
+    with Session(engine) as session:
+        states = {
+            tasks[run.scheduled_task_id]: decode_scheduled_task_run_status(run.status)
+            for run in session.scalars(select(SqlScheduledTaskRun))
+        }
+    assert states == {"own": "scheduled", "unbound": "skipped", "stopped": "skipped"}
+    assert (report.automations_paused, report.automations_ended) == (1, 0)
+
+
+@pytest.mark.parametrize("kind", range(10))
+def test_remap_refuses_a_name_with_data_but_no_user(db_uri: str, kind: int) -> None:
+    """Each kind of data stored under a new name without a user row stops the move."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    accounts.create_user_with_password("jens", hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    leftovers = [
+        row
+        for row in _owned_rows("robert", name="old")
+        if not isinstance(row, SqlProjectTicket | SqlUserDailyCost)
+    ]
+    leftovers += _shares("robert", 1, _new_id(), _new_id(), _new_id())[1:]
+    leftovers.append(
+        SqlHost(
+            host_id=_new_id(),
+            user_id="robert",
+            name="laptop",
+            status=encode_host_status("online"),
+            created_at=1,
+            updated_at=1,
+        )
+    )
+    assert len(leftovers) == 10
+    with Session(engine) as session:
+        session.add(leftovers[kind])
+        session.commit()
+
+    report = remap_identities(engine, {"jens": "robert"}, dry_run=False)
+
+    assert report.refused_leftovers == ["jens -> robert"]
+    assert report.per_table == {}
+    assert accounts.get_user("jens") is not None and accounts.get_user("robert") is None
+
+
+def test_remap_with_force_takes_leftovers_but_stops_their_automations(db_uri: str) -> None:
+    """With force the moved user gets the data, and nothing in it starts by itself."""
+    SqlAlchemyAccountStore(db_uri).create_user_with_password("jens", hash_password("password123"))
+    engine = get_or_create_engine(db_uri)
+    leftover = _automation("robert", None, "old")
+    with Session(engine) as session:
+        session.add(_waiting_run(leftover))
+        session.add(leftover)
+        session.add(SqlProject(id=_new_id(), name="old", user_id="robert", created_at=1))
+        session.commit()
+
+    report = remap_identities(engine, {"jens": "robert"}, dry_run=False, force=True)
+
+    assert report.refused_leftovers == [] and report.automations_paused == 1
+    with Session(engine) as session:
+        assert session.get(SqlUser, (0, "robert")) is not None
+        assert session.scalars(select(SqlProject.user_id)).all() == ["robert"]
+        task = session.scalars(select(SqlScheduledTask)).one()
+        assert decode_scheduled_task_state(task.state) == "paused"
+        run = session.scalars(select(SqlScheduledTaskRun)).one()
+        assert decode_scheduled_task_run_status(run.status) == "skipped"
+
+
+def test_cli_names_leftovers_and_asks_to_stop_the_server(db_uri: str) -> None:
+    """The operator sees which name to check, and that the server must not run."""
+    SqlAlchemyAccountStore(db_uri).create_user_with_password("jens", hash_password("password123"))
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.add(SqlProject(id=_new_id(), name="old", user_id="robert", created_at=1))
+        session.commit()
+    command = ["debug", "migrate-accounts-to-oidc"]
+
+    refused = CliRunner().invoke(cli, [*command, db_uri, "--map", "jens=robert", "--no-spaces"])
+    shown = CliRunner().invoke(cli, [*command, "--help"])
+
+    assert refused.exit_code == 0, refused.output
+    assert "data is stored under it" in refused.output and "jens -> robert" in refused.output
+    assert "Stop the server before you apply it" in " ".join(shown.output.split())
 
 
 def test_remap_locks_every_account_first(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
