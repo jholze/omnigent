@@ -252,11 +252,7 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
 
 
 def _revoke_agent_accounts(session: Session, user_id: str) -> None:
-    """Revoke the agent accounts *user_id* owns.
-
-    Also runs when a deleted username is assigned again, for accounts the
-    deletion left active.
-    """
+    """Revoke the agent accounts *user_id* owns."""
     from omnigent.stores.chat_store.sqlalchemy_store import revoke_owner_agent_accounts
 
     revoke_owner_agent_accounts(session, user_id)
