@@ -1512,6 +1512,28 @@ def _strip_generated_markers(text: str, count: int) -> str:
     return text
 
 
+def is_rewritten_text(content: list[dict[str, Any]], text: str) -> bool:
+    """
+    Whether a mirrored text is queued content that the TUI rewrote.
+
+    Both must agree in every letter and digit once vendor wrappers and generated
+    attachment markers are gone, so only spacing and punctuation may differ.
+    Content without text, e.g. an image, equals a mirror of markers alone.
+
+    :param content: Queued content blocks, e.g. ``[{"type": "input_text", "text": "Don't"}]``.
+    :param text: Mirrored transcript text, e.g. ``"Don’t"``.
+    :returns: ``True`` when the mirror carries the queued content and nothing else.
+    """
+    attachments = _attachment_count(content)
+    cleaned = _strip_vendor_injected_xml(_strip_pasted_content(text))
+    mirrored = re.sub(r"[\W_]+", "", _strip_generated_markers(cleaned, attachments))
+    queued = _content_text(content)
+    if not queued.strip():
+        return attachments > 0 and not mirrored
+    sent = re.sub(r"[\W_]+", "", queued)
+    return bool(sent) and mirrored == sent
+
+
 def _shell_command_text(content: list[dict[str, Any]]) -> str:
     """Normalize a web shell input by removing one shell-mode prefix."""
     text = _collapse_whitespace(_content_text(content))

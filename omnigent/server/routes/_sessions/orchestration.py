@@ -28,7 +28,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
@@ -4178,6 +4178,14 @@ async def _persist_external_conversation_item_unlocked(
                 # The mirror's true owner may be any entry still queued, so none
                 # of them can be declared undelivered later.
                 pending_inputs.mark_uncertain(session_id)
+        if drained is not None and not _mirror_may_settle(session_id, drained, match_method, text):
+            # Someone else's text, e.g. typed in the terminal: the seed keeps waiting for its echo.
+            _restore_drained_inputs(
+                session_id, [*skipped_pending, *uncertain_pending, *held_older], drained
+            )
+            pending_inputs.mark_uncertain(session_id)
+            drained, match_method = None, None
+            skipped_pending, uncertain_pending, held_older = [], [], []
         if drained is not None:
             cleared_pending_id = drained.pending_id
             item = _merge_pending_file_blocks(item, drained.content)
@@ -4220,6 +4228,13 @@ async def _persist_external_conversation_item_unlocked(
         for spelling in spellings:
             command_line = f"/{spelling} {item.data.arguments}".strip()
             matched = pending_inputs.resolve_matching_text(session_id, command_line, hold=True)
+            if matched.matched is not None and not _mirror_may_settle(
+                session_id, matched.matched, matched.match_method, command_line
+            ):
+                _restore_drained_inputs(
+                    session_id, [*matched.skipped, *matched.uncertain], matched.matched
+                )
+                matched = pending_inputs.MatchedDrain(matched=None, skipped=[])
             if matched.matched is not None:
                 break
         drained = matched.matched
@@ -4253,13 +4268,10 @@ async def _persist_external_conversation_item_unlocked(
     if drained is not None:
         item = item.model_copy(update={"replaces_pending_id": drained.stable_id})
     # The echo of a dispatched seed lands on the stored seed item.
-    seed_echo_id = drained.stable_id if drained is not None else None
-    echoes_saved_item = (
-        seed_echo_id is not None and (session_id, seed_echo_id) in _dispatched_seed_ids
-    )
+    echoed_seed = _seed_awaiting_echo(session_id, drained)
     echo_stable_id = item.stable_id
-    if echoes_saved_item:
-        item = item.model_copy(update={"stable_id": seed_echo_id})
+    if echoed_seed is not None and drained is not None:
+        item = item.model_copy(update={"stable_id": drained.stable_id})
     # Build the batch: skipped entries first (their positions must precede
     # the matched item to match broadcast order), then the anchor. Each
     # skipped entry gets a pair of items (user message + error) with stable
@@ -4288,12 +4300,12 @@ async def _persist_external_conversation_item_unlocked(
         )
         raise
     persisted = persisted_items[len(skipped_new_items)]
-    if echoes_saved_item:
+    if echoed_seed is not None:
         # Recorded only now, so a retry after a failed append still settles the bubble.
+        echoed_seed.echoed = True
         if echo_stable_id is not None:
             _folded_seed_echoes[(session_id, echo_stable_id)] = (persisted.id, time.monotonic())
-        _dispatched_seed_ids.pop((session_id, persisted.id), None)
-    if persisted.deduplicated and not echoes_saved_item:
+    if persisted.deduplicated and echoed_seed is None:
         # A re-post of an already-committed item: nothing new to render or
         # title. Every pending entry consumed above belongs to a LATER user
         # message.
@@ -4333,7 +4345,8 @@ async def _persist_external_conversation_item_unlocked(
     for i, skipped in enumerate(skipped_pending):
         persisted_user = persisted_items[i * 2]
         persisted_error = persisted_items[i * 2 + 1]
-        if not persisted_user.deduplicated:
+        # The error, not the message: a seed's message was already stored.
+        if not persisted_error.deduplicated:
             log_input_event(
                 _logger,
                 "native_input_settled",
@@ -5018,7 +5031,10 @@ def _build_skipped_native_items(
                     role="user", content=skipped.content, user_authored=True, origin=skipped.origin
                 ),
                 created_by=skipped.created_by,
-                stable_id=uuid.uuid5(
+                # A seed is already stored; its error follows it without a second copy.
+                stable_id=skipped.stable_id
+                if _seed_awaiting_echo(session_id, skipped) is not None
+                else uuid.uuid5(
                     uuid.NAMESPACE_URL,
                     f"omnigent-skipped-{harness_key}-user:{session_id}:{skipped.pending_id}",
                 ).hex,
@@ -8874,6 +8890,18 @@ def _build_native_terminal_message_event(
     return event
 
 
+class _NativeForwardRefused(HTTPException):
+    """The runner answered a native message with a failure, so it was reached."""
+
+    def __init__(self, detail: str, runner_status: int) -> None:
+        """
+        :param detail: Reason shown to the client.
+        :param runner_status: The runner's own HTTP status, e.g. ``400``.
+        """
+        super().__init__(status_code=502, detail=detail)
+        self.runner_status = runner_status
+
+
 async def _forward_native_terminal_message(
     runner_client: httpx.AsyncClient,
     session_id: str,
@@ -8890,6 +8918,7 @@ async def _forward_native_terminal_message(
     factory_capped_input: bool = False,
     name_sender: bool = False,
     sender: str | None = None,
+    seed_dispatch: _SeedDispatch | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8920,6 +8949,7 @@ async def _forward_native_terminal_message(
     :param native_shell_authorized: Owner authorization for this shell delivery.
     :param name_sender: Add the sender beside the typed text, for Claude Code only.
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
+    :param seed_dispatch: Set when the message is a seed; told once the request goes out.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8990,6 +9020,8 @@ async def _forward_native_terminal_message(
         from omnigent.harnesses.codex_native.shell_input import CODEX_SHELL_AUTHORIZED_HEADER
 
         forward_options["headers"] = {CODEX_SHELL_AUTHORIZED_HEADER: "1"}
+    if seed_dispatch is not None:
+        seed_dispatch.posted = True
     try:
         resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
@@ -9029,9 +9061,9 @@ async def _forward_native_terminal_message(
             resp.text,
             extra={"session_id": session_id},
         )
-        raise HTTPException(
-            status_code=502,
-            detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
+        raise _NativeForwardRefused(
+            f"{display_name} terminal message delivery failed ({resp.status_code})",
+            resp.status_code,
         )
     failure = _extract_claude_native_runner_failure(resp)
     if failure is not None:
@@ -9042,9 +9074,8 @@ async def _forward_native_terminal_message(
             failure,
             extra={"session_id": session_id},
         )
-        raise HTTPException(
-            status_code=502,
-            detail=f"{display_name} terminal message delivery failed: {failure}",
+        raise _NativeForwardRefused(
+            f"{display_name} terminal message delivery failed: {failure}", resp.status_code
         )
     # Native-terminal counterpart to the SDK path's turn_dispatched (same event
     # name so a session reads uniformly across harnesses); the message was
@@ -10715,41 +10746,97 @@ async def _dispatch_session_event_to_runner(*args: Any, **kwargs: Any) -> Any:
 # message waits behind it, and how many callers use that lock.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session ids
 _seed_delivery_locks: dict[str, tuple[asyncio.Lock, int]] = {}
-# Dispatched seeds whose transcript echo may still arrive: (session id, seed item id)
-# to when it was dispatched (monotonic).
+
+
+@dataclass
+class _SeedDispatch:
+    """
+    One attempt to send a stored seed to its native terminal.
+
+    :param at: When the attempt started (monotonic).
+    :param posted: The request to the runner went out, so the runner may have the seed.
+    :param echoed: The transcript echo landed on the stored seed.
+    """
+
+    at: float = field(default_factory=time.monotonic)
+    posted: bool = False
+    echoed: bool = False
+
+
+# The latest dispatch of each seed: (session id, seed item id) to its state.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique item ids
-_dispatched_seed_ids: dict[tuple[str, str], float] = {}
+_dispatched_seeds: dict[tuple[str, str], _SeedDispatch] = {}
 # Echoes folded into their seed: (session id, the echo's own stable id) to
 # (seed item id, when folded), so a forwarder retry of the echo lands there too.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique item ids
 _folded_seed_echoes: dict[tuple[str, str], tuple[str, float]] = {}
 # Matches the pending-input TTL: no echo is matched to a dispatch after it.
 _SEED_ECHO_TTL_S = 600.0
+# Runner answers that say this message can never be accepted.
+_FINAL_REFUSAL_STATUSES = frozenset({400, 413, 422})
+# Ends the unsent-seed label of a session whose creator turned background titles off.
+_UNTITLED_SEED_SUFFIX = ":untitled"
 
 
 def _forget_stale_seed_echoes() -> None:
     """Drop dispatch and echo records older than :data:`_SEED_ECHO_TTL_S`."""
     cutoff = time.monotonic() - _SEED_ECHO_TTL_S
-    for key in [key for key, at in _dispatched_seed_ids.items() if at < cutoff]:
-        del _dispatched_seed_ids[key]
+    for key in [key for key, seed in _dispatched_seeds.items() if seed.at < cutoff]:
+        # A seed queued behind a long turn outlives the TTL with its pending entry.
+        if pending_inputs.pending_id_for_stable_id(*key) is None:
+            del _dispatched_seeds[key]
     for key in [key for key, (_, at) in _folded_seed_echoes.items() if at < cutoff]:
         del _folded_seed_echoes[key]
 
 
-def _seed_may_have_reached_runner(exc: BaseException) -> bool:
-    """Whether a failed seed dispatch may still have delivered the message.
+def _seed_awaiting_echo(
+    session_id: str, entry: pending_inputs.DrainedInput | None
+) -> _SeedDispatch | None:
+    """Return the dispatch of the seed *entry* queues, unless its echo already landed."""
+    if entry is None or entry.stable_id is None:
+        return None
+    seed = _dispatched_seeds.get((session_id, entry.stable_id))
+    return seed if seed is not None and not seed.echoed else None
 
-    The native forward wraps transport errors, so the cause chain is searched.
-    Only a failure to connect proves the runner never got it.
+
+def _mirror_may_settle(
+    session_id: str, entry: pending_inputs.DrainedInput, match_method: str | None, text: str
+) -> bool:
     """
+    Whether a mirrored *text* may settle the queued *entry* it was matched to.
+
+    Settling a seed folds the mirror into the stored message, which would silently
+    drop any other text. So a match by position or containment settles a seed only
+    when the text is the seed's own, as the CLI may have rewritten it.
+    """
+    if _seed_awaiting_echo(session_id, entry) is None:
+        return True
+    if match_method != "fifo_fallback" and not (match_method or "").endswith(
+        "unique_contained_text"
+    ):
+        return True
+    return pending_inputs.is_rewritten_text(entry.content, text)
+
+
+def _seed_may_have_reached_runner(seed: _SeedDispatch, exc: BaseException) -> bool:
+    """
+    Whether a failed seed dispatch may still have delivered the message.
+
+    Once the request went out, only a failure to connect or a final refusal proves
+    the runner doesn't have it. A cancellation proves nothing: the runner's tunnel
+    closing cancels the dispatch. The forward wraps transport errors, so the cause
+    chain is searched.
+    """
+    if not seed.posted:
+        return False
+    if isinstance(exc, _NativeForwardRefused):
+        return exc.runner_status not in _FINAL_REFUSAL_STATUSES
     cause: BaseException | None = exc
     while cause is not None:
         if isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
             return False
-        if isinstance(cause, (httpx.TransportError, ConnectionError)):
-            return True
         cause = cause.__cause__
-    return False
+    return True
 
 
 async def deliver_unsent_seed(
@@ -10769,9 +10856,10 @@ async def deliver_unsent_seed(
 
     A seed stored before the session had a runner is only history, and a
     native runner replays no history. The label naming it is the claim: the
-    caller that removes it dispatches. When the terminal is not ready or the
-    runner was not reached, the label is put back for the next attempt.
-    The transcript echo of the seed is folded into the stored item.
+    caller that removes it dispatches. The label is put back for the next attempt
+    only when the runner was not reached, or answered that it can't take the message
+    now. A terminal that can't start or a final refusal is saved as an error after
+    the seed. The transcript echo of the seed is folded into the stored item.
 
     :param conv: The session, with its labels, bound to *runner_client*'s runner.
     :param runner_client: Client for the session's connected runner.
@@ -10780,19 +10868,19 @@ async def deliver_unsent_seed(
     :param factory: Decides whether the turn names its sender and records its actor.
     :returns: Whether this call dispatched the seed and the runner took it.
     """
-    seed_id = conv.labels.get(UNSENT_SEED_LABEL_KEY)
-    if seed_id is None and conv.id not in _seed_delivery_locks:
+    label = conv.labels.get(UNSENT_SEED_LABEL_KEY)
+    if label is None and conv.id not in _seed_delivery_locks:
         return False
     lock, users = _seed_delivery_locks.get(conv.id, (asyncio.Lock(), 0))
     _seed_delivery_locks[conv.id] = (lock, users + 1)
     try:
         async with lock:
-            if seed_id is None:
+            if label is None:
                 # Another caller claimed the seed first; it has now been dispatched.
                 return False
             return await _claim_and_dispatch_seed(
                 conv,
-                seed_id,
+                label,
                 runner_client,
                 conversation_store,
                 agent_store=agent_store,
@@ -10812,7 +10900,7 @@ async def deliver_unsent_seed(
 
 async def _claim_and_dispatch_seed(
     conv: Conversation,
-    seed_id: str,
+    label: str,
     runner_client: httpx.AsyncClient,
     conversation_store: ConversationStore,
     *,
@@ -10823,7 +10911,9 @@ async def _claim_and_dispatch_seed(
     artifact_store: ArtifactStore | None,
     host_store: HostStore | None,
 ) -> bool:
-    """Claim the seed *seed_id* by its label and dispatch it; see :func:`deliver_unsent_seed`."""
+    """Claim the seed *label* names and dispatch it; see :func:`deliver_unsent_seed`."""
+    seed_id = label.removesuffix(_UNTITLED_SEED_SUFFIX)
+    attempt = _SeedDispatch()
 
     async def unclaim() -> None:
         await asyncio.to_thread(
@@ -10831,7 +10921,7 @@ async def _claim_and_dispatch_seed(
             conv.id,
             UNSENT_SEED_LABEL_KEY,
             expected=None,
-            value=seed_id,
+            value=label,
         )
 
     claim = asyncio.ensure_future(
@@ -10839,7 +10929,7 @@ async def _claim_and_dispatch_seed(
             conversation_store.replace_label_if,
             conv.id,
             UNSENT_SEED_LABEL_KEY,
-            expected=seed_id,
+            expected=label,
             value=None,
         )
     )
@@ -10860,22 +10950,28 @@ async def _claim_and_dispatch_seed(
             type="message",
             data={"role": "user", "content": seed.data.content, "stable_id": seed_id},
         )
-        # Checked here, not in the dispatch, so a failure turn reuses the stored seed.
-        ready = await _ensure_native_terminal_ready(
-            runner_client, conv.id, conv, runner_router=runner_router
-        )
-        if ready.error is not None:
+
+        async def save_failure(
+            error: ErrorData, failure_context: FailureContext | None = None
+        ) -> None:
             await _persist_native_terminal_failure(
                 conv.id,
                 conv,
                 event,
                 conversation_store,
-                ready.error,
+                error,
                 runner_router,
                 created_by=seed.created_by,
-                failure_context=ready.failure_context,
+                failure_context=failure_context,
                 adopt_stable_id=True,
             )
+
+        # Checked here, not in the dispatch, so a failure turn reuses the stored seed.
+        ready = await _ensure_native_terminal_ready(
+            runner_client, conv.id, conv, runner_router=runner_router
+        )
+        if ready.error is not None:
+            await save_failure(ready.error, ready.failure_context)
             return False
         if ready.policy_notice is not None:
             await _persist_native_policy_notice(conv.id, conversation_store, ready.policy_notice)
@@ -10886,34 +10982,53 @@ async def _claim_and_dispatch_seed(
         )
         sender_context = await sender_context_enabled(factory, conv)
         _forget_stale_seed_echoes()
-        _dispatched_seed_ids[(conv.id, seed_id)] = time.monotonic()
-        dispatch = await _dispatch_session_event_to_runner(
-            conv.id,
-            conv,
-            event,
-            conversation_store,
-            runner_client,
-            agent_name=None,
-            file_store=file_store,
-            artifact_store=artifact_store,
-            created_by=seed.created_by,
-            runner_router=runner_router,
-            native_terminal_ready=True,
-            host_store=host_store,
-            agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels)
-            if agent is not None
-            else None,
-            sender_context=sender_context,
-            factory=factory,
-        )
+        earlier = _dispatched_seeds.get((conv.id, seed_id))
+        if earlier is not None and earlier.echoed:
+            # An attempt the runner answered with an error reached the terminal after all.
+            return False
+        _dispatched_seeds[(conv.id, seed_id)] = attempt
+        try:
+            dispatch = await _dispatch_session_event_to_runner(
+                conv.id,
+                conv,
+                event,
+                conversation_store,
+                runner_client,
+                agent_name=None,
+                file_store=file_store,
+                artifact_store=artifact_store,
+                created_by=seed.created_by,
+                runner_router=runner_router,
+                native_terminal_ready=True,
+                host_store=host_store,
+                agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels)
+                if agent is not None
+                else None,
+                sender_context=sender_context,
+                factory=factory,
+                background_titles_enabled=not label.endswith(_UNTITLED_SEED_SUFFIX),
+                seed_dispatch=attempt,
+            )
+        except _NativeForwardRefused as exc:
+            if exc.runner_status not in _FINAL_REFUSAL_STATUSES:
+                raise
+            # Sending it again can't help, and would hold up every later message.
+            _dispatched_seeds.pop((conv.id, seed_id), None)
+            attempt.posted = False
+            await save_failure(
+                ErrorData(source="execution", code="native_message_rejected", message=exc.detail)
+            )
+            return False
     except BaseException as exc:
-        if not _seed_may_have_reached_runner(exc):
-            # Not delivered: the next runner connect or message sends it.
-            _dispatched_seed_ids.pop((conv.id, seed_id), None)
+        may_have_it = _seed_may_have_reached_runner(attempt, exc)
+        if not may_have_it and _dispatched_seeds.get((conv.id, seed_id)) is attempt:
+            del _dispatched_seeds[(conv.id, seed_id)]
+        if not may_have_it or isinstance(exc, _NativeForwardRefused):
+            # The next runner connect or message sends it.
             await unclaim()
         raise
     if not dispatch.accepted:
-        _dispatched_seed_ids.pop((conv.id, seed_id), None)
+        _dispatched_seeds.pop((conv.id, seed_id), None)
     return dispatch.accepted
 
 
@@ -11031,6 +11146,7 @@ async def _dispatch_session_event_to_runner_impl(
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
     sender_context: bool = False,
+    seed_dispatch: _SeedDispatch | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -11109,6 +11225,8 @@ async def _dispatch_session_event_to_runner_impl(
     :param native_terminal: The caller's per-request native-terminal check, so
         a message whose session it already resolved is not resolved again.
         ``None`` resolves it here.
+    :param seed_dispatch: Set when the message is the session's stored seed. Its
+        pending entry outlives an unclear failure, so a late echo still finds it.
     :returns: A :class:`_SessionEventDispatchResult` carrying the
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
@@ -11223,7 +11341,8 @@ async def _dispatch_session_event_to_runner_impl(
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
                 session_id, web_stable_id
             )
-            if repeated_pending_id is not None:
+            # A seed is dispatched again only after the runner said it didn't take it.
+            if repeated_pending_id is not None and seed_dispatch is None:
                 # A client retry of a send the runner already received (its
                 # response was lost in flight). Forwarding it again would run
                 # the prompt twice; answer with the queued entry it already has.
@@ -11444,7 +11563,7 @@ async def _dispatch_session_event_to_runner_impl(
                 runner_router,
                 created_by=created_by,
                 # A refused seed is already stored; don't save a second copy.
-                adopt_stable_id=(session_id, web_stable_id) in _dispatched_seed_ids,
+                adopt_stable_id=seed_dispatch is not None,
             )
             return _SessionEventDispatchResult(
                 item_id=item_id, pending_id=None, accepted=False, rejected=_native_refusal
@@ -11458,6 +11577,7 @@ async def _dispatch_session_event_to_runner_impl(
         # at spawn, so the in-band switch is what makes routing take on an
         # already-running pane.
         forwarded = False
+        echo_may_follow = False
         try:
             # Native initialization or model routing may outlast the run shown by the UI.
             await require_current_workflow_run(
@@ -11492,6 +11612,7 @@ async def _dispatch_session_event_to_runner_impl(
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
                 native_shell_authorized=native_shell_authorized,
+                seed_dispatch=seed_dispatch,
                 factory_capped_input=(
                     startup_input is not None
                     and await startup_input.factory_cap_enabled(
@@ -11507,6 +11628,8 @@ async def _dispatch_session_event_to_runner_impl(
                 and isinstance(fresh_attempt, str)
                 and accepted_attempt is not None
                 and accepted_attempt != fresh_attempt
+                # The accepted attempt's own entry may be gone; a seed's echo needs this one.
+                and (seed_dispatch is None or seed_dispatch.echoed)
             ):
                 # This attempt injected nothing. Preserve an entry replaced during the forward.
                 removed = pending_inputs.resolve(
@@ -11524,6 +11647,9 @@ async def _dispatch_session_event_to_runner_impl(
                 outcome="forward_accepted",
             )
         except BaseException as exc:
+            echo_may_follow = seed_dispatch is not None and _seed_may_have_reached_runner(
+                seed_dispatch, exc
+            )
             log_input_event(
                 _logger,
                 "native_input_forward_finished",
@@ -11534,7 +11660,7 @@ async def _dispatch_session_event_to_runner_impl(
             )
             raise
         finally:
-            if not forwarded and pending_id is not None:
+            if not forwarded and not echo_may_follow and pending_id is not None:
                 pending_inputs.resolve(session_id, pending_id)
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
@@ -17749,8 +17875,11 @@ async def _create_session_from_existing_agent(
                 and await _NativeTerminalCheck(agent)(target)
             ):
                 # A native runner replays no history, so the seed is sent once it connects.
+                label = last.id
+                if not background_session_titles_enabled(request.headers):
+                    label += _UNTITLED_SEED_SUFFIX
                 await to_thread_joined(
-                    conversation_store.set_labels, target.id, {UNSENT_SEED_LABEL_KEY: last.id}
+                    conversation_store.set_labels, target.id, {UNSENT_SEED_LABEL_KEY: label}
                 )
         else:
             await _ensure_runner_relay_ready(

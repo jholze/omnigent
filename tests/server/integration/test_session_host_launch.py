@@ -680,8 +680,13 @@ async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harnes
 
 
 @pytest.mark.parametrize(
-    "harness,marks_seed",
-    [("claude-native", True), ("codex-native", True), ("claude-sdk", False)],
+    "harness,marks_seed,titles,suffix",
+    [
+        ("claude-native", True, "on", ""),
+        ("claude-native", True, "off", ":untitled"),
+        ("codex-native", True, "on", ""),
+        ("claude-sdk", False, "on", ""),
+    ],
 )
 async def test_inline_launch_marks_a_native_seed_unsent(
     client: httpx.AsyncClient,
@@ -689,12 +694,15 @@ async def test_inline_launch_marks_a_native_seed_unsent(
     db_uri: str,
     harness: str,
     marks_seed: bool,
+    titles: str,
+    suffix: str,
 ) -> None:
     """A native seed stored before the runner exists is marked for its first connect.
 
     A native runner replays no history, so without the mark the seed never
     becomes a turn; SDK runners resume it from history and stay unmarked.
     """
+    from omnigent.server.background_session_titles import BACKGROUND_SESSION_TITLES_HEADER
     from omnigent.stores.conversation_store import UNSENT_SEED_LABEL_KEY
 
     comm = await _connect_host(app)
@@ -707,6 +715,7 @@ async def test_inline_launch_marks_a_native_seed_unsent(
     responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
     resp = await client.post(
         "/v1/sessions",
+        headers={BACKGROUND_SESSION_TITLES_HEADER: titles},
         json={
             "agent_id": agent["id"],
             "host_id": _HOST_ID,
@@ -727,7 +736,7 @@ async def test_inline_launch_marks_a_native_seed_unsent(
     assert seed.response_id == "seed"
     conv = store.get_conversation(resp.json()["id"])
     assert conv is not None
-    assert conv.labels.get(UNSENT_SEED_LABEL_KEY) == (seed.id if marks_seed else None)
+    assert conv.labels.get(UNSENT_SEED_LABEL_KEY) == (seed.id + suffix if marks_seed else None)
 
 
 @pytest.mark.parametrize(

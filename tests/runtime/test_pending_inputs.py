@@ -28,6 +28,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -1482,3 +1483,20 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
     [skipped] = match.skipped
     assert skipped.content == [_text_block(older)]
     assert match.uncertain == []
+
+
+@pytest.mark.parametrize(
+    "content,mirror,same",
+    [
+        ([{"type": "input_text", "text": "Don't  stop"}], "Don\u2019t stop", True),
+        ([{"type": "input_text", "text": "Fix it"}], "Fix it now", False),
+        ([{"type": "input_text", "text": "???"}], "!!!", False),
+        ([{"type": "input_image", "file_id": "f"}], "[Attached: /tmp/x.png]", True),
+        ([{"type": "input_image", "file_id": "f"}], "typed instead", False),
+    ],
+    ids=["punctuation", "more-text", "no-letters", "image-only", "image-vs-text"],
+)
+def test_rewritten_text_must_carry_the_queued_content_only(
+    content: list[dict[str, Any]], mirror: str, same: bool
+) -> None:
+    assert pending_inputs.is_rewritten_text(content, mirror) is same

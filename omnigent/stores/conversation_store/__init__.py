@@ -79,7 +79,8 @@ class BoundedSessionOwner:
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
 # Server-internal: the id of a native session's seed message stored before its
-# runner existed. Removed when the seed is dispatched as the first turn.
+# runner existed, plus ":untitled" when its creator turned background titles off.
+# Removed when the seed is dispatched as the first turn.
 UNSENT_SEED_LABEL_KEY = "omnigent.seed.unsent"
 # The move claim a startup was withdrawn or failed under. A move settles while
 # it still holds the session, so a message held for it can be saved after; this
