@@ -99,6 +99,7 @@ async def test_a_delivery_is_signed_in_both_formats(world: World) -> None:
     (check,) = world.receivers.requests[PORT]
     assert check.headers["webhook-id"].startswith("msg_verification_")
     assert check.headers["webhook-signature"] == standard_signatures(check, b"k" * 32)
+    assert check.headers["x-mcp-subscription-id"] == result["id"]
 
     completed(world, "turn-1")
     assert await deliver_events(world) == 1
@@ -337,6 +338,31 @@ async def test_an_unreachable_endpoint_gets_one_gap_notice(world: World) -> None
     assert notice["type"] == "gap" and int(notice["cursor"]) >= int(result["cursor"])
     page = await Events(world).poll(notice["cursor"])
     assert [event["data"]["response_id"] for event in page["events"]] == ["turn-1", "turn-2"]
+
+
+async def test_a_gap_notice_is_kept_until_it_arrives(world: World) -> None:
+    result = await subscribe(Events(world))
+    failure: int | None = None
+
+    def _handle(request: httpx.Request) -> httpx.Response:
+        if failure is None:
+            raise httpx.ConnectTimeout("unreachable")
+        return httpx.Response(failure) if failure != 200 else world.receivers.handle(request)
+
+    bot_push.set_transport_for_tests(httpx.MockTransport(_handle))
+    completed(world, "turn-1")
+    # Unreachable for three rounds of tries, then failing for one more.
+    for failure in (None, None, None, 503):
+        for _ in range(mcp_event_webhooks.MAX_ATTEMPTS):
+            make_due(world)
+            assert await mcp_event_webhooks.run_once(event_store(world)) == 1
+    failure = 200
+    make_due(world)
+    await deliver_events(world)
+    (notice,) = [json.loads(request.content) for request in sent(world)]
+    assert notice["type"] == "gap" and notice["cursor"] == result["cursor"]
+    page = await Events(world).poll(notice["cursor"])
+    assert [event["data"]["response_id"] for event in page["events"]] == ["turn-1"]
 
 
 async def test_too_many_waiting_events_become_a_gap_notice(

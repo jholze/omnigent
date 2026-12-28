@@ -277,6 +277,7 @@ class McpEventStore(BotPushStore):
 
         def _write(session: Session) -> SubscribeOutcome | None:
             head = _lock_head(session, now_us)
+            _lock_subscriptions(session, [wanted.id])
             row = _subscription_row(session, wanted.id)
             if row is not None and row.refresh_before > now_us:
                 if rotated:
@@ -344,7 +345,9 @@ class McpEventStore(BotPushStore):
         :param per_principal: The most deliveries one principal has under way.
         """
         row, owner = SqlChatAgentOutbox, SqlMcpEventSubscription
-        here = row.workspace_id == current_workspace_id()
+        # The sum keeps SQLite off the workspace index, which would read the whole log;
+        # the status index holds only the open deliveries.
+        here = row.workspace_id + 0 == current_workspace_id()
         due = or_(
             (row.status == self.pending_status) & (row.next_attempt_at <= now_us),
             (row.status == self.leased_status) & (row.lease_until < now_us),
@@ -415,6 +418,7 @@ class McpEventStore(BotPushStore):
         """Replace a delivery and all that wait behind it by one gap notice."""
 
         def _write(session: Session) -> bool:
+            _lock_subscriptions(session, [lease.account_id])
             row = _leased_outbox_row(session, lease, self.leased_status)
             if row is None:
                 return False
@@ -589,11 +593,18 @@ def _collapse(session: Session, subscription_id: str, now_us: int) -> None:
         SqlChatAgentOutbox.account_id == subscription_id,
         SqlChatAgentOutbox.status == McpEventStore.pending_status,
     )
-    first = session.execute(select(func.min(SqlChatAgentOutbox.sequence)).where(*waiting)).scalar()
+    first = session.execute(
+        select(SqlChatAgentOutbox.sequence, SqlChatAgentOutbox.payload)
+        .where(*waiting)
+        .order_by(SqlChatAgentOutbox.sequence)
+        .limit(1)
+    ).first()
     subscription = _subscription_row(session, subscription_id)
     session.execute(delete(SqlChatAgentOutbox).where(*waiting))
     if first is not None and subscription is not None:
-        _queue_gap(session, subscription_id, subscription.event_name, int(first) - 1, now_us)
+        # An earlier notice already stands in front of the events it replaced.
+        position = first.sequence if json.loads(first.payload).get(_GAP) else first.sequence - 1
+        _queue_gap(session, subscription_id, subscription.event_name, position, now_us)
 
 
 def _start(
@@ -774,9 +785,23 @@ def _drop_expired(session: Session, principal_id: str | None, now_us: int) -> No
     _delete_subscriptions(session, list(session.execute(statement).scalars()))
 
 
+def _lock_subscriptions(session: Session, ids: list[str]) -> None:
+    """Take this lock before those of the deliveries, so that writers cannot deadlock."""
+    session.execute(
+        select(SqlMcpEventSubscription.id)
+        .where(
+            SqlMcpEventSubscription.workspace_id == current_workspace_id(),
+            SqlMcpEventSubscription.id.in_(ids),
+        )
+        .order_by(SqlMcpEventSubscription.id)
+        .with_for_update()
+    ).all()
+
+
 def _delete_subscriptions(session: Session, ids: list[str]) -> None:
     if not ids:
         return
+    _lock_subscriptions(session, ids)
     session.execute(
         delete(SqlChatAgentOutbox).where(
             SqlChatAgentOutbox.workspace_id == current_workspace_id(),

@@ -98,10 +98,10 @@ async def subscribe(caller: EventsCaller, params: Mapping[str, Any]) -> dict[str
     store = mcp_events.store_for()
     if store is None:
         raise EventsError(-32603, "The event log is not available")
-    if not await asyncio.to_thread(store.url_verified, principal_id, url, now_us=now_epoch_us()):
-        await _verify_endpoint(url, secret)
-
     subscription_id = _subscription_id(principal_id, url, wanted)
+    if not await asyncio.to_thread(store.url_verified, principal_id, url, now_us=now_epoch_us()):
+        await _verify_endpoint(url, secret, subscription_id)
+
     now_us = now_epoch_us()
     refresh_before = now_us + ttl_ms * 1000
 
@@ -227,7 +227,7 @@ def _iso(stamp_us: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp_us // 1_000_000))
 
 
-async def _verify_endpoint(url: str, secret: str) -> None:
+async def _verify_endpoint(url: str, secret: str, subscription_id: str) -> None:
     """Make the endpoint repeat a challenge before anything else is sent to it.
 
     :raises EventsError: ``CallbackEndpointError`` with a reason.
@@ -235,7 +235,7 @@ async def _verify_endpoint(url: str, secret: str) -> None:
     challenge = secrets.token_urlsafe(32)
     body = json.dumps({"type": "verification", "challenge": challenge}, separators=(",", ":"))
     message_id = f"msg_verification_{secrets.token_hex(16)}"
-    request = _signed(url, body, message_id, "", [secret])
+    request = _signed(url, body, message_id, subscription_id, [secret])
     code, answer = await _post(request, read=True)
     if isinstance(code, str):
         raise _endpoint_error(code)
@@ -285,10 +285,9 @@ def _signed(
         "X-Omnigent-Signature": ", ".join(
             bot_push.sign_v1(secret, timestamp, body) for secret in keys
         ),
+        "X-MCP-Subscription-Id": subscription_id,
         **(extra or {}),
     }
-    if subscription_id:
-        headers["X-MCP-Subscription-Id"] = subscription_id
     return bot_push.CallbackRequest(url=url, body=body, headers=headers)
 
 
@@ -351,7 +350,9 @@ async def deliver(store: McpEventStore, row: OutboxRow) -> None:
         "delivered" if delivered else "given_up" if given_up else "retry",
         code,
     )
-    if given_up and unreachable:
+    # A lost event may be dropped, but not the notice that events were lost.
+    keep_notice = unreachable or queued_event(row) is None
+    if given_up and keep_notice and code not in _PERMANENT:
         await asyncio.to_thread(store.give_up_endpoint, row, now_us=now_epoch_us())
         return
     if delivered or given_up:
