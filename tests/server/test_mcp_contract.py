@@ -29,7 +29,7 @@ from tests.server.chat_testkit import (
     result_json,
 )
 
-_ALL_FEATURES = "team_chat,agent_onboarding"
+_ALL_FEATURES = "team_chat,agent_onboarding,mcp_feedback"
 _ANNOTATION_KEYS = ("readOnlyHint", "destructiveHint", "openWorldHint")
 _BACKEND_CALLS: list[str] = []
 
@@ -174,7 +174,7 @@ async def test_catalog_contract_core_toolset(
     async with _client(db_uri, tmp_path, monkeypatch, features=_ALL_FEATURES) as client:
         tools = await _tools(client, query={"toolsets": "core"})
     _assert_contract(tools)
-    assert 0 < len(tools) < 15
+    assert 0 < len(tools) < 17
     assert {toolset_of(tool["name"]) for tool in tools} == {"core"}
 
 

@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlHost,
     SqlInboxItem,
     SqlMcpEventSubscription,
+    SqlMcpToolSignal,
     SqlMemory,
     SqlPolicy,
     SqlPreference,
@@ -297,6 +298,16 @@ def _owned_rows(user_id: str, *, name: str) -> list[Any]:
             created_at=1,
         ),
         SqlUserDailyCost(user_id=user_id, day_utc="2026-01-01", cost_usd=2.0, updated_at=1),
+        SqlMcpToolSignal(
+            id=_new_id(),
+            created_at=1,
+            kind="feedback",
+            source="mcp_http",
+            tool="general",
+            principal_kind="user",
+            owner_key=user_id,
+            fingerprint="f",
+        ),
     ]
 
 
@@ -321,6 +332,7 @@ _OWNER_COLUMNS = (
     SqlMemory.actor_id,
     SqlInboxItem.user_id,
     SqlUserDailyCost.user_id,
+    SqlMcpToolSignal.owner_key,
 )
 _GRANT_COLUMNS = (SqlProjectShare.user_id, SqlScheduledTaskShare.user_id, SqlWorkflowShare.user_id)
 
@@ -421,7 +433,7 @@ def test_remap_skips_waiting_runs_of_unbound_automations(db_uri: str) -> None:
     assert (report.automations_paused, report.automations_ended) == (1, 0)
 
 
-@pytest.mark.parametrize("kind", range(14))
+@pytest.mark.parametrize("kind", range(15))
 def test_remap_refuses_a_name_with_data_but_no_user(db_uri: str, kind: int) -> None:
     """Each kind of data stored under a new name without a user row stops the move."""
     accounts = SqlAlchemyAccountStore(db_uri)
@@ -454,7 +466,7 @@ def test_remap_refuses_a_name_with_data_but_no_user(db_uri: str, kind: int) -> N
             created_by="robert",
         )
     )
-    assert len(leftovers) == 14
+    assert len(leftovers) == 15
     with Session(engine) as session:
         session.add(leftovers[kind])
         session.commit()
