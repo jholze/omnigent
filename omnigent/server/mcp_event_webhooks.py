@@ -55,8 +55,9 @@ MAX_ATTEMPTS = 5
 ROTATION_OVERLAP_US = 600 * 1_000_000
 _TIMEOUT_SECONDS = 5.0
 _LEASE_US = 60 * 1_000_000
-#: Deliveries one server has under way, and how many of them for one principal.
+#: Deliveries one server has under way.
 _CONCURRENCY = 16
+#: Deliveries one principal has under way, on all servers together.
 _PER_PRINCIPAL = 4
 _IDLE_SECONDS = 2.0
 _MAX_URL = 2048
@@ -350,8 +351,10 @@ async def deliver(store: McpEventStore, row: OutboxRow) -> None:
         "delivered" if delivered else "given_up" if given_up else "retry",
         code,
     )
+    # Kept over later answers: the endpoint did not see every try of this event.
+    missed = str(code) if unreachable else _missed_try(row)
     # A lost event may be dropped, but not the notice that events were lost.
-    keep_notice = unreachable or queued_event(row) is None
+    keep_notice = missed is not None or queued_event(row) is None
     if given_up and keep_notice and code not in _PERMANENT:
         await asyncio.to_thread(store.give_up_endpoint, row, now_us=now_epoch_us())
         return
@@ -362,10 +365,16 @@ async def deliver(store: McpEventStore, row: OutboxRow) -> None:
         store.mark_failed,
         row,
         http_code=code if isinstance(code, int) else None,
-        error_code=str(code),
+        error_code=missed or str(code),
         next_attempt_at=now_epoch_us() + _backoff_us(row.attempts),
         dead_letter=False,
     )
+
+
+def _missed_try(row: OutboxRow) -> str | None:
+    """Why an earlier try did not reach the endpoint, ``None`` when all did."""
+    earlier = row.last_error_code
+    return None if earlier is None or earlier.isdigit() else earlier
 
 
 def _backoff_us(attempt: int) -> int:
