@@ -43,33 +43,42 @@ class TicketQualityTest(unittest.TestCase):
 
     def run_event(self, pull, *issues):
         event = self.root / "event.json"
-        event.write_text(
-            json.dumps(
-                {
-                    "number": 7,
-                    "pull_request": {
-                        "head": {"sha": "current"},
-                        "base": {"sha": "HEAD"},
-                        "labels": [],
-                    },
-                }
-            )
-        )
+        branch = pull.get("head", {}).get("ref", "topic")
+        run = {
+            "head_sha": "current",
+            "head_branch": branch,
+            "pull_requests": [],
+            "head_repository": {"owner": {"login": "author"}, "id": 8},
+        }
+        event.write_text(json.dumps({"workflow_run": run}))
         live = {
             "title": "fix: increment",
             "body": "",
             "labels": [],
-            "head": {"ref": "topic", "sha": "current"},
+            "base": {"ref": "main"},
             **pull,
+            "head": {"ref": branch, "sha": "current", "repo": {"id": 8}, **pull.get("head", {})},
         }
         with (
             patch.dict(os.environ, GITHUB_EVENT_PATH=str(event), GITHUB_REPOSITORY="owner/repo"),
             patch.object(
-                quality, "gh", side_effect=[json.dumps(item) for item in (live, *issues)]
+                quality, "gh", side_effect=[json.dumps(item) for item in ([live], *issues)]
             ) as api,
         ):
             quality.main()
         return api
+
+    def test_unrelated_or_stale_request(self):
+        for fields in (
+            {"head": {"sha": "older"}},
+            {"head": {"repo": {"id": 9}}},
+            {"base": {"ref": "other"}},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(ValueError, "triggering head"),
+            ):
+                self.run_event({"title": "docs: example", **fields})
 
     def test_live_exemptions(self):
         for pull in (
@@ -78,7 +87,7 @@ class TicketQualityTest(unittest.TestCase):
             {"head": {"ref": "sync/upstream-main", "sha": "current"}},
         ):
             with self.subTest(pull=pull):
-                self.run_event(pull).assert_called_once_with("api", "repos/owner/repo/pulls/7")
+                self.assertEqual(self.run_event(pull).call_count, 1)
         with self.assertRaisesRegex(ValueError, "Expected one"):
             self.run_event({})
         with self.assertRaisesRegex(ValueError, "Expected one"):

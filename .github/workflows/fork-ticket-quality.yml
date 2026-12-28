@@ -1,25 +1,30 @@
 name: Fork ticket quality
 
+# Only the default branch handles credentials. Never consume PR artifacts.
 on:
-  pull_request_target:
-    branches: [main]
-    types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
+  workflow_run:
+    workflows: [Fork ticket request]
+    types: [completed]
 
 permissions: {}
 
 env:
   OMNIGENT_CI_PIPELINE: fork-ticket-quality
-  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
 
 concurrency:
-  group: ticket-quality-${{ github.event.pull_request.number }}
+  group: ticket-quality-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: true
 
 jobs:
   pending:
     permissions:
       statuses: write
-    if: github.repository == 'jholze/omnigent'
+    if: >-
+      github.repository == 'jholze/omnigent' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/fork-ticket-request.yml' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -41,7 +46,7 @@ jobs:
       # Only trusted base code runs on the host. Never check out the PR.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - run: git archive HEAD | docker build -f .github/fork/ticket.Dockerfile -t ticket-quality:local -
       - name: Reproduce and replay
@@ -53,7 +58,7 @@ jobs:
 
   report:
     needs: [pending, verify]
-    if: ${{ !cancelled() && github.repository == 'jholze/omnigent' }}
+    if: ${{ !cancelled() && needs.pending.result != 'skipped' }}
     permissions:
       statuses: write
     runs-on: ubuntu-24.04

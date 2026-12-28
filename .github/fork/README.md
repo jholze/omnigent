@@ -131,6 +131,11 @@ on the repository's Actions tab and clears it there or through GitHub Support.
 
 ## Ticket quality
 
+`Fork ticket request` runs on PR events without permissions or checkout.
+Its completion triggers `Fork ticket quality` via `workflow_run`. Only the
+trusted default branch supplies code and the Docker build context. The verifier
+matches the triggering repository, branch and SHA to one open PR targeting main.
+
 Follow the [versioned standard](ticket-quality.md). The `Fork ticket quality`
 workflow runs trusted base code on a hosted runner for PRs to main. It
 resolves one local issue with the triage parser. Closing links take precedence
