@@ -22,8 +22,16 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy import update
+from sqlalchemy.orm import Session
 
-from omnigent.db.utils import builtin_agent_id, generate_agent_id, installed_agent_id
+from omnigent.db.db_models import SqlAgent
+from omnigent.db.utils import (
+    builtin_agent_id,
+    generate_agent_id,
+    get_or_create_engine,
+    installed_agent_id,
+)
 from omnigent.entities import Agent
 from omnigent.errors import OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
@@ -541,6 +549,29 @@ async def test_reinstalling_the_same_files_restores_a_lost_bundle(
     again = (await _install(client, ALICE, "orion", "same")).json()
     assert (again["id"], again["version"]) == (first["id"], first["version"])
     assert artifact_store.exists(location)
+
+
+@pytest.mark.parametrize("new_owner", [None, "carol@example.com"])
+async def test_installing_over_someone_elses_agent_adds_an_own_one(
+    client, agent_store, db_uri: str, new_owner: str | None
+) -> None:
+    """An agent an earlier holder of the username left or took along stays as it is."""
+    with Session(get_or_create_engine(db_uri)) as session:
+        earlier = (await _install(client, ALICE, "orion", "earlier")).json()["id"]
+        session.execute(update(SqlAgent).values(created_by=new_owner))
+        session.commit()
+    before = agent_store.get(earlier)
+
+    first = await _install(client, ALICE, "orion", "v1")
+    second = await _install(client, ALICE, "orion", "v2")
+
+    assert first.status_code == second.status_code == 200, first.text
+    own = first.json()["id"]
+    assert own != earlier and second.json()["id"] == own
+    assert agent_store.get(earlier) == before
+    assert agent_store.get(own).created_by == "alice@example.com"
+    assert await _my_names(client, ALICE) == ["orion"]
+    assert (await client.delete(f"/v1/agents/{own}", headers=ALICE)).status_code == 200
 
 
 async def test_same_name_for_another_user_is_a_separate_agent(client, agent_store) -> None:

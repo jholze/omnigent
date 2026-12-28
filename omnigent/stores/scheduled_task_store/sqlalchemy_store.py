@@ -925,6 +925,20 @@ def _skipped_run_values(now: int, error_code: str) -> dict[str, Any]:
     return {"status": _SKIPPED, "finished_at": now, "error_code": error_code}
 
 
+def skip_runs_not_started(session: Session, task_ids: Select[tuple[str]]) -> None:
+    """Skip every run of *task_ids* that has not started, in the caller's transaction."""
+    session.execute(
+        update(SqlScheduledTaskRun)
+        .where(
+            SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+            SqlScheduledTaskRun.scheduled_task_id.in_(task_ids),
+            SqlScheduledTaskRun.status == _PENDING,
+        )
+        .values(**_skipped_run_values(now_epoch(), "task_paused"))
+        .execution_options(synchronize_session=False)
+    )
+
+
 def _skip_run(run: SqlScheduledTaskRun, now: int, error_code: str) -> None:
     """Record that the pending *run* never started."""
     for column, value in _skipped_run_values(now, error_code).items():

@@ -37,9 +37,10 @@ Google links (``google_identity_links``) are removed instead of rewritten; OIDC 
 use them. Connections are removed too, because their secret is encrypted for the old name,
 and so are MCP event subscriptions. Agent accounts and device sign-ins of moved users are
 revoked. Their owners connect and create new ones, and a revoked agent account keeps its
-handle. The names in approval records
-and ticket history stay as they were.
-Deleted users are never moved, and nobody is moved onto one.
+handle. The names in approval records and ticket history stay as they were.
+Deleted users are never moved, and nobody is moved onto one. A new name without a user row
+that still has data stored under it is refused; with ``force`` the moved user gets that
+data, and its automations are paused.
 
 Spaces are not moved: their ownership, shelves and authorship live in the space store
 under the old username's registration, outside these tables. A user who holds space data
@@ -103,7 +104,11 @@ from omnigent.db.db_models import (
     SqlWorkflowShare,
     current_workspace_id,
 )
-from omnigent.db.enum_codecs import encode_memory_actor_type, encode_scheduled_task_state
+from omnigent.db.enum_codecs import (
+    encode_agent_kind,
+    encode_memory_actor_type,
+    encode_scheduled_task_state,
+)
 from omnigent.db.query_context import query_name_scope
 from omnigent.entities.workflow import WORKFLOW_NAME_MAX_CHARS
 from omnigent.server.auth import _RESERVED_USERS
@@ -158,6 +163,10 @@ class RemapReport:
         ``["alice -> bob@example.com"]``.
     :param refused_deleted: ``old -> new`` pairs skipped because ``new`` is a
         deleted user, also with ``force``.
+    :param refused_leftovers: ``old -> new`` pairs skipped because ``new`` has no user
+        row but data is stored under it, and ``force`` was not set.
+    :param automations_ended: Automations of an earlier holder of a moved name.
+    :param automations_paused: Automations paused because they belong to no account.
     :param refused_spaces: ``old -> new`` pairs skipped because ``old`` holds space
         data the remap cannot move, e.g. ``["alice -> alice@example.com"]``.
     :param committed: ``True`` if the transaction was committed,
@@ -170,7 +179,10 @@ class RemapReport:
     skipped_deleted: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
     refused_deleted: list[str] = field(default_factory=list)
+    refused_leftovers: list[str] = field(default_factory=list)
     refused_spaces: list[str] = field(default_factory=list)
+    automations_ended: int = 0
+    automations_paused: int = 0
     committed: bool = False
 
     def _bump(self, table: str, n: int = 1) -> None:
@@ -410,6 +422,56 @@ def _rename_clashing_workflows(session: Session, old_id: str, new_id: str) -> No
     session.flush()
 
 
+def _has_leftovers(session: Session, user_id: str) -> bool:
+    """Whether anything the move would hand over is stored under *user_id*."""
+    workspace_id = current_workspace_id()
+    for column, *only in (
+        (SqlSessionPermission.user_id,),
+        (SqlProject.user_id,),
+        (SqlProjectTicket.owner_id,),
+        (SqlProjectTicket.requested_by,),
+        (SqlComment.created_by,),
+        (SqlPolicy.created_by,),
+        (SqlUserDailyCost.user_id,),
+        (SqlAgent.created_by, SqlAgent.kind == encode_agent_kind("user")),
+        (
+            SqlScheduledTask.user_id,
+            SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
+        ),
+        (SqlScheduledTaskShare.user_id,),
+        (SqlWorkflow.user_id,),
+        (SqlWorkflowShare.user_id,),
+        (SqlHost.user_id, SqlHost.deleted_at.is_(None)),
+        (SqlPreference.user_id,),
+        (SqlInboxItem.user_id,),
+        (SqlMemory.actor_id, SqlMemory.actor_type == encode_memory_actor_type("user")),
+    ):
+        model: Any = column.class_
+        stored = select(column).where(model.workspace_id == workspace_id, column == user_id, *only)
+        if session.scalars(stored.limit(1)).first() is not None:
+            return True
+    return False
+
+
+def _pause_automations(session: Session, report: RemapReport, *only: ColumnElement[bool]) -> None:
+    """Pause the automations that match *only* and skip their runs that have not started."""
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import skip_runs_not_started
+
+    matching = (SqlScheduledTask.workspace_id == current_workspace_id(), *only)
+    # A paused automation can also have a waiting "Run now" request.
+    skip_runs_not_started(session, select(SqlScheduledTask.id).where(*matching))
+    paused = cast(
+        CursorResult[tuple[object]],
+        session.execute(
+            update(SqlScheduledTask)
+            .where(*matching, SqlScheduledTask.state == encode_scheduled_task_state("active"))
+            .values(state=encode_scheduled_task_state("paused"), next_run_at=None)
+            .execution_options(synchronize_session=False)
+        ),
+    )
+    report.automations_paused += paused.rowcount or 0
+
+
 def _move_automations(
     session: Session,
     report: RemapReport,
@@ -430,23 +492,20 @@ def _move_automations(
         SqlScheduledTask.user_id == old_id,
     )
     foreign = bound.is_not(None) if old_generation is None else bound != old_generation
-    session.execute(
-        update(SqlScheduledTask)
-        .where(*mine, foreign)
-        .values(state=encode_scheduled_task_state("deleted"), next_run_at=None)
-        .execution_options(synchronize_session=False)
-    )
-    if old_generation is not None:
+    ended = cast(
+        CursorResult[tuple[object]],
         session.execute(
             update(SqlScheduledTask)
             .where(
-                *mine,
-                bound.is_(None),
-                SqlScheduledTask.state == encode_scheduled_task_state("active"),
+                *mine, foreign, SqlScheduledTask.state != encode_scheduled_task_state("deleted")
             )
-            .values(state=encode_scheduled_task_state("paused"), next_run_at=None)
+            .values(state=encode_scheduled_task_state("deleted"), next_run_at=None)
             .execution_options(synchronize_session=False)
-        )
+        ),
+    )
+    report.automations_ended += ended.rowcount or 0
+    if old_generation is not None:
+        _pause_automations(session, report, SqlScheduledTask.user_id == old_id, bound.is_(None))
     _bulk_repoint(
         session,
         report,
@@ -612,7 +671,8 @@ def remap_identities(
        pair is **refused** unless ``force`` is set (avoids silently
        merging two people / privilege levels); with ``force`` the rows
        merge and ``is_admin`` becomes ``old OR new``. A deleted ``new``
-       user is always refused (``refused_deleted``).
+       user is always refused (``refused_deleted``), and an absent ``new``
+       with stored data is refused unless ``force`` is set (``refused_leftovers``).
     3. Repoint every user-id-bearing child column from ``old`` to ``new``
        (grants merge by max level on a collision).
     4. Delete the ``old`` ``users`` row, its Google links and connections, and
@@ -623,7 +683,8 @@ def remap_identities(
         ``{"alice": "alice@example.com"}``.
     :param dry_run: When ``True`` (default), all changes are rolled back
         and the report reflects what *would* happen. ``False`` commits.
-    :param force: Allow merging onto an existing distinct ``new`` user.
+    :param force: Allow merging onto an existing distinct ``new`` user, or onto data
+        stored under a ``new`` that has no user row.
     :param space_store: The server's space store, to refuse users who own spaces or
         have a shelf (see the module docstring). ``None`` skips that check.
     :returns: A :class:`RemapReport` describing the outcome.
@@ -667,6 +728,9 @@ def remap_identities(
                 if not force:
                     report.refused.append(f"{old_id} -> {new_id}")
                     continue
+            elif not force and _has_leftovers(session, new_id):
+                report.refused_leftovers.append(f"{old_id} -> {new_id}")
+                continue
 
             if _lock_host_collisions_and_check_tombstones(session, old_id, new_id):
                 report.refused.append(f"{old_id} -> {new_id}")
@@ -695,6 +759,16 @@ def remap_identities(
                 report._bump(model.__tablename__, dropped.rowcount or 0)
             if new_user is None:
                 drop_access_by_name(session, new_id)
+                _pause_automations(session, report, SqlScheduledTask.user_id == new_id)
+                # The new row has no generation, so the moved user can resume them.
+                _bulk_repoint(
+                    session,
+                    report,
+                    SqlScheduledTask.user_id,
+                    new_id,
+                    new_id,
+                    account_generation=None,
+                )
             links = cast(
                 CursorResult[tuple[object]],
                 session.execute(

@@ -671,6 +671,10 @@ omnigent debug migrate-accounts-to-oidc <database-url> --domain yourcompany.com 
   --space-dir /data/spaces
 ```
 
+The command shows what it would change. Stop the server, run it again with
+`--commit`, and start the server with OIDC. Rows that a running server writes
+during the move can stay under the old name.
+
 `--space-dir` is the server's space directory (`<data dir>/spaces` unless
 the config sets `space_location`), so the command can refuse users who own
 spaces instead of cutting them off. A `--config` whose file sets
@@ -686,7 +690,10 @@ GitHub are removed, so users connect them again.
 
 Device and CLI sign-ins end, and MCP event subscriptions are removed. With
 `--force`, when both users have the same preference, memory, or Inbox item,
-only the target's stays. Automations that belong to no account are paused.
+only the target's stays. Automations that belong to no account are paused, and
+those of an earlier holder of a username end; the command counts both. A new
+name that has no user but still has data stored under it is refused; `--force`
+gives that data to the moved user.
 
 For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
 generic OIDC), see
@@ -733,6 +740,11 @@ doesn't **strip** any client-supplied copy of the identity header before
 forwarding, anyone can impersonate anyone by sending the header themselves.
 Getting this wrong exposes every user's sessions, conversation history, tool
 output, and files to every other caller.
+
+Switching from header mode to `accounts` later: when someone registers a
+username, the chat memberships, project shares, and memories already stored
+under that name end, its agent accounts are revoked, and its agents lose their
+owner. The server cannot tell whether it is the same person.
 
 **For almost everyone, use built-in `accounts` (the default in these
 deploys) or `oidc`**; both authenticate users at the server with no proxy to

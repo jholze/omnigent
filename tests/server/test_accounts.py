@@ -2307,6 +2307,68 @@ def test_assigning_a_username_drops_leftover_chats_and_shares(
         assert session.scalars(select(SqlProjectShare.user_id)).all() == ["admin"]
 
 
+@pytest.mark.parametrize("path", ["delete", "password", "passwordless", "google"])
+def test_memories_and_agents_do_not_reach_the_next_holder_of_a_username(
+    accounts_app: TestClient, db_uri: str, path: str
+) -> None:
+    """Memories end with the user; agents stay for sessions that use them, without an owner."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.db_models import SqlAgent, SqlMemory
+    from omnigent.db.enum_codecs import encode_agent_kind, encode_memory_actor_type
+    from omnigent.db.utils import get_or_create_engine
+
+    del accounts_app
+    store = SqlAlchemyAccountStore(db_uri)
+    name = "alice@example.com"
+    if path == "delete":
+        store.create_user_with_password(name, "hash")
+    with Session(get_or_create_engine(db_uri)) as session:
+        for number, user_id in enumerate((name, "admin"), start=1):
+            session.add(
+                SqlMemory(
+                    actor_type=encode_memory_actor_type("user"),
+                    actor_id=user_id,
+                    path="/notes",
+                    content="text",
+                    created_at=1,
+                    updated_at=1,
+                )
+            )
+            session.add(
+                SqlAgent(
+                    id=str(number) * 32,
+                    created_at=1,
+                    name=f"helper-{number}",
+                    bundle_location="bundle",
+                    kind=encode_agent_kind("user"),
+                    created_by=user_id,
+                )
+            )
+        session.commit()
+
+    if path == "delete":
+        assert store.delete_user(name) is True
+    elif path == "password":
+        store.create_user_with_password(name, "hash")
+    elif path == "passwordless":
+        store.create_passwordless_user(name)
+    else:
+        identity = {"issuer": "https://idp.example.com", "subject": "s1", "email": name}
+        store.issue_bind_nonce("nonce", **identity, expires_at=100)
+        assert store.consume_bind_and_create(jti="nonce", **identity, now=1) == "ok"
+
+    with Session(get_or_create_engine(db_uri)) as session:
+        assert session.scalars(select(SqlMemory.actor_id)).all() == ["admin"]
+        owners = dict(
+            session.execute(
+                select(SqlAgent.name, SqlAgent.created_by).where(SqlAgent.name.like("helper-%"))
+            ).all()
+        )
+        assert owners == {"helper-1": None, "helper-2": "admin"}
+
+
 def test_change_own_password_round_trip(accounts_app: TestClient) -> None:
     """POST /auth/users/me/password rotates the password.
 
