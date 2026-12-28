@@ -678,8 +678,11 @@ spaces instead of cutting them off. A `--config` whose file sets
 never kept any. Without any of these it checks only this machine's default
 space directory, and warns when there is none.
 
-Agent accounts of the moved users are revoked; their owners create new ones
-after the switch.
+Projects, automations, saved workflows, preferences, chats, and the memories
+stored in this database move with their user. Agent accounts of the moved
+users are revoked; their owners create new ones after the switch, with a new
+handle, because a revoked agent account keeps its handle. Connections such as
+GitHub are removed, so users connect them again.
 
 For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
 generic OIDC), see

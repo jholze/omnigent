@@ -2228,6 +2228,85 @@ def test_assigning_a_username_revokes_leftover_agent_accounts(
     assert [account.owner_id for account in chat.list_active_agent_accounts()] == ["admin"]
 
 
+def test_deleting_a_user_ends_their_chats_and_project_shares(
+    accounts_app: TestClient, db_uri: str
+) -> None:
+    """A new holder of the name starts without them; the other person keeps the DM."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.db_models import SqlChatRead, SqlProjectShare
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
+
+    del accounts_app
+    store = SqlAlchemyAccountStore(db_uri)
+    chat = SqlAlchemyChatStore(db_uri)
+    for name in ("alice", "bob"):
+        store.create_user_with_password(name, "hash")
+    dm = chat.get_or_create_dm(["alice", "bob"]).channel
+    assert dm is not None
+    message = chat.post_message(dm.id, "bob", "hello").message
+    assert message is not None
+    for name in ("alice", "bob"):
+        chat.mark_read(dm.id, name, message.id)
+    with Session(get_or_create_engine(db_uri)) as session:
+        for name in ("alice", "bob"):
+            session.add(SqlProjectShare(project_id="a" * 32, user_id=name, level=1, created_at=1))
+        session.commit()
+
+    assert store.delete_user("alice") is True
+
+    assert chat.list_joined_dms("alice") == ()
+    assert [channel.id for channel in chat.list_joined_dms("bob")] == [dm.id]
+    with Session(get_or_create_engine(db_uri)) as session:
+        assert session.scalars(select(SqlProjectShare.user_id)).all() == ["bob"]
+        assert session.scalars(select(SqlChatRead.principal_id)).all() == ["bob"]
+    store.create_user_with_password("alice", "hash")
+    reopened = chat.get_or_create_dm(["alice", "bob"]).channel
+    assert reopened is not None and reopened.id != dm.id
+
+
+@pytest.mark.parametrize("path", ["password", "passwordless", "google"])
+def test_assigning_a_username_drops_leftover_chats_and_shares(
+    accounts_app: TestClient, db_uri: str, path: str
+) -> None:
+    """Chats and project shares found under a free name do not reach its new holder."""
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.db_models import SqlProjectShare
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
+
+    del accounts_app
+    store = SqlAlchemyAccountStore(db_uri)
+    chat = SqlAlchemyChatStore(db_uri)
+    name = "alice@example.com"
+    dm = chat.get_or_create_dm([name, "admin"]).channel
+    assert dm is not None
+    with Session(get_or_create_engine(db_uri)) as session:
+        for user_id in (name, "admin"):
+            session.add(
+                SqlProjectShare(project_id="a" * 32, user_id=user_id, level=1, created_at=1)
+            )
+        session.commit()
+
+    if path == "password":
+        store.create_user_with_password(name, "hash")
+    elif path == "passwordless":
+        store.create_passwordless_user(name)
+    else:
+        identity = {"issuer": "https://idp.example.com", "subject": "s1", "email": name}
+        store.issue_bind_nonce("nonce", **identity, expires_at=100)
+        assert store.consume_bind_and_create(jti="nonce", **identity, now=1) == "ok"
+
+    assert chat.list_joined_dms(name) == ()
+    assert [channel.id for channel in chat.list_joined_dms("admin")] == [dm.id]
+    with Session(get_or_create_engine(db_uri)) as session:
+        assert session.scalars(select(SqlProjectShare.user_id)).all() == ["admin"]
+
+
 def test_change_own_password_round_trip(accounts_app: TestClient) -> None:
     """POST /auth/users/me/password rotates the password.
 

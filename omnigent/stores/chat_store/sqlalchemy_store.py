@@ -21,6 +21,7 @@ from omnigent.db.db_models import (
     SqlChatMessage,
     SqlChatRead,
     SqlChatThread,
+    SqlChatUserPref,
     SqlProject,
     SqlUser,
     current_workspace_id,
@@ -445,7 +446,7 @@ class SqlAlchemyChatStore(ChatStore):
     def get_or_create_dm(self, principals: list[str]) -> DmResult:
         """Open or create a DM. See the base class."""
         participants = sorted(set(principals))
-        dm_key = hashlib.sha256(",".join(participants).encode("utf-8")).hexdigest()
+        dm_key = dm_key_for(participants)
 
         def _write(session: Session) -> DmResult:
             existing = session.execute(
@@ -1447,6 +1448,52 @@ def revoke_owner_agent_accounts(session: Session, owner_id: str) -> int:
     for row in rows:
         _revoke_account(session, row)
     return len(rows)
+
+
+def dm_key_for(principals: Collection[str]) -> str:
+    """The key that finds the DM between exactly *principals*."""
+    return hashlib.sha256(",".join(sorted(set(principals))).encode("utf-8")).hexdigest()
+
+
+def release_principal_chats(session: Session, principal_id: str) -> int:
+    """Take *principal_id* out of every chat in the caller's transaction.
+
+    Messages stay for the other members. A DM also loses its key, so opening one with
+    this name again starts a new DM.
+
+    :returns: How many memberships were removed.
+    """
+    workspace_id = current_workspace_id()
+    joined = select(SqlChatMember.channel_id).where(
+        SqlChatMember.workspace_id == workspace_id,
+        SqlChatMember.principal_id == principal_id,
+    )
+    session.execute(
+        update(SqlChatChannel)
+        .where(
+            SqlChatChannel.workspace_id == workspace_id,
+            SqlChatChannel.kind == "dm",
+            SqlChatChannel.id.in_(joined),
+        )
+        .values(dm_key=None)
+        .execution_options(synchronize_session=False)
+    )
+    members = session.scalars(
+        select(SqlChatMember).where(
+            SqlChatMember.workspace_id == workspace_id,
+            SqlChatMember.principal_id == principal_id,
+        )
+    ).all()
+    for member in members:
+        session.delete(member)
+    for model in (SqlChatRead, SqlChatUserPref):
+        session.execute(
+            delete(model).where(
+                model.workspace_id == workspace_id, model.principal_id == principal_id
+            )
+        )
+    session.flush()
+    return len(members)
 
 
 def _to_cursor(row: SqlChatRead) -> ReadCursor:
