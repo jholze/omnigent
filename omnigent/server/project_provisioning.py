@@ -29,6 +29,7 @@ from omnigent.server.agent_account_tokens import (
     decrypt_callback_auth,
     derive_push_secret,
     derive_webhook_secret,
+    webhook_host,
 )
 from omnigent.server.agent_onboarding import (
     CALLBACK_TEST,
@@ -62,6 +63,7 @@ from omnigent.server.bot_credentials import (
     require_private_directory,
     write_credentials,
 )
+from omnigent.server.delegated_callbacks import CALLBACK_REGISTERED, delegated_callback
 from omnigent.server.mcp_tool_meta import MCP_PRESETS, preset_allows
 from omnigent.stores.chat_store import AccountStatus, AgentTokenIssue, ChatStore
 from omnigent.stores.onboarding_store import AccountRef, OnboardingRecord
@@ -251,10 +253,12 @@ class ProvisioningService(OnboardingService):
 
     def _handed_over(self, account: AccountRef, record: OnboardingRecord) -> bool:
         """Whether someone may hold the token: written to the file, or rotated elsewhere."""
-        if self._store.latest_audit(record.id, {_CREDENTIALS_STORED}) is not None:
-            return True
         issued = self._store.latest_audit(record.id, {PROVISIONED, _TOKEN_REISSUED})
-        return issued is None or issued.detail.get("secret_version") != account.secret_version
+        version = None if issued is None else issued.detail.get("secret_version")
+        if version != account.secret_version:
+            return True
+        stored = self._store.latest_audit(record.id, {_CREDENTIALS_STORED})
+        return stored is not None and stored.detail.get("secret_version") == version
 
     def _require_room(self, caller: Caller, needed: int) -> None:
         active = sum(
@@ -305,6 +309,8 @@ class ProvisioningService(OnboardingService):
                     self._create_bot(caller, card, plan.bot, project_id, project_created)
                 elif plan.action == "finish":
                     self._finish_bot(caller, card, plan.bot, project_id)
+                else:
+                    self._complete_setup(card, plan.bot, project_id)
             if card.orchestrator is not None:
                 self._delegate_new(caller, card, project_id)
             return [self._bot_view(plan, project_id) for plan in plans]
@@ -375,12 +381,21 @@ class ProvisioningService(OnboardingService):
         issue: AgentTokenIssue,
     ) -> None:
         """Store events and pre-filled answers, then hand over the secrets."""
-        self._pushes().prepare_account(issue.account.id, push_events=bot.events)
+        self._complete_setup(card, bot, project_id)
         record = self._require_record(issue.account.id, project_id)
-        if card.answers and record.answers_hash is None:
-            record.answers = dict(card.answers)
-            record = self._store.save(record)
         self._store_credentials(caller, record, issue)
+
+    def _complete_setup(self, card: ProjectCard, bot: BotCard, project_id: str) -> None:
+        """Store events and answers once; an account with a signing secret has them."""
+        account = self._require_account(bot.handle, include_revoked=False)
+        target = self._pushes().get_account(account.id)
+        if target is None or target.push_secret_version is not None:
+            return
+        record = self._require_record(account.id, project_id)
+        if card.answers and record.answers is None:
+            record.answers = dict(card.answers)
+            self._store.save(record)
+        self._pushes().prepare_account(account.id, push_events=bot.events)
 
     def _store_credentials(
         self, caller: Caller, record: OnboardingRecord, issue: AgentTokenIssue
@@ -411,6 +426,13 @@ class ProvisioningService(OnboardingService):
                 "credentials_not_stored",
                 f"could not write {path}: {exc.strerror}; repeat the call to finish",
             ) from None
+        current = self._store.account_by_id(account.id)
+        if current is None or current.secret_version != account.secret_version:
+            path.unlink(missing_ok=True)
+            raise OnboardingError(
+                "credentials_not_stored",
+                f"another run issued a new token for {account.handle}; repeat the call",
+            )
         self._audit(
             caller,
             record,
@@ -422,6 +444,7 @@ class ProvisioningService(OnboardingService):
                 "file": path.name,
                 "secret_version": account.secret_version,
             },
+            supersedes=frozenset({_CREDENTIALS_STORED}),
         )
 
     def _delegate_new(self, caller: Caller, card: ProjectCard, project_id: str) -> None:
@@ -430,9 +453,7 @@ class ProvisioningService(OnboardingService):
         for bot in card.bots:
             account = self._require_account(bot.handle, include_revoked=False)
             record = self._require_record(account.id, project_id)
-            if self._delegation(record) is None and scope_covers(
-                orchestrator, account, project_id
-            ):
+            if self._delegation(record) is None and scope_covers(orchestrator, account):
                 self._record_delegation(caller, account, record, orchestrator)
 
     def _bot_view(self, plan: BotPlan, project_id: str) -> dict[str, Any]:
@@ -452,10 +473,16 @@ class ProvisioningService(OnboardingService):
             "orchestrator": self._delegate_handle(record),
         }
         hints = []
-        if self._store.latest_audit(record.id, {_CREDENTIALS_STORED}) is not None:
-            view["credentials_file"] = str(credentials_path(self._directory, account.handle))
+        stored = self._store.latest_audit(record.id, {_CREDENTIALS_STORED})
+        if stored is None:
+            hints.append(
+                "no credentials file: the token was rotated since; if nobody has it, rotate it "
+                "again, and get the signing secret with bot_push_rotate_secret"
+            )
         else:
-            hints.append("the token was rotated elsewhere, so no credentials file was written")
+            view["credentials_file"] = str(credentials_path(self._directory, account.handle))
+            if stored.detail.get("secret_version") != account.secret_version:
+                hints.append("the token was rotated after credentials_file was written")
         inactive = [event for event in events if event not in available]
         if inactive:
             view["inactive_events"] = inactive
@@ -502,14 +529,30 @@ class ProvisioningService(OnboardingService):
             "action": "revoke" if revoke else "grant",
             "changed": changed,
             "accounts": [
-                {"handle": account.handle, "orchestrator": self._delegate_handle(record)}
+                {
+                    "handle": account.handle,
+                    "orchestrator": self._delegate_handle(record),
+                    **self._callback_origin(account),
+                }
                 for account, record in rows
             ],
         }
 
+    def _callback_origin(self, account: AccountRef) -> dict[str, Any]:
+        """Name a delegate's callback: it stays when the delegation is revoked."""
+        found = delegated_callback(self._store, self._pushes(), account)
+        if found is None:
+            return {}
+        return {
+            "callback_set_by": found.setter_principal
+            if found.setter is None
+            else found.setter.handle,
+            "callback_host": webhook_host(found.url, allow_http=True),
+        }
+
     def _delegate_for(self, account: AccountRef, ref: str, project_id: str) -> AccountRef:
         agent = self._orchestrator(account.owner_id, ref, project_id)
-        if not scope_covers(agent, account, project_id):
+        if not scope_covers(agent, account):
             raise OnboardingError(
                 "orchestrator_out_of_scope",
                 f"the orchestrator does not reach every project of {account.handle}",
@@ -571,15 +614,16 @@ class ProvisioningService(OnboardingService):
                 events=callback.events,
             )
         view = self._apply_callback(account, callback, keep_events=True) or {}
-        # The signing secret is in the credentials file; it never leaves through here.
-        view.pop("signing_secret", None)
+        # The signing secret never leaves through here; normally the file has it.
         view.pop("signing_secret_notice", None)
+        if view.pop("signing_secret", None) is not None:
+            view["signing_secret_notice"] = "Nobody has it yet: use bot_push_rotate_secret."
         if auth_file is not None and callback.auth:
             auth_file.unlink(missing_ok=True)
         self._audit(
             caller,
             record,
-            "callback_registered",
+            CALLBACK_REGISTERED,
             self._now(None),
             {
                 **audit_identity(account),
@@ -587,9 +631,21 @@ class ProvisioningService(OnboardingService):
                 "callback_type": callback_type,
                 "callback_changed": bool(view.get("callback_changed")),
                 "callback_auth_stored": bool(view.get("callback_auth_stored")),
+                "callback": self._stored_fingerprint(account),
             },
+            supersedes=frozenset({CALLBACK_REGISTERED}),
         )
+        try:
+            # Again after storing: the owner may have changed a scope meanwhile.
+            self._registrable(caller, account_ref, project_id)
+        except OnboardingError:
+            self._pushes().clear_callback(account.id, webhook_url=callback.url or "")
+            raise
         return account, view
+
+    def _stored_fingerprint(self, account: AccountRef) -> str:
+        target = self._pushes().get_account(account.id)
+        return "" if target is None else bot_push.callback_fingerprint(target)
 
     def _registrable(
         self, caller: Caller, account_ref: str, project_id: str

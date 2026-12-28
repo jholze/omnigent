@@ -426,6 +426,82 @@ async def test_ac_pv_03_a_delegation_ends_when_the_bot_reaches_another_project(
     assert (await stage.call("onboarding_delegate", grant)).code == "orchestrator_out_of_scope"
 
 
+@pytest.mark.parametrize(
+    ("changed", "scope", "kept"),
+    [
+        ("coder", ["other"], False),
+        ("coder", ["own", "other"], False),
+        ("coder", None, False),
+        ("lead", ["other"], False),
+        ("lead", ["own", "other"], True),
+        ("coder", ["own"], True),
+    ],
+)
+@pytest.mark.parametrize("by_delegate", [True, False])
+async def test_ac_pv_03_a_scope_change_clears_a_callback_its_setter_may_not_have(
+    stage: Stage, changed: str, scope: list[str] | None, kept: bool, by_delegate: bool
+) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(stage.db_uri).create(other, "Other", JENS)
+    token = stage.token("lead") if by_delegate else None
+    assert (await stage.register("coder", project_id, 9427, token=token)).ok
+    ids = {"own": project_id, "other": other}
+
+    patched = await stage.client.patch(
+        f"/v1/agent-accounts/{stage.push_account(changed).account_id}",
+        json={"project_ids": None if scope is None else [ids[name] for name in scope]},
+        headers=headers_for(JENS),
+    )
+
+    assert patched.status_code == 200, patched.text
+    cleared = by_delegate and not kept
+    assert stage.push_account("coder").webhook_url == ("" if cleared else HOOK.format(port=9427))
+    actions = [entry.action for entry in stage.audits("coder", project_id)]
+    assert ("callback_cleared" in actions) is cleared
+
+
+async def test_ac_pv_03_a_scope_change_during_registration_wins(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(stage.db_uri).create(other, "Other", JENS)
+    account_id = stage.push_account("coder").account_id
+    real = project_provisioning.ProvisioningService._stored_fingerprint
+
+    def moved_meanwhile(self: Any, account: Any) -> str:
+        store = SqlAlchemyChatStore(stage.db_uri)
+        store.update_agent_account_limits(account_id, JENS, project_ids=(other,))
+        return real(self, account)
+
+    monkeypatch.setattr(
+        project_provisioning.ProvisioningService, "_stored_fingerprint", moved_meanwhile
+    )
+
+    refused = await stage.register("coder", project_id, 9428, token=stage.token("lead"))
+
+    assert refused.code == "delegation_required"
+    assert stage.push_account("coder").webhook_url == ""
+    assert not stage.receivers.requests[9428]
+
+
+async def test_the_owner_sees_whose_callback_an_account_has(stage: Stage) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    assert (await stage.register("coder", project_id, 9429, token=stage.token("lead"))).ok
+    revoke = {"action": "revoke", "project_id": project_id, "confirm": True}
+
+    revoked = await stage.call("onboarding_delegate", revoke)
+    status = await stage.call("onboarding_status", {"account": "coder", "project_id": project_id})
+
+    coder = next(row for row in revoked.payload["accounts"] if row["handle"] == "coder")
+    assert (coder["callback_set_by"], coder["callback_host"]) == ("lead", "127.0.0.1")
+    callback = next(v for v in status.payload["verification"] if v["name"] == "callback")
+    lead = stage.store.account_by_ref("lead")
+    assert lead is not None
+    assert (callback["set_by"], callback["host"]) == (lead.principal_id, "127.0.0.1")
+
+
 async def test_ac_pv_03_a_suspended_orchestrator_loses_its_delegation(stage: Stage) -> None:
     project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
     lead = stage.token("lead")
@@ -613,8 +689,48 @@ async def test_ac_pv_05_a_token_the_owner_rotated_meanwhile_is_kept(
 
     (entry,) = repeated.payload["bots"]
     assert entry["result"] == "existing" and "credentials_file" not in entry
-    assert "rotated elsewhere" in entry["hint"]
+    assert "no credentials file" in entry["hint"]
     assert (await stage.call("list_projects", {}, token=rotated.json()["token"])).ok
+
+
+async def test_ac_pv_05_a_parallel_run_leaves_no_dead_token_in_the_file(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another server process rotates the token while this one writes the file."""
+    real = project_provisioning.write_credentials
+
+    def overtaken(path: Path, payload: dict[str, Any]) -> None:
+        SqlAlchemyChatStore(stage.db_uri).rotate_agent_token(payload["account_id"], JENS)
+        real(path, payload)
+
+    card = {"bots": [bot("coder")]}
+    with monkeypatch.context() as patched:
+        patched.setattr(project_provisioning, "write_credentials", overtaken)
+        overtaken_run = await stage.provision(**card)
+
+    assert overtaken_run.code == "credentials_not_stored"
+    assert not (stage.directory / "coder.credentials").exists()
+
+
+async def test_ac_pv_05_setup_is_completed_after_an_early_error_and_a_rotation(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise OmnigentError("database is locked", code=ErrorCode.INTERNAL_ERROR)
+
+    card = {"bots": [bot("coder", events=["ci.run_finished"])]}
+    with monkeypatch.context() as patched:
+        patched.setattr(bot_push.BotPushStore, "prepare_account", broken)
+        assert not (await stage.provision(**card)).ok
+    account_id = stage.push_account("coder").account_id
+    SqlAlchemyChatStore(stage.db_uri).rotate_agent_token(account_id, JENS)
+
+    repeated = await stage.provision(**card)
+
+    (entry,) = repeated.payload["bots"]
+    assert (entry["result"], entry["events"]) == ("existing", ["ci.run_finished"])
+    assert "bot_push_rotate_secret" in entry["hint"]
+    assert stage.push_account("coder").push_secret_version == 1
 
 
 async def test_ac_pv_05_an_error_during_setup_does_not_strand_the_account(

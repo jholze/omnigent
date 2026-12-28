@@ -214,6 +214,13 @@ class OnboardingService:
         pushes = bot_push.store_for(self._store.storage_location)
         target = None if pushes is None else pushes.get_account(account.id)
         if pushes is not None and target is not None and target.webhook_url:
+            from omnigent.server.agent_account_tokens import webhook_host
+            from omnigent.server.delegated_callbacks import delegated_callback
+
+            callback["host"] = webhook_host(target.webhook_url, allow_http=True)
+            delegated = delegated_callback(self._store, pushes, account)
+            if delegated is not None:
+                callback["set_by"] = delegated.setter_principal
             tested = bot_push.last_test_ping(pushes, target)
             if tested is None:
                 callback |= {"result": "not_tested", "hint": "no bot_push.test to this callback"}
@@ -1010,7 +1017,9 @@ class OnboardingService:
         or a narrowed or suspended orchestrator loses the right at once.
         """
         agent = self._same_owner_agent(caller, account, record.project_id)
-        if agent is None or not scope_covers(agent, account, record.project_id):
+        if agent is None or not _in_account_scope(account, record.project_id):
+            return False
+        if not scope_covers(agent, account):
             return False
         own = self._store.get(agent.id, record.project_id)
         if own is not None and own.status in _DELEGATE_BLOCKED:
@@ -1276,14 +1285,12 @@ def _in_account_scope(account: AccountRef, project_id: str) -> bool:
     return project_id in account.project_ids
 
 
-def scope_covers(agent: AccountRef, account: AccountRef, project_id: str) -> bool:
-    """Whether *agent* reaches every project *account* does, *project_id* among them.
+def scope_covers(agent: AccountRef, account: AccountRef) -> bool:
+    """Whether *agent* reaches every project that *account* reaches.
 
     A callback gets the events of all of the account's projects, so setting it
     needs access to each of them.
     """
-    if not _in_account_scope(account, project_id):
-        return False
     if agent.project_ids is None:
         return True
     return account.project_ids is not None and set(account.project_ids) <= set(agent.project_ids)

@@ -831,7 +831,7 @@ def callback_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(follow_redirects=False, transport=_transport, trust_env=False)
 
 
-def _callback_fingerprint(account: PushAccount) -> str:
+def callback_fingerprint(account: PushAccount) -> str:
     """Identify a callback target without storing its URL again."""
     target = f"{account.callback_type or OMNIGENT_SIGNED}\0{account.webhook_url}"
     return hashlib.sha256(target.encode()).hexdigest()[:16]
@@ -846,7 +846,7 @@ def last_test_ping(store: BotPushStore, account: PushAccount) -> OutboxRow | Non
         tested = json.loads(rows[0].payload).get("callback")
     except ValueError:
         return None
-    return rows[0] if tested == _callback_fingerprint(account) else None
+    return rows[0] if tested == callback_fingerprint(account) else None
 
 
 async def send_test_ping(account_id: str, *, location: str | None = None) -> dict[str, Any]:
@@ -869,7 +869,7 @@ async def send_test_ping(account_id: str, *, location: str | None = None) -> dic
         session_id=None,
         message="test",
         data={"account_id": account_id, "handle": account.handle},
-        callback=_callback_fingerprint(account),
+        callback=callback_fingerprint(account),
     )
     await asyncio.to_thread(
         store.enqueue,

@@ -128,6 +128,10 @@ Decision: one durable, server-side delivery path for every project member bot.
     `PATCH /v1/agent-accounts/{id}/callback-auth`. The server encrypts it at rest
     and omits the value from responses and logs. See
     [callback setup](../../docs/APPROVAL_POLICY.md#callback-setup-onboarding).
+    For an account created by `project_provision`, whoever runs the server may instead
+    leave URL and value in a `0600` file on its machine. A delegated orchestrator can
+    then register only that URL, and never sees the value. See
+    [provisioning](../../docs/agent-onboarding.md#callbacks).
 - Server-level extra target (optional, off unless env is set): `bot_push.targets` in server
   config with `type: grokbot_routine`, `url_env`, `key_env` (e.g. ROUTINE_WEBHOOK_URL/KEY), and a
   project filter — the old Rückkanal as a supported target without the shell script.
@@ -244,3 +248,4 @@ Decision: one durable, server-side delivery path for every project member bot.
 | 0.45 | 2026-12-08 | 005 | Protected-write matching keeps the original resolved path and ADDS linked views: data-volume paths gain `/X` plus firmlink root spellings (`…/Data/private/etc/hosts` → `/etc/hosts` and `/private/etc/hosts`); `/System/**` alone is judged on the mapped views only for data-volume paths; `/var/db/**` and `/var/root/**` added to the default protected globs (0.46: not all of `/var`). `…/Data/private/etc/hosts` stays `r3.protected_path` deny under the default policy and a `R2: allow` project override; `…/Data/home/dev/x.txt` stays non-R3 | Review 1 blocker: the 0.43 strip replaced the path, so a firmlink alias downgraded a protected system write to R2 and a project override could auto-approve it | Spec |
 | 0.46 | 2026-12-08 | 001, 002, 005 | The default protected globs name `/var/db/**` and `/var/root/**` instead of `/var/**`; writes under the macOS temp dir (`/private/var/folders/…`) keep their 0.42 classes (R1 inside roots, R2 outside) | `/var/**` from 0.45 made every write in a `$TMPDIR` workspace R3 deny (found by Spec in the tester gate) | Spec |
 | 0.47 | 2026-12-18 | 026, 032 | Move `callback_auth` from MCP onboarding to a human-only REST route | Reduce exposure of the callback Bearer token | PR #248 |
+| 0.48 | 2026-12-28 | none | Section 3.7: a host-local file is a second way to set `callback_auth` for accounts created by `project_provision` (off by default). AC-AAP-026 and AC-AAP-032 still hold: MCP rejects the field, and a human sets the value and its URL | Issue #260 lets a delegated orchestrator register routine callbacks | Issue #260; Spec review pending |

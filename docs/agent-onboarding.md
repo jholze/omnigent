@@ -131,7 +131,7 @@ the signing secret with `bot_push_rotate_secret` and the token with
 | No account has the handle | `created` |
 | Provisioned before | `existing`: nothing is changed and no secret is issued again |
 | An earlier run stopped before the file was written | `finished`: the token nobody received is replaced |
-| As before, but the owner rotated the token since | `existing`: that token stays valid and no file is written |
+| As before, but the token was rotated since | `existing`: that token stays valid and no file is written. If nobody has it, rotate it again |
 | The handle belongs to an account that was not provisioned for this project, a revoked one, or another owner; or the credentials file is already there | `conflict`: the call stops before it creates anything |
 
 Accounts that were created another way are never changed.
@@ -161,7 +161,16 @@ for one `account` or for every provisioned account of the project. A revocation
 takes effect on the next call. A delegation also stops working while the
 orchestrator does not reach every project of the account, because a callback gets
 the events of all of them, or while its own onboarding in the project is
-`suspended`, `blocked`, or `access_failed`. Repeating the card does not bring it back; grant
+`suspended`, `blocked`, or `access_failed`.
+
+Changing the project scope of a bot or of its orchestrator clears a callback that
+the orchestrator set, if the orchestrator does not reach every project of the bot
+afterwards. The audit log then has `callback_cleared`; register a callback again.
+Revoking the delegation, or the orchestrator's account, does not clear callbacks
+it set before. The result of `onboarding_delegate` names them with
+`callback_set_by` and `callback_host`; register another one if you no longer trust it.
+
+Repeating the card does not bring it back; grant
 it again with `onboarding_delegate`.
 
 ### Approval needs a working callback
@@ -175,13 +184,13 @@ only reported. This check stays active for provisioned accounts when
 provisioning is turned off.
 
 While provisioning is on, `onboarding_status` returns a `verification` list with the project `scope`, the
-last `callback` test of the current callback, whether the `connector` was seen,
+last `callback` test of the current callback, its host and the delegate that set it, whether the `connector` was seen,
 and the `identity`.
 
 Each step is in the onboarding audit log with the bot principal and its owner:
 `provision`, `token_reissued`, `credentials_stored`, `delegate`,
-`delegate_revoke`, `callback_registered`, `callback_test`, `callback_repaired`,
-`approve_held`.
+`delegate_revoke`, `callback_registered`, `callback_cleared`, `callback_test`,
+`callback_repaired`, `approve_held`.
 
 ## Guide lookup order
 

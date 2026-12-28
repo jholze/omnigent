@@ -158,6 +158,21 @@ class BotPushStore:
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback", _write)
 
+    def clear_callback(self, account_id: str, *, webhook_url: str) -> bool:
+        """Remove the callback and its Bearer value, unless it changed from *webhook_url*."""
+
+        def _write(session: Session) -> bool:
+            row = _account_row(session, account_id)
+            if row is None or row.webhook_url != webhook_url:
+                return False
+            row.webhook_url = ""
+            row.callback_type = None
+            row.callback_auth = None
+            session.flush()
+            return True
+
+        return run_write_transaction(self._session_immediate, "clear_bot_push_callback", _write)
+
     def prepare_account(self, account_id: str, *, push_events: Iterable[str]) -> int | None:
         """Give a new account its event list and first signing secret, before any callback.
 

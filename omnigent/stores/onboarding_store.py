@@ -247,6 +247,40 @@ class OnboardingStore:
                     return _to_account(row)
         return None
 
+    def latest_account_audit(
+        self, account_id: str, actions: Collection[str]
+    ) -> tuple[OnboardingRecord, AuditEntry] | None:
+        """The newest audit row with one of *actions* over all projects of an account."""
+        with self._session("latest_account_onboarding_audit") as session:
+            row = session.execute(
+                select(SqlAgentOnboarding, SqlAgentOnboardingAudit)
+                .join(
+                    SqlAgentOnboardingAudit,
+                    (SqlAgentOnboardingAudit.workspace_id == SqlAgentOnboarding.workspace_id)
+                    & (SqlAgentOnboardingAudit.onboarding_id == SqlAgentOnboarding.id),
+                )
+                .where(
+                    SqlAgentOnboarding.workspace_id == current_workspace_id(),
+                    SqlAgentOnboarding.account_id == account_id,
+                    SqlAgentOnboardingAudit.action.in_(sorted(actions)),
+                )
+                .order_by(SqlAgentOnboardingAudit.at.desc(), SqlAgentOnboardingAudit.id.desc())
+                .limit(1)
+            ).one_or_none()
+            return None if row is None else (_to_record(row[0]), _to_audit(row[1]))
+
+    def accounts_of_owner(self, owner_id: str) -> tuple[AccountRef, ...]:
+        """Return the live agent accounts of *owner_id*."""
+        with self._session("list_owner_onboarding_accounts") as session:
+            rows = session.execute(
+                select(SqlChatAgentAccount).where(
+                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                    SqlChatAgentAccount.owner_id == owner_id,
+                    SqlChatAgentAccount.revoked_at.is_(None),
+                )
+            ).scalars()
+            return tuple(_to_account(row) for row in rows)
+
     def account_by_id(self, account_id: str) -> AccountRef | None:
         """Resolve a live account by id only, so a handle that looks like an id cannot match."""
         with self._session("get_onboarding_account_id") as session:
