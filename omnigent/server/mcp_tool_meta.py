@@ -174,7 +174,7 @@ MIXED_ALIASES = frozenset(
 _ALIAS_READ_ACTIONS: dict[str, frozenset[str]] = {
     "session_files": frozenset({"list", "get", "content"}),
     "session_workspace": frozenset({"list", "read", "search", "changes", "diff"}),
-    "session_github": frozenset({"info", "changes", "diff"}),
+    "session_github": frozenset({"info", "ci", "changes", "diff"}),
     "manage_session": frozenset({"children", "agent", "labels"}),
     "session_comments": frozenset({"list"}),
     "host_fs": frozenset({"list", "worktrees"}),

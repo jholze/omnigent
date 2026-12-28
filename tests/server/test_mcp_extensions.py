@@ -508,6 +508,7 @@ async def test_session_github_state(
     root = f"/v1/sessions/{session_id}/resources/github"
     for action, arguments, path in (
         ("info", {}, root),
+        ("ci", {}, f"{root}/ci"),
         ("changes", {}, f"{root}/changes"),
         ("diff", {}, f"{root}/diff"),
         ("diff", {"path": "src/app.py"}, f"{root}/diff/src/app.py"),

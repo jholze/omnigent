@@ -1767,6 +1767,35 @@ def register_resource_routes(
             default_pr_url=default_pr_url,
         )
 
+    @app.get("/v1/sessions/{session_id}/resources/github/ci")
+    async def read_github_ci(
+        session_id: str,
+        pr_url: str | None = None,
+        server_tracked: bool = False,
+        default_pr_url: str | None = None,
+    ) -> JSONResponse:
+        return await _github_call(
+            session_id,
+            "pr_ci",
+            pr_url=pr_url,
+            server_tracked=server_tracked,
+            default_pr_url=default_pr_url,
+        )
+
+    @app.get("/v1/sessions/{session_id}/resources/github/ci/repository")
+    async def read_github_repository_ci(
+        session_id: str, host: str, repository: str
+    ) -> JSONResponse:
+        return await _github_call(session_id, "repository_ci", host=host, repository=repository)
+
+    @app.get("/v1/sessions/{session_id}/resources/github/ci/jobs/{job_id}/log")
+    async def read_github_ci_job_log(
+        session_id: str, job_id: int, host: str, repository: str
+    ) -> JSONResponse:
+        return await _github_call(
+            session_id, "ci_job_log", host=host, repository=repository, job_id=job_id
+        )
+
     @app.get("/v1/sessions/{session_id}/resources/github/changes")
     async def read_github_changes(
         session_id: str,

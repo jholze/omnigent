@@ -120,6 +120,7 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     MCP_FEEDBACK = "mcp_feedback"
+    CI_STATUS = "ci_status"
 
 
 class FeatureIntent(StrEnum):
@@ -145,6 +146,15 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.CI_STATUS,
+        description=(
+            "Show GitHub Actions runs in sessions and the sidebar, and serve them over the "
+            "API and /mcp, read through the session host's gh"
+        ),
+        owner="web",
+        review_by_release="0.34.0",
+    ),
     FeatureDefinition(
         feature=Feature.MCP_FEEDBACK,
         description=(

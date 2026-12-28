@@ -1645,6 +1645,36 @@ def pr_changed_files(
     return facet.changed_files(root, reference)
 
 
+def pr_ci(
+    root: str, *, session_id: str | None = None, pr_url: str | None = None
+) -> dict[str, Any]:
+    """The CI runs of the selected PR's branch, or of the checkout's branch without one."""
+    from omnigent.runner import github_ci
+
+    reference = _default_pr(session_id, pr_url)
+    return github_ci.answer(lambda: github_ci.session_ci(root, reference))
+
+
+def repository_ci(
+    root: str, *, host: str, repository: str, session_id: str | None = None
+) -> dict[str, Any]:
+    """What the repository's CI runs now; the server names only the caller's repositories."""
+    from omnigent.runner import github_ci
+
+    del session_id
+    return github_ci.answer(lambda: github_ci.repository_ci(root, host, repository))
+
+
+def ci_job_log(
+    root: str, *, host: str, repository: str, job_id: int, session_id: str | None = None
+) -> dict[str, Any]:
+    """The end of a failed CI job's log, redacted."""
+    from omnigent.runner import github_ci
+
+    del session_id
+    return github_ci.answer(lambda: github_ci.job_log(root, host, repository, job_id))
+
+
 def pr_diff(
     root: str,
     *,
