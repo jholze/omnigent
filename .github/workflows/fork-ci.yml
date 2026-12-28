@@ -203,7 +203,7 @@ jobs:
     name: Web (lint, typecheck, vitest, build)
     if: ${{ github.repository == 'jholze/omnigent' && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -245,9 +245,8 @@ jobs:
           # web CI is Node 22 and does not do this. Disable it so tests call
           # jsdom's Storage.
           NODE_OPTIONS: --no-experimental-webstorage
-        # The self-hosted runner runs the pytest lane at the same time; heavy
-        # Factory board files then pass 5 s on a busy machine, not on a quiet one.
-        run: pnpm --filter web run test --testTimeout=30000 --retry=2
+        # Vitest shares the Mac with the SQLite suite. Limit concurrent workers.
+        run: pnpm --filter web run test --maxWorkers=4 --testTimeout=30000 --retry=2
       - name: Build
         run: pnpm --filter web run build
 
