@@ -7,6 +7,7 @@ under `/releases`.
 
 ## Fork (jholze/omnigent) — unreleased
 
+- [Bug fix] The move from accounts to OIDC takes projects, automations, workflows, memories, preferences, and chats along; connections such as GitHub are removed and must be connected again. Deleting a user ends that user's chat memberships and project shares, and a newly registered username starts without any. A revoked agent account keeps its handle, so a new one needs a new handle.
 - [Bug fix] The move from accounts to OIDC revokes the agent accounts of moved users; their owners create new ones after the switch. Registering a username does the same for agent accounts from an earlier header sign-in setup.
 - [Bug fix] Account cleanup also covers Google links, and the move from accounts to OIDC skips deleted users.
 - [Bug fix] Deleting a user also revokes the agent accounts that user owns.

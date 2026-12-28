@@ -14439,8 +14439,17 @@ def debug_migrate_accounts_to_oidc(
     checks this machine's default space directory, or warns that spaces
     went unchecked when there is none.
 
-    Agent accounts of moved users are revoked. Their owners create new
-    ones after the switch.
+    Projects, automations, saved workflows, preferences, chats, and the
+    memories stored in this database move with their user. Agent
+    accounts of moved users are revoked. Their owners create new ones
+    after the switch, with a new handle, because a revoked agent account
+    keeps its handle. Connections such as GitHub are removed, so users
+    connect them again.
+
+    Device and CLI sign-ins end, and MCP event subscriptions are
+    removed. With --force, when both users have the same preference,
+    memory, or Inbox item, only the target's stays. Automations that
+    belong to no account are paused.
 
     \b
     IMPORTANT: always back up your database before running with
