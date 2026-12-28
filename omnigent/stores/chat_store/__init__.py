@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TypedDict, Unpack
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,9 @@ class ChatAgentAccount:
     :param principal_id: The account's principal id (``agent:<uuid>``).
     :param owner_id: The owning human principal.
     :param token_prefix: Eight-character display hint. Never the raw token.
+    :param project_ids: Allowed project ids. ``None`` is unscoped (owner
+        rights); an empty tuple denies every scoped request.
+    :param mcp_preset: MCP role preset. ``None`` keeps the full catalog.
     """
 
     id: str
@@ -93,6 +97,15 @@ class ChatAgentAccount:
     secret_version: int = 1
     last_seen_at: int | None = None
     revoked_at: int | None = None
+    project_ids: tuple[str, ...] | None = None
+    mcp_preset: str | None = None
+
+
+class AgentAccountLimits(TypedDict, total=False):
+    """Limits an owner can change on an account. A missing key is left unchanged."""
+
+    project_ids: tuple[str, ...] | None
+    mcp_preset: str | None
 
 
 @dataclass(frozen=True)
@@ -170,6 +183,8 @@ class AccountStatus(StrEnum):
     NOT_FOUND = "not_found"
     REVOKED_ACCOUNT = "revoked_account"
     LIMIT = "limit"
+    UPDATED = "updated"
+    PROJECT_NOT_FOUND = "project_not_found"
 
 
 @dataclass(frozen=True)
@@ -177,10 +192,12 @@ class AccountWriteResult:
     """Typed result of an agent-account write.
 
     :param issue: Present when a new raw token was minted.
+    :param account: The stored account after an update without a new token.
     """
 
     status: AccountStatus
     issue: AgentTokenIssue | None = None
+    account: ChatAgentAccount | None = None
 
 
 class ReadStatus(StrEnum):
@@ -406,11 +423,32 @@ class ChatStore(ABC):
         handle: str,
         *,
         webhook_url: str = "",
+        project_ids: tuple[str, ...] | None = None,
+        mcp_preset: str | None = None,
     ) -> AccountWriteResult:
         """Create an agent account and mint its first ``ogc_`` token.
 
         The raw token is on :attr:`AccountWriteResult.issue` and is not stored.
-        A duplicate handle in the workspace is ``handle_taken``.
+        A duplicate handle in the workspace is ``handle_taken``. A non-empty
+        *project_ids* scopes the account; a project the owner does not own is
+        ``project_not_found`` and nothing is created.
+        """
+        ...
+
+    @abstractmethod
+    def update_agent_account_limits(
+        self,
+        account_id: str,
+        owner_id: str,
+        **limits: Unpack[AgentAccountLimits],
+    ) -> AccountWriteResult:
+        """Replace the project allow-list, the MCP role preset, or both in one write.
+
+        A key that is not passed keeps its value. ``None`` removes that limit.
+
+        A wrong owner or unknown id is ``not_found``. A revoked account is
+        ``revoked_account``. A project the owner does not own is
+        ``project_not_found``. Every refusal leaves the account unchanged.
         """
         ...
 
@@ -459,6 +497,11 @@ class ChatStore(ABC):
     @abstractmethod
     def count_sessions_started_by(self, account_id: str, since_us: int) -> int:
         """Count sessions this agent account started at or after *since_us*."""
+        ...
+
+    @abstractmethod
+    def oldest_session_starts_by(self, account_id: str, since_us: int, limit: int) -> list[int]:
+        """Start times of the *limit* oldest sessions :meth:`count_sessions_started_by` counts."""
         ...
 
     @abstractmethod

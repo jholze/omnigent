@@ -6,11 +6,13 @@ import hashlib
 import json
 import uuid
 from collections.abc import Callable, Collection
+from typing import Unpack
 
 from sqlalchemy import Select, and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
     SqlChatAgentAccount,
     SqlChatChannel,
@@ -19,6 +21,8 @@ from omnigent.db.db_models import (
     SqlChatMessage,
     SqlChatRead,
     SqlChatThread,
+    SqlChatUserPref,
+    SqlProject,
     SqlUser,
     current_workspace_id,
 )
@@ -28,12 +32,13 @@ from omnigent.db.utils import (
     now_epoch_us,
     run_write_transaction,
 )
-from omnigent.server.agent_account_tokens import mint_agent_token
+from omnigent.server.agent_account_tokens import agent_account_limit, mint_agent_token
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.chat_mentions import parse_mentions
 from omnigent.stores.chat_store import (
     AccountStatus,
     AccountWriteResult,
+    AgentAccountLimits,
     AgentTokenIssue,
     ChangesPage,
     ChatAgentAccount,
@@ -55,7 +60,6 @@ from omnigent.stores.chat_store import (
 
 _MAX_PARTICIPANTS = 5
 _BOT_STREAK_LIMIT = 5
-_AGENT_ACCOUNT_LIMIT = 5
 _LAST_SEEN_INTERVAL_US = 60_000_000
 _BRAKE_BODY = "Bots warten auf einen Menschen"
 _BRAKE_CODE = "bot_streak_limit"
@@ -130,7 +134,70 @@ def _to_agent_account(row: SqlChatAgentAccount) -> ChatAgentAccount:
         secret_version=row.secret_version,
         last_seen_at=row.last_seen_at,
         revoked_at=row.revoked_at,
+        project_ids=decode_project_ids(row.project_ids),
+        mcp_preset=row.mcp_preset,
     )
+
+
+def encode_project_ids(project_ids: Collection[str] | None) -> str | None:
+    """Store an allow-list as a JSON array. ``None`` stays NULL (unscoped)."""
+    if project_ids is None:
+        return None
+    return json.dumps(sorted(set(project_ids)), separators=(",", ":"))
+
+
+def decode_project_ids(raw: str | None) -> tuple[str, ...] | None:
+    """Read a stored allow-list. A malformed value fails closed as empty."""
+    if raw is None:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return ()
+    if not isinstance(value, list):
+        return ()
+    return tuple(item for item in value if isinstance(item, str))
+
+
+def remove_project_from_agent_scopes(session: Session, project_id: str) -> None:
+    """Drop *project_id* from every allow-list in the workspace.
+
+    A list that becomes empty stays an empty list, so the account fails
+    closed instead of becoming unscoped. Runs in the caller's transaction.
+    """
+    rows = session.execute(
+        select(SqlChatAgentAccount).where(
+            SqlChatAgentAccount.workspace_id == current_workspace_id(),
+            SqlChatAgentAccount.project_ids.is_not(None),
+            SqlChatAgentAccount.project_ids.contains(project_id),
+        )
+    ).scalars()
+    for row in rows:
+        current = decode_project_ids(row.project_ids) or ()
+        row.project_ids = encode_project_ids([item for item in current if item != project_id])
+
+
+def owner_has_projects(session: Session, owner_id: str, project_ids: Collection[str]) -> bool:
+    """Whether every id in *project_ids* is a project *owner_id* owns."""
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    wanted = set(project_ids)
+    if not wanted:
+        return True
+    owner_match = SqlProject.user_id == owner_id
+    if owner_id == RESERVED_USER_LOCAL:
+        # Single-user projects are stored without an owner.
+        owner_match = or_(owner_match, SqlProject.user_id.is_(None))
+    found = set(
+        session.execute(
+            select(SqlProject.id).where(
+                SqlProject.workspace_id == current_workspace_id(),
+                SqlProject.id.in_(wanted),
+                owner_match,
+            )
+        ).scalars()
+    )
+    return found == wanted
 
 
 def _after_predicate(cursor: tuple[int, str]):
@@ -379,7 +446,7 @@ class SqlAlchemyChatStore(ChatStore):
     def get_or_create_dm(self, principals: list[str]) -> DmResult:
         """Open or create a DM. See the base class."""
         participants = sorted(set(principals))
-        dm_key = hashlib.sha256(",".join(participants).encode("utf-8")).hexdigest()
+        dm_key = dm_key_for(participants)
 
         def _write(session: Session) -> DmResult:
             existing = session.execute(
@@ -675,6 +742,8 @@ class SqlAlchemyChatStore(ChatStore):
         handle: str,
         *,
         webhook_url: str = "",
+        project_ids: tuple[str, ...] | None = None,
+        mcp_preset: str | None = None,
     ) -> AccountWriteResult:
         """Mint an agent account. See the base class."""
         raw, token_hash, token_prefix = mint_agent_token()
@@ -683,6 +752,7 @@ class SqlAlchemyChatStore(ChatStore):
         created_at = now_epoch_us()
 
         def _write(session: Session) -> AccountWriteResult:
+            require_active_account(session, owner_id)
             active = session.scalar(
                 select(func.count())
                 .select_from(SqlChatAgentAccount)
@@ -692,8 +762,10 @@ class SqlAlchemyChatStore(ChatStore):
                     SqlChatAgentAccount.revoked_at.is_(None),
                 )
             )
-            if active is not None and int(active) >= _AGENT_ACCOUNT_LIMIT:
+            if active is not None and int(active) >= agent_account_limit():
                 return AccountWriteResult(AccountStatus.LIMIT)
+            if project_ids is not None and not owner_has_projects(session, owner_id, project_ids):
+                return AccountWriteResult(AccountStatus.PROJECT_NOT_FOUND)
             row = SqlChatAgentAccount(
                 id=account_id,
                 principal_id=principal_id,
@@ -705,6 +777,8 @@ class SqlAlchemyChatStore(ChatStore):
                 secret_version=1,
                 webhook_url=webhook_url,
                 created_at=created_at,
+                project_ids=encode_project_ids(project_ids),
+                mcp_preset=mcp_preset,
             )
             session.add(row)
             session.flush()
@@ -753,17 +827,38 @@ class SqlAlchemyChatStore(ChatStore):
             row = _owned_account(session, account_id, owner_id)
             if row is None:
                 return AccountWriteResult(AccountStatus.NOT_FOUND)
-            if row.revoked_at is None:
-                row.revoked_at = now_epoch_us()
-            session.execute(
-                delete(SqlChatMember).where(
-                    SqlChatMember.workspace_id == current_workspace_id(),
-                    SqlChatMember.principal_id == row.principal_id,
-                )
-            )
+            _revoke_account(session, row)
             return AccountWriteResult(AccountStatus.REVOKED, None)
 
         return run_write_transaction(self._session_immediate, "revoke_chat_agent_account", _write)
+
+    def update_agent_account_limits(
+        self,
+        account_id: str,
+        owner_id: str,
+        **limits: Unpack[AgentAccountLimits],
+    ) -> AccountWriteResult:
+        """Replace the project allow-list, the role preset, or both. See the base class."""
+        project_ids = limits.get("project_ids")
+
+        def _write(session: Session) -> AccountWriteResult:
+            row = _owned_account(session, account_id, owner_id)
+            if row is None:
+                return AccountWriteResult(AccountStatus.NOT_FOUND)
+            if row.revoked_at is not None:
+                return AccountWriteResult(AccountStatus.REVOKED_ACCOUNT)
+            if project_ids is not None and not owner_has_projects(session, owner_id, project_ids):
+                return AccountWriteResult(AccountStatus.PROJECT_NOT_FOUND)
+            if "project_ids" in limits:
+                row.project_ids = encode_project_ids(project_ids)
+            if "mcp_preset" in limits:
+                row.mcp_preset = limits["mcp_preset"]
+            session.flush()
+            return AccountWriteResult(AccountStatus.UPDATED, account=_to_agent_account(row))
+
+        return run_write_transaction(
+            self._session_immediate, "update_chat_agent_account_limits", _write
+        )
 
     def principal_for_token_hash(self, token_hash: str) -> str | None:
         """Resolve a live token hash. See the base class."""
@@ -810,6 +905,22 @@ class SqlAlchemyChatStore(ChatStore):
                 )
             )
         return int(count or 0)
+
+    def oldest_session_starts_by(self, account_id: str, since_us: int, limit: int) -> list[int]:
+        """Read the oldest counted session starts. See the base class."""
+        with self._session("list_oldest_bot_session_starts") as session:
+            starts = session.scalars(
+                select(SqlChatThread.start_requested_at)
+                .where(
+                    SqlChatThread.workspace_id == current_workspace_id(),
+                    SqlChatThread.started_by_agent_account_id == account_id,
+                    SqlChatThread.session_id.is_not(None),
+                    SqlChatThread.start_requested_at >= since_us,
+                )
+                .order_by(SqlChatThread.start_requested_at)
+                .limit(limit)
+            )
+            return [stamp for stamp in starts if stamp is not None]
 
     def get_agent_account_by_principal(self, principal_id: str) -> ChatAgentAccount | None:
         """Return a live account. See the base class."""
@@ -1310,6 +1421,90 @@ def _owned_account(session: Session, account_id: str, owner_id: str) -> SqlChatA
     ).scalar_one_or_none()
 
 
+def _revoke_account(session: Session, row: SqlChatAgentAccount) -> None:
+    """Revoke one agent account and remove it from every channel."""
+    if row.revoked_at is None:
+        row.revoked_at = now_epoch_us()
+    session.execute(
+        delete(SqlChatMember).where(
+            SqlChatMember.workspace_id == current_workspace_id(),
+            SqlChatMember.principal_id == row.principal_id,
+        )
+    )
+
+
+def revoke_owner_agent_accounts(session: Session, owner_id: str) -> int:
+    """Revoke every active agent account of *owner_id* in the caller's transaction.
+
+    :returns: How many were revoked.
+    """
+    rows = session.scalars(
+        select(SqlChatAgentAccount).where(
+            SqlChatAgentAccount.workspace_id == current_workspace_id(),
+            SqlChatAgentAccount.owner_id == owner_id,
+            SqlChatAgentAccount.revoked_at.is_(None),
+        )
+    ).all()
+    for row in rows:
+        _revoke_account(session, row)
+    return len(rows)
+
+
+def dm_key_for(principals: Collection[str]) -> str:
+    """The key that finds the DM between exactly *principals*."""
+    return hashlib.sha256(",".join(sorted(set(principals))).encode("utf-8")).hexdigest()
+
+
+def release_principal_chats(session: Session, principal_id: str) -> int:
+    """Take *principal_id* out of every chat in the caller's transaction.
+
+    Messages stay for the other members. A DM also loses its key, so opening one with
+    this name again starts a new DM.
+
+    :returns: How many memberships were removed.
+    """
+    workspace_id = current_workspace_id()
+    joined = select(SqlChatMember.channel_id).where(
+        SqlChatMember.workspace_id == workspace_id,
+        SqlChatMember.principal_id == principal_id,
+    )
+    session.execute(
+        update(SqlChatChannel)
+        .where(
+            SqlChatChannel.workspace_id == workspace_id,
+            SqlChatChannel.kind == "dm",
+            SqlChatChannel.id.in_(joined),
+        )
+        .values(dm_key=None)
+        .execution_options(synchronize_session=False)
+    )
+    members = session.scalars(
+        select(SqlChatMember).where(
+            SqlChatMember.workspace_id == workspace_id,
+            SqlChatMember.principal_id == principal_id,
+        )
+    ).all()
+    for member in members:
+        session.delete(member)
+    # Naming the channels lets the delete use the primary key, which starts with them.
+    channels = select(SqlChatChannel.id).where(SqlChatChannel.workspace_id == workspace_id)
+    session.execute(
+        delete(SqlChatRead).where(
+            SqlChatRead.workspace_id == workspace_id,
+            SqlChatRead.channel_id.in_(channels),
+            SqlChatRead.principal_id == principal_id,
+        )
+    )
+    session.execute(
+        delete(SqlChatUserPref).where(
+            SqlChatUserPref.workspace_id == workspace_id,
+            SqlChatUserPref.principal_id == principal_id,
+        )
+    )
+    session.flush()
+    return len(members)
+
+
 def _to_cursor(row: SqlChatRead) -> ReadCursor:
     """Copy a read-cursor row into a detached value."""
     return ReadCursor(
@@ -1406,6 +1601,29 @@ def _collect_channel_unread(
     threads the caller authored, joined, or was mentioned in.
     """
     channel_cursor = cursors.get((channel_id, ""))
+    # Read cursors store thread IDs as hex text. Messages store UUID bytes.
+    thread_id = SqlChatMessage.thread_root_id
+    if session.get_bind().dialect.name in {"postgresql", "cockroachdb"}:
+        thread_scope = func.encode(thread_id, "hex")
+    else:
+        thread_scope = func.lower(func.hex(thread_id))
+    read_cursor_covers_mention = (
+        select(1)
+        .where(
+            SqlChatRead.workspace_id == SqlChatMessage.workspace_id,
+            SqlChatRead.channel_id == SqlChatMessage.channel_id,
+            SqlChatRead.principal_id == principal_id,
+            SqlChatRead.thread_root_id == func.coalesce(thread_scope, ""),
+            or_(
+                SqlChatRead.last_read_at > SqlChatMessage.created_at,
+                and_(
+                    SqlChatRead.last_read_at == SqlChatMessage.created_at,
+                    SqlChatRead.last_read_id >= SqlChatMessage.id,
+                ),
+            ),
+        )
+        .exists()
+    )
     mention_query = (
         select(SqlChatMessage)
         .join(
@@ -1419,11 +1637,11 @@ def _collect_channel_unread(
             SqlChatMention.workspace_id == current_workspace_id(),
             SqlChatMention.target_id == principal_id,
             SqlChatMessage.channel_id == channel_id,
+            SqlChatMessage.author_id != principal_id,
+            ~read_cursor_covers_mention,
         )
     )
     after = _after_cursor(channel_cursor)
-    if after is not None:
-        mention_query = mention_query.where(or_(SqlChatMessage.thread_root_id.is_not(None), after))
     for row in session.execute(
         mention_query.order_by(SqlChatMessage.created_at.asc(), SqlChatMessage.id.asc()).limit(
             _UNREAD_LIMIT
@@ -1480,7 +1698,16 @@ def _consider_replies(
     default_reason: str,
 ) -> None:
     """Add unread replies in one thread. A mention outranks *default_reason*."""
-    reply_query = select(SqlChatMessage).where(
+    mentioned = (
+        select(1)
+        .where(
+            SqlChatMention.workspace_id == SqlChatMessage.workspace_id,
+            SqlChatMention.message_id == SqlChatMessage.id,
+            SqlChatMention.target_id == principal_id,
+        )
+        .exists()
+    )
+    reply_query = select(SqlChatMessage, mentioned).where(
         SqlChatMessage.workspace_id == current_workspace_id(),
         SqlChatMessage.channel_id == channel_id,
         SqlChatMessage.thread_root_id == thread_id,
@@ -1489,24 +1716,9 @@ def _consider_replies(
     reply_after = _after_cursor(cursors.get((channel_id, thread_id)))
     if reply_after is not None:
         reply_query = reply_query.where(reply_after)
-    for row in session.execute(
+    for row, is_mentioned in session.execute(
         reply_query.order_by(SqlChatMessage.created_at.asc(), SqlChatMessage.id.asc()).limit(
             _UNREAD_LIMIT
         )
-    ).scalars():
-        reason = (
-            "mention" if _mentions_principal(session, row.id, principal_id) else default_reason
-        )
-        consider(row, reason)
-
-
-def _mentions_principal(session: Session, message_id: str, principal_id: str) -> bool:
-    """Whether *message_id* has a validated mention of *principal_id*."""
-    found = session.execute(
-        select(SqlChatMention.message_id).where(
-            SqlChatMention.workspace_id == current_workspace_id(),
-            SqlChatMention.message_id == message_id,
-            SqlChatMention.target_id == principal_id,
-        )
-    ).first()
-    return found is not None
+    ):
+        consider(row, "mention" if is_mentioned else default_reason)

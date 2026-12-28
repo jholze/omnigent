@@ -21,6 +21,10 @@ _SESSION_OVERRIDE_KEYS = (
     # Stored as the string ``"on"`` when the owner shares workspace files
     # with view-level collaborators; absent (SQL NULL blob key) otherwise.
     "share_workspace_files",
+    # ``"smart_routing"`` while routing chose the effort; absent when explicit.
+    "reasoning_effort_source",
+    # ``"on"`` / ``"off"``: whether a turn may switch provider; absent = the default rule.
+    "model_fallback_override",
 )
 
 
@@ -49,6 +53,15 @@ def encode_session_overrides(overrides: dict[str, str | None]) -> str | None:
     return encoded
 
 
+def session_overrides_fit(overrides: dict[str, str | None]) -> bool:
+    """Whether *overrides* encode within the stored column's limit."""
+    try:
+        encode_session_overrides(overrides)
+    except OmnigentError:
+        return False
+    return True
+
+
 def decode_session_overrides(raw: str | None) -> dict[str, str | None]:
     """Unpack the ``session_overrides`` blob to a full override dict.
 
@@ -59,5 +72,8 @@ def decode_session_overrides(raw: str | None) -> dict[str, str | None]:
     :param raw: The stored JSON blob, or ``None``.
     :returns: Dict keyed by every override name, value ``None`` when unset.
     """
-    data: dict[str, Any] = json.loads(raw) if raw else {}
+    if not raw:
+        # Most sessions store nothing. Callers modify the result, so build a new dict.
+        return dict.fromkeys(_SESSION_OVERRIDE_KEYS)
+    data: dict[str, Any] = json.loads(raw)
     return {key: data.get(key) for key in _SESSION_OVERRIDE_KEYS}

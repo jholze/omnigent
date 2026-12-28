@@ -37,6 +37,35 @@ def test_single_alembic_head() -> None:
     assert len(heads) == 1, f"expected a single head, got {heads!r}"
 
 
+def test_upstream_sync_20261207_merge_joins_fork_and_upstream_heads() -> None:
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    merge = script.get_revision("us3c4d5e6f7a")
+    assert merge is not None
+    assert set(merge.down_revision) == {"us2b3c4d5e6f", "2f989bb985f7"}
+
+
+def test_upstream_sync_v0_25_0_merge_joins_fork_and_upstream_heads() -> None:
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    merge = script.get_revision("us4d5e6f7a8b")
+    assert merge is not None
+    assert set(merge.down_revision) == {"ap1a2b3c4d5e", "6f11a0d98172"}
+
+
+def test_routing_outcomes_migration_follows_the_v0_25_0_merge() -> None:
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    routing = script.get_revision("zb1c2d3e4f5a")
+    assert routing is not None
+    assert routing.down_revision == "us4d5e6f7a8b"
+
+
+def test_upstream_sync_20261219_merge_joins_both_heads() -> None:
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    merge = script.get_revision("us5e6f7a8b9c")
+    assert merge is not None
+    assert set(merge.down_revision) == {"zb1c2d3e4f5a", "c41f7a92d5b6"}
+    assert len(script.get_heads()) == 1
+
+
 def test_upgrade_creates_table_downgrade_drops_it(tmp_path: Path) -> None:
     uri = f"sqlite:///{tmp_path / 'connections.db'}"
     engine = sa.create_engine(uri)

@@ -1,0 +1,38 @@
+# Release Drafter config for the fork's draft release (workflow:
+# fork-release-drafter.yml). Categories match release.yml; a test checks it.
+# The workflow passes the tag and name (v<upstream>-fork.<n>); drafts only.
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+exclude-labels:
+  - duplicate
+  - invalid
+  - wontfix
+categories:
+  - title: Breaking changes
+    labels:
+      - intentional-api-break
+  - title: Upstream syncs
+    labels:
+      - fork:upstream-sync
+  - title: Features
+    labels:
+      - Feature
+      - fork:own-feature
+  - title: Bug fixes
+    labels:
+      - Bug
+  - title: Documentation
+    labels:
+      - Docs
+  - title: Maintenance
+    labels:
+      - fork:chore
+      - fork:deploy
+      - dependencies
+change-template: "- $TITLE (#$NUMBER)"
+no-changes-template: "- No merged pull requests yet."
+template: |
+  Fork release on top of upstream omnigent-ai/omnigent. Draft: publish by hand
+  after `scripts/fork/deploy-local.sh` deployed the target commit.
+
+  $CHANGES

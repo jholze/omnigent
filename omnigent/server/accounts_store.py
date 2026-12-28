@@ -7,10 +7,11 @@ Header/OIDC identities leave the accounts-specific columns unset.
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from collections.abc import Callable
-from typing import cast
+from typing import Protocol, cast
 
 from sqlalchemy import and_, delete, exists, or_, select, update
 from sqlalchemy.engine import CursorResult
@@ -19,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import (
     account_authority_scope,
+    account_registration,
     current_account_user,
     lock_account,
     require_active_account,
@@ -26,33 +28,74 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import (
     SqlAccountToken,
+    SqlAgent,
     SqlConnection,
     SqlConversationMetadata,
     SqlDeviceGrant,
     SqlGoogleBindNonce,
     SqlGoogleIdentityLink,
     SqlHost,
+    SqlInboxItem,
+    SqlMcpToolSignal,
+    SqlMemory,
     SqlPreference,
     SqlProject,
+    SqlProjectShare,
     SqlScheduledTask,
     SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
+    SqlWorkflow,
     current_workspace_id,
 )
 from omnigent.db.enum_codecs import (
     decode_account_token_kind,
     encode_account_token_kind,
+    encode_agent_kind,
     encode_device_grant_status,
+    encode_memory_actor_type,
     encode_scheduled_task_state,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Account, AccountToken
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
+from omnigent.spaces.access import workspace_registration
+from omnigent.stores.permission_store.sqlalchemy_store import (
+    delete_deleted_account_grants,
+    delete_deleted_account_workflow_grants,
+    delete_deleted_task_grants,
+    delete_grants_on_workflows,
+    holds_scheduled_task_grants,
+    holds_workflow_grants,
+)
+
+_logger = logging.getLogger(__name__)
+
+
+class DeletedAccountResources(Protocol):
+    """An account's resources kept outside this database (its spaces).
+
+    They belong to one registration of the username (see :func:`account_registration`),
+    which a password change keeps and a new registration replaces, so nothing outside the
+    database has to change when credentials rotate, and a username registered again never
+    reaches what the deleted registration left behind.
+    """
+
+    def delete_owned(self, user_id: str, registration: str | None) -> bool:
+        """Delete some of what the deleted registration *registration* of *user_id* owns
+        there, in bounded work; ``True`` once nothing is left. Later calls go on."""
+
+    def resume(self) -> None:
+        """Go on, in bounded work, with cleanups earlier calls left unfinished."""
+
 
 _HIDDEN_LIST_USERS = frozenset({RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL})
 
@@ -69,6 +112,16 @@ def _linked_email_owner(session: Session, email: str) -> str | None:
             SqlGoogleIdentityLink.email == email.strip().lower(),
         )
     ).scalar_one_or_none()
+
+
+def _drop_google_link(session: Session, user_id: str) -> None:
+    """Remove the Google link of *user_id* before the username gets a new account."""
+    session.execute(
+        delete(SqlGoogleIdentityLink).where(
+            SqlGoogleIdentityLink.workspace_id == current_workspace_id(),
+            SqlGoogleIdentityLink.user_id == user_id,
+        )
+    )
 
 
 def _insert_google_link(
@@ -179,21 +232,9 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
             SqlScheduledTask.user_id == user_id,
             SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
         )
-        .values(state=encode_scheduled_task_state("deleted"), updated_at=now)
+        .values(state=encode_scheduled_task_state("deleted"), next_run_at=None, updated_at=now)
     )
-    session.execute(
-        update(SqlDeviceGrant)
-        .where(
-            SqlDeviceGrant.workspace_id == workspace_id,
-            SqlDeviceGrant.user_id == user_id,
-            SqlDeviceGrant.status != encode_device_grant_status("revoked"),
-        )
-        .values(
-            status=encode_device_grant_status("revoked"),
-            refresh_token_hash=None,
-            prev_refresh_token_hash=None,
-        )
-    )
+    revoke_device_grants(session, user_id)
     from omnigent.stores.host_store import delete_host_in_session
 
     hosts = (
@@ -211,6 +252,81 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
     )
     for host in hosts:
         delete_host_in_session(session, host)
+    _release_username(session, user_id)
+
+
+def revoke_device_grants(session: Session, user_id: str) -> int:
+    """Revoke the device sign-ins of *user_id*, returning how many were not revoked yet."""
+    result = cast(
+        CursorResult[tuple[object]],
+        session.execute(
+            update(SqlDeviceGrant)
+            .where(
+                SqlDeviceGrant.workspace_id == current_workspace_id(),
+                SqlDeviceGrant.user_id == user_id,
+                SqlDeviceGrant.status != encode_device_grant_status("revoked"),
+            )
+            .values(
+                status=encode_device_grant_status("revoked"),
+                refresh_token_hash=None,
+                prev_refresh_token_hash=None,
+            )
+        ),
+    )
+    return result.rowcount or 0
+
+
+def _release_username(session: Session, user_id: str) -> None:
+    """Leave nothing under *user_id* that its next holder could use or read.
+
+    The user's agents lose their owner instead of being deleted, as other people's
+    sessions may still run them; only an admin can change them then. Memories kept in
+    another backend are not reached.
+    """
+    drop_access_by_name(session, user_id)
+    session.execute(
+        delete(SqlMcpToolSignal).where(
+            SqlMcpToolSignal.workspace_id == current_workspace_id(),
+            SqlMcpToolSignal.owner_key == user_id,
+        )
+    )
+    session.execute(
+        delete(SqlMemory).where(
+            SqlMemory.workspace_id == current_workspace_id(),
+            SqlMemory.actor_type == encode_memory_actor_type("user"),
+            SqlMemory.actor_id == user_id,
+        )
+    )
+    session.execute(
+        update(SqlAgent)
+        .where(
+            SqlAgent.workspace_id == current_workspace_id(),
+            SqlAgent.kind == encode_agent_kind("user"),
+            SqlAgent.created_by == user_id,
+        )
+        .values(created_by=None)
+    )
+
+
+def drop_access_by_name(session: Session, user_id: str) -> None:
+    """Drop what names *user_id* only by username: agent accounts, chats, project shares."""
+    from omnigent.stores.chat_store.sqlalchemy_store import release_principal_chats
+
+    _revoke_agent_accounts(session, user_id)
+    release_principal_chats(session, user_id)
+    session.execute(
+        delete(SqlProjectShare).where(
+            SqlProjectShare.workspace_id == current_workspace_id(),
+            SqlProjectShare.user_id == user_id,
+        )
+    )
+
+
+def _revoke_agent_accounts(session: Session, user_id: str) -> None:
+    """Revoke the agent accounts *user_id* owns."""
+    from omnigent.stores.chat_store.sqlalchemy_store import revoke_owner_agent_accounts
+
+    revoke_owner_agent_accounts(session, user_id)
 
 
 def _carry_registration_work(session: Session, user_id: str, *, old: str, new: str) -> None:
@@ -269,9 +385,12 @@ class SqlAlchemyAccountStore:
         with PermissionStore via :func:`get_or_create_engine`.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    # Owned resources deleted per transaction, and tasks read per page.
+    _cleanup_batch_size = 100
+
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         self.storage_location = storage_location
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.account_store",
@@ -289,6 +408,14 @@ class SqlAlchemyAccountStore:
             immediate=True,
         )
         self._supports_for_update = self._engine.dialect.name != "sqlite"
+        self._spaces: DeletedAccountResources | None = None
+
+    def attach_spaces(self, spaces: DeletedAccountResources) -> None:
+        """Delete a deleted account's spaces too, which live outside this database.
+
+        :param spaces: Usually :class:`omnigent.spaces.accounts.DeletedAccountSpaces`.
+        """
+        self._spaces = spaces
 
     # ── User credentials (extends rows in the `users` table) ──────
 
@@ -315,8 +442,25 @@ class SqlAlchemyAccountStore:
             the first-boot admin bootstrap passes True.
         :returns: The created :class:`Account`.
         :raises ValueError: If a user with this id already exists.
+        :raises OmnigentError: ``CONFLICT`` while a deleted account's automation or
+            workflow grants, workflows or Inbox items under this name remain;
+            retrying can succeed.
         """
         now = int(time.time())
+        # Finish any held-grant cleanup a deletion left, so the name inherits nothing.
+        delete_deleted_account_grants(
+            self._session_immediate, user_id, batch_size=self._cleanup_batch_size
+        )
+        delete_deleted_account_workflow_grants(
+            self._session_immediate, user_id, batch_size=self._cleanup_batch_size
+        )
+        self._delete_deleted_workflows(user_id)
+        self._delete_deleted_inbox_items(user_id)
+        try:
+            # Best effort: the new registration never reaches the deleted one's spaces.
+            self._delete_deleted_spaces(user_id)
+        except Exception:
+            _logger.exception("Space cleanup deferred for a deleted account")
 
         def write(session: Session) -> Account:
             if _linked_email_owner(session, user_id) is not None:
@@ -324,10 +468,35 @@ class SqlAlchemyAccountStore:
             existing = lock_account(session, user_id)
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
+            if holds_scheduled_task_grants(session, user_id):
+                raise OmnigentError(
+                    "A deleted account's automation grants are still being removed. Try again.",
+                    code=ErrorCode.CONFLICT,
+                )
+            if holds_workflow_grants(session, user_id):
+                raise OmnigentError(
+                    "A deleted account's workflow grants are still being removed. Try again.",
+                    code=ErrorCode.CONFLICT,
+                )
+            if existing is not None and self._owned_workflow_ids(session, user_id, limit=1):
+                raise OmnigentError(
+                    "A deleted account's workflows are still being removed. Try again.",
+                    code=ErrorCode.CONFLICT,
+                )
+            if existing is not None and self._owned_inbox_item_ids(session, user_id, limit=1):
+                raise OmnigentError(
+                    "A deleted account's Inbox items are still being removed. Try again.",
+                    code=ErrorCode.CONFLICT,
+                )
+            _drop_google_link(session, user_id)
+            _release_username(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = is_admin
             row.password_hash = password_hash
-            row.created_at = now
+            # The creation second names this registration (account_registration), so it must
+            # differ from the deleted one's even when the name is registered again at once.
+            previous = existing.created_at if existing is not None else None
+            row.created_at = now if previous is None else max(now, previous + 1)
             row.last_login_at = None
             row.deleted_at = None
             row.account_generation = uuid.uuid4().hex
@@ -527,10 +696,18 @@ class SqlAlchemyAccountStore:
         the user's ``session_permissions`` rows, marks their scheduled
         tasks ``deleted`` (so the scheduler never fires them again),
         revokes their device/refresh grants (so no further access tokens
-        can be minted), and deletes or tombstones their hosts (so an
-        unattended run has nowhere to land). Because everything shares
-        one transaction, a partial failure rolls back the whole delete
-        rather than leaving authority behind.
+        can be minted) and their agent accounts, takes them out of chats
+        and project shares, deletes their memories in this database, leaves
+        their agents without an owner, and deletes or
+        tombstones their hosts (so an unattended run has nowhere to
+        land). Because everything shares one transaction, a partial
+        failure rolls back the whole delete rather than leaving
+        authority behind. After it commits, the
+        scheduled task grants the user held, those on their tasks, saved
+        workflows and Inbox items are deleted in bounded batches, and then their
+        spaces when :meth:`attach_spaces` was called.
+        Re-registration finishes any interrupted workflow or Inbox cleanup
+        before reusing the username.
 
         The admin-invariant check and the delete run in the same locked
         transaction (see :meth:`_locked_admin_ids`), so this is atomic
@@ -584,7 +761,191 @@ class SqlAlchemyAccountStore:
             )
             return True
 
-        return run_write_transaction(self._session_immediate, "delete_user", write)
+        deleted = run_write_transaction(self._session_immediate, "delete_user", write)
+        if deleted:
+            self._delete_scheduled_task_grants(user_id)
+            try:
+                # Held grants first, as a re-registered name must not inherit them.
+                delete_deleted_account_workflow_grants(
+                    self._session_immediate, user_id, batch_size=self._cleanup_batch_size
+                )
+            except Exception:
+                _logger.exception("Workflow grant cleanup deferred for a deleted account")
+            try:
+                self._delete_deleted_workflows(user_id)
+            except Exception:
+                _logger.exception("Workflow cleanup deferred for a deleted account")
+            try:
+                self._delete_deleted_inbox_items(user_id)
+            except Exception:
+                _logger.exception("Inbox cleanup deferred for a deleted account")
+            try:
+                self._delete_deleted_spaces(user_id)
+            except Exception:
+                _logger.exception("Space cleanup deferred for a deleted account")
+        return deleted
+
+    def _delete_deleted_spaces(self, user_id: str) -> None:
+        """Delete a tombstoned account's spaces and shelf, which live in the space store.
+
+        Deletes only the tombstoned registration's spaces, so a cleanup that resumes after
+        the username was registered again never deletes the new account's.
+        """
+        if self._spaces is None:
+            return
+        with self._session("select_user_by_id") as session:
+            row = session.get(SqlUser, (current_workspace_id(), user_id))
+            tombstoned = row is not None and row.deleted_at is not None
+            registration = account_registration(row.created_at) if row is not None else None
+        if tombstoned:
+            # Noted with the workspace, so a cleanup another workspace's request resumes
+            # still deletes only this one's spaces.
+            self._spaces.delete_owned(user_id, workspace_registration(registration))
+        else:
+            # Each registration also moves other deleted accounts' cleanups along.
+            self._spaces.resume()
+
+    def _owned_workflow_ids(
+        self, session: Session, user_id: str, *, limit: int, lock: bool = False
+    ) -> list[str]:
+        """Read a bounded page through the unique owner-and-name index.
+
+        :param lock: Lock the rows, as a grant does, so no grant lands on one meanwhile.
+        """
+        stmt = (
+            select(SqlWorkflow.id)
+            .where(
+                SqlWorkflow.workspace_id == current_workspace_id(),
+                SqlWorkflow.user_id == user_id,
+            )
+            .order_by(SqlWorkflow.name)
+            .limit(limit)
+            .with_hint(SqlWorkflow, "FORCE INDEX (uq_workflows_user_id_name)", "mysql")
+        )
+        return list(session.scalars(stmt.with_for_update() if lock else stmt))
+
+    def _delete_deleted_workflows(self, user_id: str) -> None:
+        """Finish bounded cleanup before a tombstoned username can be registered again.
+
+        Each transaction deletes one bounded batch: grants on the account's workflows
+        while any remain, so none outlives its workflow, then the workflows.
+        """
+
+        def delete_batch(session: Session) -> bool:
+            """Delete one batch; ``True`` while more may remain."""
+            account = lock_account(session, user_id)
+            if account is None or account.deleted_at is None:
+                return False
+            # Locked before their grants are read, the order a grant takes, so a grant
+            # already in flight commits first and is deleted here, or finds no workflow.
+            ids = self._owned_workflow_ids(
+                session, user_id, limit=self._cleanup_batch_size, lock=True
+            )
+            if not ids:
+                return False
+            if delete_grants_on_workflows(session, ids, batch_size=self._cleanup_batch_size):
+                return True
+            session.execute(
+                delete(SqlWorkflow).where(
+                    SqlWorkflow.workspace_id == current_workspace_id(),
+                    SqlWorkflow.id.in_(sorted(ids)),
+                )
+            )
+            return len(ids) == self._cleanup_batch_size
+
+        while run_write_transaction(
+            self._session_immediate, "delete_deleted_account_workflow_batch", delete_batch
+        ):
+            pass
+
+    def _owned_inbox_item_ids(self, session: Session, user_id: str, *, limit: int) -> list[str]:
+        """Read a bounded page through the owner's ``ix_inbox_items_user_created`` index."""
+        return list(
+            session.scalars(
+                select(SqlInboxItem.id)
+                .where(
+                    SqlInboxItem.workspace_id == current_workspace_id(),
+                    SqlInboxItem.user_id == user_id,
+                )
+                .order_by(SqlInboxItem.created_at, SqlInboxItem.id)
+                .limit(limit)
+                .with_hint(SqlInboxItem, "FORCE INDEX (ix_inbox_items_user_created)", "mysql")
+            )
+        )
+
+    def _delete_deleted_inbox_items(self, user_id: str) -> None:
+        """Delete a tombstoned account's Inbox items, one bounded batch per transaction.
+
+        Each batch re-checks the tombstone under the account lock, so cleanup
+        that runs late never deletes a re-registered account's new items.
+        """
+
+        def delete_batch(session: Session) -> int:
+            account = lock_account(session, user_id)
+            if account is None or account.deleted_at is None:
+                return 0
+            ids = self._owned_inbox_item_ids(session, user_id, limit=self._cleanup_batch_size)
+            if ids:
+                session.execute(
+                    delete(SqlInboxItem).where(
+                        SqlInboxItem.workspace_id == current_workspace_id(),
+                        SqlInboxItem.id.in_(sorted(ids)),
+                    )
+                )
+            return len(ids)
+
+        while (
+            run_write_transaction(
+                self._session_immediate, "delete_deleted_account_inbox_batch", delete_batch
+            )
+            == self._cleanup_batch_size
+        ):
+            pass
+
+    def _delete_scheduled_task_grants(self, user_id: str) -> None:
+        """Delete a deleted account's automation grants once its deletion has committed.
+
+        Each bounded batch commits on its own. Held grants go first, as a re-registered
+        name must not inherit them; grants on its tombstoned tasks are already inert. The
+        owner's tasks are found by name, so only deleted ones are touched: a replacement
+        account's live tasks keep their grants. A failure is logged, and registration
+        finishes the held grants before reusing the name.
+        """
+        try:
+            delete_deleted_account_grants(
+                self._session_immediate, user_id, batch_size=self._cleanup_batch_size
+            )
+            after: tuple[int, str] | None = None
+            while True:
+                task_keys = self._owned_task_keys(user_id, after=after)
+                for _, task_id in task_keys:
+                    delete_deleted_task_grants(
+                        self._session_immediate, task_id, batch_size=self._cleanup_batch_size
+                    )
+                if len(task_keys) < self._cleanup_batch_size:
+                    return
+                after = task_keys[-1]
+        except Exception:
+            _logger.exception("Automation grant cleanup deferred for a deleted account")
+
+    def _owned_task_keys(
+        self, user_id: str, *, after: tuple[int, str] | None
+    ) -> list[tuple[int, str]]:
+        """Page an owner's tasks, deleted ones too, along ``ix_scheduled_tasks_user_scope``."""
+        columns = (SqlScheduledTask.created_at, SqlScheduledTask.id)
+        stmt = (
+            select(*columns)
+            .where(
+                SqlScheduledTask.workspace_id == current_workspace_id(),
+                SqlScheduledTask.user_id == user_id,
+            )
+            .order_by(*columns)
+            .limit(self._cleanup_batch_size)
+        )
+        if after is not None:
+            stmt = stmt.where(keyset_after(self._engine.dialect.name, columns, after))
+        with self._session("list_deleted_account_tasks") as session:
+            return [(created_at, task_id) for created_at, task_id in session.execute(stmt)]
 
     def login_snapshot(self, user_id: str) -> tuple[str | None, str | None]:
         """Read the password and generation together before password verification."""
@@ -690,6 +1051,8 @@ class SqlAlchemyAccountStore:
             existing = lock_account(session, user_id)
             if existing is not None and existing.deleted_at is None:
                 raise ValueError(f"user {user_id!r} already exists")
+            _drop_google_link(session, user_id)
+            _release_username(session, user_id)
             row = existing or SqlUser(id=user_id)
             row.is_admin = False
             row.password_hash = None
@@ -735,6 +1098,7 @@ class SqlAlchemyAccountStore:
         """Attach a Google subject to ``user_id``. Returns ok or conflict."""
 
         def write(session: Session) -> str:
+            require_active_account(session, user_id)
             return _insert_google_link(session, issuer, subject, user_id, email)
 
         try:
@@ -807,6 +1171,8 @@ class SqlAlchemyAccountStore:
             existing = lock_account(session, email)
             if existing is not None and existing.deleted_at is None:
                 return "conflict"
+            _drop_google_link(session, email)
+            _release_username(session, email)
             row = existing or SqlUser(id=email)
             row.is_admin = False
             row.password_hash = None
@@ -847,6 +1213,7 @@ class SqlAlchemyAccountStore:
         """
 
         def write(session: Session) -> str:
+            require_active_account(session, user_id)
             link = session.execute(
                 select(SqlGoogleIdentityLink).where(
                     SqlGoogleIdentityLink.workspace_id == current_workspace_id(),

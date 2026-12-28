@@ -64,12 +64,15 @@ class NativeCode:
     :param code_challenge: The PKCE S256 challenge from ``/auth/login``.
     :param redirect_uri: The redirect the code was delivered to.
     :param created_at: Unix timestamp when the code was issued.
+    :param account_generation: The account generation that signed in, for
+        servers with their own accounts. ``None`` with an identity provider.
     """
 
     user_id: str
     code_challenge: str
     redirect_uri: str
     created_at: float
+    account_generation: str | None = None
 
 
 def evict_expired_native_codes(
@@ -94,6 +97,7 @@ def issue_native_code(
     user_id: str,
     code_challenge: str,
     redirect_uri: str,
+    account_generation: str | None = None,
     ttl_seconds: float = NATIVE_CODE_TTL_SECONDS,
 ) -> str:
     """Store a single-use code and return it.
@@ -102,6 +106,7 @@ def issue_native_code(
     :param user_id: The account the code will sign in.
     :param code_challenge: PKCE S256 challenge the exchange must meet.
     :param redirect_uri: Redirect the code is delivered to.
+    :param account_generation: The account generation that signed in, if any.
     :param ttl_seconds: Age after which :func:`evict_expired_native_codes`
         drops the code.
     :returns: The new code (``secrets.token_urlsafe``).
@@ -113,6 +118,7 @@ def issue_native_code(
         code_challenge=code_challenge,
         redirect_uri=redirect_uri,
         created_at=time.time(),
+        account_generation=account_generation,
     )
     return code
 
@@ -464,6 +470,7 @@ def take_native_redirect(
     *,
     secret: bytes,
     user_id: str,
+    account_generation: str,
     codes: dict[str, NativeCode],
 ) -> str | None:
     """Issue a one-time code when ``ap_native`` is valid.
@@ -475,6 +482,7 @@ def take_native_redirect(
     :param request: The login or Google callback request.
     :param secret: Accounts cookie HMAC key.
     :param user_id: The account that just authenticated.
+    :param account_generation: The generation it authenticated with.
     :param codes: The store shared with ``POST /auth/native-token``.
     :returns: The loopback (or app-scheme) URL, or ``None`` when this
         browser is not in a native sign-in.
@@ -487,5 +495,6 @@ def take_native_redirect(
         user_id=user_id,
         code_challenge=native["code_challenge"],
         redirect_uri=native["redirect_uri"],
+        account_generation=account_generation,
     )
     return native_redirect_url(native, {"code": code})

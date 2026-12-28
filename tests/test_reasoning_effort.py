@@ -23,6 +23,7 @@ from omnigent.util.reasoning_effort import (
     PI_EFFORTS,
     ModelEffortCaps,
     clamp_effort_for_model,
+    clamp_effort_to_target,
     effort_for_model_switch,
     model_effort_caps,
     nearest_pi_thinking_level,
@@ -264,3 +265,29 @@ def test_efforts_for_harness_resolves_aliases() -> None:
 
     canonical = canonicalize_harness("claude-code") or "claude-code"
     assert efforts_for_harness("claude-code") == efforts_for_harness(canonical)
+
+
+@pytest.mark.parametrize(
+    ("effort", "harness", "model", "expected"),
+    [
+        (" High ", "claude-sdk", "sonnet", "high"),
+        ("ultra", "openai-agents", "gpt", "xhigh"),
+        ("minimal", "claude-sdk", "sonnet", None),
+        ("xhigh", "codex", "databricks-glm-5-2", "medium"),
+        ("bogus", "codex", "gpt", None),
+        (7, "codex", "gpt", None),
+        (None, "codex", "gpt", None),
+        # An unknown harness has no ladder; the model's cap still applies.
+        ("max", "some-plugin", "glm-5-2", "medium"),
+        ("max", "some-plugin", "other", "max"),
+    ],
+)
+def test_clamp_effort_to_target_fits_or_drops(
+    effort: object, harness: str, model: str, expected: str | None
+) -> None:
+    assert clamp_effort_to_target(effort, harness=harness, model=model) == expected
+
+
+def test_clamp_effort_to_target_drops_a_barred_effort_without_a_fallback() -> None:
+    caps = ModelEffortCaps(fallback={}, unsupported={"tiny": frozenset({"high"})})
+    assert clamp_effort_to_target("high", harness="codex", model="tiny", caps=caps) is None

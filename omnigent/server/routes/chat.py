@@ -18,12 +18,7 @@ from pydantic import BaseModel
 from omnigent.db.utils import now_epoch_us
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.agent_account_tokens import (
-    agent_account_secret,
-    derive_webhook_secret,
-    webhook_url_rejected,
-)
-from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import AuthProvider
 from omnigent.server.chat_access import (
     author_principal_type,
     principal_kind,
@@ -34,10 +29,8 @@ from omnigent.server.chat_access import (
 from omnigent.server.chat_rate_limit import consume_agent_request, consume_channel_post
 from omnigent.server.chat_realtime import publish_message_created, publish_read_updated
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
-from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes.agent_accounts import register_agent_account_routes, resolve_caller
 from omnigent.stores.chat_store import (
-    AccountStatus,
-    ChatAgentAccount,
     ChatChannel,
     ChatMessage,
     ChatStore,
@@ -54,7 +47,6 @@ _DEFAULT_MESSAGES_LIMIT = 50
 _MAX_MESSAGES_LIMIT = 200
 _CHANGES_LIMIT = 1000
 _CHANNEL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
-_HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
 _CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _UNREAD_LIMIT = 50
 _ACTIVE_WINDOW_US = 10 * 60 * 1_000_000
@@ -133,6 +125,13 @@ class ChangesResponse(BaseModel):
     items: list[ChangeItem]
     next: str | None
     reset: bool
+
+
+class ForwardResponse(BaseModel):
+    """``POST /v1/chat/messages/{id}/forward``: the reply's stored forward state."""
+
+    id: str
+    forward_state: str
 
 
 class ChannelCreateBody(BaseModel):
@@ -214,42 +213,6 @@ class ReadBody(BaseModel):
     thread_root_id: str | None = None
 
 
-class AgentAccountBody(BaseModel):
-    """``POST /v1/chat/agent-accounts``."""
-
-    display_name: str
-    handle: str
-    webhook_url: str | None = None
-
-
-class AgentAccountResponse(BaseModel):
-    """An agent account. The raw token is not repeated on this object."""
-
-    id: str
-    principal_id: str
-    owner_id: str
-    display_name: str
-    handle: str
-    token_prefix: str
-    secret_version: int
-
-
-class AgentAccountCreatedResponse(BaseModel):
-    """``POST /v1/chat/agent-accounts``. Token and webhook secret are shown once."""
-
-    account: AgentAccountResponse
-    token: str
-    webhook_secret: str
-
-
-class AgentAccountRotatedResponse(BaseModel):
-    """``POST /v1/chat/agent-accounts/{id}/rotate``. The previous token is dead."""
-
-    account: AgentAccountResponse
-    token: str
-    webhook_secret: str
-
-
 def _resolve_caller(request: Request, auth_provider: AuthProvider | None) -> str:
     """Resolve the caller principal, falling back to the local user.
 
@@ -260,11 +223,7 @@ def _resolve_caller(request: Request, auth_provider: AuthProvider | None) -> str
     :raises OmnigentError: 401 when multi-user auth is active but the
         request carries no identity.
     """
-    actor = request.scope.get("mcp_actor")
-    if request.scope.get("mcp_inprocess") is True and isinstance(actor, str) and actor:
-        return actor
-    user_id = require_user(request, auth_provider)
-    return user_id if user_id is not None else RESERVED_USER_LOCAL
+    return resolve_caller(request, auth_provider)
 
 
 def _parse_cursor(raw: str | None) -> tuple[int, str] | None:
@@ -276,7 +235,14 @@ def _parse_cursor(raw: str | None) -> tuple[int, str] | None:
     if raw is None or raw == "":
         return None
     created_raw, separator, message_id = raw.partition(":")
-    if separator != ":" or not created_raw.isdigit() or not message_id:
+    if (
+        separator != ":"
+        or not created_raw.isascii()
+        or not created_raw.isdecimal()
+        or len(created_raw) > 19
+        or int(created_raw) > 2**63 - 1
+        or not message_id
+    ):
         raise OmnigentError("cursor must be created_at:id", code=ErrorCode.INVALID_CURSOR)
     return int(created_raw), message_id
 
@@ -339,15 +305,6 @@ def _validate_body(body: str) -> str:
     return trimmed
 
 
-def _require_human(caller: str) -> None:
-    """Refuse agent accounts on routes that mint or rotate credentials."""
-    if principal_kind(caller) == "agent_account":
-        raise OmnigentError(
-            "agent accounts cannot manage agent accounts",
-            code=ErrorCode.FORBIDDEN,
-        )
-
-
 def _audit_bot(
     request: Request,
     caller: str,
@@ -386,24 +343,6 @@ def _raise_rate_limited(retry_after: int) -> None:
     )
 
 
-def _validate_display_name(value: str) -> str:
-    """Trim a display name to the 1–40 character rule (FR-061)."""
-    trimmed = value.strip()
-    if not trimmed or len(trimmed) > 40 or "\u0000" in trimmed:
-        raise OmnigentError("display_name must be 1-40 characters", code=ErrorCode.INVALID_INPUT)
-    return trimmed
-
-
-def _validate_handle(value: str) -> str:
-    """Require a lowercase handle of 2–40 characters (FR-061)."""
-    if not _HANDLE_RE.fullmatch(value):
-        raise OmnigentError(
-            "handle must match ^[a-z0-9][a-z0-9-]{1,39}$",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return value
-
-
 async def _channels_visible_to(
     chat_store: ChatStore, caller: str
 ) -> tuple[list[ChatChannel], list[ChatChannel]]:
@@ -433,38 +372,6 @@ async def _channels_visible_to(
     )
 
 
-def _agent_account_response(account: ChatAgentAccount) -> AgentAccountResponse:
-    """Wire shape of an agent account. The raw token is never included."""
-    return AgentAccountResponse(
-        id=account.id,
-        principal_id=account.principal_id,
-        owner_id=account.owner_id,
-        display_name=account.display_name,
-        handle=account.handle,
-        token_prefix=account.token_prefix,
-        secret_version=account.secret_version,
-    )
-
-
-def _require_agent_secret() -> None:
-    """Refuse account minting when the HMAC secret is unset (FR-061)."""
-    if agent_account_secret() is None:
-        raise OmnigentError(
-            "agent accounts are not configured",
-            code=ErrorCode.AGENT_ACCOUNTS_UNCONFIGURED,
-        )
-
-
-def _audit_account(action: str, *, account_id: str | None, owner_id: str, outcome: str) -> None:
-    """Record an account change without the token, secret, or webhook URL."""
-    add_audit_attrs(
-        action=action,
-        account_id=account_id,
-        owner_id=owner_id,
-        outcome=outcome,
-    )
-
-
 def create_chat_router(
     chat_store: ChatStore,
     *,
@@ -490,7 +397,7 @@ def create_chat_router(
 
         Agent accounts also share the 120-request window with ``/mcp`` unless
         this call was started in-process by a tool (FR-092). Presence is
-        stamped at most once per minute (FR-076).
+        stamped at most once per minute (FR-076), except for a read-only observer.
         """
         if not flags.enabled(Feature.TEAM_CHAT):
             raise OmnigentError("team chat is disabled", code=ErrorCode.NOT_FOUND)
@@ -502,7 +409,8 @@ def create_chat_router(
         retry_after = consume_agent_request(caller)
         if retry_after is not None:
             _raise_rate_limited(retry_after)
-        await asyncio.to_thread(chat_store.touch_agent_last_seen, caller)
+        if request.scope.get("mcp_preset") != "observer":
+            await asyncio.to_thread(chat_store.touch_agent_last_seen, caller)
 
     async def _channels_with_counts(caller: str, rows: list[ChatChannel]) -> list[ChannelResponse]:
         """Attach unread and mention counts for *rows* (FR-008)."""
@@ -759,6 +667,23 @@ def create_chat_router(
             code=ErrorCode.INTERNAL_ERROR,
         )
 
+    @router.post("/chat/messages/{message_id}/forward", response_model=ForwardResponse)
+    async def retry_message_forward(request: Request, message_id: str) -> ForwardResponse:
+        """Retry a failed forward of one thread reply, at most once (FR-054)."""
+        from omnigent.server.chat_agent_threads import retry_forward
+
+        caller = _resolve_caller(request, auth_provider)
+        state = await retry_forward(request, chat_store, message_id, caller)
+        _audit_bot(
+            request,
+            caller,
+            chat_store,
+            action="chat.message.forward",
+            outcome=state,
+            message_id=message_id,
+        )
+        return ForwardResponse(id=message_id, forward_state=state)
+
     @router.post("/chat/dms", response_model=ChannelResponse)
     async def open_dm(
         request: Request,
@@ -877,8 +802,7 @@ def create_chat_router(
 
         Unknown ids and a ``created_at`` that does not match the message are
         422 and leave the cursor unchanged. A forward move notifies only the
-        caller (FR-009). The body is returned with status 204 so MCP can read
-        the cursor.
+        caller (FR-009). The response contains the stored cursor.
         """
         caller = _resolve_caller(request, auth_provider)
         message_id = body.id or body.message_id
@@ -915,7 +839,6 @@ def create_chat_router(
                 message_id=cursor.last_read_id,
             )
         return JSONResponse(
-            status_code=204,
             content={
                 "channel_id": cursor.channel_id,
                 "thread_root_id": cursor.thread_root_id,
@@ -924,113 +847,14 @@ def create_chat_router(
             },
         )
 
-    @router.post(
-        "/chat/agent-accounts", response_model=AgentAccountCreatedResponse, status_code=201
+    # Gated alias of ``/v1/agent-accounts``; same handlers, 404 while the flag is off.
+    register_agent_account_routes(
+        router,
+        chat_store,
+        base_path="/chat/agent-accounts",
+        resolve_caller=lambda request: _resolve_caller(request, auth_provider),
+        audit_attrs=lambda **attrs: add_audit_attrs(**attrs),
     )
-    async def create_agent_account(
-        request: Request, body: AgentAccountBody
-    ) -> AgentAccountCreatedResponse:
-        """Mint an agent account. The raw ``ogc_`` token is returned once."""
-        caller = _resolve_caller(request, auth_provider)
-        _require_human(caller)
-        _require_agent_secret()
-        display_name = _validate_display_name(body.display_name)
-        handle = _validate_handle(body.handle)
-        webhook = body.webhook_url or ""
-        if await asyncio.to_thread(webhook_url_rejected, webhook):
-            raise OmnigentError("webhook_url is invalid", code=ErrorCode.INVALID_WEBHOOK)
-        result = await asyncio.to_thread(
-            chat_store.create_agent_account,
-            caller,
-            display_name,
-            handle,
-            webhook_url=webhook,
-        )
-        if result.status is AccountStatus.HANDLE_TAKEN:
-            raise OmnigentError("handle already exists", code=ErrorCode.CONFLICT)
-        if result.status is AccountStatus.LIMIT:
-            _audit_account(
-                "chat.agent_account.create",
-                account_id=None,
-                owner_id=caller,
-                outcome="agent_account_limit",
-            )
-            raise OmnigentError(
-                "agent account limit reached",
-                code=ErrorCode.AGENT_ACCOUNT_LIMIT,
-            )
-        if result.issue is None:
-            raise OmnigentError("agent account was not created", code=ErrorCode.INTERNAL_ERROR)
-        account = result.issue.account
-        _audit_account(
-            "chat.agent_account.create",
-            account_id=account.id,
-            owner_id=caller,
-            outcome="created",
-        )
-        return AgentAccountCreatedResponse(
-            account=_agent_account_response(account),
-            token=result.issue.token,
-            webhook_secret=derive_webhook_secret(account.id, account.secret_version),
-        )
-
-    @router.post(
-        "/chat/agent-accounts/{account_id}/rotate",
-        response_model=AgentAccountRotatedResponse,
-    )
-    async def rotate_agent_account(
-        request: Request, account_id: str
-    ) -> AgentAccountRotatedResponse:
-        """Rotate the token. The previous ``ogc_`` value returns 401."""
-        caller = _resolve_caller(request, auth_provider)
-        _require_human(caller)
-        _require_agent_secret()
-        result = await asyncio.to_thread(chat_store.rotate_agent_token, account_id, caller)
-        if result.status is AccountStatus.NOT_FOUND:
-            raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
-        if result.status is AccountStatus.REVOKED_ACCOUNT:
-            raise OmnigentError("agent account is revoked", code=ErrorCode.CONFLICT)
-        if result.issue is None:
-            raise OmnigentError("agent token was not issued", code=ErrorCode.INTERNAL_ERROR)
-        account = result.issue.account
-        _audit_account(
-            "chat.agent_account.rotate",
-            account_id=account.id,
-            owner_id=caller,
-            outcome="rotated",
-        )
-        return AgentAccountRotatedResponse(
-            account=_agent_account_response(account),
-            token=result.issue.token,
-            webhook_secret=derive_webhook_secret(account.id, account.secret_version),
-        )
-
-    async def _revoke(caller: str, account_id: str) -> None:
-        result = await asyncio.to_thread(chat_store.revoke_agent_account, account_id, caller)
-        if result.status is AccountStatus.NOT_FOUND:
-            raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
-        if result.status is not AccountStatus.REVOKED:
-            raise OmnigentError("agent account was not revoked", code=ErrorCode.INTERNAL_ERROR)
-        _audit_account(
-            "chat.agent_account.revoke",
-            account_id=account_id,
-            owner_id=caller,
-            outcome="revoked",
-        )
-
-    @router.post("/chat/agent-accounts/{account_id}/revoke", status_code=204)
-    async def revoke_agent_account(request: Request, account_id: str) -> None:
-        """Revoke the account. Its current token returns 401."""
-        caller = _resolve_caller(request, auth_provider)
-        _require_human(caller)
-        await _revoke(caller, account_id)
-
-    @router.delete("/chat/agent-accounts/{account_id}", status_code=204)
-    async def delete_agent_account(request: Request, account_id: str) -> None:
-        """Revoke the account (FR-064). A non-owner receives 404."""
-        caller = _resolve_caller(request, auth_provider)
-        _require_human(caller)
-        await _revoke(caller, account_id)
 
     @router.get("/chat/changes", response_model=ChangesResponse)
     async def changes(

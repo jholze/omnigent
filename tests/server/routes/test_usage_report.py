@@ -260,3 +260,169 @@ def test_sum_daily_cost_range(db_uri: str) -> None:
     assert store.sum_daily_cost("alice", "0000-00-00") == 7.0  # all-time
     assert store.sum_daily_cost("alice", "2026-08-01") == 0.0  # nothing in range
     assert store.sum_daily_cost("nobody", "0000-00-00") == 0.0
+
+
+# AC-1, AC-13, AC-15
+def test_health_report_and_reset(db_uri, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.usage import create_usage_router
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(title="example", agent_id=_AGENT_ID)
+    app = FastAPI()
+    app.include_router(create_usage_router(store))
+    client = TestClient(app)
+    monkeypatch.setattr(get_caps(), "provider_monitor", None)
+    assert "provider_health" not in client.get("/usage").json()
+    target = {"provider": "primary", "model": "small"}
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {
+                "enabled": True,
+                "mode": "observe",
+                "chains": {"simple": [target, dict(target, provider="secondary")]},
+            },
+            {"primary": set(), "secondary": set()},
+        )
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    monkeypatch.setattr(
+        orchestration,
+        "_resolve_session_provider_entry",
+        lambda conv: SimpleNamespace(name="primary"),
+    )
+    preview = orchestration._observe_provider_result(
+        store,
+        session.id,
+        "attempt",
+        {
+            "type": "response.failed",
+            "response": {"usage": {"model": "small"}, "error": {"message": "HTTP 402"}},
+        },
+    )
+    assert preview is not None
+    asyncio.run(
+        orchestration._emit_server_routing_decision(
+            session.id, store, preview.candidate.model, preview.verdict()
+        )
+    )
+    decision = store.list_items(session.id, type="routing_decision").data[0].data
+    assert decision.source == "fallback" and not decision.applied
+    assert decision.chain_id == "simple" and decision.would_switch_to == "secondary/small"
+    assert client.get("/usage").json()["provider_health"][0]["reason"] == "credit"
+    with workspace_scope(2):
+        assert monitor.registry.health(monitor.targets(RESERVED_USER_LOCAL)[0]).state == "closed"
+    assert client.post("/model-availability/reset", params=target).json() is True
+    assert client.get("/usage").json()["provider_health"][0]["state"] == "closed"
+
+
+# AC-007, AC-018 (API part), FR-017
+def test_low_quota_pool_is_listed_and_reset(db_uri, monkeypatch):
+    import time
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.usage import create_usage_router
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(title="example", agent_id=_AGENT_ID)
+    app = FastAPI()
+    app.include_router(create_usage_router(store))
+    client = TestClient(app)
+    entries = [
+        {"provider": "primary", "model": "small", "quota_pool": "account"},
+        {"provider": "reserve", "model": "large"},
+    ]
+    monitor = ProviderMonitor(
+        parse_fallback(
+            {"enabled": True, "chains": {"economy": entries}},
+            {"primary": set(), "reserve": set()},
+        )
+    )
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    resets_at = time.time() + 3600
+    # The relay's handler for a harness ``provider.quota`` event.
+    for used in (97, 40, 97):
+        orchestration._record_provider_quota(
+            store,
+            session.id,
+            {"type": "provider.quota", "pool": "codex", "used_percent": used}
+            | {"resets_at": resets_at},
+        )
+    rows = {row["provider"]: row for row in client.get("/usage").json()["provider_health"]}
+    assert rows["primary"]["quota_pool"] == "account"
+    assert rows["codex"]["low_until"] == resets_at and rows["codex"]["state"] == "closed"
+    # Another workspace neither sees nor resets this workspace's low pool.
+    with workspace_scope(2):
+        assert "codex" not in {
+            row["provider"] for row in client.get("/usage").json()["provider_health"]
+        }
+        assert not client.post(
+            "/model-availability/reset", params={"provider": "codex", "model": ""}
+        ).json()
+    assert client.post(
+        "/model-availability/reset", params={"provider": "codex", "model": ""}
+    ).json()
+    assert "codex" not in {
+        row["provider"] for row in client.get("/usage").json()["provider_health"]
+    }
+
+
+# AC-15
+def test_model_availability_lists_and_resets_targets(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from omnigent.fallback import parse_fallback
+    from omnigent.runtime import get_caps
+    from omnigent.server.model_availability import ProviderMonitor
+    from omnigent.server.routes.usage import create_usage_router
+    from omnigent.stores.provider_health_store import ProviderHealthStore
+
+    app = FastAPI()
+    app.include_router(create_usage_router(SqlAlchemyConversationStore(db_uri)))
+    client = TestClient(app)
+    monkeypatch.setattr(get_caps(), "provider_monitor", None)
+    assert client.get("/model-availability").json() == {
+        "object": "model_availability",
+        "enabled": False,
+        "mode": None,
+        "targets": [],
+    }
+    chain = [{"provider": "primary", "model": "small"}, {"provider": "reserve", "model": "large"}]
+    settings = parse_fallback(
+        {"enabled": True, "chains": {"economy": chain}}, {"primary": set(), "reserve": set()}
+    )
+    store = ProviderHealthStore(db_uri)
+    monitor = ProviderMonitor(settings, store)
+    monkeypatch.setattr(get_caps(), "provider_monitor", monitor)
+    item = {"router_source": "fallback", "reason": "auth", "from_target": "primary/small"}
+    monitor.record_decision(RESERVED_USER_LOCAL, item, 1000)
+    monitor.save()
+    report = client.get("/model-availability").json()
+    assert report["enabled"] and report["mode"] == "enforce"
+    primary, reserve = report["targets"]
+    assert (primary["state"], primary["reason"], primary["open_until"]) == ("open", "auth", None)
+    assert primary["last_failure"] == 1000 and reserve["state"] == "closed"
+    params = {"provider": "primary", "model": "small"}
+    assert client.post("/model-availability/reset", params=params).json() is True
+    assert client.get("/model-availability").json()["targets"][0]["state"] == "closed"
+    assert store.load() == []
