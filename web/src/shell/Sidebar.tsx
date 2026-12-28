@@ -387,6 +387,7 @@ import {
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
 import { ExtensionPrimaryNavigation } from "@/extensions/ExtensionPrimaryNavigation";
+import { CiSessionBadge, CiSidebarIndicator } from "@/components/ci/CiOverview";
 import { PrimaryNavLink } from "@/shell/PrimaryNavLink";
 import { SpaceSidebarNav, useFullScreenSpaceId } from "@/spaces/ui/SpaceSidebarNav";
 import { useExtensions } from "@/extensions/ExtensionProvider";
@@ -2050,6 +2051,7 @@ function SidebarImpl({
                   )}
                 </Link>
               </Button>
+              <CiSidebarIndicator onNavigate={onNavClick} />
               <SpaceSidebarNav active={isSpacePage} onNavigate={onNavClick} />
               {canvasEnabled && (
                 <PrimaryNavLink
@@ -7824,6 +7826,7 @@ function ConversationRowImpl({
             <span className="sr-only"> nested {familyMenuCount === 1 ? "agent" : "agents"}</span>
           </span>
         )}
+        <CiSessionBadge pullRequest={conversation.pull_request} />
       </div>
       {/* Row 2: the "Show" metadata, each part omitted when it has no value. */}
       <SessionMetaLine

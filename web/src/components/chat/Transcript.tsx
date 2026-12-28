@@ -19,6 +19,7 @@ import {
 } from "@/components/ai-elements/conversation";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ElicitationCard } from "@/components/blocks/ApprovalCard";
+import { CiStrip, useCiStrip } from "@/components/ci/CiStrip";
 import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
 import { readTaskActivity, taskMarkerId } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
@@ -500,7 +501,8 @@ function TranscriptImpl({
 
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
-  const hasPinnedBanner = display.hasTasks;
+  const ciStrip = useCiStrip(display.conversationId);
+  const hasPinnedBanner = display.hasTasks || ciStrip !== null;
   const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
   const emptyState =
     empty && !sandboxLaunching && !sandboxFailed ? (
@@ -533,6 +535,18 @@ function TranscriptImpl({
             className="mt-14 md:mt-12"
           />
         ))}
+      {conversationId && ciStrip !== null && (
+        <CiStrip
+          key={conversationId}
+          conversationId={conversationId}
+          {...ciStrip}
+          className={
+            display.hasTasks && !tasksToolbarHost
+              ? "mt-2"
+              : "mt-14 md:mt-12 in-data-chat-pane-body-host:mt-2"
+          }
+        />
+      )}
       {/* Wrapper div gives us a ref to scope the SelectionPopup to the
       conversation area without requiring Conversation to forward refs. */}
       <div

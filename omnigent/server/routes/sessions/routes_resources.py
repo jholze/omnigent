@@ -29,6 +29,7 @@ from fastapi import (
     Request,
     UploadFile,
 )
+from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -57,6 +58,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     CAP_REQUEST_BODY_CHUNKS,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import ci_status
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -66,7 +68,8 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_session_scope import require_session_scope
+from omnigent.server.agent_project_scope import current_project_scope
+from omnigent.server.agent_session_scope import require_session_scope, visible_sessions
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -105,6 +108,9 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
+)
+from omnigent.server.routes._auth_helpers import (
+    require_user as _require_user,
 )
 from omnigent.server.routes._content_type import (
     require_json_content_type,
@@ -4704,6 +4710,187 @@ def register_resources_routes(
         )
         # Applied here, not in _github_info: background refreshes have no caller.
         return info_for_viewer(info, viewer)
+
+    # ── CI status (GitHub Actions, read-only) ─────────────────────
+    ci_snapshots = ci_status.CiSnapshots()
+
+    async def _session_ci(
+        session_id: str, conv: Conversation, pr_url: str | None
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """The host's answer for the session's CI, and how fresh it is."""
+        params = await _github_params(session_id, {"pr_url": pr_url} if pr_url else {})
+        target = str(params.get("pr_url") or params.get("default_pr_url") or "")
+        return await ci_snapshots.get(
+            ("session", session_id, target),
+            lambda: _fs_get_with_host_fallback(
+                session_id,
+                conv,
+                op="github_ci",
+                host_params=params,
+                runner_params=params or None,
+                runner_path=f"/v1/sessions/{session_id}/resources/github/ci",
+                runner_timeout=25.0,
+            ),
+        )
+
+    @router.get("/sessions/{session_id}/resources/github/ci", response_model=None)
+    async def get_session_github_ci(
+        request: Request, session_id: str, pr_url: str | None = None
+    ) -> dict[str, Any]:
+        """
+        Return the GitHub Actions runs of a session's pull request, newest commit first.
+
+        A session without a pull request gets its checkout's branch. Each check says
+        whether it is required, and each commit has one overall state. Answers 404 while
+        the ``ci_status`` feature is off.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param pr_url: One of the session's pull requests; the first one by default.
+        :returns: The ``session.github.ci`` object, with ``updated_at``, ``stale`` and
+            ``error`` saying how current it is.
+        """
+        ci_status.require_enabled(request.app.state)
+        conv = await _validate_session(session_id, request, LEVEL_READ)
+        payload, freshness = await _session_ci(session_id, conv, pr_url)
+        return {
+            "object": "session.github.ci",
+            "session_id": session_id,
+            **ci_status.session_view(payload or {}),
+            **freshness,
+        }
+
+    @router.get(
+        "/sessions/{session_id}/resources/github/ci/jobs/{job_id}/log", response_model=None
+    )
+    async def get_session_github_ci_log(
+        request: Request,
+        session_id: str,
+        job_id: Annotated[int, PathParam(ge=1)],
+        pr_url: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Return the last lines of a failed CI job's failed step, with credentials removed.
+
+        Needs the access that reading the session's files needs, since a log can quote them.
+
+        :param request: The incoming FastAPI request (for auth).
+        :param session_id: Session/conversation identifier.
+        :param job_id: The failed check's ``id``.
+        :param pr_url: The pull request the check belongs to; the first one by default.
+        :returns: ``step``, ``lines`` and the full log's ``url``, or an ``error``.
+        """
+        ci_status.require_enabled(request.app.state)
+        conv = await _authorize_browse_read(session_id, request)
+        payload, _ = await _session_ci(session_id, conv, pr_url)
+        # Only a check this session shows: a bare job id could name any repository's.
+        if payload is None or not ci_status.failed_job(payload, job_id):
+            raise HTTPException(
+                status_code=404, detail="The session's CI has no such failed check"
+            )
+        job = {"host": payload["host"], "repository": payload["repository"]}
+        return await _fs_get_with_host_fallback(
+            session_id,
+            conv,
+            op="github_ci_job_log",
+            host_params={**job, "job_id": job_id},
+            runner_params=job,
+            runner_path=f"/v1/sessions/{session_id}/resources/github/ci/jobs/{job_id}/log",
+            runner_timeout=25.0,
+        )
+
+    @router.get("/ci/status", response_model=None)
+    async def get_ci_status(request: Request) -> dict[str, Any]:
+        """
+        Return what the CI of the caller's repositories runs now and finished lately.
+
+        Covers the GitHub repositories of the pull requests the caller's recent sessions
+        link, including runs no session started. Answers 404 while the ``ci_status``
+        feature is off.
+
+        :param request: The incoming FastAPI request (for auth).
+        :returns: The ``ci.status`` object: one entry per repository with its runs, runners
+            and queue, and totals across them.
+        """
+        ci_status.require_enabled(request.app.state)
+        # Not get_user_id: without an owner filter, the store returns everyone's sessions.
+        user_id = _require_user(request, auth_provider)
+        sessions = await _ci_sessions(request, user_id)
+        stored = (
+            await asyncio.to_thread(pull_request_store.read_many, list(sessions))
+            if pull_request_store is not None and sessions
+            else {}
+        )
+        links, readers = ci_status.linked_sessions(
+            [(conv.id, conv.title) for conv in sessions.values()], stored
+        )
+        repositories = await asyncio.gather(
+            *(
+                _ci_repository(user_id, host, name, [sessions[item] for item in ids], links)
+                for (host, name), ids in list(readers.items())[: ci_status.MAX_REPOSITORIES]
+            )
+        )
+        return {
+            "object": "ci.status",
+            "server_time": time.time(),
+            "repositories": repositories,
+            **ci_status.overview_totals(repositories),
+        }
+
+    async def _ci_sessions(request: Request, user_id: str | None) -> dict[str, Conversation]:
+        """The caller's own recent sessions within its scope, sub-agents included."""
+        scope = current_project_scope()
+        page = await asyncio.to_thread(
+            functools.partial(
+                conversation_store.list_conversations,
+                limit=ci_status.MAX_SESSIONS,
+                kind=None,
+                sort_by="updated_at",
+                include_archived=True,
+                owned_by=user_id,
+                root_project_ids=scope.project_ids if scope is not None else None,
+            )
+        )
+        return {conv.id: conv for conv in await visible_sessions(request, page.data)}
+
+    async def _ci_repository(
+        user_id: str | None,
+        host: str,
+        name: str,
+        readers: Sequence[Conversation],
+        links: Mapping[str, ci_status.LinkedSession],
+    ) -> dict[str, Any]:
+        """One repository's CI, read through the first of *readers* whose host answers."""
+        target = {"host": host, "repository": name}
+
+        async def read() -> dict[str, Any]:
+            offline: OmnigentError | None = None
+            for conv in readers[: ci_status.MAX_READERS]:
+                try:
+                    return await _fs_get_with_host_fallback(
+                        conv.id,
+                        conv,
+                        op="github_ci_repository",
+                        host_params=target,
+                        runner_params=target,
+                        runner_path=f"/v1/sessions/{conv.id}/resources/github/ci/repository",
+                        runner_timeout=25.0,
+                    )
+                except OmnigentError as exc:
+                    if exc.code not in (ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.NOT_FOUND):
+                        raise
+                    offline = exc
+            assert offline is not None
+            raise offline
+
+        payload, freshness = await ci_snapshots.get(
+            ("repository", user_id or "", host, name), read
+        )
+        return {
+            **ci_status.repository_view(payload or {}, links),
+            "repository": name,
+            **freshness,
+        }
 
     @router.get(
         "/sessions/{session_id}/resources/github/changes",

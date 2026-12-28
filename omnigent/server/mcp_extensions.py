@@ -211,10 +211,11 @@ def extension_tool_definitions() -> list[dict[str, Any]]:
         # --- session_github (split) ---
         _tool(
             "session_github_read",
-            "GitHub info, changes, or diff for the session's pull request. For local files and "
+            "GitHub info, CI runs, changes, or diff for the session's pull request. ci lists each "
+            "check's state, whether it is required, and the overall state. For local files and "
             "changes use session_workspace_read.",
             {
-                "action": _enum(("info", "changes", "diff"), "What to do."),
+                "action": _enum(("info", "ci", "changes", "diff"), "What to do."),
                 "session_id": _SESSION,
                 "path": {"type": "string", "description": "File path for a per-file diff."},
                 "pr_url": {"type": "string"},
@@ -1069,7 +1070,7 @@ async def _session_workspace(api: _Api, args: dict[str, Any]) -> Any:
 
 
 async def _session_github(api: _Api, args: dict[str, Any]) -> Any:
-    action = _action(args, ("info", "changes", "diff", "attach_pr", "preferences"))
+    action = _action(args, ("info", "ci", "changes", "diff", "attach_pr", "preferences"))
     session_id = _sid(args)
     pr_url = _optional_str(args.get("pr_url"), "pr_url")
     if action == "info":
@@ -1077,6 +1078,12 @@ async def _session_github(api: _Api, args: dict[str, Any]) -> Any:
             api,
             "GET",
             _with_query(_session(session_id, "resources", "github"), {"pr_url": pr_url}),
+        )
+    if action == "ci":
+        return await _read(
+            api,
+            "GET",
+            _with_query(_session(session_id, "resources", "github", "ci"), {"pr_url": pr_url}),
         )
     if action == "changes":
         return await _read(
@@ -1873,7 +1880,7 @@ _HANDLERS: dict[str, _Handler] = {
     "session_workspace_write": _restrict_actions(
         ("write", "edit", "delete", "shell"), _session_workspace
     ),
-    "session_github_read": _restrict_actions(("info", "changes", "diff"), _session_github),
+    "session_github_read": _restrict_actions(("info", "ci", "changes", "diff"), _session_github),
     "session_github_write": _restrict_actions(("attach_pr", "preferences"), _session_github),
     "manage_session_read": _restrict_actions(("children", "agent", "labels"), _manage_session),
     "manage_session_write": _restrict_actions(
