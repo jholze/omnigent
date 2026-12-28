@@ -71,7 +71,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
-  vi.clearAllMocks();
+  vi.restoreAllMocks();
 });
 
 async function renderSection() {
@@ -113,6 +113,17 @@ describe("agent account scopes", () => {
       expect(box.closest("label")).toHaveClass("min-h-11");
     }
     expect(editor.getByRole("checkbox", { name: "Alpha" })).toBeChecked();
+  });
+
+  it("scrolls the opened picker into view", async () => {
+    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});
+    await renderSection();
+    expect(scrolled).not.toHaveBeenCalled();
+    const editor = await edit("stranded");
+    expect(scrolled).toHaveBeenCalledExactlyOnceWith({ block: "nearest" });
+    expect(scrolled.mock.contexts[0]).toContainElement(
+      editor.getByRole("button", { name: "Save" }),
+    );
   });
 
   it("saves the selected projects and shows the new scope", async () => {

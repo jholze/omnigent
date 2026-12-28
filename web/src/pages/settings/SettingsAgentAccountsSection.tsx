@@ -1,9 +1,9 @@
 // Settings › Agent accounts: create a bot's account, and choose which of the owner's projects
 // it can reach. The token and webhook secret live only in this page's state until dismissed.
 
-import { type FormEvent, useId, useState } from "react";
+import { type FormEvent, useEffect, useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckIcon, CopyIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, TriangleAlertIcon } from "lucide-react";
 
 import { SettingsGroup } from "@/components/SettingsGroup";
 import { Badge } from "@/components/ui/badge";
@@ -56,7 +56,13 @@ function useOwnProjects() {
 function AccessChips({ account, projects }: { account: AgentAccount; projects: Project[] }) {
   if (account.project_ids === null) return <Badge variant="outline">Full owner access</Badge>;
   if (account.project_ids.length === 0) {
-    return <Badge variant="destructive">No access: its projects were deleted</Badge>;
+    // Red text on the destructive badge's red tint is too faint in dark themes.
+    return (
+      <Badge variant="outline" className="border-destructive">
+        <TriangleAlertIcon className="text-destructive" />
+        No access: its projects were deleted
+      </Badge>
+    );
   }
   const names = new Map(projects.map((project) => [project.id, project.name]));
   return account.project_ids.map((id) => (
@@ -127,6 +133,12 @@ function ProjectsEditor({
   const [error, setError] = useState<string | null>(null);
   const scoped = account.project_ids !== null;
 
+  const editorRef = useRef<HTMLDivElement>(null);
+  // Opened from a row low on a phone screen, it would otherwise start below the fold.
+  useEffect(() => {
+    editorRef.current?.scrollIntoView({ block: "nearest" });
+  }, []);
+
   async function save(projectIds: string[] | null) {
     setPending(true);
     setError(null);
@@ -163,7 +175,8 @@ function ProjectsEditor({
           <Button
             data-settings-row-action="confirmRemoveScope"
             variant="destructive"
-            className="max-md:min-h-11"
+            // The variant's red on its red tint is too faint in dark themes.
+            className="text-foreground max-md:min-h-11"
             onClick={() => void save(null)}
             loading={pending}
           >
@@ -174,7 +187,7 @@ function ProjectsEditor({
     );
   }
   return (
-    <div className="flex w-full flex-col gap-3">
+    <div ref={editorRef} className="flex w-full scroll-my-4 flex-col gap-3">
       {projects.length === 0 ? (
         <NoProjects />
       ) : (
