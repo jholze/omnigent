@@ -104,6 +104,11 @@ the scope answer `403 out_of_scope`. Out-of-scope sessions and projects answer
 An unscoped account (no `project_ids`) has the same rights as its owner across
 the whole server.
 
+In the web app, **Settings → Agent accounts** creates accounts and edits their
+projects. An empty selection can't be saved; giving a scoped account full owner
+access back takes a separate confirmation. The page shows only when the server
+has `OMNIGENT_CHAT_AGENT_SECRET`.
+
 ## MCP role preset
 
 `mcp_preset` limits which MCP tools the token can list and call: `lead`,
