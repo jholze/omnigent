@@ -18,6 +18,7 @@ import httpx
 from mcp.types import INTERNAL_ERROR, ElicitRequestParams, ElicitResult, ErrorData
 from mcp.types import Tool as McpToolDef
 
+from omnigent.chrome_devtools_mcp import server_session_id
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.server.feature_flags import host_tool_isolation_enabled, host_tools_isolated_for_spec
@@ -451,6 +452,8 @@ class RunnerMcpManager:
         self._specs: dict[str, _SpecEntry] = {}
         self._servers: dict[str, _SharedServerEntry] = {}
         self._lru: list[str] = []  # most-recent at end
+        # Servers owned by one session: outside the LRU, closed by release_session.
+        self._session_entries: dict[str, _SpecEntry] = {}
         self._lock = asyncio.Lock()
         # Hold strong refs to fire-and-forget eviction-close tasks so
         # the GC doesn't cancel them mid-flight (RUF006).
@@ -626,8 +629,7 @@ class RunnerMcpManager:
         spec_cwd, isolated = self._spec_stdio_cwd(spec)
         spec_hash = compute_spec_hash(configs, spec_cwd)
         async with self._lock:
-            self._ensure_entry(spec_hash, configs, spec_cwd, isolated=isolated)
-            self._touch(spec_hash)
+            self._acquire_entry(spec_hash, configs, spec_cwd, isolated=isolated)
 
     async def schemas_for(self, spec: AgentSpec) -> McpSchemasResult:
         """Resolve MCP schemas for *spec*; awaits any in-flight connect."""
@@ -637,8 +639,7 @@ class RunnerMcpManager:
         spec_cwd, isolated = self._spec_stdio_cwd(spec)
         spec_hash = compute_spec_hash(configs, spec_cwd)
         async with self._lock:
-            entry = self._ensure_entry(spec_hash, configs, spec_cwd, isolated=isolated)
-            self._touch(spec_hash)
+            entry = self._acquire_entry(spec_hash, configs, spec_cwd, isolated=isolated)
             refs = list(entry.servers.values())
             for ref in refs:
                 self._retain_server_ref(ref.entry)
@@ -714,8 +715,7 @@ class RunnerMcpManager:
         try:
             if "__" in tool_name:
                 async with self._lock:
-                    entry = self._ensure_entry(spec_hash, configs, spec_cwd, isolated=isolated)
-                    self._touch(spec_hash)
+                    entry = self._acquire_entry(spec_hash, configs, spec_cwd, isolated=isolated)
                     route_ref = self._resolve_tool_ref(entry, tool_name)
                     if route_ref is None:
                         raise RuntimeError(f"runner has no live MCP serving tool {tool_name!r}")
@@ -737,7 +737,7 @@ class RunnerMcpManager:
             else:
                 await self.schemas_for(spec)
                 async with self._lock:
-                    existing_entry = self._specs.get(spec_hash)
+                    existing_entry = self._find_entry(spec_hash, configs, spec_cwd)
                     route = (
                         None
                         if existing_entry is None
@@ -779,7 +779,7 @@ class RunnerMcpManager:
             return None
         spec_cwd, _isolated = self._spec_stdio_cwd(spec)
         spec_hash = compute_spec_hash(configs, spec_cwd)
-        entry = self._specs.get(spec_hash)
+        entry = self._find_entry(spec_hash, configs, spec_cwd)
         if entry is None:
             return None
         return self._resolve_tool_route_from_entry(entry, tool_name)
@@ -868,6 +868,13 @@ class RunnerMcpManager:
         route = self._resolve_tool_route(spec, tool_name)
         return None if route is None else route[0]
 
+    async def release_session(self, session_id: str) -> None:
+        """Close the servers that only *session_id* used, e.g. its Chrome."""
+        async with self._lock:
+            entry = self._session_entries.pop(session_id, None)
+            if entry is not None:
+                self._release_spec_entry(entry.spec_hash, entry)
+
     async def shutdown(self) -> None:
         """Best-effort close of every active MCP connection."""
         async with self._lock:
@@ -880,6 +887,7 @@ class RunnerMcpManager:
             for server in servers:
                 server.ref_count = 0
             self._specs.clear()
+            self._session_entries.clear()
             self._servers.clear()
             self._lru.clear()
             for task in connect_tasks:
@@ -911,6 +919,86 @@ class RunnerMcpManager:
             shutil.rmtree(self._isolated_cwd, ignore_errors=True)
             self._isolated_cwd = None
 
+    def _acquire_entry(
+        self,
+        spec_hash: str,
+        configs: list[MCPServerConfig],
+        spec_cwd: Path | None,
+        *,
+        isolated: bool,
+    ) -> _SpecEntry:
+        """Return the entry for *configs*, creating what is missing. Caller holds lock.
+
+        Only shared servers take a slot in the LRU pool. A session's own servers live in
+        ``_session_entries``, so many sessions neither lose their state nor evict others.
+        """
+        shared = [config for config in configs if server_session_id(config) is None]
+        if shared:
+            shared_hash = compute_spec_hash(shared, spec_cwd)
+            self._ensure_entry(shared_hash, shared, spec_cwd, isolated=isolated)
+            self._touch(shared_hash)
+        for config in configs:
+            session_id = server_session_id(config)
+            if session_id is None:
+                continue
+            owned = self._session_entries.setdefault(
+                session_id, _SpecEntry(spec_hash=f"session:{session_id}")
+            )
+            if config.name not in owned.servers:
+                self._add_server(owned, config, spec_cwd, isolated=isolated)
+        entry = self._find_entry(spec_hash, configs, spec_cwd)
+        assert entry is not None  # every part was just ensured
+        return entry
+
+    def _find_entry(
+        self, spec_hash: str, configs: list[MCPServerConfig], spec_cwd: Path | None
+    ) -> _SpecEntry | None:
+        """View over the live refs of *configs* in spec order; ``None`` if any is missing."""
+        shared = [config for config in configs if server_session_id(config) is None]
+        pooled = self._specs.get(compute_spec_hash(shared, spec_cwd)) if shared else None
+        view = _SpecEntry(spec_hash=spec_hash)
+        for config in configs:
+            session_id = server_session_id(config)
+            owner = pooled if session_id is None else self._session_entries.get(session_id)
+            ref = None if owner is None else owner.servers.get(config.name)
+            if ref is None:
+                return None
+            view.servers[config.name] = ref
+            view.server_hashes.add(ref.server_hash)
+        return view
+
+    def _add_server(
+        self, entry: _SpecEntry, cfg: MCPServerConfig, spec_cwd: Path | None, *, isolated: bool
+    ) -> None:
+        declared = cfg.cwd if cfg.transport == "stdio" else None
+        if declared and isolated:
+            server_cwd = self._isolated_declared_cwd(cfg.name, declared, spec_cwd)
+            declared = None if server_cwd == spec_cwd else declared
+        elif declared:
+            server_cwd = self._unisolated_declared_cwd(cfg.name, declared, spec_cwd)
+        else:
+            server_cwd = spec_cwd
+        checks_declared = bool(declared) and isolated
+        server_hash = compute_server_hash(cfg, server_cwd, isolated=checks_declared)
+        server = self._servers.get(server_hash)
+        if server is None:
+            server = _SharedServerEntry(
+                server_hash=server_hash,
+                config=cfg,
+                cwd=server_cwd,
+                isolated=isolated and not declared,
+                checks_declared_cwd=checks_declared,
+            )
+            self._servers[server_hash] = server
+        if server_hash not in entry.server_hashes:
+            server.ref_count += 1
+            entry.server_hashes.add(server_hash)
+        entry.servers[cfg.name] = _SpecServerRef(
+            config=cfg,
+            server_hash=server_hash,
+            entry=server,
+        )
+
     def _ensure_entry(
         self,
         spec_hash: str,
@@ -925,34 +1013,7 @@ class RunnerMcpManager:
             return entry
         entry = _SpecEntry(spec_hash=spec_hash)
         for cfg in configs:
-            declared = cfg.cwd if cfg.transport == "stdio" else None
-            if declared and isolated:
-                server_cwd = self._isolated_declared_cwd(cfg.name, declared, spec_cwd)
-                declared = None if server_cwd == spec_cwd else declared
-            elif declared:
-                server_cwd = self._unisolated_declared_cwd(cfg.name, declared, spec_cwd)
-            else:
-                server_cwd = spec_cwd
-            checks_declared = bool(declared) and isolated
-            server_hash = compute_server_hash(cfg, server_cwd, isolated=checks_declared)
-            server = self._servers.get(server_hash)
-            if server is None:
-                server = _SharedServerEntry(
-                    server_hash=server_hash,
-                    config=cfg,
-                    cwd=server_cwd,
-                    isolated=isolated and not declared,
-                    checks_declared_cwd=checks_declared,
-                )
-                self._servers[server_hash] = server
-            if server_hash not in entry.server_hashes:
-                server.ref_count += 1
-                entry.server_hashes.add(server_hash)
-            entry.servers[cfg.name] = _SpecServerRef(
-                config=cfg,
-                server_hash=server_hash,
-                entry=server,
-            )
+            self._add_server(entry, cfg, spec_cwd, isolated=isolated)
         self._specs[spec_hash] = entry
         self._lru.append(spec_hash)
         self._evict_if_needed()
@@ -1198,13 +1259,11 @@ class RunnerMcpManager:
     def status_snapshot(self) -> _JsonObject:
         """JSON-able view of pool state for introspection."""
         out_specs: list[_JsonObject] = []
-        for spec_hash in self._lru:
-            entry = self._specs.get(spec_hash)
-            if entry is None:
-                continue
+        pooled = [self._specs[spec_hash] for spec_hash in self._lru if spec_hash in self._specs]
+        for entry in [*pooled, *self._session_entries.values()]:
             out_specs.append(
                 {
-                    "spec_hash": spec_hash,
+                    "spec_hash": entry.spec_hash,
                     "servers": [
                         {
                             "name": s.config.name,

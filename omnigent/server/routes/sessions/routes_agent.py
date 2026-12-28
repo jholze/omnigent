@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
@@ -24,6 +25,7 @@ from omnigent.automations_availability import (
     SPACES_HEADER,
     USER_INBOX_HEADER,
 )
+from omnigent.chrome_devtools_mcp import SESSION_WORKSPACE_HEADER
 from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
@@ -517,6 +519,8 @@ def register_agent_routes(
             if await _factory_tools_on(request, conv, session_owner):
                 selection[FACTORY_MCP_SELECTION] = "1"
             selection_headers[MCP_SELECTION_HEADER] = json.dumps(selection)
+            if conv.workspace and not redacted:
+                selection_headers[SESSION_WORKSPACE_HEADER] = quote(conv.workspace)
         automations_available = getattr(request.app.state, "automations_available", None)
         if automations_available is not None:
             selection_headers[AUTOMATIONS_HEADER] = "1" if automations_available() else "0"

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from omnigent.chrome_devtools_mcp import CHROME_DEVTOOLS_SKILLS
 from omnigent.spec.skill_sources import (
     SkillSourceContext,
     _harness_family,
@@ -2057,6 +2058,7 @@ def test_framework_skill_cleanup_includes_all_shipped_framework_skills() -> None
         "save-workflow",
         "import-memory",
         "space",
+        *CHROME_DEVTOOLS_SKILLS,
         "orchestrator",
         "setup-project",
         *sorted(_ECC_ALWAYS_ON),
