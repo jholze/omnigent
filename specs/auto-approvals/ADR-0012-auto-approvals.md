@@ -128,6 +128,10 @@ Decision: one durable, server-side delivery path for every project member bot.
     `PATCH /v1/agent-accounts/{id}/callback-auth`. The server encrypts it at rest
     and omits the value from responses and logs. See
     [callback setup](../../docs/APPROVAL_POLICY.md#callback-setup-onboarding).
+    For an account created by `project_provision`, whoever runs the server may instead
+    leave URL and value in a `0600` file on its machine. A delegated orchestrator can
+    then register only that URL, and never sees the value. See
+    [provisioning](../../docs/agent-onboarding.md#callbacks).
 - Server-level extra target (optional, off unless env is set): `bot_push.targets` in server
   config with `type: grokbot_routine`, `url_env`, `key_env` (e.g. ROUTINE_WEBHOOK_URL/KEY), and a
   project filter — the old Rückkanal as a supported target without the shell script.
@@ -165,7 +169,7 @@ Decision: one durable, server-side delivery path for every project member bot.
 - AC-AAP-023 A replayed delivery outside the ±300 s window is rejected by the reference verifier; docs show receiver code.
 - AC-AAP-024 Redelivery of the same event × account keeps the same `X-Omnigent-Event-Id`; the mock receiver dedupes.
 - AC-AAP-025 `grokbot_routine` deliveries send `{session, ticket, message, event_id, event_type, project_id, link}` with Bearer auth; no model text.
-- AC-AAP-026 [CHANGED v0.47 2026-12-18: PR #248 moved the Bearer token to REST] MCP onboarding accepts `callback_url` and `callback_type` and rejects invalid URLs (FR-065). A human owner or admin sets `callback_auth` through the REST callback-auth route. MCP rejects that field. The token is encrypted at rest and omitted from responses and logs.
+- AC-AAP-026 [CHANGED v0.47 2026-12-18: PR #248 moved the Bearer token to REST] [CHANGED v0.48 2026-12-28: host-local file for provisioned accounts] MCP onboarding accepts `callback_url` and `callback_type` and rejects invalid URLs (FR-065). A human owner or admin sets `callback_auth` through the REST callback-auth route or, for an account created by `project_provision`, in a `0600` file on the server's machine that also names the only URL it may be sent to. MCP rejects that field. The token is encrypted at rest and omitted from responses and logs.
   ~~Onboarding accepts `callback_url`, `callback_type`, `callback_auth`; invalid URL rejected (FR-065); `callback_auth` encrypted at rest, never returned or logged.~~
 - AC-AAP-027 `session.result_ready` fires once when a session's final assistant message contains a RESULT block.
 - AC-AAP-028 Server-level `bot_push.targets` (grokbot_routine via env) delivers for matching projects and is inert when the env is unset.
@@ -173,7 +177,7 @@ Decision: one durable, server-side delivery path for every project member bot.
 - AC-AAP-030 With push failing or unconfigured, the escalation is still visible via `approvals_pending` (pull fallback).
 - AC-AAP-031 Outbox survives a server restart: pending rows are delivered after restart, no duplicates delivered as new event ids.
 
-- AC-AAP-032 [CHANGED v0.47 2026-12-18: PR #248 moved the Bearer token to REST] The MCP onboarding request accepts `callback_url` (validated as FR-065) and optional `events` subscriptions. Omission selects all events in section 3.7. For `grokbot_routine`, a human owner or admin also stores the Bearer token through REST.
+- AC-AAP-032 [CHANGED v0.47 2026-12-18: PR #248 moved the Bearer token to REST] [CHANGED v0.48 2026-12-28: host-local file for provisioned accounts] The MCP onboarding request accepts `callback_url` (validated as FR-065) and optional `events` subscriptions. Omission selects all events in section 3.7. For `grokbot_routine`, a human owner or admin also stores the Bearer token as in AC-AAP-026.
   ~~[NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] The MCP onboarding request accepts `callback_url` (validated as FR-065) and optional `events` subscriptions; omitted `events` means all events of 3.7. No other setup per bot or project is needed.~~
 - AC-AAP-033 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] On onboarding the server issues a per-account HMAC signing secret, returns it exactly once in the onboarding response, stores it only hashed/encrypted (or as ADR-0004 derivation input with `secret_version`), never logs or returns it again.
 - AC-AAP-034 [NEW v0.5 2026-12-07: Jens, onboarding covers webhook integration] MCP tool `bot_push_rotate_secret` rotates the secret (new value shown once, old one accepted only for a short overlap window); rotation is audited without the value.
@@ -244,3 +248,4 @@ Decision: one durable, server-side delivery path for every project member bot.
 | 0.45 | 2026-12-08 | 005 | Protected-write matching keeps the original resolved path and ADDS linked views: data-volume paths gain `/X` plus firmlink root spellings (`…/Data/private/etc/hosts` → `/etc/hosts` and `/private/etc/hosts`); `/System/**` alone is judged on the mapped views only for data-volume paths; `/var/db/**` and `/var/root/**` added to the default protected globs (0.46: not all of `/var`). `…/Data/private/etc/hosts` stays `r3.protected_path` deny under the default policy and a `R2: allow` project override; `…/Data/home/dev/x.txt` stays non-R3 | Review 1 blocker: the 0.43 strip replaced the path, so a firmlink alias downgraded a protected system write to R2 and a project override could auto-approve it | Spec |
 | 0.46 | 2026-12-08 | 001, 002, 005 | The default protected globs name `/var/db/**` and `/var/root/**` instead of `/var/**`; writes under the macOS temp dir (`/private/var/folders/…`) keep their 0.42 classes (R1 inside roots, R2 outside) | `/var/**` from 0.45 made every write in a `$TMPDIR` workspace R3 deny (found by Spec in the tester gate) | Spec |
 | 0.47 | 2026-12-18 | 026, 032 | Move `callback_auth` from MCP onboarding to a human-only REST route | Reduce exposure of the callback Bearer token | PR #248 |
+| 0.48 | 2026-12-28 | 026, 032 | A host-local file is a second way to set `callback_auth` for accounts created by `project_provision` (off by default). MCP still rejects the field, and a human still sets the value and its URL | Issue #260 lets a delegated orchestrator register routine callbacks | Issue #260; Spec review pending |

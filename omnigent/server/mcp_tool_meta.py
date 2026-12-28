@@ -15,7 +15,8 @@ TOOLSETS = ("core", "workspace", "admin", "automations", "onboarding", "chat", "
 _CORE = (
     "health info list_agents list_projects list_sessions get_session get_session_items "
     "create_session send_message interrupt_turn stop_session "
-    "get_elicitation answer_elicitation approvals_pending"
+    "get_elicitation answer_elicitation approvals_pending "
+    "send_feedback feedback_digest"
 )
 _WORKSPACE = (
     "list_hosts list_harnesses "
@@ -40,7 +41,8 @@ _AUTOMATIONS = (
 )
 _ONBOARDING = (
     "onboarding_get_guide onboarding_status onboarding_start onboarding_submit_answers "
-    "onboarding_review onboarding_approve onboarding_suspend onboarding_reset onboarding_import"
+    "onboarding_review onboarding_approve onboarding_suspend onboarding_reset onboarding_import "
+    "project_provision onboarding_delegate onboarding_register_callback"
 )
 _CHAT = (
     "chat_list_channels chat_read chat_post chat_open_dm chat_list_members "
@@ -73,7 +75,8 @@ READ_ONLY_TOOLS = _names(
     # Split read tools
     "session_files_read session_workspace_read session_github_read "
     "manage_session_read session_comments_list host_fs_read "
-    "project_read policy_read session_mcp_list session_access_read sharing_get"
+    "project_read policy_read session_mcp_list session_access_read sharing_get "
+    "feedback_digest"
 )
 
 # Reads that can return text chosen by users, agents, repositories, GitHub, or files,
@@ -85,7 +88,8 @@ UNTRUSTED_READ_TOOLS = _names(
     "session_access_read get_elicitation approvals_pending "
     "session_files_read session_workspace_read session_github_read "
     "session_comments_list host_fs_read project_read policy_read "
-    "automation_list automation_get automation_runs_list onboarding_status"
+    "automation_list automation_get automation_runs_list onboarding_status "
+    "feedback_digest"
 )
 
 # Reads limited to data of the server and its operator. Not fenced.
@@ -114,7 +118,7 @@ DESTRUCTIVE_TOOLS = _names(
     "session_comments_write project_write policy_write "
     "session_mcp_write session_access_write "
     "automation_delete stop_session onboarding_reset "
-    "onboarding_suspend bot_push_rotate_secret"
+    "onboarding_suspend onboarding_delegate bot_push_rotate_secret"
 )
 
 # Tools that reach beyond the server's own database: runners, hosts, GitHub,
@@ -124,11 +128,17 @@ OPEN_WORLD_TOOLS = _names(
     "session_workspace_read session_workspace_write "
     "session_github_read session_github_write "
     "host_fs_read host_fs_mkdir "
-    "bot_push_retry automation_run_now"
+    "bot_push_retry automation_run_now onboarding_register_callback"
 )
 
 # Never allowed for an agent token, so not advertised to one.
-AGENT_HIDDEN_TOOLS = frozenset({"onboarding_approve", "bot_push_rotate_secret"})
+AGENT_HIDDEN_TOOLS = _names(
+    "onboarding_approve bot_push_rotate_secret project_provision onboarding_delegate"
+)
+
+# Advertised and callable only while ``mcp_feedback`` is on. ``send_feedback`` is the
+# one write without ``confirm``: it only stores a redacted report.
+FEEDBACK_TOOLS = _names("send_feedback feedback_digest")
 
 # Role presets an owner can bind to an agent account (``mcp_preset``). ``admin`` is
 # the full agent catalog; ``observer`` is every read tool.
@@ -138,7 +148,7 @@ MCP_PRESETS = ("lead", "observer", "admin")
 _LEAD_WRITES = _names(
     "create_session send_message interrupt_turn stop_session answer_elicitation "
     "manage_session_write session_github_write session_comments_write "
-    "chat_post chat_open_dm chat_mark_read onboarding_submit_answers"
+    "chat_post chat_open_dm chat_mark_read onboarding_submit_answers send_feedback"
 )
 LEAD_TOOLS = (READ_ONLY_TOOLS - {"policy_read"}) | _LEAD_WRITES
 

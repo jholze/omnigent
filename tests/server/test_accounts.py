@@ -2311,11 +2311,11 @@ def test_assigning_a_username_drops_leftover_chats_and_shares(
 def test_memories_and_agents_do_not_reach_the_next_holder_of_a_username(
     accounts_app: TestClient, db_uri: str, path: str
 ) -> None:
-    """Memories end with the user; agents stay for sessions that use them, without an owner."""
+    """Memories and MCP feedback end with the user; agents stay for sessions, without an owner."""
     from sqlalchemy import select
     from sqlalchemy.orm import Session
 
-    from omnigent.db.db_models import SqlAgent, SqlMemory
+    from omnigent.db.db_models import SqlAgent, SqlMcpToolSignal, SqlMemory
     from omnigent.db.enum_codecs import encode_agent_kind, encode_memory_actor_type
     from omnigent.db.utils import get_or_create_engine
 
@@ -2334,6 +2334,18 @@ def test_memories_and_agents_do_not_reach_the_next_holder_of_a_username(
                     content="text",
                     created_at=1,
                     updated_at=1,
+                )
+            )
+            session.add(
+                SqlMcpToolSignal(
+                    id=str(number) * 32,
+                    created_at=1,
+                    kind="feedback",
+                    source="mcp_http",
+                    tool="general",
+                    principal_kind="user",
+                    owner_key=user_id,
+                    fingerprint="f",
                 )
             )
             session.add(
@@ -2361,6 +2373,7 @@ def test_memories_and_agents_do_not_reach_the_next_holder_of_a_username(
 
     with Session(get_or_create_engine(db_uri)) as session:
         assert session.scalars(select(SqlMemory.actor_id)).all() == ["admin"]
+        assert session.scalars(select(SqlMcpToolSignal.owner_key)).all() == ["admin"]
         owners = dict(
             session.execute(
                 select(SqlAgent.name, SqlAgent.created_by).where(SqlAgent.name.like("helper-%"))

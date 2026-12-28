@@ -31,6 +31,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy.orm import Session
+
 from omnigent.db.utils import now_epoch_us
 from omnigent.server.agent_onboarding_guide import (
     OnboardingGuide,
@@ -70,6 +72,17 @@ TOOL_NAMES = frozenset(
         "onboarding_import",
     }
 )
+# Offered only while ``provisioning.enabled`` is true (project_provisioning).
+PROVISIONING_TOOL_NAMES = frozenset(
+    {"project_provision", "onboarding_delegate", "onboarding_register_callback"}
+)
+# Audit actions that are also the stored state of a provisioned account.
+PROVISIONED = "provision"
+DELEGATED = "delegate"
+DELEGATION_REVOKED = "delegate_revoke"
+CALLBACK_TEST = "callback_test"
+# A delegate whose own onboarding has one of these states may not use its delegation.
+_DELEGATE_BLOCKED = frozenset({"suspended", "blocked", "access_failed"})
 WRITE_TOOLS = TOOL_NAMES - {"onboarding_get_guide", "onboarding_status"}
 CORE_WRITE_TOOLS = frozenset(
     {
@@ -128,6 +141,14 @@ class OnboardingService:
         self._guides_dir = guides_dir
         self._host_probe = host_probe or (lambda _owner: "unknown")
 
+    @property
+    def storage_location(self) -> str:
+        return self._store.storage_location
+
+    @property
+    def host_probe(self) -> Callable[[str], str]:
+        return self._host_probe
+
     def get_guide(self, caller: Caller, project_id: str) -> dict[str, Any]:
         """Return the guide for a project the caller may see."""
         self._require_project_visible(caller, project_id)
@@ -137,6 +158,9 @@ class OnboardingService:
         payload = guide_payload(guide, project_id, delta=delta)
         if record is not None:
             payload["status"] = record.status
+            draft = _draft_answers(record)
+            if draft:
+                payload["prefilled_answers"] = draft
         # Outside the guide file, so it does not change guide_hash.
         from omnigent.server.bot_push import CALLBACK_GUIDE
 
@@ -153,17 +177,63 @@ class OnboardingService:
         persist_refresh: bool = True,
     ) -> dict[str, Any]:
         """Read one record, advancing clocks and the access checks."""
+        from omnigent.server import project_provisioning
+
         account = self._target_account(caller, account_ref)
         self._require_can_read(caller, account, project_id)
         now = self._now(now_us)
         guide = self._guide(project_id)
         record = self._store.get(account.id, project_id)
         if record is None:
-            return self._absent(caller, account, project_id, guide, now)
-        changed = self._refresh(record, account, guide, now)
-        if changed and persist_refresh:
-            self._store.save(record)
-        return self._view(caller, account, record, guide)
+            payload = self._absent(caller, account, project_id, guide, now)
+        else:
+            changed = self._refresh(record, account, guide, now)
+            if changed and persist_refresh:
+                self._store.save(record)
+            payload = self._view(caller, account, record, guide)
+        if project_provisioning.enabled():
+            payload["verification"] = self._verification(account, project_id)
+        return payload
+
+    def _verification(self, account: AccountRef, project_id: str) -> list[dict[str, Any]]:
+        """What setup has to prove: scope, callback, connector, and a readable name."""
+        from omnigent.server import bot_push
+
+        scope: dict[str, Any] = {"name": "scope", "result": "ok"}
+        if not _exact_scope(account, project_id):
+            scope |= {"result": "scope_mismatch", "hint": "scope must be exactly this project"}
+        elif not self._store.project_owned(account.owner_id, project_id):
+            scope |= {"result": "project_missing", "hint": "the owner has no such project"}
+        connector: dict[str, Any] = {"name": "connector", "result": "ok"}
+        if account.last_seen_at is None:
+            connector |= {"result": "not_seen", "hint": "no /mcp call with this account's token"}
+        else:
+            connector["last_seen_at"] = account.last_seen_at
+        name = account.display_name.strip()
+        identity = {
+            "name": "identity",
+            "result": "ok" if name else "missing",
+            "display_name": name,
+        }
+        callback: dict[str, Any] = {"name": "callback", "result": "not_configured"}
+        pushes = bot_push.store_for(self._store.storage_location)
+        target = None if pushes is None else pushes.get_account(account.id)
+        if pushes is not None and target is not None and target.webhook_url:
+            from omnigent.server.agent_account_tokens import webhook_host
+            from omnigent.server.delegated_callbacks import delegated_callback
+
+            callback["host"] = webhook_host(target.webhook_url, allow_http=True)
+            delegated = delegated_callback(self._store, pushes, account)
+            if delegated is not None:
+                callback["set_by"] = delegated.setter_principal
+            tested = bot_push.last_test_ping(pushes, target)
+            if tested is None:
+                callback |= {"result": "not_tested", "hint": "no bot_push.test to this callback"}
+            elif tested.delivered_at is not None:
+                callback |= {"result": "ok", "tested_at": tested.delivered_at}
+            else:
+                callback |= {"result": "failed", "hint": tested.last_error_code or tested.status}
+        return [scope, callback, connector, identity]
 
     def start(
         self,
@@ -247,6 +317,7 @@ class OnboardingService:
         now = self._now(now_us)
         if guide_hash != guide.guide_hash:
             raise OnboardingError("guide_mismatch")
+        answers = {**_draft_answers(record), **answers}
         if contains_secret(answers):
             self._reject_secret(caller, account, record, guide, now)
         questions = (
@@ -274,7 +345,11 @@ class OnboardingService:
         }:
             raise OnboardingError("invalid_status")
         # Store the callback only once the record may take this submission.
-        push = self._apply_callback(account, _merge_callback(callback, answers))
+        push = self._apply_callback(
+            account,
+            _merge_callback(callback, answers),
+            keep_events=self._provisioned(record),
+        )
         if idempotent:
             view = self._view(caller, account, record, guide)
             view["idempotent"] = True
@@ -313,10 +388,18 @@ class OnboardingService:
         return view
 
     def _apply_callback(
-        self, account: AccountRef, callback: CallbackInput | None
+        self,
+        account: AccountRef,
+        callback: CallbackInput | None,
+        *,
+        keep_events: bool = False,
+        also: Callable[[Session, bool], None] | None = None,
     ) -> dict[str, Any] | None:
         """Validate and store a callback; issue the signing secret on first use.
 
+        :param keep_events: Omitted ``events`` keep the stored list instead of
+            subscribing to every default event.
+        :param also: See :meth:`BotPushStore.set_callback`.
         :returns: The bot-push view, with ``signing_secret`` only when issued now.
         """
         from omnigent.server import bot_push
@@ -344,6 +427,8 @@ class OnboardingService:
         current = store.get_account(account.id)
         if current is None or current.revoked:
             raise OnboardingError("not_found")
+        if events is None and keep_events:
+            events = current.push_events
         sealed = None
         if callback.auth:
             try:
@@ -356,6 +441,7 @@ class OnboardingService:
             callback_type=callback_type,
             callback_auth=sealed,
             push_events=events,
+            also=also,
         )
         if not updated:
             raise OnboardingError("not_found")
@@ -461,8 +547,13 @@ class OnboardingService:
         account_ref: str,
         project_id: str,
         now_us: int | None = None,
+        push_test: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Move ``awaiting_owner`` to ``active``. Agent tokens are forbidden."""
+        """Move ``awaiting_owner`` to ``active``. Agent tokens are forbidden.
+
+        A provisioned account becomes ``active`` only with a delivered
+        *push_test*; otherwise it goes to ``rework`` with a finding.
+        """
         account = self._require_account(account_ref, include_revoked=False)
         record = self._require_record(account.id, project_id)
         guide = self._guide(project_id)
@@ -476,6 +567,11 @@ class OnboardingService:
             return view
         if record.status != "awaiting_owner":
             raise OnboardingError("invalid_status")
+        if self._provisioned(record):
+            result = dict(push_test or {})
+            self._audit_push_test(caller, account, record, result, now)
+            if result.get("status") != "delivered":
+                return self._hold_for_callback(caller, account, record, guide, now, result)
         record.status = "active"
         record.approved_by = caller.principal_id
         record.updated_at = now
@@ -483,6 +579,74 @@ class OnboardingService:
         saved = self._store.save(record)
         self._audit(caller, saved, "approve", now, {})
         self._announce("onboarding.approved", account, saved)
+        return self._view(caller, account, saved, guide)
+
+    def needs_push_test(self, caller: Caller, *, account_ref: str, project_id: str) -> bool:
+        """Whether this approval has to send ``bot_push.test`` before it may succeed."""
+        account = self._require_account(account_ref, include_revoked=False)
+        record = self._require_record(account.id, project_id)
+        return (
+            _is_owner(caller, account)
+            and record.status == "awaiting_owner"
+            and self._provisioned(record)
+        )
+
+    def _provisioned(self, record: OnboardingRecord) -> bool:
+        """Whether ``project_provision`` created this account."""
+        return self._store.latest_audit(record.id, {PROVISIONED}) is not None
+
+    def _audit_push_test(
+        self,
+        caller: Caller,
+        account: AccountRef,
+        record: OnboardingRecord,
+        result: Mapping[str, Any],
+        now: int,
+    ) -> None:
+        self._audit(
+            caller,
+            record,
+            CALLBACK_TEST,
+            now,
+            {
+                **audit_identity(account),
+                **{
+                    key: result.get(key)
+                    for key in ("status", "reason", "http_code", "error_code", "event_id")
+                    if result.get(key) is not None
+                },
+            },
+        )
+
+    def _hold_for_callback(
+        self,
+        caller: Caller,
+        account: AccountRef,
+        record: OnboardingRecord,
+        guide: OnboardingGuide,
+        now: int,
+        result: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Refuse activation because the callback did not take ``bot_push.test``."""
+        cause = result.get("reason") or result.get("error_code") or "not_sent"
+        record.status = "rework"
+        record.findings = [
+            {
+                "code": CALLBACK_TEST,
+                "message": f"bot_push.test was not delivered: {cause}. Register a working "
+                "callback; the approval can then be repeated.",
+            }
+        ]
+        record.updated_at = now
+        saved = self._store.save(record)
+        self._audit(
+            caller,
+            saved,
+            "approve_held",
+            now,
+            {**audit_identity(account), "code": CALLBACK_TEST},
+        )
+        self._announce("onboarding.rework", account, saved)
         return self._view(caller, account, saved, guide)
 
     def suspend(
@@ -850,7 +1014,42 @@ class OnboardingService:
             if account.project_ids is not None and project_id not in account.project_ids:
                 raise OnboardingError("not_found")
             return
+        record = self._store.get(account.id, project_id)
+        if record is not None and self._delegated(caller, account, record):
+            return
         self._require_orchestrator(caller, account, project_id)
+
+    def _delegated(self, caller: Caller, account: AccountRef, record: OnboardingRecord) -> bool:
+        """Whether *caller* holds the owner's live delegation for this account.
+
+        Owner, scope and suspension are checked on every call, so a moved account
+        or a narrowed or suspended orchestrator loses the right at once.
+        """
+        agent = self._same_owner_agent(caller, account, record.project_id)
+        if agent is None or not _in_account_scope(account, record.project_id):
+            return False
+        if not scope_covers(agent, account):
+            return False
+        own = self._store.get(agent.id, record.project_id)
+        if own is not None and own.status in _DELEGATE_BLOCKED:
+            return False
+        entry = self._store.latest_audit(record.id, {DELEGATED, DELEGATION_REVOKED})
+        return (
+            entry is not None
+            and entry.action == DELEGATED
+            and entry.detail.get("orchestrator_id") == agent.id
+        )
+
+    def _same_owner_agent(
+        self, caller: Caller, account: AccountRef, project_id: str
+    ) -> AccountRef | None:
+        """The calling agent account, if it has the account's owner and reaches the project."""
+        if caller.kind != "agent_account":
+            return None
+        agent = self._store.account_by_principal(caller.principal_id)
+        if agent is None or agent.owner_id != account.owner_id:
+            return None
+        return agent if _in_account_scope(agent, project_id) else None
 
     def _require_project_visible(self, caller: Caller, project_id: str) -> None:
         if caller.kind == "agent_account":
@@ -925,6 +1124,7 @@ class OnboardingService:
         action: str,
         now: int,
         detail: dict[str, object],
+        supersedes: frozenset[str] = frozenset(),
     ) -> None:
         self._store.add_audit(
             record,
@@ -933,7 +1133,13 @@ class OnboardingService:
             actor_id=caller.principal_id,
             action=action,
             detail=detail,
+            supersedes=supersedes,
         )
+
+
+def _draft_answers(record: OnboardingRecord) -> dict[str, str]:
+    """Answers the project card filled in, until the bot submits its own."""
+    return dict(record.answers or {}) if record.answers_hash is None else {}
 
 
 def clock_allowed() -> bool:
@@ -1089,6 +1295,22 @@ def _in_account_scope(account: AccountRef, project_id: str) -> bool:
     return project_id in account.project_ids
 
 
+def scope_covers(agent: AccountRef, account: AccountRef) -> bool:
+    """Whether *agent* reaches every project that *account* reaches.
+
+    A callback gets the events of all of the account's projects, so setting it
+    needs access to each of them.
+    """
+    if agent.project_ids is None:
+        return True
+    return account.project_ids is not None and set(account.project_ids) <= set(agent.project_ids)
+
+
+def audit_identity(account: AccountRef) -> dict[str, object]:
+    """The bot and its owner, on every provisioning audit row."""
+    return {"principal_id": account.principal_id, "owner_id": account.owner_id}
+
+
 def _only_account_project(account: AccountRef) -> frozenset[str] | None:
     ids = account.project_ids
     if ids is not None and len(set(ids)) == 1:
@@ -1230,10 +1452,14 @@ async def call_onboarding_tool(
     """Run one onboarding tool, or :data:`NOT_ONBOARDING` when ``name`` is not one."""
     from omnigent.server.mcp_endpoint import ToolFailure, _preview
 
-    if name not in TOOL_NAMES:
+    if name not in TOOL_NAMES | PROVISIONING_TOOL_NAMES:
         return NOT_ONBOARDING
     if not onboarding_enabled(request):
         raise ToolFailure("not_found", code="not_found")
+    if name in PROVISIONING_TOOL_NAMES:
+        from omnigent.server.project_provisioning import call_provisioning_tool
+
+        return await call_provisioning_tool(request, auth_provider, name, args)
     if name in WRITE_TOOLS and args.get("confirm") is not True:
         body = {
             key: value
@@ -1241,21 +1467,28 @@ async def call_onboarding_tool(
             if key not in {"answers", "findings", "reason", "confirm"}
         }
         return _preview("ONBOARDING", f"/mcp/{name}", body)
+    push_test: dict[str, Any] | None = None
     try:
-        result = _dispatch(request, auth_provider, name, args)
+        if name == "onboarding_approve" and _service(request).needs_push_test(
+            _caller(request, auth_provider),
+            account_ref=_required_str(args, "account"),
+            project_id=_required_str(args, "project_id"),
+        ):
+            push_test = await _send_activation_ping(request, args)
+        result = _dispatch(request, auth_provider, name, args, push_test=push_test)
     except OnboardingError as exc:
         _logger.info("onboarding tool=%s code=%s", name, exc.code)
         raise ToolFailure(str(exc), code=exc.code) from None
-    if name == "onboarding_approve" and result.get("status") == "active":
+    if push_test is not None:
+        result["push_test"] = push_test
+    elif name == "onboarding_approve" and result.get("status") == "active":
         if not result.get("idempotent"):
             result["push_test"] = await _send_activation_ping(request, args)
     return result
 
 
 async def _send_activation_ping(request: Any, args: Mapping[str, Any]) -> dict[str, Any]:
-    """Send one signed ``bot_push.test`` to the newly active bot only (ADR-0012)."""
-    from omnigent.server import bot_push
-
+    """Send one signed ``bot_push.test`` to the approved bot only (ADR-0012)."""
     store = _store_for_request(request)
     account_ref = _text(args.get("account"))
     if store is None or account_ref is None:
@@ -1263,11 +1496,18 @@ async def _send_activation_ping(request: Any, args: Mapping[str, Any]) -> dict[s
     account = store.account_by_ref(account_ref, include_revoked=False)
     if account is None:
         return {"status": "skipped", "reason": "no_account"}
+    location_uri = store.storage_location
+    return await send_ping(account.id, location_uri)
+
+
+async def send_ping(account_id: str, location: str) -> dict[str, Any]:
+    """Send ``bot_push.test``; an unexpected error is a failed ping, not a failed call."""
+    from omnigent.server import bot_push
+
     try:
-        location_uri = store.storage_location
-        return await bot_push.send_test_ping(account.id, location=location_uri)
-    except Exception:  # the approval already happened; report, do not fail it
-        _logger.exception("bot_push test ping failed for account %s", account.id)
+        return await bot_push.send_test_ping(account_id, location=location)
+    except Exception:
+        _logger.exception("bot_push test ping failed for account %s", account_id)
         return {"status": "failed", "reason": "internal_error"}
 
 
@@ -1300,7 +1540,14 @@ def list_onboarding_resources() -> list[dict[str, str]]:
     ]
 
 
-def _dispatch(request: Any, auth_provider: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _dispatch(
+    request: Any,
+    auth_provider: Any,
+    name: str,
+    args: dict[str, Any],
+    *,
+    push_test: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     from omnigent.server.mcp_endpoint import read_only_requested
 
     service = _service(request)
@@ -1351,6 +1598,7 @@ def _dispatch(request: Any, auth_provider: Any, name: str, args: dict[str, Any])
             account_ref=_required_str(args, "account"),
             project_id=project_id,
             now_us=now_us,
+            push_test=push_test,
         )
     if name == "onboarding_suspend":
         return service.suspend(

@@ -391,9 +391,12 @@ def _payload(
     session_id: str | None,
     message: str,
     data: Mapping[str, Any],
+    callback: str | None = None,
 ) -> str:
+    """Encode an outbox row. ``target`` and ``callback`` stay here; they are not sent."""
     return json.dumps(
         {
+            **({"callback": callback} if callback else {}),
             "target": target,
             "event_type": event_type,
             "project_id": project_id,
@@ -733,6 +736,10 @@ def _build_request(
         return "account_revoked"
     if not account.webhook_url:
         return "no_callback"
+    # Queued before the account lost the project: its callback may be another's now.
+    project_id = envelope.get("project_id")
+    if project_id and account.project_ids is not None and project_id not in account.project_ids:
+        return "out_of_scope"
     if callback_url_rejected(account.webhook_url):
         return "callback_rejected"
     if (account.callback_type or OMNIGENT_SIGNED) == GROKBOT_ROUTINE:
@@ -834,6 +841,25 @@ def callback_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(follow_redirects=False, transport=_transport, trust_env=False)
 
 
+def callback_fingerprint(callback_type: str | None, url: str) -> str:
+    """Identify a callback target without storing its URL again."""
+    target = f"{callback_type or OMNIGENT_SIGNED}\0{url}"
+    return hashlib.sha256(target.encode()).hexdigest()[:16]
+
+
+def last_test_ping(store: BotPushStore, account: PushAccount) -> OutboxRow | None:
+    """The newest ``bot_push.test`` that went to the account's current callback."""
+    rows = store.list_deliveries(account_ids=[account.account_id], limit=1, event_type=TEST_EVENT)
+    if not rows:
+        return None
+    try:
+        tested = json.loads(rows[0].payload).get("callback")
+    except ValueError:
+        return None
+    current = callback_fingerprint(account.callback_type, account.webhook_url)
+    return rows[0] if tested == current else None
+
+
 async def send_test_ping(account_id: str, *, location: str | None = None) -> dict[str, Any]:
     """Send one signed ``bot_push.test`` to *account_id* only, without retries.
 
@@ -854,6 +880,7 @@ async def send_test_ping(account_id: str, *, location: str | None = None) -> dic
         session_id=None,
         message="test",
         data={"account_id": account_id, "handle": account.handle},
+        callback=callback_fingerprint(account.callback_type, account.webhook_url),
     )
     await asyncio.to_thread(
         store.enqueue,

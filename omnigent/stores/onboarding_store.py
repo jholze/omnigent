@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -40,6 +42,8 @@ class AccountRef:
     revoked: bool
     secret_version: int
     mcp_preset: str | None
+    display_name: str = ""
+    last_seen_at: int | None = None
 
 
 @dataclass
@@ -116,6 +120,19 @@ class OnboardingStore:
             ).scalars()
             return tuple(_to_record(row) for row in rows)
 
+    def list_for_project(self, project_id: str) -> tuple[OnboardingRecord, ...]:
+        """Return every onboarding row of *project_id* in this workspace."""
+        with self._session("list_project_onboarding") as session:
+            rows = session.execute(
+                select(SqlAgentOnboarding)
+                .where(
+                    SqlAgentOnboarding.workspace_id == current_workspace_id(),
+                    SqlAgentOnboarding.project_id == project_id,
+                )
+                .order_by(SqlAgentOnboarding.opened_at, SqlAgentOnboarding.id)
+            ).scalars()
+            return tuple(_to_record(row) for row in rows)
+
     def save(self, record: OnboardingRecord) -> OnboardingRecord:
         """Insert or update *record*. A duplicate account/project returns the existing row."""
 
@@ -160,25 +177,34 @@ class OnboardingStore:
         actor_id: str,
         action: str,
         detail: dict[str, object],
+        supersedes: Collection[str] = (),
     ) -> None:
-        """Append one audit row. *detail* must not contain answer text or secrets."""
+        """Append one audit row in its own transaction. See :func:`append_audit`."""
 
         def _write(session: Session) -> None:
-            session.add(
-                SqlAgentOnboardingAudit(
-                    id=uuid.uuid4().hex,
-                    onboarding_id=record.id,
-                    at=at,
-                    actor_kind=actor_kind,
-                    actor_id=actor_id,
-                    action=action,
-                    status_after=record.status,
-                    guide_hash=record.guide_hash,
-                    detail_json=json.dumps(detail, separators=(",", ":"), sort_keys=True),
-                )
+            append_audit(
+                session,
+                record,
+                at=at,
+                actor_kind=actor_kind,
+                actor_id=actor_id,
+                action=action,
+                detail=detail,
+                supersedes=supersedes,
             )
 
         run_write_transaction(self._session_immediate, "audit_agent_onboarding", _write)
+
+    def latest_audit(self, onboarding_id: str, actions: Collection[str]) -> AuditEntry | None:
+        """The newest audit row of *onboarding_id* with one of *actions*."""
+        with self._session("latest_agent_onboarding_audit") as session:
+            row = session.execute(
+                select(SqlAgentOnboardingAudit)
+                .where(*_audit_filter(onboarding_id, actions))
+                .order_by(SqlAgentOnboardingAudit.at.desc(), SqlAgentOnboardingAudit.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            return None if row is None else _to_audit(row)
 
     def audits(self, onboarding_id: str) -> tuple[AuditEntry, ...]:
         """Return audit rows for one onboarding id, oldest first."""
@@ -207,6 +233,58 @@ class OnboardingStore:
                     return _to_account(row)
         return None
 
+    def latest_callback_audit(
+        self, account_id: str, *, action: str, fingerprint: str
+    ) -> tuple[OnboardingRecord, AuditEntry] | None:
+        """The newest *action* row that stored the callback with *fingerprint*.
+
+        Rows about other callbacks are skipped, so later calls cannot hide it.
+        """
+        with self._session("latest_account_onboarding_audit") as session:
+            row = session.execute(
+                select(SqlAgentOnboarding, SqlAgentOnboardingAudit)
+                .join(
+                    SqlAgentOnboardingAudit,
+                    (SqlAgentOnboardingAudit.workspace_id == SqlAgentOnboarding.workspace_id)
+                    & (SqlAgentOnboardingAudit.onboarding_id == SqlAgentOnboarding.id),
+                )
+                .where(
+                    SqlAgentOnboarding.workspace_id == current_workspace_id(),
+                    SqlAgentOnboarding.account_id == account_id,
+                    SqlAgentOnboardingAudit.action == action,
+                    SqlAgentOnboardingAudit.detail_json.contains(
+                        f'"callback":"{fingerprint}"', autoescape=True
+                    ),
+                )
+                .order_by(SqlAgentOnboardingAudit.at.desc(), SqlAgentOnboardingAudit.id.desc())
+                .limit(1)
+            ).one_or_none()
+            return None if row is None else (_to_record(row[0]), _to_audit(row[1]))
+
+    def accounts_of_owner(self, owner_id: str) -> tuple[AccountRef, ...]:
+        """Return the live agent accounts of *owner_id*."""
+        with self._session("list_owner_onboarding_accounts") as session:
+            rows = session.execute(
+                select(SqlChatAgentAccount).where(
+                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                    SqlChatAgentAccount.owner_id == owner_id,
+                    SqlChatAgentAccount.revoked_at.is_(None),
+                )
+            ).scalars()
+            return tuple(_to_account(row) for row in rows)
+
+    def account_by_id(self, account_id: str) -> AccountRef | None:
+        """Resolve a live account by id only, so a handle that looks like an id cannot match."""
+        with self._session("get_onboarding_account_id") as session:
+            row = session.execute(
+                select(SqlChatAgentAccount).where(
+                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                    SqlChatAgentAccount.id == account_id,
+                    SqlChatAgentAccount.revoked_at.is_(None),
+                )
+            ).scalar_one_or_none()
+            return None if row is None else _to_account(row)
+
     def project_owned(self, user_id: str, project_id: str) -> bool:
         """Whether *user_id* owns *project_id* in this workspace."""
         with self._session("onboarding_project_owned") as session:
@@ -230,6 +308,52 @@ class OnboardingStore:
                 )
             ).scalar_one_or_none()
             return _to_account(row) if row is not None else None
+
+
+def append_audit(
+    session: Session,
+    record: OnboardingRecord,
+    *,
+    at: int,
+    actor_kind: str,
+    actor_id: str,
+    action: str,
+    detail: dict[str, object],
+    supersedes: Collection[str] = (),
+) -> None:
+    """Add one audit row to *session*. *detail* must not contain answer text or secrets.
+
+    :param supersedes: Actions this row must sort after, whatever the clock
+        says, because the newest one is read as the state.
+    """
+    latest = None
+    if supersedes:
+        latest = session.scalar(
+            select(func.max(SqlAgentOnboardingAudit.at)).where(
+                *_audit_filter(record.id, supersedes)
+            )
+        )
+    session.add(
+        SqlAgentOnboardingAudit(
+            id=uuid.uuid4().hex,
+            onboarding_id=record.id,
+            at=at if latest is None else max(at, latest + 1),
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            action=action,
+            status_after=record.status,
+            guide_hash=record.guide_hash,
+            detail_json=json.dumps(detail, separators=(",", ":"), sort_keys=True),
+        )
+    )
+
+
+def _audit_filter(onboarding_id: str, actions: Collection[str]) -> tuple[Any, ...]:
+    return (
+        SqlAgentOnboardingAudit.workspace_id == current_workspace_id(),
+        SqlAgentOnboardingAudit.onboarding_id == onboarding_id,
+        SqlAgentOnboardingAudit.action.in_(sorted(actions)),
+    )
 
 
 def _one(session: Session, account_id: str, project_id: str) -> SqlAgentOnboarding | None:
@@ -321,6 +445,8 @@ def _to_account(row: SqlChatAgentAccount) -> AccountRef:
         revoked=row.revoked_at is not None,
         secret_version=row.secret_version,
         mcp_preset=row.mcp_preset,
+        display_name=row.display_name,
+        last_seen_at=row.last_seen_at,
     )
 
 

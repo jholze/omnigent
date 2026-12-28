@@ -36,6 +36,7 @@ from omnigent.db.db_models import (
     SqlGoogleIdentityLink,
     SqlHost,
     SqlInboxItem,
+    SqlMcpToolSignal,
     SqlMemory,
     SqlPreference,
     SqlProject,
@@ -283,6 +284,12 @@ def _release_username(session: Session, user_id: str) -> None:
     another backend are not reached.
     """
     drop_access_by_name(session, user_id)
+    session.execute(
+        delete(SqlMcpToolSignal).where(
+            SqlMcpToolSignal.workspace_id == current_workspace_id(),
+            SqlMcpToolSignal.owner_key == user_id,
+        )
+    )
     session.execute(
         delete(SqlMemory).where(
             SqlMemory.workspace_id == current_workspace_id(),

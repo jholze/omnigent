@@ -132,6 +132,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    MCP_FEEDBACK = "mcp_feedback"
 
 
 class FeatureIntent(StrEnum):
@@ -172,6 +173,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.CHILD_QUESTIONS_TO_PARENT,
         description="Offer informational child questions to their parent agent for 60 seconds",
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MCP_FEEDBACK,
+        description=(
+            "Record failed and unconfirmed /mcp tool calls and agent feedback locally, "
+            "and deliver a weekly digest of the top issues"
+        ),
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,

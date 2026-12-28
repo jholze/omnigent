@@ -143,6 +143,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `automation_delete` | `DELETE /v1/scheduled-tasks/{id}`. The preview's `will_lose` names the task and its run history; sessions its runs created stay. Dry-run unless `confirm` is true |
 | `automation_run_now` | `POST /v1/scheduled-tasks/{id}/run`, also for a paused task. Returns the 202 payload. Dry-run unless `confirm` is true |
 | `automation_runs_list` | `GET /v1/scheduled-tasks/{id}/runs`. `limit` 1–100 (default 20) and `after` (the previous page's `next_cursor`) |
+| `send_feedback`, `feedback_digest` | Only with the `mcp_feedback` feature. See [Agent feedback](#agent-feedback) |
 
 **Hidden aliases (backward-compat):** The 11 old mixed-action names (`session_files`,
 `session_workspace`, `session_github`, `manage_session`, `session_comments`, `host_fs`,
@@ -168,12 +169,12 @@ URL, so this saves tokens but is not a restriction.
 
 | Consumer | URL | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 21,413 | 5,353 | 61 % |
-| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,607 | 5,151 | 62 % |
-| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 20,304 | 5,076 | 63 % |
-| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 83 % |
-| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,794 | 2,698 | 80 % |
-| Full admin (default) | `/mcp` | 67 | 54,671 | 13,667 | - |
+| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 21,413 | 5,353 | 63 % |
+| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,607 | 5,151 | 64 % |
+| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 20,304 | 5,076 | 65 % |
+| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 84 % |
+| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,794 | 2,698 | 81 % |
+| Full admin (default) | `/mcp` | 70 | 57,602 | 14,400 | - |
 
 **Role presets on the token.** The owner binds a preset to an agent account, and
 the server enforces it for every request with that `ogc_` token. The bot connects
@@ -181,11 +182,11 @@ to plain `/mcp`.
 
 | Preset | Allows | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,815 | 8,953 | 34 % |
-| `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 62 % |
-| `admin` | The full catalog of an agent account | 65 | 53,438 | 13,359 | 2 % |
+| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,815 | 8,953 | 38 % |
+| `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 64 % |
+| `admin` | The full catalog of an agent account | 66 | 54,357 | 13,589 | 6 % |
 
-Sizes are the compact JSON of the tool list with all features on and protocol
+Sizes are the compact JSON of the tool list with all features except `mcp_feedback` (and with `provisioning`) on and protocol
 `2025-11-25`, without the output schemas of the tools under
 [Structured results](#structured-results); tokens are bytes divided by 4.
 `tests/server/test_mcp_tool_budget.py` fails when a catalog grows past its limit.
@@ -204,8 +205,8 @@ second limit for the size with them:
 | `?toolsets=core` | 2,698 | 4,089 | 52 % |
 | `lead` preset | 8,953 | 11,423 | 28 % |
 | `observer` preset | 5,172 | 7,148 | 38 % |
-| `admin` preset | 13,359 | 16,235 | 22 % |
-| `/mcp` | 13,667 | 16,642 | 22 % |
+| `admin` preset | 13,589 | 16,465 | 21 % |
+| `/mcp` | 14,400 | 17,375 | 21 % |
 
 ```bash
 # New account. The admin CLI takes --mcp-preset lead.
@@ -905,6 +906,31 @@ the default `text` until then. The default also means that `session_workspace_re
 or `diff` no longer sends the `structuredContent` it had before; its text block still decodes to
 the exact content.
 
+### Agent feedback
+
+With the `mcp_feedback` feature on (`OMNIGENT_FEATURES=mcp_feedback`, off by default), the server
+collects what goes wrong for agents on `/mcp` and turns it into a weekly list of fixes. Everything
+stays in the server's own database. Successful calls are never stored.
+
+* `send_feedback` reports friction: `tool`, `tried`, `happened`, and optional `severity` (`low`, `medium`, `high`, `blocker`), `suggestion`, and `session_id`. It writes at once, without `confirm`, and returns `{"id": …, "recorded": true}`. Each caller can send 20 reports a day. A `session_id` the caller cannot read is dropped.
+* Every tool accepts an optional `intent`, a string of at most 200 characters that says why it is called. It never reaches a route, and it is stored only with a failed call, an unconfirmed dry run, or a report.
+* Failed calls are recorded, also refused and rate-limited ones, unknown tool names, and watched turns that failed. The same failure of one caller is stored at most once a minute.
+* A dry run without a `confirm: true` call to the same tool within 10 minutes is recorded as `dry_run_only`, each repeated one too. Waiting dry runs are kept in memory, so a restart drops them.
+* `feedback_digest` (`days` 1–30, default 7) and `GET /v1/mcp-feedback/digest?days=7` return the top 10 groups with count, agents, first and last time, two samples, and a fix hint. A person sees their own calls, those of their bots, and `sys_*` tool errors from their sessions. A bot sees only its own calls.
+* Once a week, each owner with rows gets the digest as a new revision of their "MCP Feedback" space and as an Inbox card, where these features are on. The check runs after an `/mcp` call, at most once an hour. If one of the two fails, only that one is tried again. Rows older than 30 days are deleted then.
+
+Stored rows have the names of declared arguments, never their values, and only tool names that
+Omnigent ships. Tokens, emails, URLs, paths, ids, and argument values are replaced in every text.
+Each word with a slash counts as a path, so "and/or" is lost too, and so may be up to four words
+after a file path. `Authorization` and `Cookie` headers lose their whole value. Only the first 4,000 characters of
+a text are read. An `observer` token and `?read_only=true` store
+nothing, so their failures are not recorded; they can read the digest. A `lead` can use both tools.
+Deleting a user deletes the rows of that user and their bots.
+
+The feature adds about 2,150 tokens to the full `tools/list`, most of it for `intent`. The sizes
+[above](#toolset-profiles-and-role-presets) are without it. While it is off, `tools/list` and all
+calls are as before, and `intent` is refused as an unknown argument.
+
 ### Untrusted content
 
 Some read tools return text that other people, agents, repositories, or files wrote. That text can contain instructions meant for the calling model. A successful result of these tools has its text block wrapped as untrusted data, on every protocol version:
@@ -913,6 +939,7 @@ Some read tools return text that other people, agents, repositories, or files wr
 * Files and code: `session_files_read`, `session_workspace_read`, `session_github_read`, `host_fs_read`
 * Agents, hosts, and settings: `list_agents`, `list_hosts`, `list_skills`, `list_projects`, `project_read`, `policy_read`
 * Automations and onboarding: `automation_list`, `automation_get`, `automation_runs_list`, `onboarding_status`
+* Agent feedback: `feedback_digest`
 * Chat: `chat_read`, `chat_unread`, `chat_list_channels`, `chat_list_members`
 
 Names count as such text too: a session title, a working-directory label, or a project name is stored as written and can contain an instruction.
@@ -937,11 +964,15 @@ Errors, dry-run previews, and the results of write tools are not fenced, althoug
 
 In the code, every read-only tool is in exactly one of `UNTRUSTED_READ_TOOLS`, `SERVER_READ_TOOLS`, and `OPERATOR_GUIDE_TOOLS` (`omnigent/server/mcp_tool_meta.py`). A test fails for a new read tool that is in none of them.
 
+### Provisioning projects and bots
+
+With `provisioning.enabled: true` in the server config (off by default) and `agent_onboarding` on, the `onboarding` toolset has three more tools: `project_provision`, `onboarding_delegate`, and `onboarding_register_callback`. They create a project with its scoped bot accounts from one card. No tool result contains a token or signing secret. See [Provision a project and its bots](agent-onboarding.md#provision-a-project-and-its-bots).
+
 ### Agent accounts and team chat
 
 When `team_chat` is enabled, seven chat tools are added to the catalog the caller already sees. An agent-account token (`ogc_` plus 32 bytes of randomness, stored only as HMAC-SHA256 with `OMNIGENT_CHAT_AGENT_SECRET`) authenticates from outside the process only on `POST /mcp` and `/v1/chat/*`. Other paths are 401, including when the client sends `X-MCP-Inprocess` (FR-066, FR-101). Without the secret, creating an account is 503 `agent_accounts_unconfigured`.
 
-Agent accounts run through their owner’s route permissions and any account-specific restrictions. The catalog hides the human-only `onboarding_approve` and `bot_push_rotate_secret` tools from agent accounts. Project-scoped accounts can access resources in their own project and receive `403 out_of_scope` for owner-wide operations such as automations. Use `tools/list` with the account’s own token to see its catalog. In-process `/v1` calls from a tool set `mcp_inprocess` on the ASGI scope only, authenticate as the owner, and record the actor as `agent:<uuid>`. That lookup runs on every call. A deleted or deactivated owner is 401 and the call does nothing (FR-102). A missing users row is inactive only in accounts and OIDC mode; header and single-user servers have no such row, so the token still authenticates. Humans still create, rotate, and revoke accounts.
+Agent accounts run through their owner’s route permissions and any account-specific restrictions. The catalog hides the human-only `onboarding_approve`, `bot_push_rotate_secret`, `project_provision`, and `onboarding_delegate` tools from agent accounts. Project-scoped accounts can access resources in their own project and receive `403 out_of_scope` for owner-wide operations such as automations. Use `tools/list` with the account’s own token to see its catalog. In-process `/v1` calls from a tool set `mcp_inprocess` on the ASGI scope only, authenticate as the owner, and record the actor as `agent:<uuid>`. That lookup runs on every call. A deleted or deactivated owner is 401 and the call does nothing (FR-102). A missing users row is inactive only in accounts and OIDC mode; header and single-user servers have no such row, so the token still authenticates. Humans still create, rotate, and revoke accounts.
 
 The chat tools keep these titles and annotations (FR-093). `openWorldHint` is false on all seven. `title` is also `annotations.title`.
 

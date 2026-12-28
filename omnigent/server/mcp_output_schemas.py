@@ -151,6 +151,23 @@ OUTPUT_SCHEMAS: dict[str, _Schema] = {
             "elicitation_id session_id",
         )
     ),
+    # core, while mcp_feedback is on
+    "send_feedback": _result(_types("string", "id") | _types("boolean", "recorded"), "recorded"),
+    "feedback_digest": _result(
+        _types("integer", "window_days generated_at total_signals")
+        | {
+            "groups": _array(
+                _object(
+                    _types("string", "tool kind rule fix_hint")
+                    | _nullable("string", "error_code")
+                    | _types("integer", "count weight first_seen last_seen")
+                    | _types("array", "agents samples"),
+                    "tool kind count fix_hint",
+                )
+            )
+        },
+        "groups",
+    ),
     # workspace, discovery reads only
     "list_hosts": _result(
         {

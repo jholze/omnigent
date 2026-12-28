@@ -21480,7 +21480,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
+        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
         "operationId": "update_agent_account_scope_v1_agent_accounts__account_id__patch",
         "parameters": [
           {
@@ -22473,7 +22473,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
+        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
         "operationId": "update_agent_account_scope_v1_chat_agent_accounts__account_id__patch",
         "parameters": [
           {
@@ -25694,6 +25694,48 @@
         "tags": [
           "main_session"
         ]
+      }
+    },
+    "/v1/mcp-feedback/digest": {
+      "get": {
+        "operationId": "get_digest_v1_mcp_feedback_digest_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 7,
+              "title": "Days",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Digest V1 Mcp Feedback Digest Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Digest"
       }
     },
     "/v1/mcp/{service_id}": {

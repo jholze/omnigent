@@ -235,6 +235,9 @@ jobs:
         run: pnpm --filter web run type-check
       - name: Unit tests (vitest run)
         env:
+          # Date and number assertions use US English on every runner.
+          LC_ALL: en_US.UTF-8
+          LANG: en_US.UTF-8
           # Node 26 turns on a global localStorage that stays undefined unless
           # --localstorage-file is set, and that getter shadows jsdom. Upstream
           # web CI is Node 22 and does not do this. Disable it so tests call

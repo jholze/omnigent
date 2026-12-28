@@ -686,7 +686,7 @@ Projects, automations, saved workflows, preferences, chats, and the memories
 stored in this database move with their user. Agent accounts of the moved
 users are revoked; their owners create new ones after the switch, with a new
 handle, because a revoked agent account keeps its handle. Connections such as
-GitHub are removed, so users connect them again.
+GitHub are removed, so users connect them again. Recorded MCP feedback moves too.
 
 Device and CLI sign-ins end, and MCP event subscriptions are removed. With
 `--force`, when both users have the same preference, memory, or Inbox item,

@@ -30,6 +30,11 @@ from typing import Any
 
 import click
 
+from omnigent.server.bot_credentials import (
+    DEFAULT_DIRECTORY,
+    credentials_path,
+    write_credentials,
+)
 from omnigent.server.mcp_tool_meta import MCP_PRESETS
 
 _SECRET_ENV = "OMNIGENT_CHAT_AGENT_SECRET"
@@ -157,13 +162,6 @@ def _require_owner(uri: str, owner_id: str) -> None:
         raise click.ClickException(f"owner {owner_id!r} is not a live user")
 
 
-def _write_credentials(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh)
-
-
 def _omnigent_error(exc: Exception) -> click.ClickException:
     return click.ClickException(str(exc))
 
@@ -277,9 +275,7 @@ def register_admin_commands(cli: click.Group) -> None:
         webhook = (webhook_url or "").strip()
         if webhook and webhook_url_rejected(webhook):
             raise click.ClickException("webhook_url is invalid")
-        target = Path(
-            out_path or f"~/.local/share/omnigent-bots/{handle}.credentials"
-        ).expanduser()
+        target = Path(out_path or credentials_path(Path(DEFAULT_DIRECTORY), handle)).expanduser()
         if target.exists():
             raise click.ClickException(f"{target} already exists; refusing to overwrite.")
         _require_owner(uri, owner_id)
@@ -334,7 +330,7 @@ def register_admin_commands(cli: click.Group) -> None:
             "webhook_secret": derive_webhook_secret(account.id, account.secret_version),
         }
         try:
-            _write_credentials(target, payload)
+            write_credentials(target, payload)
         except OSError as exc:
             # The account exists but nobody has its token: revoke it so no
             # orphaned credential stays live.

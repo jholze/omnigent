@@ -37,6 +37,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 | Automation tools | `automation_create/list/get/update/delete/run_now/runs_list` over `/v1/scheduled-tasks`; listed only when `/v1/scheduled-tasks` is mounted and enabled for the caller | (requires automations enabled on the server) | [docs/mcp.md](mcp.md) |
 | Session nesting | `parent_session_id` on `create_session`; result queued in parent inbox | — | [docs/mcp.md](mcp.md#sub-agent-additions-fork) |
 | Progress streaming | `send_message` with `wait: true` sends `notifications/progress` over SSE until the turn ends, then the result; messages have only status, seconds, and counters | `Accept: text/event-stream` plus `_meta.progressToken` on the call | [docs/mcp.md](mcp.md#progress-while-send_message-waits) |
+| Agent feedback | Records failed and never-confirmed `/mcp` calls and `send_feedback` reports locally, and gives each owner a weekly digest with fix hints (Space and Inbox card, `feedback_digest`, `GET /v1/mcp-feedback/digest`) | `OMNIGENT_FEATURES=mcp_feedback` (off by default) | [docs/mcp.md](mcp.md#agent-feedback) |
 | Stall field | `list_sessions` rows include `stalled` boolean | — | [docs/mcp.md](mcp.md#stall-detection) |
 
 ### Agent accounts and admin
@@ -77,6 +78,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 | Feature | What it adds | Flag / Env / CLI | Reference |
 |---|---|---|---|
 | MCP agent onboarding | Guided questionnaire (`onboarding_*` MCP tools); states: `invited` → `submitted` → `awaiting_owner` → `active` (or `rework`/`blocked`); guide lookup: `OMNIGENT_ONBOARDING_GUIDES_DIR/<id>.yaml` → `~/dev/omnigent-agents/<id>/onboarding.yaml` → bundled default; write tools refused until `active` | `OMNIGENT_FEATURES=agent_onboarding`, `OMNIGENT_ONBOARDING_GUIDES_DIR`, `OMNIGENT_ONBOARDING_ORCHESTRATOR_HANDLES`, `OMNIGENT_ONBOARDING_ALLOW_CLOCK` (allow `now_us` for testing) | [docs/agent-onboarding.md](agent-onboarding.md) |
+| Project and bot provisioning | One owner-approved card creates a project, its project-scoped agent accounts, and pre-filled onboarding (`project_provision`); secrets go to `0600` files on the server; an orchestrator bot can be delegated to register callbacks (`onboarding_delegate`, `onboarding_register_callback`); approval needs a delivered `bot_push.test` | `provisioning.enabled`, `provisioning.credentials_dir` in the server config (off by default) | [docs/agent-onboarding.md](agent-onboarding.md#provision-a-project-and-its-bots) |
 
 ### Model routing
 

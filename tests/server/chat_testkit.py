@@ -32,6 +32,7 @@ from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store import ProjectStore
 
 ANNA = "anna@bloopark.de"
 JENS = "jens@bloopark.de"
@@ -51,7 +52,18 @@ def headers_for(user: str | None = None, token: str | None = None) -> dict[str, 
     return headers
 
 
-def build_chat_app(db_uri: str, tmp_path: Path) -> FastAPI:
+def enable_provisioning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Turn ``project_provision`` on in a config of this test; return its credentials directory."""
+    directory = tmp_path / "bot-credentials"
+    config = tmp_path / "provisioning-config.yaml"
+    config.write_text(f"provisioning:\n  enabled: true\n  credentials_dir: {directory}\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+    return directory
+
+
+def build_chat_app(
+    db_uri: str, tmp_path: Path, *, project_store: ProjectStore | None = None
+) -> FastAPI:
     """App with header auth. Feature flags come from ``OMNIGENT_FEATURES``."""
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -61,6 +73,7 @@ def build_chat_app(db_uri: str, tmp_path: Path) -> FastAPI:
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         permission_store=SqlAlchemyPermissionStore(db_uri),
+        project_store=project_store,
         auth_provider=UnifiedAuthProvider(source="header"),
     )
 

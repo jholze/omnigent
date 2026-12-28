@@ -14,8 +14,10 @@ from omnigent.server.agent_onboarding import onboarding_tool_definitions
 from omnigent.server.mcp_chat import chat_tool_definitions
 from omnigent.server.mcp_endpoint import tool_definitions
 from omnigent.server.mcp_extensions import automation_tool_definitions, bot_push_tool_definitions
+from omnigent.server.mcp_feedback import feedback_tool_definitions
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_untrusted import untrusted_tool_text
+from omnigent.server.project_provisioning import provisioning_tool_definitions
 from tests.server.chat_testkit import (
     ANNA,
     JENS,
@@ -101,11 +103,14 @@ def test_a_tool_without_confirm_counts_as_a_read_tool() -> None:
         *automation_tool_definitions(),
         *bot_push_tool_definitions(),
         *onboarding_tool_definitions(),
+        *provisioning_tool_definitions(),
         *chat_tool_definitions(),
+        *feedback_tool_definitions(),
     ]
     assert {tool["name"] for tool in tools} == set(mcp_tool_meta.TOOLSET_BY_TOOL)
     reads = {tool["name"] for tool in tools if "confirm" not in tool["inputSchema"]["properties"]}
-    assert reads == mcp_tool_meta.READ_ONLY_TOOLS
+    # send_feedback is the one write without confirm.
+    assert reads - {"send_feedback"} == mcp_tool_meta.READ_ONLY_TOOLS
 
 
 def test_every_read_tool_has_exactly_one_trust_classification() -> None:
@@ -116,7 +121,8 @@ def test_every_read_tool_has_exactly_one_trust_classification() -> None:
         "add each new read tool to exactly one trust group"
     )
     assert {"onboarding_get_guide"} == mcp_tool_meta.OPERATOR_GUIDE_TOOLS
-    assert fenced == set(_FENCED_CALLS) | set(_CHAT_CALLS)
+    # test_mcp_feedback.py calls feedback_digest with its feature on.
+    assert fenced == set(_FENCED_CALLS) | set(_CHAT_CALLS) | {"feedback_digest"}
     assert set(mcp_tool_meta.FILE_CONTENT_ACTIONS) <= fenced
 
 
