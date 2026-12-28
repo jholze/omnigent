@@ -173,7 +173,7 @@ async def test_a_host_from_before_ci_status_is_an_error_state(
     assert overview.json()["error"]["reason"] == "unsupported"
 
 
-@pytest.mark.parametrize("code", [ErrorCode.CONFLICT, ErrorCode.SESSION_AGENT_MISSING])
+@pytest.mark.parametrize("code", [ErrorCode.CONFLICT, ErrorCode.WRONG_REPLICA])
 async def test_the_overview_survives_a_session_without_a_runner(
     client: httpx.AsyncClient,
     host: _Host,

@@ -142,6 +142,7 @@ def test_session_ci_groups_a_branchs_runs_by_commit(gh: FakeGitHub, tmp_path: Pa
             _job("Tests", status="queued", conclusion=None, runner_name=None, completed_at=None),
         ]
     }
+    gh.answers["actions/runs/1/jobs"] = {"jobs": [_job("Lint")]}
 
     payload = _session_ci(tmp_path)
 
@@ -169,9 +170,8 @@ def test_session_ci_groups_a_branchs_runs_by_commit(gh: FakeGitHub, tmp_path: Pa
     ]
     # GitHub stamps a start on a job that still waits.
     assert newest["jobs"][1]["started_at"] is None
-    # An older green commit keeps its run-level result and costs no read.
-    assert payload["commits"][1]["runs"][0]["jobs"] is None
-    assert "actions/runs/1/jobs?per_page=100" not in gh.calls
+    # An older commit keeps its checks after the next push.
+    assert [job["name"] for job in payload["commits"][1]["runs"][0]["jobs"]] == ["Lint"]
 
 
 def _rerun(run_id: int, sha: str, *, created: float) -> dict[str, Any]:
@@ -210,6 +210,23 @@ def test_a_push_without_runs_yet_is_still_the_newest_commit(
     assert (session["head_sha"], [c["sha"] for c in session["commits"]]) == (NEW_SHA, [OLD_SHA])
     # The old commit's result would pass for the pull request's.
     assert overview["head_runs"] == []
+
+
+def test_a_branch_reset_to_an_older_commit_shows_that_one(gh: FakeGitHub, tmp_path: Path) -> None:
+    now = time.time()
+    gh.answers["actions/runs?"] = {
+        "workflow_runs": [
+            _run(2, head_sha=OLD_SHA, started=now - 300),
+            _run(1, conclusion="failure", started=now - 900),
+        ]
+    }
+    gh.answers["pulls?"] = [{**gh.answers["pulls/7"], "number": 7}]
+
+    overview = github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)
+
+    assert [run["id"] for run in overview["head_runs"]] == [1]
+    # The kept list may only be older than the last push, so it is read again first.
+    assert sum(call.startswith("pulls?") for call in gh.calls) == 2
 
 
 def test_a_skipped_run_does_not_hide_the_failure_before_it(gh: FakeGitHub, tmp_path: Path) -> None:
@@ -426,6 +443,12 @@ def test_a_log_excerpt_hides_credentials(text: str, secret: str) -> None:
 
     assert secret not in shown
     assert "before" in shown and "after" in shown
+
+
+def test_a_log_excerpt_keeps_test_names() -> None:
+    name = "tests/test_token.py::test_refresh FAILED"
+
+    assert github_ci.log_excerpt(name) == [name]
 
 
 async def test_runner_and_host_answer_the_same_reads(

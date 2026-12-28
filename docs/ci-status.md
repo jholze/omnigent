@@ -83,8 +83,9 @@ Answers carry `updated_at`, `stale` and `error`, whose `reason` is `rate_limited
   refused view asks every five minutes.
 - The server reads the same thing at most once every 8 seconds, however many people watch.
 - Jobs and logs of finished runs are read once. One read fetches the jobs of at most 12 runs.
-- After a rate limit, every CI read through that host pauses until the reset, when GitHub names
-  one, else for 60 seconds doubling to 15 minutes. An unreachable GitHub is tried again after 15
+- After a rate limit, the status reads of all sessions on that host pause until the reset, when
+  GitHub names one, else for 60 seconds doubling to 15 minutes. The overview counts for the host
+  of its first session, and opening a log still asks. An unreachable GitHub is tried again after 15
   seconds, doubling to a minute.
 - The overview covers the first three repositories linked by your 100 most recent sessions and
   the newest 100 runs of each. Runs queued for over a day are left out: GitHub drops them.

@@ -262,7 +262,8 @@ export function ciCommitOfPush(ci: SessionCi, push: CiPush): CiCommit | null {
   if (sha !== null) return ci.commits.find((commit) => commit.sha.startsWith(sha)) ?? null;
   if (push.prUrl !== null) {
     const opened = ci.pr?.url === push.prUrl ? ci.pr.opened_sha : null;
-    return ci.commits.find((commit) => commit.sha === opened) ?? null;
+    const commit = ci.commits.find((shown) => shown.sha === opened);
+    if (commit) return commit;
   }
   // git names no commit for a new branch.
   return branch !== null && branch === ci.branch && ci.commits.length < CI_COMMIT_LIMIT

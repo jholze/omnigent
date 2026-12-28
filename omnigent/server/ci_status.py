@@ -167,12 +167,16 @@ def _run_checks(run: Mapping[str, Any], configured: Sequence[str]) -> list[Annot
 
 
 def summarize_runs(
-    runs: Sequence[Mapping[str, Any]], configured: Sequence[str] | None = None
+    runs: Sequence[Mapping[str, Any]],
+    configured: Sequence[str] | None = None,
+    *,
+    complete: bool = True,
 ) -> Annotated:
     """One commit's runs with their checks, counts and overall state.
 
     :param runs: Runs as :mod:`omnigent.runner.github_ci` shapes them.
     :param configured: Required check names; read from the environment by default.
+    :param complete: Whether *runs* are all of the commit's, so an absent check is missing.
     """
     configured = required_checks() if configured is None else configured
     shown: list[Annotated] = []
@@ -190,7 +194,9 @@ def summarize_runs(
             }
         )
     names = {check["name"] for check in checks}
-    missing = [name for name in configured if name not in names]
+    # A run whose jobs aren't read yet may well have the check.
+    complete = complete and all(run.get("jobs") is not None for run in runs)
+    missing = [name for name in configured if name not in names] if complete else []
     state = _overall(checks, missing)
     active = state in ("running", "queued") or any(
         check["state"] in ("running", "queued") for check in checks
@@ -315,17 +321,18 @@ def repository_view(
         key = ("pr", number, run.get("sha")) if number else ("run", run.get("id"))
         groups.setdefault(key, []).append(run)
     entries: list[Annotated] = []
-    newest: dict[Any, str | None] = {
-        run["pr_number"]: run.get("sha") for run in payload.get("head_runs") or []
-    }
+    heads = _head_runs(payload)
+    newest: dict[Any, str | None] = {number: runs[0].get("sha") for number, runs in heads.items()}
     for key, runs in groups.items():
         pr = pull_requests.get(key[1]) if key[0] == "pr" else None
         link = sessions.get(str(pr["url"]).lower()) if pr else None
-        # A run outside a pull request can't miss another workflow's required checks.
-        summary = summarize_runs(runs, configured)
-        if pr is None and summary["state"] == "missing_required":
-            summary = {**summary, "state": _overall(summary["runs"][0]["checks"], ())}
         sha = runs[0].get("sha")
+        at_head = pr is not None and newest.get(key[1]) == sha and key[1] in heads
+        if at_head:
+            # The commit's older runs count too, though they left the recent list.
+            shown = {run.get("id") for run in runs}
+            runs = [*runs, *(run for run in heads[key[1]] if run.get("id") not in shown)]
+        summary = summarize_runs(runs, configured, complete=at_head)
         entries.append(
             {
                 "id": "-".join(str(part) for part in key),
@@ -363,17 +370,22 @@ def repository_view(
     }
 
 
+def _head_runs(payload: Mapping[str, Any]) -> dict[int, list[Mapping[str, Any]]]:
+    """The newest commit's runs of each open pull request."""
+    heads: dict[int, list[Mapping[str, Any]]] = {}
+    for run in payload.get("head_runs") or []:
+        heads.setdefault(run["pr_number"], []).append(run)
+    return heads
+
+
 def _pull_request_states(
     payload: Mapping[str, Any],
     pull_requests: Mapping[int, Mapping[str, Any]],
     configured: Sequence[str],
 ) -> list[Annotated]:
     """Each open pull request's newest state, however long ago its checks finished."""
-    heads: dict[int, list[Mapping[str, Any]]] = {}
-    for run in payload.get("head_runs") or []:
-        heads.setdefault(run["pr_number"], []).append(run)
     states = []
-    for number, runs in heads.items():
+    for number, runs in _head_runs(payload).items():
         if number in pull_requests:
             summary = summarize_runs(runs, configured)
             states.append(

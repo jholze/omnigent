@@ -160,16 +160,19 @@ def test_a_pull_request_belongs_to_the_session_that_created_it() -> None:
 
 
 def test_the_overview_groups_runs_and_counts_runners_and_queue() -> None:
+    head = [
+        _run([_job("Tests", *RUNNING), _job("Web", *QUEUED)], id=1, pr_number=7, sha="new"),
+        _run([_job("Lint")], id=2, pr_number=7, sha="new", name="Lint"),
+    ]
     pr = {"number": 7, "title": "Add", "url": _link(7).url, "branch": "feature"}
     payload = {
         "repository": REPOSITORY,
         "pull_requests": [pr],
         "runners": [{"name": "runner-1", "online": True, "busy": True}],
         "host_load": None,
-        "head_runs": [_run([_job("Tests", *FAILED)], id=9, pr_number=7, sha="new")],
+        "head_runs": head,
         "runs": [
-            _run([_job("Tests", *RUNNING), _job("Web", *QUEUED)], id=1, pr_number=7, sha="new"),
-            _run([_job("Lint")], id=2, pr_number=7, sha="new", name="Lint"),
+            *head,
             _run([_job("Tests", *FAILED)], id=3, pr_number=7, sha="old"),
             _run([_job("Sync", *QUEUED)], id=4, pr_number=None, branch="main", status="queued"),
         ],
@@ -187,7 +190,7 @@ def test_the_overview_groups_runs_and_counts_runners_and_queue() -> None:
         ("queued", "queued", None, None, 1),
     ]
     assert (view["active_runs"], view["busy_runners"], view["queued_jobs"]) == (2, 1, 2)
-    assert view["pull_requests"] == [{"url": _link(7).url, "sha": "new", "state": "failed"}]
+    assert view["pull_requests"] == [{"url": _link(7).url, "sha": "new", "state": "running"}]
 
 
 def test_totals_stay_unloaded_until_every_repository_answered() -> None:
@@ -326,6 +329,29 @@ def test_a_commit_without_runs_supersedes_the_ones_before_it() -> None:
     assert view["commits"][0]["superseded_by"] == "new"
     view = ci_status.session_view({"head_sha": "old", "commits": [commit]})
     assert view["commits"][0]["superseded_by"] is None
+
+
+def test_a_green_pull_request_is_green_whatever_is_read_or_recent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(ci_status.REQUIRED_CHECKS_ENV, '["Tests", "Lint"]')
+    pr = {"number": 7, "title": "Add", "url": _link(7).url, "branch": "feature"}
+    unread = {**_run([], id=1, pr_number=7, sha="new"), "jobs": None}
+    lint = _run([_job("Lint")], id=2, pr_number=7, sha="new")
+
+    def states(*head: dict[str, Any]) -> tuple[str, str]:
+        # Only the last run finished lately; the others are on the same commit.
+        payload = {"pull_requests": [pr], "head_runs": list(head), "runs": [head[-1]]}
+        view = ci_status.repository_view(payload, {})
+        return view["entries"][0]["state"], view["pull_requests"][0]["state"]
+
+    # Jobs that aren't read yet are unknown, not missing.
+    assert states(unread, lint) == ("passed", "passed")
+    tests = _run([_job("Tests")], id=1, pr_number=7, sha="new")
+    assert states(tests, lint) == ("passed", "passed")
+    failed = _run([_job("Tests", *FAILED)], id=1, pr_number=7, sha="new")
+    assert states(failed, lint) == ("failed", "failed")
+    assert states(lint) == ("missing_required", "missing_required")
 
 
 def test_a_rerun_of_an_old_commit_stays_superseded_in_the_overview() -> None:

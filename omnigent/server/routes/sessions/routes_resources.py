@@ -4878,6 +4878,8 @@ def register_resources_routes(
                         runner_timeout=25.0,
                     )
                 except OmnigentError as exc:
+                    if exc.code == ErrorCode.WRONG_REPLICA:
+                        exc = OmnigentError(str(exc), code=ErrorCode.RUNNER_UNAVAILABLE)
                     if exc.code not in ci_status.UNREADABLE_CODES:
                         raise
                     unreadable = exc

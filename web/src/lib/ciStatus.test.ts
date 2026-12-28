@@ -69,6 +69,9 @@ describe("ciCommitOfPush", () => {
     expect(ciCommitOfPush(ci, { ...push, branch: "feature" })?.sha).toBe(OLD_SHA);
     const pr = { ...ci.pr!, opened_sha: OLD_SHA };
     expect(ciCommitOfPush({ ...ci, pr }, { ...push, prUrl: PR_URL })?.sha).toBe(OLD_SHA);
+    // CI that only runs on push doesn't say what the pull request opened with.
+    const created = { ...push, branch: "feature", prUrl: PR_URL };
+    expect(ciCommitOfPush(ci, created)?.sha).toBe(OLD_SHA);
   });
 
   it("matches nothing it can't be sure of", () => {

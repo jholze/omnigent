@@ -131,9 +131,11 @@ def forget_reads() -> None:
             cache.clear()
 
 
-def _kept(cache: Any, key: tuple[Any, ...], read: Callable[[], _Result]) -> _Result:
+def _kept(
+    cache: Any, key: tuple[Any, ...], read: Callable[[], _Result], *, fresh: bool = False
+) -> _Result:
     with _kept_lock:
-        if key in cache:
+        if key in cache and not fresh:
             return cache[key]
     value = read()
     with _kept_lock:
@@ -307,10 +309,7 @@ def _pull_request(repository: Repository, number: int, *, fresh: bool = False) -
         }
 
     key = ("pull", repository.host, repository.name, number)
-    if fresh:
-        with _kept_lock:
-            _minute_kept.pop(key, None)
-    return _kept(_minute_kept, key, read)
+    return _kept(_minute_kept, key, read, fresh=fresh)
 
 
 def _opened_sha(runs: Sequence[dict[str, Any]], created_at: float | None) -> str | None:
@@ -348,7 +347,7 @@ def session_ci(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
     :param root: The session's workspace.
     :param reference: The session's pull request, or ``None`` when it has none.
     :returns: ``pr`` (or ``None``), ``branch`` and ``commits``, each with its ``runs``. The
-        newest commit's runs and older failed ones carry their jobs. ``head_sha`` is the pull
+        runs carry their jobs, once read. ``head_sha`` is the pull
         request's newest commit, which may have no runs yet.
     :raises CiReadError: When GitHub doesn't answer.
     """
@@ -401,15 +400,7 @@ def session_ci(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
             if pr["head_sha"] in commits:
                 commits = {pr["head_sha"]: commits[pr["head_sha"]], **commits}
         shown = list(commits.items())[:_MAX_COMMITS]
-        _add_jobs(
-            repository,
-            [
-                run
-                for index, (_, runs) in enumerate(shown)
-                for run in runs
-                if index == 0 or run["conclusion"] != "success"
-            ],
-        )
+        _add_jobs(repository, [run for _, runs in shown for run in runs])
     return {
         **payload,
         "host": repository.host,
@@ -419,7 +410,7 @@ def session_ci(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
     }
 
 
-def _recent_pull_requests(repository: Repository) -> list[dict[str, Any]]:
+def _recent_pull_requests(repository: Repository, *, fresh: bool = False) -> list[dict[str, Any]]:
     """The repository's last updated pull requests; a merged one's runs still belong to it."""
 
     def read() -> list[dict[str, Any]]:
@@ -437,7 +428,32 @@ def _recent_pull_requests(repository: Repository) -> list[dict[str, Any]]:
             for pr in _entries(answer, "")
         ]
 
-    return _kept(_minute_kept, ("pulls", repository.host, repository.name), read)
+    return _kept(_minute_kept, ("pulls", repository.host, repository.name), read, fresh=fresh)
+
+
+def _head_runs(
+    latest: Sequence[dict[str, Any]],
+    listed: dict[Any, dict[str, Any]],
+    pull_requests: Sequence[dict[str, Any]],
+) -> dict[int, tuple[list[dict[str, Any]], dict[str, Any]]]:
+    """Give each run its pull request's number, and find each open one's newest commit's runs.
+
+    :returns: By pull request, its head's runs (none started yet: empty) and its newest run.
+    """
+    # A branch can have had several: its open one counts, else the last updated.
+    by_branch: dict[tuple[Any, Any], int] = {}
+    for pr in sorted(pull_requests, key=lambda pr: not pr["open"]):
+        by_branch.setdefault((pr["head_repository"], pr["branch"]), pr["number"])
+    open_heads = {pr["number"]: pr["head_sha"] for pr in pull_requests if pr["open"]}
+    heads: dict[int, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
+    for run in latest:
+        source = (listed[run["id"]].get("head_repository") or {}).get("full_name")
+        number = run["pr_number"] = by_branch.get((source, run["branch"]))
+        if number in open_heads:
+            head, _ = heads.setdefault(number, ([], run))
+            if run["sha"] == open_heads[number]:
+                head.append(run)
+    return heads
 
 
 def _older_unfinished(repository: Repository) -> list[dict[str, Any]]:
@@ -525,37 +541,28 @@ def repository_ci(root: str, host: str, name: str) -> dict[str, Any]:
         )
         runs = [run for run in latest if _active(run) or (run["completed_at"] or 0) >= since]
         pull_requests = _recent_pull_requests(repository)
-        # A branch can have had several: its open one counts, else the last updated.
-        by_branch: dict[tuple[Any, Any], int] = {}
-        for pr in sorted(pull_requests, key=lambda pr: not pr["open"]):
-            by_branch.setdefault((pr["head_repository"], pr["branch"]), pr["number"])
-        open_heads = {pr["number"]: pr["head_sha"] for pr in pull_requests if pr["open"]}
-        heads: dict[int, list[dict[str, Any]]] = {}
-        for run in latest:
-            source = (listed[run["id"]].get("head_repository") or {}).get("full_name")
-            number = run["pr_number"] = by_branch.get((source, run["branch"]))
-            if number in open_heads:
-                head = heads.setdefault(number, [])
-                if not head or head[0]["sha"] == run["sha"]:
-                    head.append(run)
-        # Without a run for its head, an open pull request's checks say nothing about it yet.
-        known = {(run["pr_number"], run["sha"]) for run in latest}
-        heads = {
-            number: head for number, head in heads.items() if (number, open_heads[number]) in known
-        }
+        heads = _head_runs(latest, listed, pull_requests)
+        if any(head and head[0] is not newest for head, newest in heads.values()):
+            # Kept from before the last push, or the branch went back to an older commit.
+            pull_requests = _recent_pull_requests(repository, fresh=True)
+            heads = _head_runs(latest, listed, pull_requests)
+        head_runs = [run for head, _ in heads.values() for run in head]
         # Unfinished runs first: their jobs name the busy runners and the queue.
         _add_jobs(
             repository,
             [run for run in runs if _active(run)]
-            + [run for run in runs if not _active(run) and run["conclusion"] != "success"]
-            + [run for head in heads.values() for run in head if run["conclusion"] != "success"],
+            + sorted(
+                [run for run in head_runs if not _active(run)]
+                + [run for run in runs if not _active(run)],
+                key=lambda run: run["conclusion"] == "success",
+            ),
         )
         runners = _runners(repository)
     return {
         "object": REPOSITORY_CI_OBJECT,
         "repository": repository.name,
         "runs": runs,
-        "head_runs": [run for head in heads.values() for run in head],
+        "head_runs": head_runs,
         "pull_requests": [
             {key: pr[key] for key in ("number", "title", "url", "branch")} for pr in pull_requests
         ],
@@ -570,7 +577,7 @@ _LOG_COMMAND = re.compile(r"^##\[(?:group|endgroup|command|debug)\]|^\[command\]
 # Names the shared redactor misses because the secret word isn't their last one.
 _SECRET_NAME = re.compile(
     r"(?i)(?<![\w.-])([\w.-]*(?:secret|token|passw(?:or)?d|credential|(?:api|access|private)_?key)"
-    r"[\w.-]*[\"']?\s*[:=]\s*)(?!\[REDACTED\])(\"[^\"\n]*\"|'[^'\n]*'|\S+)"
+    r"[\w.-]*[\"']?\s*(?:=|:(?!:))\s*)(?!\[REDACTED\])(\"[^\"\n]*\"|'[^'\n]*'|\S+)"
 )
 _USER_PASSWORD = re.compile(r"(?<!\S)((?:-u|--user)(?:[ =][\"']?|[\"']?)[^\s:\"']+:)[^\s\"']+")
 
