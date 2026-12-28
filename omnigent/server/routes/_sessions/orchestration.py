@@ -3488,7 +3488,8 @@ async def _resolve_elicitation(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
-) -> Literal["stale"] | None:
+    forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
+) -> Literal["stale", "not_delivered"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
 
@@ -3569,8 +3570,25 @@ async def _resolve_elicitation(
     question_resolution_complete = False
     written_tombstone: _PreResolvedHarnessElicitation | None = None
     try:
+        # The shared answer claim remains owned through delivery and finalization.
+        if forward_parent_answer is not None:
+            if not await forward_parent_answer():
+                return "not_delivered"
+            runner_forwarded = True
         if isinstance(elicitation_id, str):
             registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
+        # Snapshot the parked waiter before the decision write yields. A
+        # replacement question can reuse the id while that write is in flight.
+        answered_future = (
+            _harness_elicitation_registry.get(elicitation_id)
+            if isinstance(elicitation_id, str)
+            else None
+        )
+        answered_parked = (
+            _harness_parked_elicitations.get(elicitation_id)
+            if isinstance(elicitation_id, str)
+            else None
+        )
         if isinstance(elicitation_id, str) and elicitation_id:
             try:
                 from omnigent.server import session_outbox
@@ -3659,6 +3677,10 @@ async def _resolve_elicitation(
                 return None
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
+        if (answered_future is not None and harness_future is not answered_future) or (
+            answered_parked is not None and harness_parked is not answered_parked
+        ):
+            return "stale"
         if harness_future is not None and not harness_future.done():
             # Only the session that owns this elicitation
             # may resolve its server-side Future. A mismatch skips
@@ -3740,13 +3762,16 @@ async def _resolve_elicitation(
         if question_claim is not None:
             # A tombstone is not delivery: keep the human card until the runner confirms.
             if not verdict_delivered_to_hook and not runner_forwarded:
-                runner_forwarded = await _forward_approval_to_runner(
+                runner_response = await _forward_approval_to_runner(
                     session_id,
                     data,
                     runner_router,
                     resolved_by=resolved_by,
                     conversation=conversation,
                     agents_by_id=agents_by_id,
+                )
+                runner_forwarded = (
+                    runner_response is not None and 200 <= runner_response.status_code < 300
                 )
                 if not runner_forwarded:
                     raise OmnigentError(
@@ -3832,13 +3857,17 @@ async def _resolve_elicitation(
         runner_consumed = False
         if not runner_forwarded:
             try:
-                runner_consumed = await _forward_approval_to_runner(
+                runner_response = await _forward_approval_to_runner(
                     session_id,
                     data,
                     runner_router,
                     resolved_by=resolved_by,
                     conversation=conversation,
                     agents_by_id=agents_by_id,
+                )
+                runner_consumed = (
+                    runner_response is not None
+                    and runner_response.headers.get("X-Omnigent-Pending-Approval-Resolved") == "1"
                 )
             except Exception:
                 if question_claim is None or not verdict_delivered_to_hook:
@@ -20475,6 +20504,7 @@ async def _get_session_snapshot(
     request: Request | None = None,
     include_usage: bool = True,
     agent: Agent | None = None,
+    include_agent: bool = True,
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -20664,7 +20694,12 @@ async def _get_session_snapshot(
         # even a warm load checks the extracted bundle's path on disk.
         agent_name: str | None = None
         resolved_spec: AgentSpec | None = None
-        if agent_store is not None and agent_cache is not None and conv.agent_id is not None:
+        if (
+            include_agent
+            and agent_store is not None
+            and agent_cache is not None
+            and conv.agent_id is not None
+        ):
             try:
                 if agent is None or agent.id != conv.agent_id:
                     agent = agent_store.get(conv.agent_id)
@@ -20704,8 +20739,10 @@ async def _get_session_snapshot(
         model, window = _session_model_and_context_window(conv, resolved_spec)
         # Resolved once: the model picker and the response both need it, and
         # resolving reads the agent row and its bundle.
-        resolved_harness = _resolve_harness(
-            conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+        resolved_harness = (
+            _resolve_harness(conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent)
+            if include_agent
+            else None
         )
         return agent, agent_name, model, window, resolved_harness
 
@@ -20736,6 +20773,8 @@ async def _get_session_snapshot(
         inference_error = catalog.get("error")
         if not conv.reported_model:
             llm_model = conv.model_override or catalog.get("default_model")
+    elif not include_agent:
+        model_options = []
     else:
         model_options = await _fetch_model_options(
             runner_client,
@@ -20888,6 +20927,8 @@ def _read_session_snapshot_inputs(
     permission_store: PermissionStore | None,
     conversation_store: ConversationStore,
     agent_store: AgentStore,
+    *,
+    include_agent: bool = True,
 ) -> tuple[SessionAccess, Conversation, Agent | None]:
     """Authorize a snapshot read and fetch its store inputs over one checkout.
 
@@ -20911,7 +20952,7 @@ def _read_session_snapshot_inputs(
         if conv is None:
             raise _session_not_found()
         agent: Agent | None = None
-        if conv.agent_id is not None:
+        if include_agent and conv.agent_id is not None:
             try:
                 # Access is already checked. As in the session list, the snapshot
                 # needs the bundle but not get()'s reverse lookup of an owning session.

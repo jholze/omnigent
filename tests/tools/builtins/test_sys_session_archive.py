@@ -104,7 +104,7 @@ def test_close_standalone_child_with_verbatim_title_succeeds(tree: _Tree) -> Non
     row = tree.store.get_conversation(tree.standalone)
     assert row is not None
     assert row.title == f"X | coder | smoke{_CLOSED_TITLE_INFIX}{tree.standalone}"
-    assert title_without_closed_marker(row.title) == "X | coder | smoke"
+    assert title_without_closed_marker(row.title, conversation_id=row.id) == "X | coder | smoke"
     assert row.labels[CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
 
 

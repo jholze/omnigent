@@ -214,9 +214,18 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
         _migrate_on_one_connection(engine, "head")
 
 
-def _revision(engine: sa.Engine) -> str:
+def _revision(engine: sa.Engine) -> set[str]:
     with engine.connect() as connection:
-        return connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+        return set(
+            connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()
+        )
+
+
+def _assert_revision(engine: sa.Engine, expected: str) -> None:
+    """The target revision is stamped; a parallel fork branch may stay stamped beside it."""
+    versions = _revision(engine)
+    assert expected in versions
+    assert versions <= {expected, "zb1c2d3e4f5a", "ph1a2b3c4d5e"}
 
 
 @pytest.fixture
@@ -259,11 +268,11 @@ def test_upgrade_retries_after_interruption_before_rename(sqlite_engine: sa.Engi
     _insert(engine, seeded)
 
     _interrupt_before_rename(engine, _REVISION)
-    assert _revision(engine) == _PREVIOUS
+    _assert_revision(engine, _PREVIOUS)
 
     _migrate_on_one_connection(engine, _REVISION)
 
-    assert _revision(engine) == _REVISION
+    _assert_revision(engine, _REVISION)
     assert _levels(engine) == {(ws, user, _CONVERSATION): level for ws, user, level in seeded}
     _insert(engine, [(0, "commenter@example.com", 5)])
     with pytest.raises(_CHECK_VIOLATION):
@@ -280,11 +289,11 @@ def test_downgrade_retries_after_interruption_before_rename(sqlite_engine: sa.En
     _insert(engine, seeded)
 
     _interrupt_before_rename(engine, _PREVIOUS, downgrade=True)
-    assert _revision(engine) == _REVISION
+    _assert_revision(engine, _REVISION)
 
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
 
-    assert _revision(engine) == _PREVIOUS
+    _assert_revision(engine, _PREVIOUS)
     expected = {
         (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
     }

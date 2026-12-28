@@ -2382,7 +2382,11 @@ async def _parent_spawn_bindings(
         resp = await wait_out_rate_limits(
             lambda: server_client.get(
                 f"/v1/sessions/{conversation_id}",
-                params={"include_items": "false", "include_liveness": "false"},
+                params={
+                    "include_items": "false",
+                    "include_liveness": "false",
+                    "include_agent": "false",
+                },
                 timeout=10.0,
             )
         )
@@ -9321,18 +9325,20 @@ def _close_tombstone(target_snap: _JsonObject, target_id: str) -> _CloseTombston
     :param target_id: The target session id, e.g. ``"conv_abc123"``.
     :returns: The derived :class:`_CloseTombstone`.
     """
+    # The server's own id spelling, so every reader finds this row's suffix.
+    canonical_id = _optional_string(target_snap.get("id")) or target_id
     display_title = (
         title_without_closed_marker(
-            _optional_string(target_snap.get("title")), conversation_id=target_id
+            _optional_string(target_snap.get("title")), conversation_id=canonical_id
         )
         or ""
     )
-    parsed = _parse_session_title(display_title, target_id)
+    parsed = _parse_session_title(display_title, canonical_id)
     if parsed.agent is not None and parsed.title is not None:
         return _CloseTombstone(
             agent=parsed.agent,
             title=parsed.title,
-            new_title=f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{target_id}",
+            new_title=f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{canonical_id}",
         )
     agent_label = (
         _optional_string(target_snap.get("sub_agent_name"))
@@ -9342,7 +9348,7 @@ def _close_tombstone(target_snap: _JsonObject, target_id: str) -> _CloseTombston
     return _CloseTombstone(
         agent=agent_label,
         title=display_title,
-        new_title=f"{display_title}{_CLOSED_TITLE_INFIX}{target_id}",
+        new_title=f"{display_title}{_CLOSED_TITLE_INFIX}{canonical_id}",
     )
 
 

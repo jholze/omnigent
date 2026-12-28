@@ -548,7 +548,9 @@ async def test_runner_2xx_without_resolved_header_does_not_resume(
         request={"message": "Continue?"},
     )
 
-    async def _forward_plain(_session_id: str, _data: dict, _router: object) -> httpx.Response:
+    async def _forward_plain(
+        _session_id: str, _data: dict, _router: object, **_kwargs: object
+    ) -> httpx.Response:
         return httpx.Response(200)
 
     monkeypatch.setattr(orchestration, "_forward_approval_to_runner", _forward_plain)
@@ -565,7 +567,9 @@ async def test_runner_2xx_without_resolved_header_does_not_resume(
     assert decided.status == "decided"
     assert decided.decided_by == "owner@example.com"
 
-    async def _forward_consumed(_session_id: str, _data: dict, _router: object) -> httpx.Response:
+    async def _forward_consumed(
+        _session_id: str, _data: dict, _router: object, **_kwargs: object
+    ) -> httpx.Response:
         return httpx.Response(200, headers={"X-Omnigent-Pending-Approval-Resolved": "1"})
 
     monkeypatch.setattr(orchestration, "_forward_approval_to_runner", _forward_consumed)

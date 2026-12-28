@@ -3697,6 +3697,7 @@ def register_core_routes(
         include_live_status: bool = Query(default=True),
         refresh_state: bool = Query(default=False),
         include_usage: bool = Query(default=True),
+        include_agent: bool = Query(default=True),
     ) -> SessionResponse:
         """
         Return a session snapshot: identity, status, and committed
@@ -3749,6 +3750,7 @@ def register_core_routes(
                     permission_store,
                     conversation_store,
                     agent_store,
+                    include_agent=include_agent,
                 )
                 return access, conv, agent, _side_chat_allowed_sync(user_id, conv)
 
@@ -3761,6 +3763,7 @@ def register_core_routes(
             agent_cache,
             conversation=conv,
             agent=agent,
+            include_agent=include_agent,
             liveness_lookup=liveness_lookup if include_liveness else None,
             include_items=include_items,
             include_live_status=include_live_status,

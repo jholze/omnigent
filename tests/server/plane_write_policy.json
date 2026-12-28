@@ -77,7 +77,8 @@
       "omnigent.server.routes.scheduled_tasks:"
     ],
     "scheduled_tasks": [
-      "omnigent.server.proactive_agent:"
+      "omnigent.server.proactive_agent:",
+      "omnigent.server.model_fallback:"
     ]
   },
   "implementations": {
@@ -106,7 +107,9 @@
     "omnigent.server.admin_list:AdminFlagStore": "omnigent.server.accounts_store:SqlAlchemyAccountStore omnigent.stores.permission_store.sqlalchemy_store:SqlAlchemyPermissionStore",
     "omnigent.connections:ConnectionStore": "omnigent.connections.github:GithubConnectionStore omnigent.connections.databricks:DatabricksConnectionStore",
     "omnigent.server.routes.connections_base:ConnectionHooks": "omnigent.server.routes.connections_github:GithubConnectionHooks omnigent.server.routes.connections_databricks:DatabricksConnectionHooks",
-    "omnigent.server.scheduled.scheduler:_ActiveTaskSource": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+    "omnigent.server.scheduled.scheduler:_ActiveTaskSource": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore",
+    "omnigent.stores.chat_store:ChatStore": "omnigent.stores.chat_store.sqlalchemy_store:SqlAlchemyChatStore",
+    "omnigent.stores.session_lifecycle_store:SessionLifecycleStore": "omnigent.stores.session_lifecycle_store.sqlalchemy_store:SqlAlchemySessionLifecycleStore"
   },
   "receivers": {
     "host_store _host_store": "omnigent.stores.host_store:HostStore",
@@ -192,6 +195,9 @@
     },
     "omnigent.server.routes.proactive_agent_admin:_all_tasks": {
       "store": "omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore"
+    },
+    "omnigent.server.stall_watchdog:_harness_interrupt_clears_buffer": {
+      "_conversation_store": "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore"
     }
   },
   "scope_functions": {

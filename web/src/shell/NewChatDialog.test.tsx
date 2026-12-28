@@ -15834,8 +15834,13 @@ describe("starter card project mode", () => {
       "codebase-migration (new folder)",
     );
     expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Create project");
+    const hostLabel = displayNameForHost(
+      { host_id: "host_1", name: "machine-1" },
+      "host_1",
+      navigator.userAgent,
+    ).replace(/^This\b/, "this");
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
-      "Creates the Factory project “Codebase migration” on this machine and sends this to its Lead. Nothing runs until you agree to the Lead’s plan.",
+      `Creates the Factory project “Codebase migration” on ${hostLabel} and sends this to its Lead. Nothing runs until you agree to the Lead’s plan.`,
     );
     expect(screen.getByRole("button", { name: CARD })).toHaveTextContent("In the composer");
     expect(screen.queryByTestId("new-chat-landing-attach-icon")).toBeNull();

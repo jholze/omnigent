@@ -2252,7 +2252,7 @@ def _ancestor_session_ids(
     """
     ancestors: list[str] = []
     seen = {session_id}
-    current = conv_store.get_conversation(session_id)
+    current = conv_store.get_conversation(session_id, label_keys=())
     if conversations is not None and current is not None:
         conversations[current.id] = current
     if roots is not None and current is not None:
@@ -2263,7 +2263,7 @@ def _ancestor_session_ids(
             break
         ancestors.append(parent_id)
         seen.add(parent_id)
-        current = conv_store.get_conversation(parent_id)
+        current = conv_store.get_conversation(parent_id, label_keys=())
         if conversations is not None and current is not None:
             conversations[current.id] = current
         if roots is not None and current is not None:
@@ -4246,7 +4246,7 @@ async def _forward_approval_to_runner(
     resolved_by: str | None = None,
     conversation: Conversation | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
-) -> bool:
+) -> httpx.Response | None:
     """
     Forward an approval verdict to the session's bound runner.
 
@@ -4268,7 +4268,8 @@ async def _forward_approval_to_runner(
         ``None`` in in-process setups (forward skipped).
     :param resolved_by: Authenticated user who resolved it, sent beside ``data``
         (which the client supplies) rather than inside it.
-    :returns: Whether a runner confirmed receipt with a successful HTTP response.
+    :returns: The runner response, or ``None`` when no runner is bound or the
+        request failed.
     """
     conversation_arguments: dict[str, Any] = (
         {"conversation": conversation} if conversation is not None else {}
@@ -4284,9 +4285,9 @@ async def _forward_approval_to_runner(
             session_id, runner_router, **conversation_arguments
         )
     if runner_client is None:
-        return False
+        return None
     try:
-        response = await runner_client.post(
+        return await runner_client.post(
             f"/v1/sessions/{session_id}/events",
             json={
                 "type": _APPROVAL_TYPE,
@@ -4299,14 +4300,13 @@ async def _forward_approval_to_runner(
             },
             timeout=10.0,
         )
-        return 200 <= response.status_code < 300
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
-        return False
+        return None
 
 
 # ``conversation_items.response_id`` is ``String(64)``; a longer id fails the insert.

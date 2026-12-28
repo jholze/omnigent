@@ -106,7 +106,13 @@ function createFixture(directory: string) {
   );
 }
 
-describe("React bundle check", { timeout: 30_000 }, () => {
+const appReactVersion: string = JSON.parse(
+  readFileSync(realpathSync(path.join(web, "node_modules/react/package.json")), "utf8"),
+).version;
+// The fork app already runs React 19, so the optional React 18/19 loader is not built.
+const describeReactOverride = appReactVersion.startsWith("18.") ? describe : describe.skip;
+
+describeReactOverride("React bundle check", { timeout: 30_000 }, () => {
   beforeAll(() => {
     root = mkdtempSync(path.join(os.tmpdir(), "react-chunks-"));
     createFixture(root);

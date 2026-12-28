@@ -858,7 +858,9 @@ def _restore_session_env_after_test() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_ambient_ollama(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolate_ambient_ollama(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Keep a local Ollama on the host from becoming an ambient provider.
 
     A developer machine or runner with Ollama listening on ``localhost:11434``
@@ -869,6 +871,9 @@ def _isolate_ambient_ollama(monkeypatch: pytest.MonkeyPatch) -> None:
     :param monkeypatch: Pytest monkeypatch fixture.
     :returns: None.
     """
+    # Upstream listener-owner tests call the real probe against their own socket.
+    if request.node.path.name == "test_ollama_listener_owner.py":
+        return
     monkeypatch.setattr("omnigent.onboarding.ambient._ollama_reachable", lambda: False)
 
 

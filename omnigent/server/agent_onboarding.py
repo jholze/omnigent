@@ -29,7 +29,7 @@ import os
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omnigent.db.utils import now_epoch_us
 from omnigent.server.agent_onboarding_guide import (
@@ -46,6 +46,9 @@ from omnigent.stores.onboarding_store import (
     OnboardingRecord,
     OnboardingStore,
 )
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -334,7 +337,8 @@ class OnboardingService:
         events = callback.events
         if events is not None and (not events or set(events) - set(bot_push.EVENT_TYPES)):
             raise OnboardingError("invalid_events", "events must name bot-push event types")
-        store = bot_push.store_for(self._store.storage_location)
+        location_uri = self._store.storage_location
+        store = bot_push.store_for(location_uri)
         if store is None:
             raise OnboardingError("unavailable")
         current = store.get_account(account.id)
@@ -1103,7 +1107,7 @@ def _resolve_gate_projects(
     return _only_account_project(account)
 
 
-def _gate_conversation_store() -> Any | None:
+def _gate_conversation_store() -> ConversationStore | None:
     from omnigent.server.agent_project_scope import current_project_scope
 
     scope = current_project_scope()
@@ -1235,7 +1239,8 @@ async def _send_activation_ping(request: Any, args: Mapping[str, Any]) -> dict[s
     if account is None:
         return {"status": "skipped", "reason": "no_account"}
     try:
-        return await bot_push.send_test_ping(account.id, location=store.storage_location)
+        location_uri = store.storage_location
+        return await bot_push.send_test_ping(account.id, location=location_uri)
     except Exception:  # the approval already happened; report, do not fail it
         _logger.exception("bot_push test ping failed for account %s", account.id)
         return {"status": "failed", "reason": "internal_error"}
@@ -1367,7 +1372,8 @@ def _service(request: Any) -> OnboardingService:
             return "online"
         return "offline"
 
-    return OnboardingService(store.storage_location, host_probe=probe)
+    location_uri = store.storage_location
+    return OnboardingService(location_uri, host_probe=probe)
 
 
 def _store_for_request(request: Any) -> OnboardingStore | None:

@@ -10,10 +10,11 @@ the last attempt. Times are epoch microseconds. Payloads carry no model text.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import event, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -24,6 +25,26 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.stores.approval_store import decode_push_events
+
+_callback_account_generation = 0
+_callback_account_generation_lock = threading.Lock()
+
+
+def callback_account_generation() -> int:
+    """Monotonic counter bumped when a chat agent account row changes."""
+    with _callback_account_generation_lock:
+        return _callback_account_generation
+
+
+def _bump_callback_account_generation(*_args: object, **_kwargs: object) -> None:
+    global _callback_account_generation
+    with _callback_account_generation_lock:
+        _callback_account_generation += 1
+
+
+for _event_name in ("after_insert", "after_update", "after_delete"):
+    event.listen(SqlChatAgentAccount, _event_name, _bump_callback_account_generation)
+
 
 PENDING = "pending"
 LEASED = "leased"
@@ -112,6 +133,20 @@ class BotPushStore:
         )
 
     # ── Accounts ─────────────────────────────────────────────────
+
+    def has_callback_account(self) -> bool:
+        """Return whether any non-revoked account has a callback URL."""
+        with self._session("has_bot_push_callback") as session:
+            found = session.scalar(
+                select(SqlChatAgentAccount.id)
+                .where(
+                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                    SqlChatAgentAccount.revoked_at.is_(None),
+                    SqlChatAgentAccount.webhook_url != "",
+                )
+                .limit(1)
+            )
+            return found is not None
 
     def get_account(self, account_id: str) -> PushAccount | None:
         """Return the callback settings of *account_id*, revoked or not."""

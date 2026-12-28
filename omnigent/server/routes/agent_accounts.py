@@ -417,7 +417,8 @@ def register_agent_account_routes(
 def _push_store(chat_store: ChatStore) -> BotPushStore:
     from omnigent.server import bot_push
 
-    store = bot_push.store_for(chat_store.storage_location)
+    location_uri = chat_store.storage_location
+    store = bot_push.store_for(location_uri)
     if store is None:
         raise OmnigentError("bot push is not available", code=ErrorCode.NOT_FOUND)
     return store
