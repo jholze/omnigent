@@ -6915,6 +6915,7 @@ def create_app(
             _host_recovery_owns_turn,
             _publish_turn_lost_with_runner,
             _record_turn_lost_with_runner,
+            deliver_unsent_seed,
         )
         from omnigent.server.routes.sessions import (
             _ensure_runner_relay,
@@ -6922,6 +6923,7 @@ def create_app(
             _publish_sandbox_status,
             prefetch_session_routing_catalogs,
         )
+        from omnigent.stores.conversation_store import UNSENT_SEED_LABEL_KEY
 
         if tunnel_registry.get(runner_id) is not connection:
             return
@@ -6966,6 +6968,7 @@ def create_app(
                 status != "idle"
                 or pending > 0
                 or _last_task_error_from_labels(conv.labels) is not None
+                or UNSENT_SEED_LABEL_KEY in conv.labels
             )
 
         by_id = {conv.id: conv for conv in convs}
@@ -7255,6 +7258,18 @@ def create_app(
                             runner_session_initializer,
                             generation=connection.generation,
                             store_slots=store_slots,
+                        )
+                        # Last: its turn must not be mistaken for one the dead runner lost.
+                        await deliver_unsent_seed(
+                            conv,
+                            client,
+                            conversation_store,
+                            agent_store=agent_store,
+                            factory=app.state.factory,
+                            runner_router=runner_router,
+                            file_store=file_store,
+                            artifact_store=artifact_store,
+                            host_store=host_store,
                         )
                 except Exception as exc:
                     if tunnel_registry.get(runner_id) is not connection:

@@ -329,6 +329,8 @@ from omnigent.server.routes._sessions.orchestration import (
     _stop_host_runner_intentionally,
     _wait_for_host_bound_runner_client,
     _wait_for_host_reconnect,
+    cancel_unsent_seed,
+    deliver_unsent_seed,
     ensure_runner_connected,
 )
 from omnigent.server.scheduled import session_triggers
@@ -2876,6 +2878,7 @@ def register_events_routes(
             startup = session_inputs(request.app)
             if startup is not None:
                 await startup.cancel(session_id)
+            await cancel_unsent_seed(session_id, conversation_store)
         stop_codex_side_chat = (
             body.type == _STOP_SESSION_TYPE
             and _is_codex_native_subagent(conv)
@@ -5087,6 +5090,22 @@ def register_events_routes(
                     agent_id=conv.agent_id,
                     sub_agent_name=conv.sub_agent_name,
                 )
+
+        async def send_seed_first() -> None:
+            # Input racing the runner's first connect goes after the seed it follows.
+            # If the seed can't be sent, this send fails too; a retry sends both.
+            await deliver_unsent_seed(
+                conv,
+                runner_client,
+                conversation_store,
+                agent_store=agent_store,
+                factory=getattr(request.app.state, "factory", None),
+                runner_router=runner_router,
+                file_store=file_store,
+                artifact_store=artifact_store,
+                host_store=getattr(request.app.state, "host_store", None),
+            )
+
         if body.type == _SLASH_COMMAND_TYPE:
             if _agent is None:
                 raise OmnigentError(
@@ -5095,6 +5114,7 @@ def register_events_routes(
                 )
             if runner_router is not None:
                 await asyncio.to_thread(runner_router.require_runtime_support, conv)
+            await send_seed_first()
             item_id = await _dispatch_skill_slash_command_to_runner(
                 session_id,
                 conv,
@@ -5134,6 +5154,8 @@ def register_events_routes(
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
+        if body.type == "message":
+            await send_seed_first()
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
