@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlencode
 
 from auto_label import LINK_EXEMPT, inferred_labels, linked_issues
 from gh_cli import gh
@@ -173,9 +174,22 @@ def verify(ticket: dict, root: Path) -> None:
 def main() -> None:
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     repo = os.environ["GITHUB_REPOSITORY"]
-    pull = json.loads(gh("api", f"repos/{repo}/pulls/{event['number']}"))
-    if pull["head"]["sha"] != event["pull_request"]["head"]["sha"]:
-        raise ValueError("PR head changed")
+    # workflow_run.pull_requests may be empty for forks. Resolve live metadata by head.
+    run = event["workflow_run"]
+    owner = run["head_repository"]["owner"]["login"]
+    query = urlencode({"state": "open", "base": "main", "head": f"{owner}:{run['head_branch']}"})
+    candidates = json.loads(gh("api", f"repos/{repo}/pulls?{query}"))
+    matches = [
+        pull
+        for pull in candidates
+        if pull["head"]["sha"] == run["head_sha"]
+        and (pull["head"]["repo"] or {}).get("id") == run["head_repository"]["id"]
+        and pull["head"]["ref"] == run["head_branch"]
+        and pull["base"]["ref"] == "main"
+    ]
+    if len(matches) != 1:
+        raise ValueError("Expected one open main PR matching the triggering head")
+    pull = matches[0]
     numbers = linked_issues(pull["body"], repo, closing_only=True) or linked_issues(
         pull["body"], repo
     )
@@ -192,9 +206,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(dir=".") as directory:
         root = Path(directory).resolve()
         root.chmod(0o755)
-        with subprocess.Popen(
-            ["git", "archive", event["pull_request"]["base"]["sha"]], stdout=subprocess.PIPE
-        ) as archive:
+        with subprocess.Popen(["git", "archive", "HEAD"], stdout=subprocess.PIPE) as archive:
             subprocess.run(["tar", "-xf", "-", "-C", directory], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise RuntimeError("Base export failed")
