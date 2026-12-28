@@ -128,3 +128,40 @@ all` and both self-hosted runners are online, yet a manual dispatch returns
 not clear it, and other repositories of the same account still run. The block
 is on GitHub's side for this repository; the owner sees its reason as a banner
 on the repository's Actions tab and clears it there or through GitHub Support.
+
+## Ticket quality
+
+Follow the [versioned standard](ticket-quality.md). The `Fork ticket quality`
+workflow runs trusted base code on a hosted runner for PRs to main. It
+resolves one local issue with the triage parser. Closing links take precedence
+over references. Multiple closing links are ambiguous. For unlinked PRs, the
+live labels, title and branch determine exemptions exactly as in fork triage.
+Use `## Acceptance criteria` or the form's level-three heading and one `-
+**AC-1:** ...` bullet per active ID. Strike removed IDs.
+
+Configure the Actions secret `TICKET_MODEL_KEY` for OpenAI Chat Completions
+and set the Actions variable `TICKET_MODEL` to an accessible JSON-mode model.
+Require the `ticket-quality` commit status on main. The verifier reads
+contents, issues and pull requests. Only separate status jobs can write commit
+statuses. A missing key fails linked runs. Model requests transmit the body,
+selected base source and generated evidence to the provider. Limit spend on
+the key because PR events trigger paid requests. No credentials enter Docker.
+
+The trusted base archive supplies the Docker build context and both lockfiles.
+The solver inspects a read-only archive in disposable offline containers with
+Python 3.12, pytest, Node and the web workspace dependencies. It submits exact
+text edits and one shell assertion per AC. Checks must work with that image,
+using `/tmp` for scratch space. At least one check must exit 1 on base, others
+may exit 0. All must exit 0 on the edited archive. A separate stateless model
+call evaluates the diff and both sets of results against the body. Any missing
+proof fails. The candidate is disposable and never applied to the PR. After
+editing a ticket, rerun the workflow for the current head because editing the
+issue alone does not trigger a PR event.
+
+Run the same offline replay tests as Linux PR CI without a model key. Build
+from a trusted commit only. The build downloads dependencies.
+
+```sh
+git archive HEAD | docker build -f .github/fork/ticket.Dockerfile -t ticket-quality:local -
+python3 .github/fork/scripts/ticket_quality_test.py
+```
