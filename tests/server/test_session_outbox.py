@@ -530,8 +530,9 @@ def test_awaiting_decision_and_verdict_redact_free_text(
     assert content["tokenizer"] == "cl100k"
 
 
+@pytest.mark.parametrize("parent_answer", [False, True])
 async def test_runner_2xx_without_resolved_header_does_not_resume(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    parent_answer: bool, db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import httpx
 
@@ -557,6 +558,9 @@ async def test_runner_2xx_without_resolved_header_does_not_resume(
     await orchestration._resolve_elicitation(
         session_id,
         {"elicitation_id": elicitation_id, "action": "accept"},
+        forward_parent_answer=(lambda: _forward_plain(session_id, {}, None))
+        if parent_answer
+        else None,
         runner_router=None,
         decided_by="owner@example.com",
     )
@@ -576,6 +580,9 @@ async def test_runner_2xx_without_resolved_header_does_not_resume(
     await orchestration._resolve_elicitation(
         session_id,
         {"elicitation_id": elicitation_id, "action": "accept"},
+        forward_parent_answer=(lambda: _forward_consumed(session_id, {}, None))
+        if parent_answer
+        else None,
         runner_router=None,
         decided_by="owner@example.com",
     )

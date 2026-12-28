@@ -40,7 +40,9 @@ class _Store:
         self.label_writes: list[dict[str, str]] = []
         self.rows = dict(rows or {})
 
-    def get_conversation(self, session_id: str) -> object:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> object:
         return self.rows.get(session_id)
 
     def set_labels_if_match(self, session_id, expected, updates) -> bool:
@@ -634,7 +636,9 @@ class _ForkStore:
         self.source = source
         self.writes: list[tuple[list[str], dict[str, str]]] = []
 
-    def get_conversation(self, session_id: str) -> object | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> object | None:
         return self.source if session_id == self.source.id else None
 
     def update_conversation_with_changes(

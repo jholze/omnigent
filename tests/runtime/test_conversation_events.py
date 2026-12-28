@@ -38,7 +38,9 @@ class RecordingStore:
         self.items.extend(persisted)
         return persisted
 
-    def get_conversation(self, session_id: str) -> None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> None:
         return None
 
 

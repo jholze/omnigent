@@ -886,21 +886,15 @@ async def answer_child_question(
             return {"error": "delivery_failed"}
 
         verdict = {"elicitation_id": elicitation_id, "action": "accept", "content": content}
-        runner_forwarded = False
 
         # SDK delivery must precede clearing the human card, inside the resolver's claim.
-        async def forward_parent_answer() -> bool:
-            nonlocal runner_forwarded
+        async def forward_parent_answer() -> httpx.Response | None:
             try:
-                runner_response = await _forward_approval_to_runner(
+                return await _forward_approval_to_runner(
                     child_id, verdict, runner_router, conversation=child
                 )
-                runner_forwarded = (
-                    runner_response is not None and 200 <= runner_response.status_code < 300
-                )
             except OmnigentError:
-                runner_forwarded = False
-            return runner_forwarded
+                return None
 
         resolution = await _resolve_elicitation(
             child_id,
@@ -910,7 +904,6 @@ async def answer_child_question(
             question_claim=handoff.generation,
             question_ancestor_ids=handoff.ancestor_ids,
             conversation=child,
-            runner_forwarded=runner_forwarded,
             forward_parent_answer=forward_parent_answer
             if handoff.source == "claude-sdk"
             else None,

@@ -382,7 +382,9 @@ def test_swap_label_returns_the_value_it_replaced(
             conversation_store.set_labels(conversation_id, {"k": "c"})
         return labels
 
-    def whole_conversation_read(conversation_id: str) -> Any:
+    def whole_conversation_read(
+        conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Any:
         raise AssertionError("a label swap must not load every label")
 
     with monkeypatch.context() as patched:
@@ -11000,7 +11002,9 @@ def test_set_conversation_project_files_and_unfiles(
     sibling = conversation_store.create_conversation()
     conversation_store.add_new_sibling(conv.id, sibling.id, user_id="alice")
     with monkeypatch.context() as patch:
-        patch.setattr(conversation_store, "get_conversation", lambda _: standalone)
+        patch.setattr(
+            conversation_store, "get_conversation", lambda _, *, label_keys=None: standalone
+        )
         with pytest.raises(OmnigentError, match="family changed"):
             conversation_store.set_conversation_project(conv.id, project_id)
     assert all(
@@ -14301,7 +14305,9 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
         patch.setattr(
             store,
             "get_conversation",
-            lambda session_id: head if session_id == head.id else get_conversation(session_id),
+            lambda session_id, *, label_keys=None: (
+                head if session_id == head.id else get_conversation(session_id)
+            ),
         )
         store.add_new_sibling(head.id, later.id, user_id="owner")
     assert store.get_conversation(later.id).family_id == head.id

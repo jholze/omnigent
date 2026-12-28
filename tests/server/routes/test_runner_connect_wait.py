@@ -536,7 +536,7 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
     current = SimpleNamespace(runner_id="runner-owned")
     connection = SimpleNamespace(host_id="host-owned")
     registry = SimpleNamespace(get=lambda _host_id: connection)
-    store = SimpleNamespace(get_conversation=lambda _session_id: current)
+    store = SimpleNamespace(get_conversation=lambda _session_id, *, label_keys=None: current)
     client = object()
     waits: list[float] = []
     active: list[asyncio.Task] = []

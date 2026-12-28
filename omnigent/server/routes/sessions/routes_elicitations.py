@@ -320,7 +320,7 @@ def register_elicitations_routes(
                 raise approval_gate.already_resolved()
         elif answer.restricted and body.action == "accept":
             await _reject_r3_answer(session_id, elicitation_id, fail_closed=answer.fail_closed)
-        await _resolve_elicitation(
+        resolution = await _resolve_elicitation(
             session_id,
             _resolve_data,
             runner_router,
@@ -328,6 +328,8 @@ def register_elicitations_routes(
             decided_by=answer.decider,
             resolved_by=_attribution_user(user_id),
         )
+        if resolution == "stale":
+            raise OmnigentError("The prompt has changed.", code=ErrorCode.CONFLICT)
         await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.

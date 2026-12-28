@@ -41,7 +41,9 @@ class _Store:
     def __init__(self, conv: Conversation) -> None:
         self._conv = conv
 
-    def get_conversation(self, conversation_id: str) -> Conversation:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation:
         del conversation_id
         return self._conv
 

@@ -481,7 +481,9 @@ class FakeConversationStore:
             id=conversation_id, agent_id="ag_1", host_id=host_id, workspace=workspace
         )
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> _FakeConversation | None:
         return _FakeConversation(id=conversation_id, agent_id="ag_1")
 
 
@@ -1563,11 +1565,15 @@ async def test_fresh_factory_run_permission_mode(
         task = _task(**manager_configuration(project_id, "2" * 32, "C0FORWARD"))
     elif kind in ("role-copy", "role-plan", "source-plan"):
         task = replace(task, source_session_id="conv_source")
-        conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
-            id=conversation_id,
-            agent_id="ag_1",
-            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
-            terminal_launch_args=["--permission-mode", "plan"] if kind != "role-copy" else None,
+        conv_store.get_conversation = lambda conversation_id, *, label_keys=None: (
+            _FakeConversation(  # type: ignore[method-assign]
+                id=conversation_id,
+                agent_id="ag_1",
+                labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
+                terminal_launch_args=["--permission-mode", "plan"]
+                if kind != "role-copy"
+                else None,
+            )
         )
     store = FakeScheduledTaskStore(rows={task.id: task})
     deps = _claude_agent_deps(store, conv_store, harness="claude-native")
@@ -4568,7 +4574,9 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
     class _Conversations(_ExistingConversationStore):
         """The continued session's checks read the fake; its labels live in the database."""
 
-        def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+        def get_conversation(
+            self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        ) -> _FakeConversation | None:
             conv = super().get_conversation(conversation_id)
             if conv is not None:
                 conv.labels = dict(real.get_conversation(conversation_id).labels)
@@ -5708,7 +5716,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
 
     conv_store = FakeConversationStore()
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id, agent_id="ag_1", labels=labels, harness_override=override
     )
     store = FakeScheduledTaskStore(
@@ -5781,7 +5789,7 @@ async def test_a_copied_run_uses_the_task_mcp_services_instead_of_the_source(
     task_services: tuple[str, ...], dropped: set[str], added: dict[str, str]
 ) -> None:
     conv_store = FakeConversationStore()
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id, agent_id="ag_1", labels={"omnigent.mcp_service.slack": "1"}
     )
     store = FakeScheduledTaskStore(
@@ -5833,7 +5841,7 @@ async def test_a_copied_run_keeps_its_source_selection_unless_the_task_has_one(
 ) -> None:
     selection = _ListLabelSelection()
     conv_store = FakeConversationStore()
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id, agent_id="ag_1", labels=source_labels
     )
     store = FakeScheduledTaskStore(
@@ -5887,7 +5895,7 @@ async def test_a_run_leaves_out_the_turn_running_in_its_source() -> None:
         last_id=None,
     )
     conv_store.list_items = lambda conversation_id, **kwargs: page  # type: ignore[method-assign]
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id,
         agent_id="ag_1",
         live_status="running" if conversation_id == "conv_source" else None,
@@ -6125,7 +6133,7 @@ async def test_a_run_copy_that_cannot_take_every_file_is_deleted(tmp_path: Path)
 @pytest.mark.asyncio
 async def test_a_deleted_source_session_fails_the_run_and_pauses_the_task() -> None:
     conv_store = FakeConversationStore()
-    conv_store.get_conversation = lambda conversation_id: None  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: None  # type: ignore[method-assign]
     store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
     launched: list[Any] = []
 

@@ -37,7 +37,9 @@ class _UsageStore:
     def __init__(self) -> None:
         self.usage: dict[str, Any] = {}
 
-    def get_conversation(self, session_id: str) -> None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> None:
         return None
 
     def increment_session_usage(self, session_id: str, delta: dict[str, Any]) -> dict[str, Any]:

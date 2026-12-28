@@ -3086,6 +3086,8 @@ def create_app(
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
+        ``mcp_enabled`` controls POST /mcp and defaults to on.
+        ``OMNIGENT_MCP_ENABLED`` overrides it.
     :param host_liveness_ttl_s: Freshness window (seconds) within which a stored
         ``online`` host counts as live, for three readers only: the host list
         and detail status, the offline-versus-wrong-replica answer for a host
@@ -3700,7 +3702,9 @@ def create_app(
         bot_push_location = getattr(conversation_store, "storage_location", None)
         if isinstance(bot_push_location, str) and "://" in bot_push_location:
             from omnigent.server.bot_push import start_dispatcher as start_bot_push
+            from omnigent.server.mcp_event_webhooks import bind_app as bind_mcp_events
 
+            bind_mcp_events(app_inst)
             bot_push_task = start_bot_push(bot_push_location)
         # A deleted account's space cleanup noted while spaces were off goes on once they
         # are on, without waiting for the next account deletion or registration.

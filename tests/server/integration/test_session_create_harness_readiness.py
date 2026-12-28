@@ -291,7 +291,7 @@ async def test_loaded_parent_does_not_require_another_session_read(
         configured_harnesses={"jcode": True},
     )
 
-    def unexpected_read(session_id: str) -> None:
+    def unexpected_read(session_id: str, *, label_keys: tuple[str, ...] | None = None) -> None:
         raise AssertionError("Already-loaded parent must be reused")
 
     monkeypatch.setattr(store, "get_conversation", unexpected_read)

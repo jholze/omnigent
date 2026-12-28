@@ -118,7 +118,13 @@ class OutboxRow:
 
 
 class BotPushStore:
-    """Persist bot-push deliveries and account callback settings."""
+    """Persist bot-push deliveries and account callback settings.
+
+    A subclass with its own status names keeps its rows out of this dispatcher.
+    """
+
+    pending_status = PENDING
+    leased_status = LEASED
 
     def __init__(self, storage_location: str) -> None:
         self.storage_location = storage_location
@@ -298,9 +304,9 @@ class BotPushStore:
                     .where(
                         SqlChatAgentOutbox.workspace_id == current_workspace_id(),
                         or_(
-                            (SqlChatAgentOutbox.status == PENDING)
+                            (SqlChatAgentOutbox.status == self.pending_status)
                             & (SqlChatAgentOutbox.next_attempt_at <= now_us),
-                            (SqlChatAgentOutbox.status == LEASED)
+                            (SqlChatAgentOutbox.status == self.leased_status)
                             & (SqlChatAgentOutbox.lease_until < now_us),
                         ),
                     )
@@ -313,7 +319,7 @@ class BotPushStore:
             )
             claimed: list[OutboxRow] = []
             for row in rows:
-                row.status = LEASED
+                row.status = self.leased_status
                 row.lease_until = now_us + lease_us
                 row.attempts = row.attempts + 1
                 claimed.append(_to_outbox(row))
@@ -327,9 +333,9 @@ class BotPushStore:
 
         def _write(session: Session) -> OutboxRow | None:
             row = _outbox_row(session, event_id, lock=True)
-            if row is None or row.status != PENDING:
+            if row is None or row.status != self.pending_status:
                 return None
-            row.status = LEASED
+            row.status = self.leased_status
             row.lease_until = now_us + lease_us
             row.attempts = row.attempts + 1
             session.flush()
@@ -341,7 +347,7 @@ class BotPushStore:
         """Record a 2xx answer if this worker still holds the lease."""
 
         def _write(session: Session) -> bool:
-            row = _leased_outbox_row(session, lease)
+            row = _leased_outbox_row(session, lease, self.leased_status)
             if row is None:
                 return False
             row.status = DELIVERED
@@ -365,10 +371,10 @@ class BotPushStore:
         """Record a failed attempt; schedule the next one or dead-letter the row."""
 
         def _write(session: Session) -> bool:
-            row = _leased_outbox_row(session, lease)
+            row = _leased_outbox_row(session, lease, self.leased_status)
             if row is None:
                 return False
-            row.status = DEAD_LETTER if dead_letter else PENDING
+            row.status = DEAD_LETTER if dead_letter else self.pending_status
             row.lease_until = None
             row.last_http_code = http_code
             row.last_error_code = error_code[:64]
@@ -411,7 +417,9 @@ class BotPushStore:
         """Newest deliveries first. ``account_ids=None`` lists every account."""
         with self._session("list_bot_push_deliveries") as session:
             stmt = select(SqlChatAgentOutbox).where(
-                SqlChatAgentOutbox.workspace_id == current_workspace_id()
+                SqlChatAgentOutbox.workspace_id == current_workspace_id(),
+                # MCP Events keeps its log and deliveries here under other names.
+                SqlChatAgentOutbox.status.in_((PENDING, LEASED, DELIVERED, DEAD_LETTER)),
             )
             if account_ids is not None:
                 ids = list(account_ids)
@@ -453,11 +461,13 @@ def _outbox_row(
         return None
 
 
-def _leased_outbox_row(session: Session, lease: OutboxRow) -> SqlChatAgentOutbox | None:
+def _leased_outbox_row(
+    session: Session, lease: OutboxRow, leased_status: str = LEASED
+) -> SqlChatAgentOutbox | None:
     row = _outbox_row(session, lease.event_id, lock=True)
     if (
         row is None
-        or row.status != LEASED
+        or row.status != leased_status
         or row.attempts != lease.attempts
         or row.lease_until != lease.lease_until
     ):

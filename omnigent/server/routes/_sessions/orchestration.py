@@ -3488,7 +3488,7 @@ async def _resolve_elicitation(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
-    forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
+    forward_parent_answer: Callable[[], Awaitable[httpx.Response | None]] | None = None,
 ) -> Literal["stale", "not_delivered"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3571,19 +3571,16 @@ async def _resolve_elicitation(
     written_tombstone: _PreResolvedHarnessElicitation | None = None
     try:
         # The shared answer claim remains owned through delivery and finalization.
+        runner_response = None
         if forward_parent_answer is not None:
-            if not await forward_parent_answer():
+            runner_response = await forward_parent_answer()
+            if runner_response is None or not 200 <= runner_response.status_code < 300:
                 return "not_delivered"
             runner_forwarded = True
         if isinstance(elicitation_id, str):
             registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
         # Snapshot the parked waiter before the decision write yields. A
         # replacement question can reuse the id while that write is in flight.
-        answered_future = (
-            _harness_elicitation_registry.get(elicitation_id)
-            if isinstance(elicitation_id, str)
-            else None
-        )
         answered_parked = (
             _harness_parked_elicitations.get(elicitation_id)
             if isinstance(elicitation_id, str)
@@ -3677,8 +3674,10 @@ async def _resolve_elicitation(
                 return None
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
-        if (answered_future is not None and harness_future is not answered_future) or (
-            answered_parked is not None and harness_parked is not answered_parked
+        if (
+            answered_parked is not None
+            and harness_parked is not None
+            and harness_parked.request_fingerprint != answered_parked.request_fingerprint
         ):
             return "stale"
         if harness_future is not None and not harness_future.done():
@@ -3736,13 +3735,15 @@ async def _resolve_elicitation(
                 # resolved fan-out below drains it), so fingerprint the
                 # tombstone with the question's params: a later, different
                 # question that reuses this id must not inherit the verdict.
-                gap_fingerprint: str | None = None
+                gap_fingerprint = (
+                    answered_parked.request_fingerprint if answered_parked is not None else None
+                )
                 pending_entry = (
                     (session_id, question_event)
                     if question_event is not None
                     else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
                 )
-                if pending_entry is not None:
+                if gap_fingerprint is None and pending_entry is not None:
                     try:
                         gap_fingerprint = _harness_elicitation_request_fingerprint(
                             ElicitationRequestParams.model_validate(pending_entry[1].get("params"))
@@ -3854,7 +3855,6 @@ async def _resolve_elicitation(
                 )
         # Runner-side elicitations (policy approvals, scaffold dispatch)
         # resolve when the canonical approval event reaches the runner.
-        runner_consumed = False
         if not runner_forwarded:
             try:
                 runner_response = await _forward_approval_to_runner(
@@ -3865,10 +3865,6 @@ async def _resolve_elicitation(
                     conversation=conversation,
                     agents_by_id=agents_by_id,
                 )
-                runner_consumed = (
-                    runner_response is not None
-                    and runner_response.headers.get("X-Omnigent-Pending-Approval-Resolved") == "1"
-                )
             except Exception:
                 if question_claim is None or not verdict_delivered_to_hook:
                     raise
@@ -3877,6 +3873,10 @@ async def _resolve_elicitation(
                     session_id,
                     exc_info=True,
                 )
+        runner_consumed = (
+            runner_response is not None
+            and runner_response.headers.get("X-Omnigent-Pending-Approval-Resolved") == "1"
+        )
         # An R2 card the approval policy left to the owner is audited when answered.
         if isinstance(elicitation_id, str) and elicitation_id:
             from omnigent.server import approval_gate
@@ -13664,6 +13664,7 @@ def _record_fallback_decision(
 
     :returns: AC-14 How the turn ends, to add to the card, when nothing took it over.
     """
+    from omnigent.server import session_outbox
     from omnigent.server.model_availability import QUOTA_REASONS
 
     monitor = get_caps().provider_monitor
@@ -13675,6 +13676,7 @@ def _record_fallback_decision(
     destination = item.get("would_switch_to")
     if item.get("applied") is True and isinstance(destination, str):
         monitor.note_move(session_id, destination)
+        session_outbox.record_provider_failover(session_id, item)
     conv = store.get_conversation(session_id)
     if conv is None:
         return {}

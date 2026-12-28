@@ -17,7 +17,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import httpx
@@ -177,7 +177,9 @@ class _ConversationStore:
         # stable_id as the row id, which ``get_item`` looks up.
         self.persisted_by_stable_id: dict[str, Any] = {}
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """Return the conversation or None."""
         return self._conversations.get(conversation_id)
 
@@ -4343,8 +4345,11 @@ async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
     """A turn's end still asks for a refresh after a link that read no PR states."""
     del runner_globals_reset
     noted: list[str] = []
+    observe = AsyncMock()
 
     class _Refresher:
+        checks = Mock(observe=observe)
+
         def bind(self, _refresh: Any) -> None:
             pass
 
@@ -4366,6 +4371,9 @@ async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
         runner._payload = _pr_info()
         assert (await client.get(path)).status_code == 200
         assert noted == [_PR_SESSION]
+        # The checks watcher sees the host's payload, including the pull request.
+        session_id, info = observe.await_args.args
+        assert session_id == _PR_SESSION and info["pr"] == _pr_info()["pr"]
 
 
 @pytest.mark.asyncio
@@ -11801,7 +11809,9 @@ class _SubagentTerminalStore:
         self._conv = conv
         self._assistant_text = assistant_text
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """Return the configured conversation when the id matches."""
         return self._conv if conversation_id == self._conv.id else None
 
@@ -11963,7 +11973,7 @@ def offline_env_app(
 
     application.include_router(
         create_sessions_router(
-            SimpleNamespace(get_conversation=lambda _sid: conv),  # type: ignore[arg-type]
+            SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: conv),  # type: ignore[arg-type]
             object(),  # type: ignore[arg-type]  — stub agent store
             host_registry=SimpleNamespace(get=lambda _host_id: object()),  # type: ignore[arg-type]
         ),

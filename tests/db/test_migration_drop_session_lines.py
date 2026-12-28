@@ -15,8 +15,7 @@ from alembic.script import ScriptDirectory
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
 
 _HEAD = "dx1a2b3c4d5e"
-# The join of provider health and the upstream sync is the current head.
-_ALEMBIC_HEAD = "us7a8b9c0d1e"
+_ALEMBIC_HEAD = "us8a9b0c1d2e"
 _PARENT = "td1a2b3c4d5e"
 _TABLE = "session_chat_messages"
 

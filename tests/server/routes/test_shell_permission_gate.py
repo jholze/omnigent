@@ -1541,3 +1541,28 @@ async def test_workspace_api_refuses_a_method_it_has_no_gate_for(
 
     assert resp.status_code == 404, resp.text
     assert resp.json()["detail"] == "Unknown workspace method"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_events", [False, True])
+async def test_changed_prompt_returns_conflict(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, via_events: bool
+) -> None:
+    from omnigent.server.routes.sessions import routes_elicitations, routes_events
+
+    async def stale(*args: object, **kwargs: object) -> str:
+        return "stale"
+
+    route = routes_events if via_events else routes_elicitations
+    monkeypatch.setattr(route, "_resolve_elicitation", stale)
+    response = await client.post(
+        "/v1/sessions/conv_share/events" if via_events else f"{_ELICITATION_PATH}/resolve",
+        json={
+            "type": "approval",
+            "data": {"elicitation_id": "elicit_0123456789abcdef", "action": "accept"},
+        }
+        if via_events
+        else {"action": "accept"},
+        headers={"X-Forwarded-Email": "owner@example.com"},
+    )
+    assert response.status_code == 409, response.text

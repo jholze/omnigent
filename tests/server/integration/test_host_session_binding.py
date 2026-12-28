@@ -2250,7 +2250,9 @@ async def test_move_launch_queued_behind_a_refused_relaunch_still_starts(
     reading, release = threading.Event(), threading.Event()
     get_conversation = env.conv_store.get_conversation
 
-    def first_read_waits(conversation_id: str) -> Conversation | None:
+    def first_read_waits(
+        conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         if not reading.is_set():
             reading.set()
             release.wait(timeout=10)
@@ -4894,7 +4896,7 @@ async def test_wake_on_the_owning_replica_launches_the_runner_before_ready(
         sandbox_config=config,
         tracker=tracker,
         conversation_store=SimpleNamespace(
-            get_conversation=lambda _sid: conv,
+            get_conversation=lambda _sid, *, label_keys=None: conv,
             get_profile_host_binding=lambda _sid: SimpleNamespace(
                 host_id=conv.host_id, runner_id=bound_runner
             ),
@@ -4965,7 +4967,7 @@ async def test_managed_wake_fails_when_runner_never_reconnects(
         ),
         tracker=tracker,
         conversation_store=SimpleNamespace(
-            get_conversation=lambda _sid: conv,
+            get_conversation=lambda _sid, *, label_keys=None: conv,
             get_profile_host_binding=lambda _sid: SimpleNamespace(
                 host_id=conv.host_id, runner_id="runner_never_connects"
             ),
@@ -5049,7 +5051,7 @@ async def test_managed_wake_waits_longer_for_a_runner_the_host_spawned(
         ),
         tracker=tracker,
         conversation_store=SimpleNamespace(
-            get_conversation=lambda _sid: conv,
+            get_conversation=lambda _sid, *, label_keys=None: conv,
             get_profile_host_binding=lambda _sid: SimpleNamespace(
                 host_id=conv.host_id, runner_id="runner_slow_handshake"
             ),

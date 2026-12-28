@@ -107,7 +107,9 @@ class _ConversationStore(_ExistingConversationStore):
         self.existing[conv.id] = conv
         return conv
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> _FakeConversation | None:
         if conversation_id in self.existing:
             conv = self.existing[conversation_id]
             return replace(conv, host_id=self.hosts.get(conversation_id, conv.host_id))
@@ -1824,7 +1826,9 @@ async def test_managed_fire_hands_off_once_the_sandbox_host_is_bound(
     read_held, release_read = threading.Event(), threading.Event()
     read = conversations.get_conversation
 
-    def read_held_once_bound(conversation_id: str) -> Any:
+    def read_held_once_bound(
+        conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Any:
         if conversations.hosts and not read_held.is_set():
             # The executor's read of the bound session outlasts its registration wait,
             # while the bound host is free to take the saved prompt.
@@ -2443,7 +2447,9 @@ class _RecoveryConversationStore:
     items: list[object] = field(default_factory=list)
     pending: list[_Item] = field(default_factory=list)
 
-    def get_conversation(self, conversation_id: str) -> Any:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Any:
         if self.conversation is None:
             return None
         return SimpleNamespace(

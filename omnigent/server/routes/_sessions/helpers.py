@@ -167,6 +167,7 @@ from omnigent.server.auth import (
     RESERVED_USER_PUBLIC,
     effective_admin,
     env_var_is_truthy,
+    level_rank,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
 from omnigent.server.child_questions import child_questions_turn_flag
@@ -1634,7 +1635,7 @@ def _permission_level_from_grants(
     :param is_admin: Whether the user holds the admin flag.  Pass the result
         of a single ``permission_store.is_admin(user_id)`` call made once
         for the whole page rather than repeating it per session.
-    :returns: Numeric level (1–4), or ``None`` when permissions are disabled
+    :returns: Permission level, or ``None`` when permissions are disabled
         or the user is unauthenticated.
     """
     if user_id is None:
@@ -1644,7 +1645,7 @@ def _permission_level_from_grants(
     from omnigent.server.principals import principals
 
     allowed = principals(user_id)
-    best = max((g.level for g in grants if g.user_id in allowed), default=None)
+    best = max((g.level for g in grants if g.user_id in allowed), key=level_rank, default=None)
     if best is not None:
         return best
     public_grant = next((g for g in grants if g.user_id == RESERVED_USER_PUBLIC), None)
@@ -10679,6 +10680,11 @@ async def _emit_server_routing_decision(
             },
         },
     )
+    # A decision mirrored into the parent session names the agent; it is not a second one.
+    if router_source == "fallback" and agent is None:
+        from omnigent.server import session_outbox
+
+        await asyncio.to_thread(session_outbox.record_provider_failover, session_id, item_data)
     return resolved_decision_id
 
 

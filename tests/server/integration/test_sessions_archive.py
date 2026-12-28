@@ -705,7 +705,7 @@ async def test_archive_stop_retries_transient_read_then_honors_undo(
     real_get = conv_store.get_conversation
     calls = {"n": 0}
 
-    def _flaky_once(sid: str) -> object:
+    def _flaky_once(sid: str, *, label_keys: tuple[str, ...] | None = None) -> object:
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("transient store failure")

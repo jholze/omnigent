@@ -347,7 +347,9 @@ class _FakeStore:
         self.calls.append(after)
         return SimpleNamespace(data=self.pages.pop(0) if self.pages else [])
 
-    def get_conversation(self, conversation_id: str) -> object | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> object | None:
         return self.conversation
 
 

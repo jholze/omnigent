@@ -22,7 +22,9 @@ _SESSION_ID = "conv_mcp_detach"
 
 
 class _ConversationStore:
-    def get_conversation(self, session_id: str) -> Conversation | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         if session_id != _SESSION_ID:
             return None
         return Conversation(

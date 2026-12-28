@@ -355,7 +355,9 @@ async def test_child_finishing_after_scan_is_not_restored(
     row = child()
     get = store.get_conversation
 
-    def finish_before_recheck(session_id: str) -> Conversation | None:
+    def finish_before_recheck(
+        session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         if session_id == row.id:
             store.set_session_live_status(row.id, "idle")
             _session_status_cache[row.id] = "idle"
@@ -740,7 +742,9 @@ async def test_same_runner_mirrors_check_ownership_without_individual_reads_or_i
         "omnigent.runtime.get_runner_router",
         lambda: Mock(runner_owner=lambda _: "owner"),
     )
-    monkeypatch.setattr(store, "get_conversation", lambda *_: pytest.fail("per-child read"))
+    monkeypatch.setattr(
+        store, "get_conversation", lambda *_, label_keys=None: pytest.fail("per-child read")
+    )
     initialized: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:

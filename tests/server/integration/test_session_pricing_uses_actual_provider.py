@@ -211,7 +211,7 @@ def test_accounting_uses_saved_inference_provider_and_harness(
     )
     captured: dict[str, Any] = {}
     store = SimpleNamespace(
-        get_conversation=lambda _: conv,
+        get_conversation=lambda _, *, label_keys=None: conv,
         increment_session_usage=lambda _, delta: captured.update(delta) or captured,
         set_session_usage=lambda _, usage: captured.update(usage),
         # No owner grant: the native path writes usage without a daily-cost row.

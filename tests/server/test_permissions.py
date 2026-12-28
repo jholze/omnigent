@@ -132,7 +132,9 @@ class _StubConversationStore:
         self._conversations: dict[str, Conversation] = {}
         self.read_ids: list[str] = []
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """Look up a conversation by ID."""
         self.read_ids.append(conversation_id)
         return self._conversations.get(conversation_id)
@@ -1137,3 +1139,17 @@ def test_resolved_level_none_when_no_access() -> None:
     access = ResolvedAccess(is_admin=False, user_grant_level=None, public_grant_level=None)
     assert resolved_level(access) is None
     assert resolved_allows(access, LEVEL_READ) is False
+
+
+@pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER])
+def test_linked_comment_does_not_hide_stronger_session_grant(monkeypatch, level):
+    from omnigent.server.routes._sessions.helpers import _permission_level_from_grants
+
+    monkeypatch.setattr(
+        "omnigent.server.principals.principals", lambda user_id: (user_id, "linked")
+    )
+    grants = [
+        SessionPermission(user_id="user", conversation_id="session", level=level),
+        SessionPermission(user_id="linked", conversation_id="session", level=LEVEL_COMMENT),
+    ]
+    assert _permission_level_from_grants("user", grants, False) == level

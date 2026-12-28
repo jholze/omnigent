@@ -4689,6 +4689,8 @@ def register_resources_routes(
         """
         if pull_request_store is None:
             return _marked_read_only(info)
+        if pull_request_refresher is not None:
+            await pull_request_refresher.checks.observe(session_id, info)
         try:
             stored = await asyncio.to_thread(
                 server_prs.ingest_info,

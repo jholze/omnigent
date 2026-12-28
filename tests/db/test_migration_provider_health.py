@@ -20,7 +20,10 @@ def test_upgrade_and_downgrade_touch_only_provider_health(tmp_path: Path) -> Non
         assert columns == {"workspace_id", "id", "target", "health", "updated_at"}
         config = _build_alembic_config(uri)
         command.downgrade(config, "mp1a2b3c4d5e")
-        assert set(sa.inspect(engine).get_table_names()) == tables - {"provider_health"}
+        assert set(sa.inspect(engine).get_table_names()) == tables - {
+            "provider_health",
+            "mcp_event_subscriptions",  # added by a later migration
+        }
         command.upgrade(config, "head")
         assert set(sa.inspect(engine).get_table_names()) == tables
     finally:

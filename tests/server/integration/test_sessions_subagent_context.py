@@ -370,7 +370,9 @@ class _ReplicaLagConversationStore(SqlAlchemyConversationStore):
         super().__init__(uri)
         self.not_yet_replicated: set[str] = set()
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """Return the conversation unless it is still awaiting replication."""
         if conversation_id in self.not_yet_replicated:
             return None

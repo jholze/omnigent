@@ -2695,7 +2695,9 @@ class _StoreWithoutUsageRead:
         self._store = store
         self.full_tree_listings = 0
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         return self._store.get_conversation(conversation_id)
 
     def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:

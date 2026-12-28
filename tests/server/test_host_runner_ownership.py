@@ -19,7 +19,9 @@ class _Rows:
         self.reads = 0
         self.raising = raising
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         self.reads += 1
         if self.raising:
             raise RuntimeError("store unavailable")

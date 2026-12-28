@@ -4549,7 +4549,7 @@ async def test_run_managed_wake_forwards_recorded_repo(
         conv=conv,
         sandbox_config=SimpleNamespace(configs=()),
         tracker=tracker,
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: conv),
         host_store=SimpleNamespace(),
         host_registry=None,
         tunnel_registry=None,
@@ -4604,7 +4604,7 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
     state = tracker.get("conv-wake")
     assert state is not None
     conv = SimpleNamespace(inference_snapshot=None, labels={}, host_id=first.host_id)
-    conversations = SimpleNamespace(get_conversation=lambda _sid: conv)
+    conversations = SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: conv)
     with pytest.raises(OmnigentError, match="still provisioning"):
         await _await_settled_managed_launch(state, conv, conversations)
 
@@ -7128,7 +7128,7 @@ async def test_run_managed_launch_leaves_the_runner_unclassified(
         sandbox_config=SimpleNamespace(configs=()),
         repos=[],
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: None),
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: None),
         host_store=SimpleNamespace(),
         host_registry=None,
         tunnel_registry=None,
@@ -7171,7 +7171,7 @@ async def test_run_managed_launch_resolves_the_classifier_on_its_own_task(
         sandbox_config=SimpleNamespace(configs=()),
         repos=[],
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: None),
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: None),
         host_store=SimpleNamespace(),
         host_registry=None,
         tunnel_registry=None,
@@ -7210,7 +7210,7 @@ async def test_run_managed_launch_omits_the_classifier_for_a_session_scoped_impo
         sandbox_config=SimpleNamespace(configs=()),
         repos=[],
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: None),
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: None),
         host_store=SimpleNamespace(),
         host_registry=None,
         tunnel_registry=None,
@@ -7390,7 +7390,7 @@ async def test_run_managed_wake_re_stamps_the_woken_runner(
         conv=conv,
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: None),
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: None),
         host_store=SimpleNamespace(),
         host_registry=None,
         tunnel_registry=None,
@@ -7432,7 +7432,7 @@ async def test_run_managed_wake_omits_the_classifier_for_a_session_scoped_impost
         conv=conv,
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: None),
+        conversation_store=SimpleNamespace(get_conversation=lambda _sid, *, label_keys=None: None),
         host_store=SimpleNamespace(),
         host_registry=None,
         tunnel_registry=None,
