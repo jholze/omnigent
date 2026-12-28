@@ -37,7 +37,7 @@ interface Look {
 
 const LOOK: Record<CiCheckState | CiOverallState, Look> = {
   queued: { icon: ClockIcon, tint: "text-muted-foreground" },
-  running: { icon: LoaderCircleIcon, tint: "text-info" },
+  running: { icon: LoaderCircleIcon, tint: "text-info-mark" },
   passed: { icon: CheckIcon, tint: "text-success" },
   failed: { icon: XIcon, tint: "text-destructive" },
   skipped: { icon: MinusIcon, tint: "text-muted-foreground" },

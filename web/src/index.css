@@ -100,6 +100,8 @@
   /* Matched text that finders make prominent, readable on popovers and their active row. */
   --color-search-match: var(--search-match-foreground);
   --color-info: var(--info);
+  /* Info blue for small marks, deep enough to stand out on every palette and selected rows. */
+  --color-info-mark: color-mix(in oklab, var(--info) 65%, var(--foreground));
   /* Dedicated blue for the sub-agent "session active / idle-alive" states
      * (launching/idle/done) — distinct from the shared amber --warning (still
      * used by the "Needs response" badge). */
@@ -1668,6 +1670,10 @@ html[data-electron-mac] .breadcrumb-folder {
 }
 :is([data-ios-native], [data-android-native]) .chat-tasks-preview {
   margin-top: calc(var(--omnigent-header-height) + max(0px, var(--omnigent-safe-top) - 0.5rem));
+}
+:is([data-ios-native], [data-android-native])
+  .ci-strip-below-header:not([data-chat-pane-body-host] *) {
+  margin-top: calc(4rem + max(0px, var(--omnigent-safe-top) - 0.5rem));
 }
 
 /* Settings pages scroll under the mobile header's fade, like the session header. */

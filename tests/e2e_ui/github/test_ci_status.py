@@ -3,7 +3,7 @@
 The states and texts are covered by the component tests. Only a browser lays the page out,
 so this checks the pinned strip against the header, composer and page width at desktop and
 phone size, that its details and the overview open from the keyboard, and the contrast of
-every text and icon on the background it really has.
+its texts and icons on the background colors behind them.
 """
 
 from __future__ import annotations
@@ -17,8 +17,10 @@ from playwright.sync_api import Locator, Page, Route, expect
 
 from omnigent.stores.session_pull_request_store import PullRequestReport, SessionPullRequestStore
 from tests.e2e_ui.conftest import _server_state
+from tests.e2e_ui.mobile.test_android_shell import _ANDROID_SHELL_INIT_SCRIPT
 
 _PR_URL = "https://github.com/example-org/example-repo/pull/7"
+_PALETTES = ("omni", "dracula", "github", "catppuccin", "gruvbox", "solarized", "nord")
 _NAMES = ("Python lint", "Pytest (SQLite, Linux)", "Web tests", "Type check", "E2E (non-blocking)")
 
 
@@ -139,6 +141,12 @@ def _fits_width(page: Page) -> bool:
     )
 
 
+def _header_bottom(page: Page) -> float:
+    return page.locator(".chat-header *").evaluate_all(
+        "(all) => Math.max(...all.map((element) => element.getBoundingClientRect().bottom))"
+    )
+
+
 @pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
 def test_the_strip_is_pinned_and_fits(
     page: Page, seeded_session: tuple[str, str], width: int, height: int
@@ -166,10 +174,7 @@ def test_the_strip_is_pinned_and_fits(
     composer = page.get_by_placeholder(re.compile("message", re.I)).first.bounding_box()
     assert box and transcript and composer
     assert box["x"] >= 0 and box["x"] + box["width"] <= width
-    header_bottom = page.locator(".chat-header *").evaluate_all(
-        "(all) => Math.max(...all.map((element) => element.getBoundingClientRect().bottom))"
-    )
-    assert header_bottom <= box["y"]
+    assert _header_bottom(page) <= box["y"]
     # The strip has its own room above the scrolling messages and clear of the composer.
     assert box["y"] + box["height"] <= transcript["y"] + 1
     assert box["y"] + box["height"] <= composer["y"]
@@ -191,6 +196,27 @@ def test_the_strip_is_pinned_and_fits(
         )
         assert (scrolled > 0) == (top > 0)
         assert strip.bounding_box() == pinned
+
+
+def test_the_strip_clears_the_header_below_a_status_bar(
+    page: Page, seeded_session: tuple[str, str]
+) -> None:
+    """A native shell moves the header below the system's status bar; the strip follows."""
+    base_url, session_id = seeded_session
+    page.add_init_script(_ANDROID_SHELL_INIT_SCRIPT)
+    _stub_ci(page)
+    page.goto(f"{base_url}/c/{session_id}")
+    strip = page.get_by_test_id("ci-strip")
+    expect(strip).to_be_visible(timeout=30_000)
+    page.evaluate(
+        "() => document.documentElement.style"
+        ".setProperty('--omnigent-android-safe-area-top', '47px')"
+    )
+    for width, height in ((390, 844), (1000, 800), (1280, 800)):
+        page.set_viewport_size({"width": width, "height": height})
+        box = strip.bounding_box()
+        assert box
+        assert 47 < _header_bottom(page) <= box["y"], width
 
 
 def test_the_overview_opens_from_the_sidebar(page: Page, seeded_session: tuple[str, str]) -> None:
@@ -250,12 +276,7 @@ def _low_contrast(region: Locator) -> list[str]:
     return region.evaluate(_LOW_CONTRAST)
 
 
-@pytest.mark.parametrize("theme", ["light", "dark"])
-@pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
-def test_texts_and_icons_have_enough_contrast(
-    page: Page, seeded_session: tuple[str, str], width: int, height: int, theme: str
-) -> None:
-    base_url, session_id = seeded_session
+def _link_pull_request(session_id: str) -> None:
     now = time.time()
     SessionPullRequestStore(str(_server_state["database_uri"]), None).attach(
         session_id,
@@ -270,6 +291,15 @@ def test_texts_and_icons_have_enough_contrast(
             last_seen_at=now,
         ),
     )
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+@pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
+def test_texts_and_icons_have_enough_contrast(
+    page: Page, seeded_session: tuple[str, str], width: int, height: int, theme: str
+) -> None:
+    base_url, session_id = seeded_session
+    _link_pull_request(session_id)
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script(f"localStorage.setItem('web-theme', '{theme}')")
     shown: dict[str, Any] = {}
@@ -300,9 +330,52 @@ def test_texts_and_icons_have_enough_contrast(
         low[f"{state} badge"] = _low_contrast(badge)
         indicator = page.get_by_test_id("ci-sidebar-indicator")
         low[f"{state} indicator"] = _low_contrast(indicator)
+        indicator.hover()
+        page.wait_for_timeout(300)  # The hover colors fade in.
+        low[f"{state} hovered indicator"] = _low_contrast(indicator)
         indicator.click()
         entry = page.get_by_test_id("ci-overview-entry")
         entry.get_by_role("button", name=re.compile("#7")).click()
         expect(entry.get_by_test_id("ci-check")).to_have_count(len(_NAMES))
         low[f"{state} overview"] = _low_contrast(page.get_by_test_id("ci-overview"))
     assert {where: found for where, found in low.items() if found} == {}
+
+
+def test_status_icons_stand_out_in_every_palette(
+    page: Page, seeded_session: tuple[str, str]
+) -> None:
+    base_url, session_id = seeded_session
+    _link_pull_request(session_id)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    # Stale and running, with failed and passed checks: every colored icon of the strip.
+    _stub_ci(page, {"state": "running", "age": 120})
+    page.goto(f"{base_url}/c/{session_id}")
+    strip = page.get_by_test_id("ci-strip")
+    strip.get_by_role("button", name="Show CI details").click(timeout=30_000)
+    regions = [
+        strip.get_by_test_id("ci-overall"),
+        strip.get_by_test_id("ci-freshness"),
+        *strip.get_by_test_id("ci-check").all(),
+        page.get_by_test_id("ci-session-badge"),
+    ]
+    assert len(regions) == len(_NAMES) + 3
+    # Backgrounds fade between palettes; measure the colors they end at.
+    page.add_style_tag(content="* { transition: none !important }")
+    pale = {}
+    for theme in ("light", "dark"):
+        for palette in _PALETTES:
+            page.evaluate(
+                """([theme, palette]) => {
+                    const root = document.documentElement;
+                    root.classList.remove("light", "dark");
+                    root.classList.add(theme);
+                    // The default palette has no attribute.
+                    if (palette === "omni") delete root.dataset.theme;
+                    else root.dataset.theme = palette;
+                }""",
+                [theme, palette],
+            )
+            icons = [found for region in regions for found in _low_contrast(region)]
+            if icons := [found for found in icons if found.startswith("lucide")]:
+                pale[f"{palette} {theme}"] = icons
+    assert pale == {}

@@ -265,7 +265,7 @@ export function CiSidebarIndicator({
           <ActivityIcon aria-hidden className="ui-icon text-muted-foreground" />
           <span className="shrink-0">{label}</span>
           {(detail || stale) && (
-            <span className="ml-auto flex min-w-0 items-center gap-1 text-muted-foreground text-xs">
+            <span className="ml-auto flex min-w-0 items-center gap-1 text-muted-foreground text-xs group-hover/button:text-foreground">
               {!!overview?.offline_runners && (
                 <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0 text-warning-strong" />
               )}
@@ -320,12 +320,7 @@ function SessionBadge({
       data-state-ci={state}
       className="ml-1.5 inline-flex shrink-0 items-center gap-0.5 text-foreground text-xs"
     >
-      <CiStateIcon
-        state={state}
-        still={stale}
-        // The running blue is too pale on the selected row.
-        className={cn("size-3", state === "running" && "text-foreground")}
-      />
+      <CiStateIcon state={state} still={stale} className="size-3" />
       {stale ? "CI stale" : "CI"}
     </span>
   );
