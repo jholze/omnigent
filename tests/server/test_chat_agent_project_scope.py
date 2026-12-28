@@ -7,6 +7,7 @@ root session is filed in an allowed project. Unscoped accounts keep ADR-0010.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from starlette.responses import JSONResponse
 
 import omnigent.debug_logging as debug_logging
 from omnigent.db.db_models import (
@@ -31,6 +33,7 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import get_or_create_engine, now_epoch_us
 from omnigent.host.frames import HARNESS_NOT_CONFIGURED_ERROR_CODE, HostHelloFrame
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.agent_project_scope import AgentProjectScopeMiddleware
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
@@ -270,6 +273,68 @@ async def test_ac_105b_out_of_scope_session_is_404_and_nothing_is_sent(world) ->
     assert _item_count(world.db_uri, world.pos_session) == 0
 
 
+async def test_ac_105b_out_of_scope_session_cannot_be_deleted(world) -> None:
+    child = _session(world.db_uri, JENS, None, parent=world.pos_session)
+    for session_id in (world.pos_session, world.loose_session, child):
+        response = await tools_call(
+            world.client,
+            "manage_session",
+            {"action": "delete", "session_id": session_id, "confirm": True},
+            token=world.token,
+        )
+        assert _outcome(response) == ("error", "not_found"), response.text
+
+    store = SqlAlchemyConversationStore(world.db_uri)
+    for session_id in (world.pos_session, world.loose_session, child):
+        assert store.get_conversation(session_id) is not None
+
+    allowed = await tools_call(
+        world.client,
+        "manage_session",
+        {"action": "delete", "session_id": world.ft_session, "confirm": True},
+        token=world.token,
+    )
+    assert _outcome(allowed) == ("ok",), allowed.text
+
+
+async def test_ac_105b_every_session_route_checks_the_scope_before_it_runs(world) -> None:
+    """A session route is refused by the middleware, whatever its handler checks."""
+    app = world.client._transport.app  # type: ignore[attr-defined]
+    reached: list[str] = []
+
+    async def handler(scope, receive, send) -> None:
+        reached.append(scope["path"])
+        await JSONResponse({})(scope, receive, send)
+
+    guarded = AgentProjectScopeMiddleware(
+        handler, conversation_store=SqlAlchemyConversationStore(world.db_uri)
+    )
+
+    async def in_process(scope, receive, send) -> None:
+        await guarded({**scope, "app": app, "mcp_inprocess": True}, receive, send)
+
+    templates = {
+        (method.upper(), re.sub(r"\{(?:session|source)_id\}", "{target}", path))
+        for path, operations in app.openapi()["paths"].items()
+        if re.match(r"/v1/sessions/\{(?:session|source)_id\}", path)
+        for method in operations
+    }
+    assert ("DELETE", "/v1/sessions/{target}") in templates
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=in_process), base_url="http://test"
+    ) as client:
+        for method, template in sorted(templates):
+            path = re.sub(r"\{[^}]+\}", "x", template.replace("{target}", world.pos_session))
+            refused = await client.request(method, path, headers=headers_for(token=world.token))
+            assert refused.status_code in (403, 404), (method, path)
+        assert reached == []
+
+        allowed = f"/v1/sessions/{world.ft_session}"
+        passed = await client.get(allowed, headers=headers_for(token=world.token))
+        assert passed.status_code == 200
+        assert reached == [allowed]
+
+
 async def test_ac_105c_allowed_session_read_and_post_succeed_at_owner_level(world) -> None:
     arguments = {"session_id": world.ft_session}
     bot = await tools_call(world.client, "get_session", arguments, token=world.token)
@@ -487,6 +552,42 @@ async def test_ac_109a_unscoped_account_lists_the_owners_sessions(world) -> None
 
     assert bot_ids == owner_ids
     assert {world.ft_session, world.pos_session, world.loose_session} <= bot_ids
+
+
+async def test_ac_113_unscoped_and_scoped_tokens_on_the_same_mcp_calls(world) -> None:
+    created = await _create_account(world.client, world.db_uri, "grok-unscoped", None)
+    assert created.status_code == 201, created.text
+    unscoped = created.json()["token"]
+    _register_agent(world.db_uri, "coder")
+
+    async def project_ids(token: str) -> set[str]:
+        listed = await tools_call(world.client, "list_projects", {}, token=token)
+        return {row["id"] for row in _text_payload(listed)["data"]}
+
+    async def create(token: str, **target: str) -> tuple:
+        made = await tools_call(
+            world.client,
+            "create_session",
+            {"agent_name": "coder", "confirm": True, **target},
+            token=token,
+        )
+        return _outcome(made)
+
+    assert await project_ids(unscoped) == {world.ft_max, world.product_os}
+    assert await project_ids(world.token) == {world.ft_max}
+    assert await _listed_ids(world.client, token=world.token) == {world.ft_session}
+    assert await _listed_ids(world.client, token=unscoped) == {
+        world.ft_session,
+        world.pos_session,
+        world.loose_session,
+    }
+    assert await create(unscoped) == ("ok",)
+    assert await create(unscoped, project_id=world.product_os) == ("ok",)
+
+    before = _conversation_count(world.db_uri)
+    assert await create(world.token, project_id=world.product_os) == ("error", "not_found")
+    assert _conversation_count(world.db_uri) == before
+    assert await create(world.token, project_id=world.ft_max) == ("ok",)
 
 
 async def _owner_state(world: _World) -> dict:
