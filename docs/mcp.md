@@ -473,7 +473,7 @@ What a later implementation has to add:
 * An opaque `taskId` that stands for the session and the message, with the same access check as `get_session` on every request.
 * A stored link from each message to the turn that answers it, and the outcome of that turn. `get_session` has the status of the session, not of an earlier turn. A message sent while a turn runs joins that turn or waits for the next one, depending on the harness, so several tasks can share one turn and its outcome.
 * A task only for clients that declare `io.modelcontextprotocol/tasks` in the `_meta` of that request. All others keep today's answers.
-* `resultType` and `server/discover`, which this endpoint does not have yet (see [Protocol versions](#protocol-versions)).
+* `resultType` and `server/discover` for clients that declare Tasks. Today only clients that declare Events get them (see [Protocol versions](#protocol-versions)).
 
 ### Git worktrees and `create_session`
 
@@ -767,13 +767,106 @@ Both protocol eras work on the same URL:
 * **`2026-07-28` (stateless):** `initialize` is optional. A request selects this version with the header `MCP-Protocol-Version: 2026-07-28` or with `params._meta["io.modelcontextprotocol/protocolVersion"]` set to `2026-07-28`; either one is enough. Structured output is on, and the response, including a JSON-RPC error, carries `MCP-Protocol-Version: 2026-07-28`.
 * **`2024-11-05` to `2025-11-25` (handshake):** unchanged. Only the `initialize` response carries the header, and other `_meta` version values are ignored.
 
-This covers version selection, not every `2026-07-28` addition: `server/discover`, `subscriptions/listen`, `resultType`, `ttlMs`/`cacheScope`, and `HeaderMismatch` checks are not implemented.
+This covers version selection, not every `2026-07-28` addition: `server/discover`, `resultType`, `ttlMs`/`cacheScope`, and `HeaderMismatch` checks exist only for clients that use [MCP Events](#mcp-events), and `subscriptions/listen` is not implemented.
 
 `tools/call` with a name that does not exist returns the JSON-RPC error `{"code": -32602, "message": "Unknown tool: <name>"}`, not a result with `isError: true`. This applies to every protocol version. The old mixed-action names stay callable, and a known tool whose feature is off keeps its own tool error (such as `automations_disabled`).
 
 `tools/list` has a stable order: by toolset (`core`, `workspace`, `admin`, `automations`, `onboarding`, `chat`, `bot_push`), then by tool name. The same caller, flags, and query get the same list every time, and `?toolsets=` or `?read_only=true` removes tools without reordering the rest.
 
 The `MCP-Protocol-Version` header selects structured output for that request, because the endpoint is stateless. A missing header, without the stateless `_meta` version, is treated as `2025-03-26` (no `outputSchema`, no `structuredContent`). An unsupported header is HTTP 400 and the call is not executed (FR-098). `outputSchema` and `structuredContent` are sent only for `2025-06-18` and newer (FR-094).
+
+### MCP Events
+
+With the [MCP Events extension](https://modelcontextprotocol.io/extensions/events/overview)
+(`io.modelcontextprotocol/events`, SEP-3415, status Beta) a client asks this endpoint what can be
+watched, and polls for it or gets it as a webhook. It is **off by default**. Turn it on in the
+server config:
+
+```yaml
+mcp_events:
+  enabled: true
+```
+
+The server reads the switch at every use, so it works within a second and without a restart.
+That is why it is not an `OMNIGENT_FEATURES` flag: those are read once at startup. While it is
+off, `/mcp` answers exactly as before, and nothing is recorded or delivered.
+
+A request gets the extension only when its `params._meta` names protocol `2026-07-28` and
+declares it. Every other request, in every protocol version, is answered as if the extension did
+not exist (`-32601`):
+
+```bash
+curl -s https://omnigent.example.com/mcp \
+  -H "Authorization: Bearer $OMNIGENT_TOKEN" -H "Content-Type: application/json" \
+  -H "Mcp-Method: events/poll" -H "Mcp-Name: session.completed" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"events/poll","params":{
+        "name":"session.completed","cursor":null,
+        "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                 "io.modelcontextprotocol/clientInfo":{"name":"example","version":"1"},
+                 "io.modelcontextprotocol/clientCapabilities":
+                   {"extensions":{"io.modelcontextprotocol/events":{}}}}}}'
+```
+
+For such a client the endpoint follows `2026-07-28` more closely: `server/discover` exists, every
+result has `resultType`, `server/discover` and the lists have `ttlMs` and `cacheScope`, and an
+unknown method is HTTP 404. `events/*` requests need the `Mcp-Method` header, and all but
+`events/list` need `Mcp-Name`; a missing or different one is HTTP 400 with `-32020`.
+
+| Method | What it does |
+| --- | --- |
+| `events/list` | Every event with its `inputSchema`, `payloadSchema`, and delivery modes |
+| `events/poll` | Events after `cursor`, oldest first. Without a cursor it returns no events, only the cursor for "from now on" |
+| `events/subscribe` | Creates or refreshes a webhook subscription |
+| `events/unsubscribe` | Removes one |
+| `events/stream` | Not offered: `-32026`, `deliveryMode` `push` |
+
+| Event | When |
+| --- | --- |
+| `approval.requested`, `approval.resolved`, `session.awaiting_decision`, `session.completed`, `session.failed`, `session.result_ready`, `ci.run_finished` | As for [bot push](APPROVAL_POLICY.md#bot-push) |
+| `provider.failover` | A turn moved to another provider or model |
+| `chat.mention` | A team-chat message mentions the caller. Nobody else gets it |
+| `ci.pr_checks_settled` | Every check on the head commit of the session's open pull request is final, with `conclusion` `success` or `failure` |
+| `onboarding.approved`, `onboarding.rework` | The owner approved a bot, or a review sent it back |
+
+* `arguments` may hold `project_id` and `session_id`. A project or session the caller may not see is refused with `-32024`, also when it does not exist.
+* Payloads have only the fields in `payloadSchema`: ids, names, counts, and classes. They are untrusted data, not instructions.
+* An event keeps its `eventId`, so a repeated one can be dropped. Events can be replayed for 7 days. `truncated: true` means that events after the cursor are missing: they are too old, `maxAgeMs` skipped them, or the switch was off in between. If the server was also restarted while the switch was off, that gap is not reported.
+* One poll looks at 200 events and returns at most 100. `hasMore: true` says to poll again at once; otherwise wait `nextPollMs`.
+* **Rights** are those of `GET /v1/sessions/{id}` and are checked again for every event and every delivery. A project-scoped token sees only its projects, and nothing but its own onboarding events until its onboarding is active. Onboarding events are for the project owner, the project's bots, and the bot itself. To filter by `project_id`, a person has to own the project or be an admin.
+* `ci.pr_checks_settled` covers the pull request the session's host shows first. While its checks are open, the server asks the host again every minute, for up to 3 hours. A result counts once two reads at least 45 seconds apart agree, because checks register one after the other. Checks that finished earlier, also before MCP Events was turned on, are reported when someone opens the session while the pull request is still open. Each result is reported once per commit: checks that run again and end with the same `conclusion` send no second event.
+
+**Webhooks.** `delivery` is `{"mode": "webhook", "url": "https://…", "secret": "whsec_…"}`. The
+secret is yours: 24 to 64 random bytes in base64 behind `whsec_`. The server first sends
+`{"type": "verification", "challenge": "…"}`; answer 2xx with `{"challenge": "…"}` within 5
+seconds, or the call fails with `-32027` and a `reason`. The URL must be `https` with a public
+address, which is checked again and pinned for every delivery. Redirects are not followed.
+
+* A subscription lasts `ttlMs`: 1 hour by default, 1 minute to 24 hours. `ttlMs: null` also gets 24 hours. Repeat the same `events/subscribe` before `refreshBefore`. A new secret replaces the old one, which still signs next to it for 10 minutes.
+* A principal can hold 50 subscriptions (`-32025`). A read-only or `observer` caller can only poll. Webhooks need `OMNIGENT_CHAT_AGENT_SECRET`, which encrypts the stored secrets; without it, `events/list` offers only `poll`.
+* A failed delivery is tried 5 times, usually within 15 minutes; 410 and 413 end it at once. An event that got five HTTP errors is dropped without a notice. Each subscription gets one event at a time, and a failed one can arrive after later ones.
+* While an endpoint cannot be reached or does not answer within 5 seconds, its later events wait for the next try. After the fifth try, one `gap` replaces everything that waits. The same happens when more than 1000 events wait. Other subscribers are not held up.
+* `cursor` in the body is safe to resume from: everything before it is settled.
+* Besides events, `{"type": "gap", "cursor": …}` says that events were missed; poll from its cursor to get those that are still in the log. `{"type": "terminated", "error": …}` says that the subscriber lost its access and the subscription is removed. That also happens after a password reset or a token rotation, when a bot becomes an `observer`, and when a password account it belongs to is replaced.
+
+**For existing webhook receivers.** Nothing changes for `bot_push` and manager webhook callbacks:
+same body, headers, secrets, and event names. The new event types reach a bot-push callback only
+if its `events` list names them, never because it asked for every event. A receiver that also wants an MCP Events
+subscription gets both signatures on each of its deliveries:
+
+| Header | Value |
+| --- | --- |
+| `webhook-id`, `webhook-timestamp`, `webhook-signature` | [Standard Webhooks](https://www.standardwebhooks.com/): `v1,` and base64 of `HMAC_SHA256(decoded secret, id + "." + timestamp + "." + body)`. `webhook-id` stays the same across retries |
+| `X-Omnigent-Timestamp`, `X-Omnigent-Signature` | As for `omnigent_signed`, with the whole `whsec_…` string as the secret |
+| `X-Omnigent-Event-Id`, `X-Omnigent-Event-Type`, `X-Omnigent-Delivery-Attempt` | On events. The event id equals `eventId` |
+| `X-MCP-Subscription-Id` | `id` from `events/subscribe` |
+
+The body differs from a bot-push body: `eventId`, `name`, `timestamp`, `data`, and `cursor`
+instead of `event_id`, `event_type`, `occurred_at`, and `data`. A receiver with both a callback
+and a subscription gets an event twice, with different ids.
+
+**Rollout.** Deploy the migration that adds `mcp_event_subscriptions` first, then the code, then
+turn the switch on. Servers on older code ignore the new rows but record no events, so turn it on
+when all servers have the new code.
 
 ### Structured results
 

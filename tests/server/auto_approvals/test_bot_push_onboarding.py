@@ -553,3 +553,73 @@ async def test_ac_aap_032_idempotent_resubmit_with_a_new_callback_is_audited_wit
     changed = [a for a in store.audits(record.id) if a.action == "callback_changed"]
     assert [a.detail.get("callback_changed") for a in changed] == [True]
     assert "9352" not in json.dumps([a.detail for a in store.audits(record.id)])
+
+
+# ── MCP Events ───────────────────────────────────────────────────────
+
+
+async def test_a_bot_learns_the_outcome_of_its_onboarding(flow: Flow, events_on: None) -> None:
+    from tests.server.auto_approvals.mcp_events_kit import Events
+
+    bot = flow.world.make_bot("applicant", callback=False)
+    other = flow.world.make_bot("bystander", project_ids=(), callback=False)
+    applicant, bystander = (Events(flow.world, token=item.token) for item in (bot, other))
+    cursor = (await applicant.poll(name="onboarding.rework"))["cursor"]
+
+    async def outcomes(caller: Events) -> list[tuple[str, dict[str, Any]]]:
+        pages = [
+            await caller.poll(cursor, name=name)
+            for name in ("onboarding.rework", "onboarding.approved")
+        ]
+        return [(event["name"], event["data"]) for page in pages for event in page["events"]]
+
+    assert (await flow.start(bot)).ok
+    assert (await flow.submit(bot)).ok
+    reviewed = await flow.call(
+        "onboarding_review",
+        {
+            "account": bot.handle,
+            "project_id": flow.world.project_id,
+            "verdict": "REWORK",
+            "findings": ["a finding only the status tool shows"],
+            "confirm": True,
+        },
+        bot=flow.orchestrator,
+    )
+    assert reviewed.ok, reviewed
+    fields = {
+        "project_id": flow.world.project_id,
+        "session_id": None,
+        "account_id": bot.account_id,
+        "handle": bot.handle,
+        "rework_count": 1,
+    }
+    assert await outcomes(applicant) == [("onboarding.rework", {**fields, "status": "rework"})]
+
+    assert (await flow.submit(bot)).ok
+    assert (await flow.approve(bot)).ok
+    assert (
+        await flow.call(
+            "onboarding_approve",
+            {"account": bot.handle, "project_id": flow.world.project_id, "confirm": True},
+        )
+    ).ok
+    assert (await outcomes(applicant))[1:] == [
+        ("onboarding.approved", {**fields, "status": "active"})
+    ]
+    assert await outcomes(bystander) == []
+
+
+async def test_new_event_names_are_accepted_only_with_mcp_events(
+    flow: Flow, config_file: Path
+) -> None:
+    from omnigent.server import mcp_events
+
+    bot = flow.world.make_bot("chooser", callback=False)
+    assert (await flow.start(bot)).ok
+    wanted = {"callback_url": HOOK.format(port=9190), "events": ["provider.failover"]}
+    refused = await flow.submit(bot, **wanted)
+    assert refused.code == "invalid_events"
+    config_file.write_text("mcp_events:\n  enabled: true\n")
+    mcp_events.reset_for_tests()
+    assert (await flow.submit(bot, **wanted)).ok

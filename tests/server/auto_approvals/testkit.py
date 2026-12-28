@@ -54,10 +54,16 @@ class MockReceivers:
     def __init__(self) -> None:
         self.requests: dict[int, list[httpx.Request]] = defaultdict(list)
         self.status: dict[int, int] = {}
+        #: Ports that answer the MCP Events endpoint check with a wrong challenge.
+        self.wrong_challenge: set[int] = set()
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         port = request.url.port or 0
         self.requests[port].append(request)
+        body = json.loads(request.content)
+        if body.get("type") == "verification" and self.status.get(port, 200) == 200:
+            challenge = "wrong" if port in self.wrong_challenge else body["challenge"]
+            return httpx.Response(200, json={"challenge": challenge})
         return httpx.Response(self.status.get(port, 200))
 
     def events(self, port: int, event_type: str) -> list[httpx.Request]:

@@ -332,7 +332,7 @@ class OnboardingService:
         if callback_type not in bot_push.CALLBACK_TYPES:
             raise OnboardingError("invalid_callback_type", "unknown callback_type")
         events = callback.events
-        if events is not None and (not events or set(events) - set(bot_push.EVENT_TYPES)):
+        if events is not None and (not events or set(events) - set(bot_push.available_events())):
             raise OnboardingError("invalid_events", "events must name bot-push event types")
         store = bot_push.store_for(self._store.storage_location)
         if store is None:
@@ -447,6 +447,7 @@ class OnboardingService:
                 "finding_count": len(stored),
             },
         )
+        self._announce("onboarding.rework", account, saved)
         return self._view(caller, account, saved, guide)
 
     def approve(
@@ -477,6 +478,7 @@ class OnboardingService:
         record.guide_hash = guide.guide_hash
         saved = self._store.save(record)
         self._audit(caller, saved, "approve", now, {})
+        self._announce("onboarding.approved", account, saved)
         return self._view(caller, account, saved, guide)
 
     def suspend(
@@ -888,6 +890,28 @@ class OnboardingService:
             return None
         row = self._store.get(previous.id, project_id)
         return row.id if row is not None else None
+
+    def _announce(self, event_type: str, account: AccountRef, record: OnboardingRecord) -> None:
+        """Offer a decided onboarding step as an event; ids and counts, no findings."""
+        from omnigent.server import bot_push
+
+        try:
+            bot_push.publish(
+                event_type=event_type,
+                project_id=record.project_id,
+                session_id=None,
+                data={
+                    "account_id": account.id,
+                    "handle": account.handle,
+                    "status": record.status,
+                    "rework_count": record.rework_count,
+                },
+                dedupe_key=f"onboarding:{record.id}:{record.generation}:{record.updated_at}",
+                message=record.status,
+                location=self._store.storage_location,
+            )
+        except Exception:  # the decision is stored; the event is extra
+            _logger.exception("Onboarding event for %s failed", account.id)
 
     def _audit(
         self,
