@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
@@ -11,11 +12,12 @@ import pytest
 from fastapi import HTTPException
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
-from omnigent.entities.conversation import ErrorData
+from omnigent.entities.conversation import Conversation, ErrorData
 from omnigent.harness_plugins import (
     CLAUDE_NATIVE_CODING_AGENT,
     CODEX_NATIVE_CODING_AGENT,
 )
+from omnigent.policies.registry import load_registry
 from omnigent.runtime import pending_inputs
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions import orchestration
@@ -58,6 +60,7 @@ def bound_runner(monkeypatch: pytest.MonkeyPatch) -> _StubRunner:
         runner_router: Any,
         *,
         conversation: Any = None,
+        for_control: bool = False,
     ) -> _StubRunner:
         assert conversation is None or conversation.id == session_id
         return runner
@@ -167,15 +170,22 @@ async def test_native_subagent_kickoff_appears_once(
     assert await _kickoff_message_count(client, child["id"], KICKOFF_MARKER) == 1
 
 
+async def _deliver(
+    conv: Conversation, runner: _StubRunner, store: SqlAlchemyConversationStore
+) -> bool:
+    agents = SqlAlchemyAgentStore(store.storage_location)
+    return await deliver_unsent_seed(conv, runner, store, agent_store=agents)  # type: ignore[arg-type]
+
+
 async def _native_session_with_unsent_seed(
-    client: httpx.AsyncClient, store: SqlAlchemyConversationStore
+    client: httpx.AsyncClient, store: SqlAlchemyConversationStore, text: str = KICKOFF
 ) -> tuple[str, str]:
     """A claude-native session whose seed was stored before any runner existed."""
     agent = await create_test_agent(client, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
     created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]
-    seed_event = SessionEventInput.model_validate(_kickoff_item(KICKOFF))
+    seed_event = SessionEventInput.model_validate(_kickoff_item(text))
     [seed] = store.append(session_id, [_build_new_item(seed_event, "seed")])
     store.set_labels(session_id, {UNSENT_SEED_LABEL_KEY: seed.id})
     return session_id, seed.id
@@ -193,9 +203,9 @@ async def test_unsent_native_seed_is_sent_once_and_its_echo_lands_on_it(
     conv = store.get_conversation(session_id)
     assert conv is not None
 
-    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
     # The stale row still names the seed, but it is claimed: nothing is sent again.
-    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert not await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
     forwarded = [post for post in bound_runner.posts if KICKOFF_MARKER in json.dumps(post)]
     assert len(forwarded) == 1
     refreshed = store.get_conversation(session_id)
@@ -311,14 +321,14 @@ async def test_failed_seed_forward_is_retried_only_when_it_never_arrived(
 
     # The native forward reports any transport failure as a 502.
     with pytest.raises(HTTPException):
-        await deliver_unsent_seed(conv, _RunnerDroppingSeed(fault), store)  # type: ignore[arg-type]
+        await _deliver(conv, _RunnerDroppingSeed(fault), store)  # type: ignore[arg-type]
 
     # Unsent again only when the runner never got it; otherwise it could run twice.
     assert _unsent_label(store, session_id) == (seed_id if sent_again else None)
     # The next connect sends it only in the first case.
     refreshed = store.get_conversation(session_id)
     assert refreshed is not None
-    assert await deliver_unsent_seed(refreshed, bound_runner, store) is sent_again  # type: ignore[arg-type]
+    assert await _deliver(refreshed, bound_runner, store) is sent_again  # type: ignore[arg-type]
     assert _seed_posts(bound_runner) == int(sent_again)
 
     # Either way the terminal ran it once, and its echo lands on the stored seed.
@@ -338,7 +348,7 @@ async def test_seed_cancelled_during_its_forward_is_not_sent_again(
     conv = store.get_conversation(session_id)
     assert conv is not None
     runner = _RunnerHoldingSeed()
-    delivery = asyncio.create_task(deliver_unsent_seed(conv, runner, store))  # type: ignore[arg-type]
+    delivery = asyncio.create_task(_deliver(conv, runner, store))  # type: ignore[arg-type]
     await asyncio.wait_for(runner.took_seed.wait(), 10)
 
     delivery.cancel()
@@ -346,7 +356,7 @@ async def test_seed_cancelled_during_its_forward_is_not_sent_again(
         await delivery
 
     assert _unsent_label(store, session_id) is None
-    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert not await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
     assert _seed_posts(runner) == 1 and _seed_posts(bound_runner) == 0
     await _simulate_transcript_forwarder_echo(client, session_id, KICKOFF, source_id="echo-1")
     assert await _user_texts(client, session_id) == [KICKOFF]
@@ -373,7 +383,7 @@ async def test_seed_cancelled_before_its_forward_is_sent_on_the_next_connect(
     with monkeypatch.context() as slow_boot:
         slow_boot.setattr(orchestration, "_ensure_native_terminal_ready", _boots_forever)
         delivery = asyncio.create_task(
-            deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+            _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
         )
         await asyncio.wait_for(booting.wait(), 10)
         delivery.cancel()
@@ -381,7 +391,7 @@ async def test_seed_cancelled_before_its_forward_is_sent_on_the_next_connect(
             await delivery
 
     assert _unsent_label(store, session_id) == seed_id
-    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
     assert _seed_posts(bound_runner) == 1
 
 
@@ -397,7 +407,7 @@ async def test_repeated_seed_the_runner_already_took_keeps_its_echo_match(
     conv = store.get_conversation(session_id)
     assert conv is not None
     with pytest.raises(HTTPException):
-        await deliver_unsent_seed(conv, _RunnerAnsweringSeed(503, {}), store)  # type: ignore[arg-type]
+        await _deliver(conv, _RunnerAnsweringSeed(503, {}), store)  # type: ignore[arg-type]
     assert _unsent_label(store, session_id) == seed_id
     if entry_lost:
         pending_inputs.reset_for_tests()
@@ -405,7 +415,7 @@ async def test_repeated_seed_the_runner_already_took_keeps_its_echo_match(
     # It had the first attempt after all, so this one injects nothing.
     duplicate = {"status": "duplicate", "accepted_delivery_attempt_id": "b" * 32}
     runner = _RunnerAnsweringSeed(202, duplicate)
-    assert await deliver_unsent_seed(conv, runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, runner, store)  # type: ignore[arg-type]
     assert _seed_posts(runner) == 1
 
     await _simulate_transcript_forwarder_echo(client, session_id, KICKOFF, source_id="echo-1")
@@ -423,10 +433,10 @@ async def test_seed_echoed_after_a_runner_error_is_not_sent_again(
     conv = store.get_conversation(session_id)
     assert conv is not None
     with pytest.raises(HTTPException):
-        await deliver_unsent_seed(conv, _RunnerAnsweringSeed(503, {}), store)  # type: ignore[arg-type]
+        await _deliver(conv, _RunnerAnsweringSeed(503, {}), store)  # type: ignore[arg-type]
     await _simulate_transcript_forwarder_echo(client, session_id, KICKOFF, source_id="echo-1")
 
-    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert not await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
 
     assert _seed_posts(bound_runner) == 0
     assert _unsent_label(store, session_id) is None
@@ -444,7 +454,7 @@ async def test_seed_the_runner_rejects_for_good_shows_an_error_and_frees_the_ses
     assert conv is not None
 
     rejecting = _RunnerAnsweringSeed(400, {"error": "invalid_request"})
-    assert not await deliver_unsent_seed(conv, rejecting, store)  # type: ignore[arg-type]
+    assert not await _deliver(conv, rejecting, store)  # type: ignore[arg-type]
 
     assert _unsent_label(store, session_id) is None
     assert await _user_texts(client, session_id) == [KICKOFF]
@@ -476,7 +486,7 @@ async def test_text_typed_before_the_seed_echo_is_kept(
     session_id, _ = await _native_session_with_unsent_seed(client, store)
     conv = store.get_conversation(session_id)
     assert conv is not None
-    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
 
     await _simulate_transcript_forwarder_echo(client, session_id, typed, source_id=source_id)
     assert len(await _pending(client, session_id)) == 1
@@ -496,7 +506,7 @@ async def test_seed_echo_the_cli_reformatted_still_lands_on_it(
     session_id, _ = await _native_session_with_unsent_seed(client, store)
     conv = store.get_conversation(session_id)
     assert conv is not None
-    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
 
     rewritten = KICKOFF.replace("[", "(").replace("]", ")")
     await _simulate_transcript_forwarder_echo(client, session_id, rewritten, source_id="echo-1")
@@ -514,7 +524,7 @@ async def test_seed_the_cli_never_recorded_gets_its_error_without_a_copy(
     session_id, _ = await _native_session_with_unsent_seed(client, store)
     conv = store.get_conversation(session_id)
     assert conv is not None
-    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
     follow_up = "And then the follow-up"
     sent = await client.post(f"/v1/sessions/{session_id}/events", json=_kickoff_item(follow_up))
     assert sent.status_code in (200, 201, 202), sent.text
@@ -540,7 +550,7 @@ async def test_seed_of_a_session_without_background_titles_says_so(
     conv = store.get_conversation(session_id)
     assert conv is not None
 
-    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
 
     assert _unsent_label(store, session_id) is None
     queued = pending_inputs.resolve_oldest(session_id)
@@ -568,7 +578,7 @@ async def test_seed_whose_terminal_cannot_start_fails_visibly_once(
 
     monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", _cannot_start)
 
-    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert not await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
 
     # Nothing reached the runner; the failure turn reuses the stored seed.
     assert not any(KICKOFF_MARKER in json.dumps(post) for post in bound_runner.posts)
@@ -598,7 +608,7 @@ async def test_seed_refused_by_a_strict_chain_is_not_copied(
     )
     monkeypatch.setattr(orchestration, "_emit_strict_refusal", _no_refusal_card)
 
-    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert not await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
 
     assert not any(KICKOFF_MARKER in json.dumps(post) for post in bound_runner.posts)
     assert await _kickoff_message_count(client, session_id, KICKOFF_MARKER) == 1
@@ -642,7 +652,7 @@ async def test_seed_echo_retried_after_a_failed_save_still_settles_the_bubble(
     session_id, _ = await _native_session_with_unsent_seed(client, store)
     conv = store.get_conversation(session_id)
     assert conv is not None
-    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
     echo = SessionEventInput(
         type="external_conversation_item",
         data={
@@ -694,7 +704,7 @@ async def test_racing_message_waits_for_the_seed_and_is_sent_after_it(
 
     monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", _slow_seed_dispatch)
     connect_delivery = asyncio.create_task(
-        deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+        _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
     )
     await poll_until_async(lambda: _delivery_lock_users(session_id) == 1)
     follow_up = asyncio.create_task(
@@ -742,3 +752,165 @@ async def test_slash_command_goes_after_the_seed(
 
     assert response.status_code in (200, 201, 202), response.text
     assert seeds_sent_before_command == [1]
+
+
+@pytest.fixture()
+def fixed_action_policy() -> Iterator[None]:
+    """Allow the test-only fixed-action handler, as an operator's policy_modules entry would."""
+    load_registry(extra_modules=["omnigent._e2e_policy_callables"])
+    yield
+    load_registry()
+
+
+async def _attach_policy(
+    client: httpx.AsyncClient, session_id: str, handler: str, params: dict[str, Any] | None = None
+) -> None:
+    response = await client.post(
+        f"/v1/sessions/{session_id}/policies",
+        json={
+            "name": "input-gate",
+            "type": "python",
+            "handler": f"omnigent.policies.{handler}",
+            **({"factory_params": params} if params is not None else {}),
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+async def _denials(client: httpx.AsyncClient, session_id: str) -> list[str]:
+    response = await client.get(f"/v1/sessions/{session_id}/items")
+    response.raise_for_status()
+    return [
+        item["content"][0]["text"]
+        for item in response.json()["data"]
+        if item["type"] == "message" and item["role"] == "assistant"
+    ]
+
+
+@pytest.mark.parametrize(
+    "action,shown",
+    [
+        ("allow", None),
+        ("deny", "Blocked by test policy"),
+        ("ask", "send the message again to be asked for approval"),
+        ("crash", "policy evaluation error: RuntimeError"),
+    ],
+)
+async def test_seed_is_sent_only_when_the_input_policies_allow_it(
+    policy_client: httpx.AsyncClient,
+    fixed_action_policy: None,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    shown: str | None,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(policy_client, store)
+    if action == "crash":
+
+        async def _crash(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("policy backend is down")
+
+        monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", _crash)
+    else:
+        await _attach_policy(
+            policy_client,
+            session_id,
+            "function.make_fixed_action_callable",
+            {"action": action, "reason": "Blocked by test policy"},
+        )
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+
+    sent = await _deliver(conv, bound_runner, store)
+
+    assert sent is (shown is None)
+    assert _seed_posts(bound_runner) == int(sent)
+    # Refused for good: no later connect or message sends it.
+    assert _unsent_label(store, session_id) is None
+    assert await _user_texts(policy_client, session_id) == [KICKOFF]
+    denials = await _denials(policy_client, session_id)
+    assert len(denials) == int(shown is not None)
+    assert shown is None or shown in denials[0]
+    # A queued entry would make the terminal's prompt hook trust this check.
+    assert pending_inputs.has_recent_web_input(session_id) is sent
+
+
+async def test_follow_up_does_not_carry_a_refused_seed_along(
+    policy_client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(
+        policy_client, store, f"{KICKOFF} my SSN is 123-45-6789"
+    )
+    await _attach_policy(policy_client, session_id, "builtins.safety.deny_pii_in_llm_request")
+
+    response = await policy_client.post(
+        f"/v1/sessions/{session_id}/events", json=_kickoff_item("A harmless follow-up")
+    )
+
+    assert response.status_code in (200, 201, 202), response.text
+    assert _seed_posts(bound_runner) == 0
+    assert "A harmless follow-up" in json.dumps(bound_runner.posts)
+    assert len(await _denials(policy_client, session_id)) == 1
+
+
+@pytest.mark.parametrize("stop", ["interrupt", "stop_session"])
+async def test_stop_before_the_runner_connects_drops_the_seed(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    stop: str,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+
+    stopped = await client.post(f"/v1/sessions/{session_id}/events", json={"type": stop})
+
+    assert stopped.status_code in (200, 201, 202), stopped.text
+    assert _unsent_label(store, session_id) is None
+    follow_up = "Do something else instead"
+    sent = await client.post(f"/v1/sessions/{session_id}/events", json=_kickoff_item(follow_up))
+    assert sent.status_code in (200, 201, 202), sent.text
+    assert _seed_posts(bound_runner) == 0
+    assert follow_up in json.dumps(bound_runner.posts)
+
+
+@pytest.mark.parametrize("tunnel_closes", [False, True], ids=["terminal-ready", "tunnel-closes"])
+async def test_stop_while_the_terminal_boots_drops_the_seed(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tunnel_closes: bool,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    booting, booted = asyncio.Event(), asyncio.Event()
+
+    async def _boots_slowly(*args: Any, **kwargs: Any) -> _NativeTerminalEnsureOutcome:
+        booting.set()
+        await booted.wait()
+        return _NativeTerminalEnsureOutcome(error=None)
+
+    monkeypatch.setattr(orchestration, "_ensure_native_terminal_ready", _boots_slowly)
+    delivery = asyncio.create_task(_deliver(conv, bound_runner, store))
+    await asyncio.wait_for(booting.wait(), 10)
+
+    stopped = await client.post(f"/v1/sessions/{session_id}/events", json={"type": "interrupt"})
+    assert stopped.status_code in (200, 201, 202), stopped.text
+    if tunnel_closes:
+        delivery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await delivery
+    else:
+        booted.set()
+        assert not await delivery
+
+    assert _seed_posts(bound_runner) == 0
+    assert _unsent_label(store, session_id) is None

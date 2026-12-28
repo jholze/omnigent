@@ -1162,6 +1162,24 @@ async def test_invalid_startup_input_is_refused(
     assert response.status_code == 422, response.text
 
 
+async def test_managed_create_marks_a_native_seed_unsent(startup_env: _Env) -> None:
+    """The sandbox host is bound after the create, so the seed waits for its runner."""
+    from omnigent.stores.conversation_store import UNSENT_SEED_LABEL_KEY
+
+    env = startup_env
+    session_id = await _create(
+        env,
+        name=CLAUDE_NATIVE_CODING_AGENT.agent_name,
+        initial_input=None,
+        initial_items=[_INPUT],
+    )
+
+    [seed] = env.conv_store.list_items(session_id).data
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert conv.labels.get(UNSENT_SEED_LABEL_KEY) == seed.id
+
+
 async def test_deleting_provisioning_session_discards_saved_input(startup_env: _Env) -> None:
     env = startup_env
     session_id = await _create(env)

@@ -336,6 +336,7 @@ from omnigent.server.routes._sessions.helpers import (
     _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
+    _build_actor,
     _build_new_item,
     _build_policy_engine_from_spec,
     _child_session_summary_from_conversation,
@@ -406,6 +407,7 @@ from omnigent.server.routes._sessions.helpers import (
     _permission_level_from_grants,
     _persist_managed_binding,
     _persist_native_policy_notice,
+    _persist_policy_deny_sentinel,
     _persist_session_for_uploaded_agent,
     _persist_session_status_error_labels,
     _persist_stored_session_bundle,
@@ -421,7 +423,9 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_error_event,
     _publish_external_conversation_item,
     _publish_input_consumed,
+    _publish_input_deny_terminal,
     _publish_model_options,
+    _publish_policy_deny,
     _publish_sandbox_status,
     _publish_status,
     _publish_terminal_pending,
@@ -10756,16 +10760,21 @@ class _SeedDispatch:
     :param at: When the attempt started (monotonic).
     :param posted: The request to the runner went out, so the runner may have the seed.
     :param echoed: The transcript echo landed on the stored seed.
+    :param cancelled: The user pressed Stop before the message was dispatched.
     """
 
     at: float = field(default_factory=time.monotonic)
     posted: bool = False
     echoed: bool = False
+    cancelled: bool = False
 
 
 # The latest dispatch of each seed: (session id, seed item id) to its state.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique item ids
 _dispatched_seeds: dict[tuple[str, str], _SeedDispatch] = {}
+# Per session: the attempt that holds its seed now, so Stop can reach it.
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique session ids
+_active_seed_attempts: dict[str, _SeedDispatch] = {}
 # Echoes folded into their seed: (session id, the echo's own stable id) to
 # (seed item id, when folded), so a forwarder retry of the echo lands there too.
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by globally unique item ids
@@ -10839,12 +10848,73 @@ def _seed_may_have_reached_runner(seed: _SeedDispatch, exc: BaseException) -> bo
     return True
 
 
+async def cancel_unsent_seed(session_id: str, conversation_store: ConversationStore) -> None:
+    """Keep a seed that no runner has yet from being sent, as Stop drops queued input."""
+    # Told first: an attempt that gives its claim back rechecks this afterwards.
+    if (attempt := _active_seed_attempts.get(session_id)) is not None:
+        attempt.cancelled = True
+    labels = await asyncio.to_thread(
+        conversation_store.get_labels, session_id, (UNSENT_SEED_LABEL_KEY,)
+    )
+    if (label := labels.get(UNSENT_SEED_LABEL_KEY)) is not None:
+        await asyncio.to_thread(
+            conversation_store.replace_label_if,
+            session_id,
+            UNSENT_SEED_LABEL_KEY,
+            expected=label,
+            value=None,
+        )
+
+
+async def _seed_policy_refusal(
+    conv: Conversation,
+    event: SessionEventInput,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    *,
+    created_by: str | None,
+    runner_router: RunnerRouter | None,
+    file_store: FileStore | None,
+    artifact_store: ArtifactStore | None,
+) -> str | None:
+    """
+    Check a seed against the session's input policies, as a posted message is checked.
+
+    The terminal's own prompt check trusts the server's for a queued message, so this
+    is the only one. A policy that asks for approval refuses the seed: the runner's
+    connect can't wait for a person, who can send the message again and be asked.
+
+    :returns: Why the seed must not be sent, or ``None`` when it may be.
+    """
+    if conv.agent_id is None:
+        return None
+    try:
+        verdict = await _evaluate_input_policy(
+            None,
+            conv.id,
+            conv,
+            event,
+            conversation_store,
+            agent_store,
+            runner_router,
+            actor=_build_actor(created_by),
+            file_store=file_store,
+            artifact_store=artifact_store,
+            unattended_hint="send the message again to be asked for approval",
+        )
+    except Exception as exc:  # noqa: BLE001
+        # As for a posted message, a policy that can't be checked refuses the input.
+        _logger.warning("Input policy evaluation failed for seed of %s", conv.id, exc_info=True)
+        return f"Denied by policy (policy evaluation error: {type(exc).__name__})."
+    return None if verdict is None else str(verdict.get("reason") or "Denied by policy")
+
+
 async def deliver_unsent_seed(
     conv: Conversation,
     runner_client: httpx.AsyncClient,
     conversation_store: ConversationStore,
     *,
-    agent_store: AgentStore | None = None,
+    agent_store: AgentStore,
     factory: FactoryRuntime | None = None,
     runner_router: RunnerRouter | None = None,
     file_store: FileStore | None = None,
@@ -10858,13 +10928,14 @@ async def deliver_unsent_seed(
     native runner replays no history. The label naming it is the claim: the
     caller that removes it dispatches. The label is put back for the next attempt
     only when the runner was not reached, or answered that it can't take the message
-    now. A terminal that can't start or a final refusal is saved as an error after
-    the seed. The transcript echo of the seed is folded into the stored item.
+    now. A seed the input policies refuse is not sent. A terminal that can't start or
+    a final refusal is saved as an error after the seed. The transcript echo of the
+    seed is folded into the stored item.
 
     :param conv: The session, with its labels, bound to *runner_client*'s runner.
     :param runner_client: Client for the session's connected runner.
     :param conversation_store: Store holding the seed item and the label.
-    :param agent_store: Resolves the agent revision stamped on the turn.
+    :param agent_store: Resolves the agent's policies and the revision stamped on the turn.
     :param factory: Decides whether the turn names its sender and records its actor.
     :returns: Whether this call dispatched the seed and the runner took it.
     """
@@ -10878,18 +10949,23 @@ async def deliver_unsent_seed(
             if label is None:
                 # Another caller claimed the seed first; it has now been dispatched.
                 return False
-            return await _claim_and_dispatch_seed(
-                conv,
-                label,
-                runner_client,
-                conversation_store,
-                agent_store=agent_store,
-                factory=factory,
-                runner_router=runner_router,
-                file_store=file_store,
-                artifact_store=artifact_store,
-                host_store=host_store,
-            )
+            attempt = _active_seed_attempts[conv.id] = _SeedDispatch()
+            try:
+                return await _claim_and_dispatch_seed(
+                    conv,
+                    label,
+                    attempt,
+                    runner_client,
+                    conversation_store,
+                    agent_store=agent_store,
+                    factory=factory,
+                    runner_router=runner_router,
+                    file_store=file_store,
+                    artifact_store=artifact_store,
+                    host_store=host_store,
+                )
+            finally:
+                del _active_seed_attempts[conv.id]
     finally:
         _, users = _seed_delivery_locks[conv.id]
         if users == 1:
@@ -10901,10 +10977,11 @@ async def deliver_unsent_seed(
 async def _claim_and_dispatch_seed(
     conv: Conversation,
     label: str,
+    attempt: _SeedDispatch,
     runner_client: httpx.AsyncClient,
     conversation_store: ConversationStore,
     *,
-    agent_store: AgentStore | None,
+    agent_store: AgentStore,
     factory: FactoryRuntime | None,
     runner_router: RunnerRouter | None,
     file_store: FileStore | None,
@@ -10913,7 +10990,6 @@ async def _claim_and_dispatch_seed(
 ) -> bool:
     """Claim the seed *label* names and dispatch it; see :func:`deliver_unsent_seed`."""
     seed_id = label.removesuffix(_UNTITLED_SEED_SUFFIX)
-    attempt = _SeedDispatch()
 
     async def unclaim() -> None:
         await asyncio.to_thread(
@@ -10923,6 +10999,8 @@ async def _claim_and_dispatch_seed(
             expected=None,
             value=label,
         )
+        if attempt.cancelled:
+            await cancel_unsent_seed(conv.id, conversation_store)
 
     claim = asyncio.ensure_future(
         asyncio.to_thread(
@@ -10966,6 +11044,24 @@ async def _claim_and_dispatch_seed(
                 adopt_stable_id=True,
             )
 
+        refusal = await _seed_policy_refusal(
+            conv,
+            event,
+            conversation_store,
+            agent_store,
+            created_by=seed.created_by,
+            runner_router=runner_router,
+            file_store=file_store,
+            artifact_store=artifact_store,
+        )
+        if refusal is not None:
+            _publish_policy_deny(conv.id, refusal)
+            await _persist_policy_deny_sentinel(
+                conv.id, conv, refusal, conversation_store, agent_store
+            )
+            _publish_input_deny_terminal(conv.id, conv, refusal)
+            _publish_status(conv.id, "idle")
+            return False
         # Checked here, not in the dispatch, so a failure turn reuses the stored seed.
         ready = await _ensure_native_terminal_ready(
             runner_client, conv.id, conv, runner_router=runner_router
@@ -10975,16 +11071,14 @@ async def _claim_and_dispatch_seed(
             return False
         if ready.policy_notice is not None:
             await _persist_native_policy_notice(conv.id, conversation_store, ready.policy_notice)
-        agent = (
-            await asyncio.to_thread(agent_store.get, conv.agent_id)
-            if agent_store is not None and conv.agent_id
-            else None
-        )
+        agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
         sender_context = await sender_context_enabled(factory, conv)
         _forget_stale_seed_echoes()
         earlier = _dispatched_seeds.get((conv.id, seed_id))
         if earlier is not None and earlier.echoed:
             # An attempt the runner answered with an error reached the terminal after all.
+            return False
+        if attempt.cancelled:
             return False
         _dispatched_seeds[(conv.id, seed_id)] = attempt
         try:
@@ -14957,6 +15051,7 @@ async def _evaluate_input_policy(
     file_store: FileStore | None = None,
     artifact_store: ArtifactStore | None = None,
     agent: Agent | None = None,
+    unattended_hint: str = "no one can approve this wake",
 ) -> dict[str, Any] | None:
     """
     Evaluate a user message against REQUEST (input) phase policy rules.
@@ -14976,6 +15071,7 @@ async def _evaluate_input_policy(
         :func:`_hold_native_ask_gate` for upstream-disconnect detection
         while parked on an ASK. ``None`` when no one waits on this input,
         such as a timer's wake: an ASK then denies, as no one can approve it.
+    :param unattended_hint: Added to the reason of an ASK denied for that.
     :param session_id: Session/conversation identifier,
         e.g. ``"conv_abc123"``.
     :param conv: The session's :class:`Conversation` entity.
@@ -15078,7 +15174,7 @@ async def _evaluate_input_policy(
     if request is None:
         return {
             "verdict": "deny",
-            "reason": f"{result.reason or 'Approval required'} (no one can approve this wake)",
+            "reason": f"{result.reason or 'Approval required'} ({unattended_hint})",
         }
     try:
         approved = await _hold_native_ask_gate(
@@ -17869,7 +17965,8 @@ async def _create_session_from_existing_agent(
             last = persisted[-1] if persisted else None
             if (
                 last is not None
-                and target.host_id is not None
+                # A managed host is bound only after the create.
+                and (target.host_id is not None or body.host_type == "managed")
                 and isinstance(last.data, MessageData)
                 and last.data.role == "user"
                 and await _NativeTerminalCheck(agent)(target)

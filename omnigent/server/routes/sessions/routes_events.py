@@ -329,6 +329,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _stop_host_runner_intentionally,
     _wait_for_host_bound_runner_client,
     _wait_for_host_reconnect,
+    cancel_unsent_seed,
     deliver_unsent_seed,
     ensure_runner_connected,
 )
@@ -2877,6 +2878,7 @@ def register_events_routes(
             startup = session_inputs(request.app)
             if startup is not None:
                 await startup.cancel(session_id)
+            await cancel_unsent_seed(session_id, conversation_store)
         stop_codex_side_chat = (
             body.type == _STOP_SESSION_TYPE
             and _is_codex_native_subagent(conv)
