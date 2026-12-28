@@ -2184,15 +2184,20 @@ def test_failed_user_deletion_keeps_agent_accounts(
     assert [account.owner_id for account in chat.list_active_agent_accounts()] == ["alice"]
 
 
+@pytest.mark.parametrize("has_row", [True, False])
 @pytest.mark.parametrize("path", ["password", "passwordless", "google"])
-def test_assigning_a_deleted_username_revokes_leftover_agent_accounts(
-    accounts_app: TestClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, path: str
+def test_assigning_a_username_revokes_leftover_agent_accounts(
+    accounts_app: TestClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    has_row: bool,
 ) -> None:
-    """An agent account still active under a deleted name ends when the name is assigned."""
+    """An agent account still active under a free name ends when the name is assigned."""
     from sqlalchemy import update
     from sqlalchemy.orm import Session
 
-    from omnigent.db.db_models import SqlChatAgentAccount
+    from omnigent.db.db_models import SqlChatAgentAccount, SqlUser
     from omnigent.db.utils import get_or_create_engine
     from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
 
@@ -2207,6 +2212,8 @@ def test_assigning_a_deleted_username_revokes_leftover_agent_accounts(
     assert store.delete_user(name) is True
     with Session(get_or_create_engine(db_uri)) as session:
         session.execute(update(SqlChatAgentAccount).values(revoked_at=None))
+        if not has_row:
+            session.delete(session.get(SqlUser, (0, name)))
         session.commit()
 
     if path == "password":

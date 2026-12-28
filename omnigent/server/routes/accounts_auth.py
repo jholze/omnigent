@@ -490,6 +490,7 @@ def create_accounts_auth_router(
             request,
             secret=config.cookie_secret,
             user_id=username,
+            account_generation=generation,
             codes=_native_codes,
         )
         if native_url is not None:
@@ -534,8 +535,8 @@ def create_accounts_auth_router(
         )
         if error is not None or pending is None:
             return oauth_error(error or "invalid_grant")
-        generation = account_store.ensure_account_generation(pending.user_id)
-        if not isinstance(generation, str):
+        generation = pending.account_generation
+        if generation is None or not account_store.accepts_generation(pending.user_id, generation):
             return oauth_error("invalid_grant")
         bind_account_authority(pending.user_id, generation)
         content: dict[str, object] = {

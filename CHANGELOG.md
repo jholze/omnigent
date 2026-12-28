@@ -7,6 +7,7 @@ under `/releases`.
 
 ## Fork (jholze/omnigent) — unreleased
 
+- [Bug fix] The move from accounts to OIDC revokes the agent accounts of moved users; their owners create new ones after the switch. Registering a username does the same for agent accounts from an earlier header sign-in setup.
 - [Bug fix] Account cleanup also covers Google links, and the move from accounts to OIDC skips deleted users.
 - [Bug fix] Deleting a user also revokes the agent accounts that user owns.
 - [Feature] `/mcp`: `send_message` with `wait: true` streams its progress when the call has `Accept: text/event-stream` and `params._meta.progressToken`. The response is then an SSE stream with `notifications/progress` on every status change, on tool calls, and at least every 15 seconds, and the JSON-RPC result as the last event. Messages have only the status, the seconds, and counters. All other calls get the same JSON response as before. If the client disconnects, the agent's turn goes on. See `docs/mcp.md`. (#267)
