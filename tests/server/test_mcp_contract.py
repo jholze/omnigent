@@ -24,6 +24,7 @@ from tests.server.chat_testkit import (
     JENS,
     build_chat_app,
     create_account,
+    enable_provisioning,
     headers_for,
     result_json,
 )
@@ -44,6 +45,8 @@ async def _client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     monkeypatch.setenv(FEATURES_ENV_VAR, features)
     monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
+    if features == _ALL_FEATURES:
+        enable_provisioning(monkeypatch, tmp_path)
     reset_chat_rate_limits()
     app = build_chat_app(db_uri, tmp_path)
     if automations:
@@ -217,7 +220,12 @@ async def test_agent_does_not_see_tools_it_can_never_call(
         token = (await create_account(client, JENS, "hidden-bot")).json()["token"]
         agent_names = {tool["name"] for tool in await _tools(client, token=token)}
         owner_names = {tool["name"] for tool in await _tools(client)}
-    hidden = {"onboarding_approve", "bot_push_rotate_secret"}
+    hidden = {
+        "onboarding_approve",
+        "bot_push_rotate_secret",
+        "project_provision",
+        "onboarding_delegate",
+    }
     assert hidden <= owner_names
     assert not hidden & agent_names
     assert agent_names == owner_names - hidden

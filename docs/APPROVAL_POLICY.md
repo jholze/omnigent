@@ -272,6 +272,11 @@ server sends one `bot_push.test` to that bot only and returns the result as
 
 `onboarding_get_guide` repeats these steps under `bot_push`.
 
+For an account that `project_provision` created, the owner or a delegated
+orchestrator can set the callback with `onboarding_register_callback`, and
+approval needs a delivered `bot_push.test`. See
+[Provision a project and its bots](agent-onboarding.md#provision-a-project-and-its-bots).
+
 The URL is checked (FR-065) when it is stored and again before each delivery. At
 delivery the host name is resolved once, every address must be public, and the
 request connects to that address while the `Host` header and TLS server name

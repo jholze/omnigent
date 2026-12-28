@@ -391,9 +391,12 @@ def _payload(
     session_id: str | None,
     message: str,
     data: Mapping[str, Any],
+    callback: str | None = None,
 ) -> str:
+    """Encode an outbox row. ``target`` and ``callback`` stay here; they are not sent."""
     return json.dumps(
         {
+            **({"callback": callback} if callback else {}),
             "target": target,
             "event_type": event_type,
             "project_id": project_id,
@@ -828,6 +831,24 @@ def callback_client() -> httpx.AsyncClient:
     return httpx.AsyncClient(follow_redirects=False, transport=_transport, trust_env=False)
 
 
+def _callback_fingerprint(account: PushAccount) -> str:
+    """Identify a callback target without storing its URL again."""
+    target = f"{account.callback_type or OMNIGENT_SIGNED}\0{account.webhook_url}"
+    return hashlib.sha256(target.encode()).hexdigest()[:16]
+
+
+def last_test_ping(store: BotPushStore, account: PushAccount) -> OutboxRow | None:
+    """The newest ``bot_push.test`` that went to the account's current callback."""
+    rows = store.list_deliveries(account_ids=[account.account_id], limit=1, event_type=TEST_EVENT)
+    if not rows:
+        return None
+    try:
+        tested = json.loads(rows[0].payload).get("callback")
+    except ValueError:
+        return None
+    return rows[0] if tested == _callback_fingerprint(account) else None
+
+
 async def send_test_ping(account_id: str, *, location: str | None = None) -> dict[str, Any]:
     """Send one signed ``bot_push.test`` to *account_id* only, without retries.
 
@@ -848,6 +869,7 @@ async def send_test_ping(account_id: str, *, location: str | None = None) -> dic
         session_id=None,
         message="test",
         data={"account_id": account_id, "handle": account.handle},
+        callback=_callback_fingerprint(account),
     )
     await asyncio.to_thread(
         store.enqueue,

@@ -38,6 +38,7 @@ from omnigent.stores.chat_store import (
 
 _HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,39}$")
 _PROJECT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_CALLBACK_AUTH_MAX_LENGTH = 2048
 
 # Same names as ``mcp_tool_meta.MCP_PRESETS``.
 McpPreset = Literal["lead", "observer", "admin"]
@@ -188,6 +189,23 @@ def _validate_project_ids(raw: list[str] | None) -> tuple[str, ...] | None:
     if any(not _PROJECT_ID_RE.fullmatch(item) for item in normalized):
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
     return normalized
+
+
+def validate_callback_auth(raw: str) -> str:
+    """Require a printable ASCII Bearer value without surrounding spaces.
+
+    :raises OmnigentError: 400. The message never repeats the value.
+    """
+    if not raw or not raw.strip():
+        raise OmnigentError("callback_auth must not be empty", code=ErrorCode.INVALID_INPUT)
+    if len(raw) > _CALLBACK_AUTH_MAX_LENGTH:
+        raise OmnigentError(
+            f"callback_auth exceeds maximum length of {_CALLBACK_AUTH_MAX_LENGTH}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if raw != raw.strip() or any(not 32 <= ord(char) <= 126 for char in raw):
+        raise OmnigentError("callback_auth is invalid", code=ErrorCode.INVALID_INPUT)
+    return raw
 
 
 def _require_agent_secret() -> None:
@@ -565,8 +583,6 @@ def register_bot_push_routes(
             "previous_valid_seconds": bot_push.settings().rotation_overlap_seconds,
         }
 
-    _CALLBACK_AUTH_MAX_LENGTH = 2048
-
     @router.patch(
         base_path + "/{account_id}/callback-auth",
         openapi_extra={
@@ -602,16 +618,7 @@ def register_bot_push_routes(
                 "callback_url does not match the account's current callback",
                 code=ErrorCode.CONFLICT,
             )
-        raw = body.callback_auth
-        if not raw or not raw.strip():
-            raise OmnigentError("callback_auth must not be empty", code=ErrorCode.INVALID_INPUT)
-        if len(raw) > _CALLBACK_AUTH_MAX_LENGTH:
-            raise OmnigentError(
-                f"callback_auth exceeds maximum length of {_CALLBACK_AUTH_MAX_LENGTH}",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        if raw != raw.strip() or any(not 32 <= ord(char) <= 126 for char in raw):
-            raise OmnigentError("callback_auth is invalid", code=ErrorCode.INVALID_INPUT)
+        raw = validate_callback_auth(body.callback_auth)
         try:
             sealed = encrypt_callback_auth(account.account_id, raw, callback_url=body.callback_url)
         except RuntimeError as exc:

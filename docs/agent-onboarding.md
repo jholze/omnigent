@@ -49,6 +49,12 @@ After 3 consecutive `rework` decisions (`MAX_REWORK = 3`) the row is set to
 | `onboarding_suspend` | orchestrator | yes |
 | `onboarding_reset` | orchestrator | yes |
 | `onboarding_import` | orchestrator | yes |
+| `project_provision` | human owner (not `ogc_` token) | yes |
+| `onboarding_delegate` | human owner (not `ogc_` token) | yes |
+| `onboarding_register_callback` | owner, delegated orchestrator | yes |
+
+The last three exist only with
+[provisioning](#provision-a-project-and-its-bots) turned on.
 
 Write tools require `confirm: true` in the MCP call like all other MCP write
 tools.
@@ -63,6 +69,107 @@ An orchestrator is a human owner, or an agent whose handle is listed in either:
 
 - The guide's `orchestrator_handles` field, or
 - `OMNIGENT_ONBOARDING_ORCHESTRATOR_HANDLES` (comma-separated handles).
+
+This is separate from a callback delegation, which only allows
+`onboarding_register_callback` and reading the account's status.
+
+## Provision a project and its bots
+
+`project_provision` turns one project card into a project, one project-scoped
+agent account per bot, and an onboarding row per bot. It is off by default. Turn
+it on in the server config; the setting is read on every call, without a restart:
+
+```yaml
+provisioning:
+  enabled: true
+  # Default: ~/.local/share/omnigent-bots on the server's machine.
+  credentials_dir: /srv/omnigent/bots
+```
+
+`agent_onboarding` and `OMNIGENT_CHAT_AGENT_SECRET` must be set too. The
+directory must belong to the server's user, and no one else may write to it.
+
+### The card
+
+```json
+{
+  "project_name": "Example project",
+  "bots": [
+    {"handle": "example-lead", "display_name": "Example Lead"},
+    {"handle": "example-coder", "display_name": "Example Coder", "mcp_preset": "lead",
+     "events": ["ci.run_finished", "session.failed"]}
+  ],
+  "orchestrator": "example-lead",
+  "answers": {"integration_branch": "main"},
+  "confirm": true
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `project_name` or `project_id` | A project of the caller with exactly this name is used as it is; otherwise it is created. |
+| `bots` | 1 to 20 bots with `handle` and `display_name`; optional `mcp_preset` and `events`. |
+| `events` | Omitted: `session.completed`, `session.failed`, `session.awaiting_decision`, `ci.run_finished`, `chat.mention`. Events the server does not send now are listed as `inactive_events`; `chat.mention` needs [MCP Events](mcp.md#mcp-events). |
+| `orchestrator` | Optional. A bot of the card, or an existing account of the same owner that reaches the project. It gets a delegation for every bot of the card. Its preset must be `admin` or empty; `lead` and `observer` cannot call `onboarding_register_callback`. |
+| `answers` | Onboarding answers to pre-fill for every bot, by question id. A bot only sends what is missing. |
+
+Only the human owner can call it. Without `confirm: true` it returns a `plan`
+with the action for each bot. A confirmed call is the owner's approval of the card.
+
+### Credentials
+
+The result has only the path of each bot's `<credentials_dir>/<handle>.credentials`
+(`0600`, on the server's machine). The JSON file has the MCP token, the webhook
+secret, and the push signing secret. Hand it to the bot's host yourself. Rotate
+the signing secret with `bot_push_rotate_secret` and the token with
+`POST /v1/agent-accounts/{id}/rotate`; neither changes the file.
+
+### Repeating a card
+
+| State of a bot | Result |
+|---|---|
+| No account has the handle | `created` |
+| Provisioned before | `existing`: nothing is changed and no secret is issued again |
+| An earlier run stopped before the file was written | `finished`: the token nobody received is replaced |
+| The handle belongs to an account that was not provisioned for this project, a revoked one, or another owner; or the credentials file is already there | `conflict`: the call stops before it creates anything |
+
+Accounts that were created another way are never changed.
+
+### Callbacks
+
+The owner, or the delegated orchestrator, sets a bot's callback with
+`onboarding_register_callback` (`account`, `project_id`, `callback_url`, optional
+`callback_type` and `events`). The server stores it, sends `bot_push.test`, and
+returns the result as `push_test`.
+
+For `grokbot_routine`, put the routine's Bearer value into
+`<credentials_dir>/<handle>.callback-auth` (`0600`, same user as the server)
+first. The server encrypts it, stores it, and deletes the file. The value is
+never an argument. Without the file the call returns `callback_auth_missing`
+and changes nothing.
+
+`onboarding_delegate` with `action: grant` or `revoke` changes who may do this,
+for one `account` or for every provisioned account of the project. A revocation
+takes effect on the next call. Repeating the card does not bring it back; grant
+it again with `onboarding_delegate`.
+
+### Approval needs a working callback
+
+`onboarding_approve` first sends `bot_push.test` to a provisioned account. If it
+is not delivered, the row goes to `rework` with the finding `callback_test` and
+the reason. This does not count toward `MAX_REWORK`. Once
+`onboarding_register_callback` reaches the bot, the row returns to
+`awaiting_owner`. Other accounts are approved as before, and a failed ping is
+only reported. This check stays active for provisioned accounts when
+provisioning is turned off.
+
+While provisioning is on, `onboarding_status` returns a `verification` list with the project `scope`, the
+last `callback` test of the current callback, whether the `connector` was seen,
+and the `identity`.
+
+Each step is in the onboarding audit log with the bot principal and its owner:
+`provision`, `credentials_stored`, `delegate`, `delegate_revoke`,
+`callback_registered`, `callback_test`, `approve_held`.
 
 ## Guide lookup order
 

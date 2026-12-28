@@ -40,6 +40,12 @@ Every create/revoke action appends a JSON line to
 `<data_dir>/admin-audit.jsonl` (mode `0600`): action, account id, owner, OS
 user, outcome. Tokens and secrets are never logged.
 
+### From a project card
+
+The `project_provision` MCP tool creates a project together with its scoped
+accounts and writes their credentials files on the server's machine. See
+[Provision a project and its bots](agent-onboarding.md#provision-a-project-and-its-bots).
+
 ### Via the REST API
 
 Agent accounts are served at `/v1/agent-accounts` (ungated) and, when

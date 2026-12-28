@@ -158,6 +158,24 @@ class BotPushStore:
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback", _write)
 
+    def prepare_account(self, account_id: str, *, push_events: Iterable[str]) -> int | None:
+        """Give a new account its event list and first signing secret, before any callback.
+
+        :returns: The secret version, or ``None`` when the account is not live.
+        """
+        events = json.dumps(sorted(set(push_events)))
+
+        def _write(session: Session) -> int | None:
+            row = _account_row(session, account_id)
+            if row is None or row.revoked_at is not None:
+                return None
+            row.push_events = events
+            row.push_secret_version = row.push_secret_version or 1
+            session.flush()
+            return row.push_secret_version
+
+        return run_write_transaction(self._session_immediate, "prepare_bot_push_account", _write)
+
     def set_callback_auth(self, account_id: str, *, callback_url: str, callback_auth: str) -> bool:
         """Store ciphertext only for a live account with the authorized callback URL."""
 
@@ -377,7 +395,11 @@ class BotPushStore:
             return None if row is None else _to_outbox(row)
 
     def list_deliveries(
-        self, *, account_ids: Iterable[str] | None, limit: int = 100
+        self,
+        *,
+        account_ids: Iterable[str] | None,
+        limit: int = 100,
+        event_type: str | None = None,
     ) -> list[OutboxRow]:
         """Newest deliveries first. ``account_ids=None`` lists every account."""
         with self._session("list_bot_push_deliveries") as session:
@@ -391,6 +413,8 @@ class BotPushStore:
                 if not ids:
                     return []
                 stmt = stmt.where(SqlChatAgentOutbox.account_id.in_(ids))
+            if event_type is not None:
+                stmt = stmt.where(SqlChatAgentOutbox.event_type == event_type)
             rows = session.execute(
                 stmt.order_by(
                     SqlChatAgentOutbox.created_at.desc(), SqlChatAgentOutbox.sequence.desc()
