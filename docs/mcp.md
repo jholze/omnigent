@@ -168,12 +168,12 @@ URL, so this saves tokens but is not a restriction.
 
 | Consumer | URL | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 21,413 | 5,353 | 61 % |
-| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,607 | 5,151 | 62 % |
-| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 20,304 | 5,076 | 63 % |
-| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 83 % |
-| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,794 | 2,698 | 80 % |
-| Full admin (default) | `/mcp` | 67 | 54,671 | 13,667 | - |
+| Orchestrator / PM bot | `/mcp?toolsets=core,chat` | 21 | 21,413 | 5,353 | 63 % |
+| Coding / review bot | `/mcp?toolsets=core,workspace` | 31 | 20,607 | 5,151 | 64 % |
+| Ops / routine bot | `/mcp?toolsets=core,automations,bot_push` | 24 | 20,304 | 5,076 | 65 % |
+| Read-only observer | `/mcp?toolsets=core,workspace&read_only=true` | 20 | 9,344 | 2,336 | 84 % |
+| Smallest useful set | `/mcp?toolsets=core` | 14 | 10,794 | 2,698 | 81 % |
+| Full admin (default) | `/mcp` | 70 | 57,602 | 14,400 | - |
 
 **Role presets on the token.** The owner binds a preset to an agent account, and
 the server enforces it for every request with that `ogc_` token. The bot connects
@@ -181,11 +181,11 @@ to plain `/mcp`.
 
 | Preset | Allows | Tools | Bytes | ~Tokens | Saved |
 | --- | --- | --- | --- | --- | --- |
-| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,815 | 8,953 | 34 % |
-| `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 62 % |
-| `admin` | The full catalog of an agent account | 65 | 53,438 | 13,359 | 2 % |
+| `lead` | Every read tool except `policy_read`, plus `create_session`, `send_message`, `interrupt_turn`, `stop_session`, `answer_elicitation`, `manage_session_write`, `session_github_write`, `session_comments_write`, the `chat_*` tools, and `onboarding_submit_answers` | 46 | 35,815 | 8,953 | 38 % |
+| `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 64 % |
+| `admin` | The full catalog of an agent account | 66 | 54,357 | 13,589 | 6 % |
 
-Sizes are the compact JSON of the tool list with all features on and protocol
+Sizes are the compact JSON of the tool list with all features (and `provisioning`) on and protocol
 `2025-11-25`, without the output schemas of the tools under
 [Structured results](#structured-results); tokens are bytes divided by 4.
 `tests/server/test_mcp_tool_budget.py` fails when a catalog grows past its limit.
@@ -204,8 +204,8 @@ second limit for the size with them:
 | `?toolsets=core` | 2,698 | 4,089 | 52 % |
 | `lead` preset | 8,953 | 11,423 | 28 % |
 | `observer` preset | 5,172 | 7,148 | 38 % |
-| `admin` preset | 13,359 | 16,235 | 22 % |
-| `/mcp` | 13,667 | 16,642 | 22 % |
+| `admin` preset | 13,589 | 16,465 | 21 % |
+| `/mcp` | 14,400 | 17,375 | 21 % |
 
 ```bash
 # New account. The admin CLI takes --mcp-preset lead.
@@ -937,11 +937,15 @@ Errors, dry-run previews, and the results of write tools are not fenced, althoug
 
 In the code, every read-only tool is in exactly one of `UNTRUSTED_READ_TOOLS`, `SERVER_READ_TOOLS`, and `OPERATOR_GUIDE_TOOLS` (`omnigent/server/mcp_tool_meta.py`). A test fails for a new read tool that is in none of them.
 
+### Provisioning projects and bots
+
+With `provisioning.enabled: true` in the server config (off by default) and `agent_onboarding` on, the `onboarding` toolset has three more tools: `project_provision`, `onboarding_delegate`, and `onboarding_register_callback`. They create a project with its scoped bot accounts from one card. No tool result contains a token or signing secret. See [Provision a project and its bots](agent-onboarding.md#provision-a-project-and-its-bots).
+
 ### Agent accounts and team chat
 
 When `team_chat` is enabled, seven chat tools are added to the catalog the caller already sees. An agent-account token (`ogc_` plus 32 bytes of randomness, stored only as HMAC-SHA256 with `OMNIGENT_CHAT_AGENT_SECRET`) authenticates from outside the process only on `POST /mcp` and `/v1/chat/*`. Other paths are 401, including when the client sends `X-MCP-Inprocess` (FR-066, FR-101). Without the secret, creating an account is 503 `agent_accounts_unconfigured`.
 
-Agent accounts run through their owner’s route permissions and any account-specific restrictions. The catalog hides the human-only `onboarding_approve` and `bot_push_rotate_secret` tools from agent accounts. Project-scoped accounts can access resources in their own project and receive `403 out_of_scope` for owner-wide operations such as automations. Use `tools/list` with the account’s own token to see its catalog. In-process `/v1` calls from a tool set `mcp_inprocess` on the ASGI scope only, authenticate as the owner, and record the actor as `agent:<uuid>`. That lookup runs on every call. A deleted or deactivated owner is 401 and the call does nothing (FR-102). A missing users row is inactive only in accounts and OIDC mode; header and single-user servers have no such row, so the token still authenticates. Humans still create, rotate, and revoke accounts.
+Agent accounts run through their owner’s route permissions and any account-specific restrictions. The catalog hides the human-only `onboarding_approve`, `bot_push_rotate_secret`, `project_provision`, and `onboarding_delegate` tools from agent accounts. Project-scoped accounts can access resources in their own project and receive `403 out_of_scope` for owner-wide operations such as automations. Use `tools/list` with the account’s own token to see its catalog. In-process `/v1` calls from a tool set `mcp_inprocess` on the ASGI scope only, authenticate as the owner, and record the actor as `agent:<uuid>`. That lookup runs on every call. A deleted or deactivated owner is 401 and the call does nothing (FR-102). A missing users row is inactive only in accounts and OIDC mode; header and single-user servers have no such row, so the token still authenticates. Humans still create, rotate, and revoke accounts.
 
 The chat tools keep these titles and annotations (FR-093). `openWorldHint` is false on all seven. `title` is also `annotations.title`.
 

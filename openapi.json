@@ -21177,7 +21177,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
+        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
         "operationId": "update_agent_account_scope_v1_agent_accounts__account_id__patch",
         "parameters": [
           {
@@ -22170,7 +22170,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights.",
+        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
         "operationId": "update_agent_account_scope_v1_chat_agent_accounts__account_id__patch",
         "parameters": [
           {

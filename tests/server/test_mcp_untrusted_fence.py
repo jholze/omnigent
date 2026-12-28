@@ -16,6 +16,7 @@ from omnigent.server.mcp_endpoint import tool_definitions
 from omnigent.server.mcp_extensions import automation_tool_definitions, bot_push_tool_definitions
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_untrusted import untrusted_tool_text
+from omnigent.server.project_provisioning import provisioning_tool_definitions
 from tests.server.chat_testkit import (
     ANNA,
     JENS,
@@ -101,6 +102,7 @@ def test_a_tool_without_confirm_counts_as_a_read_tool() -> None:
         *automation_tool_definitions(),
         *bot_push_tool_definitions(),
         *onboarding_tool_definitions(),
+        *provisioning_tool_definitions(),
         *chat_tool_definitions(),
     ]
     assert {tool["name"] for tool in tools} == set(mcp_tool_meta.TOOLSET_BY_TOOL)

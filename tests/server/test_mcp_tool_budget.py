@@ -38,6 +38,7 @@ from tests.server.chat_testkit import (
     WEBHOOK_OK,
     build_chat_app,
     channel_id,
+    enable_provisioning,
     ensure_live_user,
     headers_for,
     post_message,
@@ -131,6 +132,7 @@ async def world(
     del runtime_init
     monkeypatch.setenv(FEATURES_ENV_VAR, "team_chat,agent_onboarding")
     monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
+    enable_provisioning(monkeypatch, tmp_path)
     reset_chat_rate_limits()
     ensure_live_user(db_uri, JENS)
     app = build_chat_app(db_uri, tmp_path)
@@ -179,8 +181,8 @@ def _error(result: dict[str, Any]) -> tuple[str, str]:
         ("?toolsets=core,workspace&read_only=true", None, 2450, 3800),
         ("", "lead", 9050, 11500),
         ("", "observer", 5350, 7300),
-        ("", "admin", 13600, 16400),
-        ("", None, 13900, 16800),
+        ("", "admin", 13800, 16700),
+        ("", None, 14600, 17600),
     ],
 )
 async def test_tools_list_stays_inside_its_token_budget(

@@ -1097,6 +1097,10 @@ def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list
         from omnigent.server.mcp_extensions import bot_push_tool_definitions
 
         tools = [*tools, *onboarding_tool_definitions(), *bot_push_tool_definitions()]
+        from omnigent.server import project_provisioning
+
+        if project_provisioning.enabled():
+            tools = [*tools, *project_provisioning.provisioning_tool_definitions()]
     if _automations_enabled(request):
         from omnigent.server.mcp_extensions import automation_tool_definitions
 
@@ -1346,6 +1350,7 @@ def _declared_tool_properties() -> dict[str, frozenset[str]]:
         automation_tool_definitions,
         bot_push_tool_definitions,
     )
+    from omnigent.server.project_provisioning import provisioning_tool_definitions
 
     tools = [
         *tool_definitions(),
@@ -1353,6 +1358,7 @@ def _declared_tool_properties() -> dict[str, frozenset[str]]:
         *automation_tool_definitions(),
         *chat_tool_definitions(),
         *onboarding_tool_definitions(),
+        *provisioning_tool_definitions(),
     ]
     declared = {
         tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools
@@ -1369,6 +1375,7 @@ def _dispatchable(name: str) -> bool:
     declared schema (a test or plugin tool) is still recognized — and fails
     closed in :func:`validate_tool_arguments` instead of skipping validation.
     """
+    from omnigent.server.agent_onboarding import PROVISIONING_TOOL_NAMES
     from omnigent.server.agent_onboarding import TOOL_NAMES as ONBOARDING_NAMES
     from omnigent.server.mcp_chat import CHAT_TOOL_NAMES
     from omnigent.server.mcp_extensions import _HANDLERS
@@ -1377,6 +1384,7 @@ def _dispatchable(name: str) -> bool:
         name in _HANDLERS
         or name in CHAT_TOOL_NAMES
         or name in ONBOARDING_NAMES
+        or name in PROVISIONING_TOOL_NAMES
         or name in _CORE_TOOL_NAMES
         or name in MIXED_ALIASES
     )

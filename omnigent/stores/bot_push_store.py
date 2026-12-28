@@ -10,7 +10,7 @@ the last attempt. Times are epoch microseconds. Payloads carry no model text.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from sqlalchemy import func, or_, select, update
@@ -24,6 +24,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.stores.approval_store import decode_push_events
+from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids
 
 PENDING = "pending"
 LEASED = "leased"
@@ -47,6 +48,7 @@ class PushAccount:
     push_secret_previous_version: int | None
     push_secret_rotated_at: int | None
     revoked: bool
+    project_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -133,10 +135,14 @@ class BotPushStore:
         callback_type: str,
         callback_auth: str | None,
         push_events: Iterable[str] | None,
+        also: Callable[[Session, bool], None] | None = None,
     ) -> bool:
         """Store the callback of a live account. ``callback_auth`` is ciphertext.
 
         A ``None`` ``callback_auth`` keeps the stored value for the same callback.
+
+        :param also: Runs in the same transaction after the write; gets whether
+            the URL or type changed. If it raises, nothing is stored.
         """
         events = None if push_events is None else json.dumps(sorted(set(push_events)))
 
@@ -144,19 +150,57 @@ class BotPushStore:
             row = _account_row(session, account_id)
             if row is None or row.revoked_at is not None:
                 return False
-            if (
-                callback_auth is not None
-                or row.webhook_url != webhook_url
-                or row.callback_type != callback_type
-            ):
+            changed = row.webhook_url != webhook_url or row.callback_type != callback_type
+            if callback_auth is not None or changed:
                 row.callback_auth = callback_auth
             row.webhook_url = webhook_url
             row.callback_type = callback_type
             row.push_events = events
             session.flush()
+            if also is not None:
+                also(session, changed)
             return True
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback", _write)
+
+    def clear_callback(
+        self, account_id: str, *, webhook_url: str, also: Callable[[Session], None]
+    ) -> bool:
+        """Remove the callback and its Bearer value, unless it changed from *webhook_url*.
+
+        :param also: Runs in the same transaction. If it raises, nothing is cleared.
+        """
+
+        def _write(session: Session) -> bool:
+            row = _account_row(session, account_id)
+            if row is None or row.webhook_url != webhook_url:
+                return False
+            row.webhook_url = ""
+            row.callback_type = None
+            row.callback_auth = None
+            session.flush()
+            also(session)
+            return True
+
+        return run_write_transaction(self._session_immediate, "clear_bot_push_callback", _write)
+
+    def prepare_account(self, account_id: str, *, push_events: Iterable[str]) -> int | None:
+        """Give a new account its event list and first signing secret, before any callback.
+
+        :returns: The secret version, or ``None`` when the account is not live.
+        """
+        events = json.dumps(sorted(set(push_events)))
+
+        def _write(session: Session) -> int | None:
+            row = _account_row(session, account_id)
+            if row is None or row.revoked_at is not None:
+                return None
+            row.push_events = events
+            row.push_secret_version = row.push_secret_version or 1
+            session.flush()
+            return row.push_secret_version
+
+        return run_write_transaction(self._session_immediate, "prepare_bot_push_account", _write)
 
     def set_callback_auth(self, account_id: str, *, callback_url: str, callback_auth: str) -> bool:
         """Store ciphertext only for a live account with the authorized callback URL."""
@@ -377,7 +421,11 @@ class BotPushStore:
             return None if row is None else _to_outbox(row)
 
     def list_deliveries(
-        self, *, account_ids: Iterable[str] | None, limit: int = 100
+        self,
+        *,
+        account_ids: Iterable[str] | None,
+        limit: int = 100,
+        event_type: str | None = None,
     ) -> list[OutboxRow]:
         """Newest deliveries first. ``account_ids=None`` lists every account."""
         with self._session("list_bot_push_deliveries") as session:
@@ -391,6 +439,8 @@ class BotPushStore:
                 if not ids:
                     return []
                 stmt = stmt.where(SqlChatAgentOutbox.account_id.in_(ids))
+            if event_type is not None:
+                stmt = stmt.where(SqlChatAgentOutbox.event_type == event_type)
             rows = session.execute(
                 stmt.order_by(
                     SqlChatAgentOutbox.created_at.desc(), SqlChatAgentOutbox.sequence.desc()
@@ -454,6 +504,7 @@ def _to_account(row: SqlChatAgentAccount) -> PushAccount:
         push_secret_previous_version=row.push_secret_previous_version,
         push_secret_rotated_at=row.push_secret_rotated_at,
         revoked=row.revoked_at is not None,
+        project_ids=decode_project_ids(row.project_ids),
     )
 
 
