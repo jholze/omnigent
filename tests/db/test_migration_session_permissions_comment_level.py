@@ -225,7 +225,7 @@ def _assert_revision(engine: sa.Engine, expected: str) -> None:
     """The target revision is stamped; a parallel fork branch may stay stamped beside it."""
     versions = _revision(engine)
     assert expected in versions
-    assert versions <= {expected, "zb1c2d3e4f5a", "ph1a2b3c4d5e"}
+    assert versions <= {expected, "zb1c2d3e4f5a", "ev1a2b3c4d5e"}
 
 
 @pytest.fixture

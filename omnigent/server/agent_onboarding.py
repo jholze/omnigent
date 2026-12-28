@@ -900,6 +900,7 @@ class OnboardingService:
         from omnigent.server import bot_push
 
         try:
+            location_uri = self._store.storage_location
             bot_push.publish(
                 event_type=event_type,
                 project_id=record.project_id,
@@ -912,7 +913,7 @@ class OnboardingService:
                 },
                 dedupe_key=f"onboarding:{record.id}:{record.generation}:{record.updated_at}",
                 message=record.status,
-                location=self._store.storage_location,
+                location=location_uri,
             )
         except Exception:  # the decision is stored; the event is extra
             _logger.exception("Onboarding event for %s failed", account.id)

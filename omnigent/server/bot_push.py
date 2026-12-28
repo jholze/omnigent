@@ -455,9 +455,8 @@ def publish(
     elif project_id:
         from omnigent.stores.approval_store import ApprovalStore
 
-        members = ApprovalStore(store.storage_location).project_members(
-            project_id, include_unscoped=True
-        )
+        location_uri = store.storage_location
+        members = ApprovalStore(location_uri).project_members(project_id, include_unscoped=True)
     for member in members:
         if not member.webhook_url or not _names_event(member.push_events, event_type):
             continue
