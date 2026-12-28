@@ -14509,6 +14509,8 @@ def debug_migrate_accounts_to_oidc(
 
     if report.skipped_missing:
         click.echo(f"  skipped (no user row): {', '.join(report.skipped_missing)}")
+    if report.skipped_deleted:
+        click.echo(f"  skipped (deleted user): {', '.join(report.skipped_deleted)}")
     if report.refused:
         click.echo(
             "  REFUSED (NEW id already exists — re-run with --force to merge): "

@@ -104,6 +104,8 @@ class RemapReport:
         Only tables that changed appear.
     :param skipped_missing: Old ids that had no ``users`` row (nothing
         to migrate), e.g. ``["ghost"]``.
+    :param skipped_deleted: Old ids of deleted users, whose rows stay as
+        they are, e.g. ``["former"]``.
     :param refused: ``old -> new`` pairs skipped because ``new`` already
         existed as a distinct user and ``force`` was not set, e.g.
         ``["alice -> bob@example.com"]``.
@@ -116,6 +118,7 @@ class RemapReport:
     mapping: dict[str, str]
     per_table: dict[str, int] = field(default_factory=dict)
     skipped_missing: list[str] = field(default_factory=list)
+    skipped_deleted: list[str] = field(default_factory=list)
     refused: list[str] = field(default_factory=list)
     refused_spaces: list[str] = field(default_factory=list)
     committed: bool = False
@@ -136,7 +139,7 @@ def build_domain_mapping(engine: Engine, domain: str) -> dict[str, str]:
     Reads every ``users`` row and maps each bare username (no ``@``) to
     ``username@domain``. Rows whose id already contains ``@`` (already
     an email) and the reserved sentinels (``"local"``, ``"__public__"``)
-    are skipped — they need no remap.
+    are skipped — they need no remap. Deleted users are skipped too.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :param domain: Email domain to append, e.g. ``"example.com"``
@@ -151,7 +154,10 @@ def build_domain_mapping(engine: Engine, domain: str) -> dict[str, str]:
     ):
         ids = (
             session.execute(
-                select(SqlUser.id).where(SqlUser.workspace_id == current_workspace_id())
+                select(SqlUser.id).where(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    SqlUser.deleted_at.is_(None),
+                )
             )
             .scalars()
             .all()
@@ -270,7 +276,8 @@ def remap_identities(
 
     1. If no ``users`` row exists for ``old``, record it in
        ``skipped_missing`` and move on (nothing references a
-       non-existent user — the FK guarantees it).
+       non-existent user — the FK guarantees it). A deleted ``old`` user
+       is recorded in ``skipped_deleted`` and keeps its row.
     2. Ensure the ``new`` ``users`` row exists. If ``new`` is absent, a
        row is created carrying ``old``'s ``is_admin`` / ``password_hash``
        / timestamps. If ``new`` already exists as a *distinct* user, the
@@ -306,6 +313,9 @@ def remap_identities(
             old_user = session.get(SqlUser, (current_workspace_id(), old_id))
             if old_user is None:
                 report.skipped_missing.append(old_id)
+                continue
+            if old_user.deleted_at is not None:
+                report.skipped_deleted.append(old_id)
                 continue
 
             if _holds_space_data(old_user, space_store, prune=not dry_run):

@@ -107,6 +107,29 @@ def test_remap_moves_user_grant_and_admin(db_uri: str) -> None:
     assert perm_store.get("alice", conv_id) is None
 
 
+def test_remap_skips_deleted_users(db_uri: str) -> None:
+    """A deleted user is not mapped and stays deleted, also when named explicitly."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    for name in ("alice", "former"):
+        accounts.create_user_with_password(name, hash_password("password123"))
+    assert accounts.delete_user("former") is True
+    engine = get_or_create_engine(db_uri)
+    assert build_domain_mapping(engine, "example.com") == {"alice": "alice@example.com"}
+
+    report = remap_identities(
+        engine,
+        {"alice": "alice@example.com", "former": "former@example.com"},
+        dry_run=False,
+    )
+
+    assert report.skipped_deleted == ["former"]
+    assert accounts.get_user("alice@example.com") is not None
+    with Session(engine) as session:
+        assert session.get(SqlUser, (0, "former@example.com")) is None
+        former = session.get(SqlUser, (0, "former"))
+        assert former is not None and former.deleted_at is not None
+
+
 def _space_service(db_uri: str, store, user: str):  # type: ignore[no-untyped-def]
     """*user*'s space service, with the viewer the space routes would resolve."""
     from omnigent.spaces.access import PermissionStoreSpaceAccess
