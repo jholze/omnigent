@@ -182,6 +182,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   the session's host: opening it, input, tab switching and owner-only access.
 - [CI runs in sessions](./ci-runs.md) covers the CI run command, live pytest
   progress, the composer chip, run cards and the agent wake-up.
+- [GitHub Actions status](./ci-status.md) covers the session CI strip, push cards, failed-step
+  logs, the sidebar CI overview and the session-list badge.
 - [Terminals](./terminals.md) covers the Chat/Terminal switcher, the agent
   terminal, shell terminals, and terminal reattachment.
 - [Native harnesses](./native-harnesses.md) is the matrix of every native

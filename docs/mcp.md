@@ -116,7 +116,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `session_file_delete` | Delete one session file. Needs confirm |
 | `session_workspace_read` | `list`, `read`, `search`, `changes`, `diff` on `.../resources/environments/{environment_id}`. `environment_id` defaults to `default`. Read-only |
 | `session_workspace_write` | `write`, `edit`, `delete`, `shell` on the same environment. Needs confirm. `shell` is owner-only and has no approval gate |
-| `session_github_read` | `info`, `changes`, `diff` on `.../resources/github`. Read-only. `pr_url` filters all three actions |
+| `session_github_read` | `info`, `ci`, `changes`, `diff` on `.../resources/github`. Read-only. `pr_url` filters every action. `ci` needs the `ci_status` feature; see [GitHub Actions status](ci-status.md) |
 | `session_github_write` | `attach_pr`, `preferences` on the same route. Needs confirm |
 | `manage_session_read` | `children`, `agent`, `labels` reads. Read-only |
 | `manage_session_write` | `update`, `fork`, `delete`, `reset_model`. Needs confirm. `delete_branch` also removes a server-created worktree branch |

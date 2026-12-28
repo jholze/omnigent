@@ -26,6 +26,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 | Feature | What it adds | Flag / Env / CLI | Reference |
 |---|---|---|---|
 | CI runs in sessions | `omnigent ci run` streams test-suite progress into the session via `OMNIGENT_CI_EVENTS` (events file path set by the runner for the pytest plugin); composer chip, popover, agent wake-up | `--name`, `--detach`, `--notify/--no-notify`, `--log`, `--server` | [docs/ci-runs.md](ci-runs.md) |
+| GitHub Actions status | Session strip, push cards with superseded commits, failed-step log excerpts, sidebar overview with runners and queue, session-list badges; `GET /v1/ci/status` and `session_github_read` action `ci` | `OMNIGENT_FEATURES=ci_status` (off by default), `OMNIGENT_CI_REQUIRED_CHECKS` | [docs/ci-status.md](ci-status.md) |
 | Stall watchdog | Server marks a silent turn stalled after `OMNIGENT_STALL_AFTER_S` s and auto-interrupts after `OMNIGENT_STALL_INTERRUPT_AFTER_S` s when input is buffered; at most once per 30 min; open elicitations are left alone | `OMNIGENT_STALL_AFTER_S` (default 300), `OMNIGENT_STALL_INTERRUPT_AFTER_S` (default 600), `OMNIGENT_STALL_AUTO_INTERRUPT` (default on) | [docs/mcp.md — Stall detection](mcp.md#stall-detection) |
 | Chrome DevTools MCP | Pinned, headless, per-session isolated `chrome-devtools` MCP server plus its official skills, on by default for agents with unsandboxed OS access; Chrome starts on the first browser tool call | `tool_groups.chrome_devtools`, `chrome_devtools_mcp` in `.omnigent/config.yaml`, `OMNIGENT_CHROME_DEVTOOLS_MCP` | [docs/chrome-devtools-mcp.md](chrome-devtools-mcp.md) |
 | Sub-agent additions | `create_session` accepts `parent_session_id` to nest a child; result queued in parent inbox; `sys_session_archive` archives the caller's own ended children; `sys_session_answer_child` answers a child's pending elicitation | — | [docs/mcp.md — Sub-agent additions](mcp.md#sub-agent-additions-fork) |
@@ -101,6 +102,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 | Variable | Feature | Default |
 |---|---|---|
 | `OMNIGENT_CI_EVENTS` | CI runs: events file path injected by runner into pytest plugin | (set by `omnigent ci run`) |
+| `OMNIGENT_CI_REQUIRED_CHECKS` | GitHub Actions status: JSON list of the check names that block a merge | unset (every check not named non-blocking) |
 | `OMNIGENT_STALL_AFTER_S` | Stall watchdog: mark stalled | `300` |
 | `OMNIGENT_STALL_INTERRUPT_AFTER_S` | Stall watchdog: auto-interrupt | `600` |
 | `OMNIGENT_STALL_AUTO_INTERRUPT` | Stall watchdog: skip interrupt, keep mark | `1` (true) |

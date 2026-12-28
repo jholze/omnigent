@@ -23436,6 +23436,26 @@
         ]
       }
     },
+    "/v1/ci/status": {
+      "get": {
+        "description": "Return what the CI of the caller's repositories runs now and finished lately.\n\nCovers the GitHub repositories of the pull requests the caller's recent sessions\nlink, including runs no session started. Answers 404 while the `ci_status`\nfeature is off.\n\n**Returns:** The `ci.status` object: one entry per repository with its runs, runners and queue, and totals across them.",
+        "operationId": "get_ci_status_v1_ci_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Ci Status",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/extensions": {
       "get": {
         "description": "List extensions installed and enabled when the server started.\n\nV1 treats operator installation as enablement. Installing, removing, or\nupgrading a package requires a server restart to refresh this snapshot.",
@@ -33766,6 +33786,135 @@
           }
         },
         "summary": "List Session Github Changes",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/github/ci": {
+      "get": {
+        "description": "Return the GitHub Actions runs of a session's pull request, newest commit first.\n\nA session without a pull request gets its checkout's branch. Each check says\nwhether it is required, and each commit has one overall state. Answers 404 while\nthe `ci_status` feature is off.\n\n**Returns:** The `session.github.ci` object, with `updated_at`, `stale` and `error` saying how current it is.",
+        "operationId": "get_session_github_ci_v1_sessions__session_id__resources_github_ci_get",
+        "parameters": [
+          {
+            "description": "Session/conversation identifier.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "One of the session's pull requests; the first one by default.",
+            "in": "query",
+            "name": "pr_url",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pr Url"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Github Ci",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/github/ci/jobs/{job_id}/log": {
+      "get": {
+        "description": "Return the last lines of a failed CI job's failed step, with credentials removed.\n\nNeeds the access that reading the session's files needs, since a log can quote them.\n\n**Returns:** `step`, `lines` and the full log's `url`, or an `error`.",
+        "operationId": "get_session_github_ci_log_v1_sessions__session_id__resources_github_ci_jobs__job_id__log_get",
+        "parameters": [
+          {
+            "description": "Session/conversation identifier.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "The failed check's `id`.",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Job Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The pull request the check belongs to; the first one by default.",
+            "in": "query",
+            "name": "pr_url",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pr Url"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Github Ci Log",
         "tags": [
           "session_resources"
         ]

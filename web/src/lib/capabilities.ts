@@ -106,6 +106,7 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
+  | "ci_status"
   | "inbox_subagent_read_only"
   | "main_session";
 

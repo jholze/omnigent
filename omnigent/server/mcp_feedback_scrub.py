@@ -84,6 +84,14 @@ _SENTENCE_WORDS = (
 _AFTER_PATH = frozenset(_SENTENCE_WORDS.split())
 
 
+def redact_credentials(text: str) -> str:
+    """*text* without private keys, credential headers and provider tokens."""
+    text = _PRIVATE_KEY.sub("<token>", text)
+    text = _BASIC.sub(r"\1 <token>", _scrub_credential_headers(text))
+    text = redact_log_text(text, include_whitespace_credentials=True)
+    return _TOKEN.sub("<token>", text)
+
+
 def scrub_text(
     value: Any,
     max_chars: int,
@@ -116,10 +124,7 @@ def scrub_text(
         text = _drop_split_tail(text)
     if argument_values is not None:
         text = _QUOTED.sub("<value>", text)
-    text = _PRIVATE_KEY.sub("<token>", text)
-    text = _BASIC.sub(r"\1 <token>", _scrub_credential_headers(text))
-    text = redact_log_text(text, include_whitespace_credentials=True)
-    text = _TOKEN.sub("<token>", text)
+    text = redact_credentials(text)
     text = _URL.sub("<url>", text)
     text = _EMAIL.sub("<email>", text)
     text = _UUID.sub("<id>", text)

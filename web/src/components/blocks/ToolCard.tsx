@@ -71,6 +71,7 @@ import {
   WrapTextButton,
   getOutputPreview,
 } from "./ToolCodePanel";
+import { CiPushCard } from "@/components/ci/CiPushCard";
 import { CiToolRun } from "@/components/ci/CiToolRun";
 import { ciRunNameFromCommand } from "@/lib/ciRuns";
 import { ToolValueView } from "./ToolValueView";
@@ -171,16 +172,17 @@ export function ToolCard({
   duration,
 }: ToolCardProps) {
   const view = toolViewFor(name);
+  const shellCommand = useMemo(() => shellToolCall(name, args)?.command ?? null, [name, args]);
   const ciShell = useMemo(() => {
     // A shell tool's command, or a command the agent typed into a terminal.
     const typed =
       stripOmnigentPrefix(name) === "sys_terminal_send" && typeof args.text === "string"
         ? args.text
         : null;
-    const command = shellToolCall(name, args)?.command ?? typed;
+    const command = shellCommand ?? typed;
     const ciName = command === null ? null : ciRunNameFromCommand(command);
     return ciName === null || command === null ? null : { name: ciName, command };
-  }, [name, args]);
+  }, [name, args, shellCommand]);
   const call = useMemo<ToolCall>(
     () => ({ name, args, output, state }),
     [name, args, output, state],
@@ -235,6 +237,7 @@ export function ToolCard({
       {ciShell !== null && (
         <CiToolRun name={ciShell.name} command={ciShell.command} output={output} state={state} />
       )}
+      {shellCommand !== null && <CiPushCard command={shellCommand} output={output} />}
       {/* The whole body, code panels included, sits on the Interface font's caption step. */}
       {bodyMounted && (
         <CollapsibleContent

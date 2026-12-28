@@ -976,6 +976,29 @@ class WorkspaceReader:
             ),
         )
 
+    def github_ci(self, session_id: str, pr_url: str | None = None) -> _WorkspacePayload:
+        """CI runs of the selected PR's branch, or of the workspace's branch."""
+        return cast(
+            "_WorkspacePayload",
+            pr_resource.pr_ci(str(self._root), session_id=session_id, pr_url=pr_url),
+        )
+
+    def github_ci_repository(self, host: str, repository: str) -> _WorkspacePayload:
+        """What the repository's CI runs now and finished lately."""
+        return cast(
+            "_WorkspacePayload",
+            pr_resource.repository_ci(str(self._root), host=host, repository=repository),
+        )
+
+    def github_ci_job_log(self, host: str, repository: str, job_id: int) -> _WorkspacePayload:
+        """The redacted end of a failed CI job's log."""
+        return cast(
+            "_WorkspacePayload",
+            pr_resource.ci_job_log(
+                str(self._root), host=host, repository=repository, job_id=job_id
+            ),
+        )
+
     def github_changes(
         self,
         session_id: str | None = None,

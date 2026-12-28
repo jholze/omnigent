@@ -579,7 +579,7 @@ def test_onboarding_submit_answers_has_no_callback_auth_field() -> None:
         # Read tools — reject write actions
         ("session_files_read", ("list", "get", "content"), ("delete",)),
         ("session_workspace_read", ("list", "read", "search"), ("write", "delete", "shell")),
-        ("session_github_read", ("info", "changes", "diff"), ("attach_pr", "preferences")),
+        ("session_github_read", ("info", "ci", "changes", "diff"), ("attach_pr", "preferences")),
         ("manage_session_read", ("children", "agent", "labels"), ("update", "delete")),
         ("host_fs_read", ("list", "worktrees"), ("mkdir",)),
         ("project_read", ("get", "usage", "order"), ("create", "delete")),

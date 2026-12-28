@@ -107,6 +107,8 @@ _READ_ROUTES = {
     ("GET", "/pull-requests"),
     ("GET", "/resources/github"),
     ("GET", "/resources/github/changes"),
+    ("GET", "/resources/github/ci"),
+    ("GET", "/resources/github/ci/jobs/{job_id}/log"),
     ("GET", "/resources/github/commits"),
     ("GET", "/resources/github/diff"),
     ("GET", "/resources/github/commit-diff"),

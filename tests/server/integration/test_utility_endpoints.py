@@ -117,6 +117,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "session_triggers": False,
         "session_orchestration": True,
         "sibling_sessions": True,
+        "ci_status": False,
         "codex_plan_at_launch": True,
         "workspace_direct_access": False,
         "workspace_api_server_access": False,

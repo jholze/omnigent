@@ -5,6 +5,8 @@ calling agent's session in real time. The session shows a status chip while
 the suite runs, posts a summary when it ends, and wakes the agent so it can
 read the result.
 
+For GitHub Actions runs, see [GitHub Actions status in sessions](ci-status.md).
+
 ## Command-line options
 
 ```bash

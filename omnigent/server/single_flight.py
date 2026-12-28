@@ -21,6 +21,7 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
         r"^/health$",
+        r"^/v1/ci/status$",
         r"^/v1/hosts$",
         r"^/v1/hosts/[^/]+$",
         r"^/v1/hosts/[^/]+/harnesses/[^/]+/model-options$",
@@ -40,7 +41,7 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
         r"^/v1/sessions/[^/]+/labels$",
         r"^/v1/sessions/[^/]+/resources/environments/[^/]+/changes$",
         r"^/v1/sessions/[^/]+/resources/github$",
-        r"^/v1/sessions/[^/]+/resources/github/(changes|commits|review-threads)$",
+        r"^/v1/sessions/[^/]+/resources/github/(changes|ci|commits|review-threads)$",
         r"^/v1/sessions/[^/]+/resources/github/review-threads/[^/]+/comments$",
     )
 )

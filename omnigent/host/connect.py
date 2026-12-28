@@ -5622,6 +5622,18 @@ class HostProcess:
                 str(params.get("after", "")),
                 account_rights=params.get("account_rights") is True,
             )
+        if op == "github_ci":
+            return r.github_ci(session_id, cast("str | None", params.get("pr_url")))
+        if op == "github_ci_repository":
+            return r.github_ci_repository(
+                str(params.get("host", "")), str(params.get("repository", ""))
+            )
+        if op == "github_ci_job_log":
+            return r.github_ci_job_log(
+                str(params.get("host", "")),
+                str(params.get("repository", "")),
+                _coerce_int(params.get("job_id", 0)),
+            )
         if op == "github_changes":
             return r.github_changes(
                 session_id,
