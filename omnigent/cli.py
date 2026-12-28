@@ -14446,6 +14446,11 @@ def debug_migrate_accounts_to_oidc(
     keeps its handle. Connections such as GitHub are removed, so users
     connect them again.
 
+    Device and CLI sign-ins end, and MCP event subscriptions are
+    removed. With --force, when both users have the same preference,
+    memory, or Inbox item, only the target's stays. Automations that
+    belong to no account are paused.
+
     \b
     IMPORTANT: always back up your database before running with
     --commit. The remap runs in one transaction but rewrites primary

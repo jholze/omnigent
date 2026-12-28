@@ -30,13 +30,15 @@ User-id-bearing columns rewritten (the full set as of this schema):
 - their chats: memberships, messages, mentions, read state and preferences
 
 When a merge finds the same key on both sides, the new user's row wins; levels and daily
-cost are combined, and a workflow with a used name gets a number.
+cost are combined, and a workflow with a used name gets a number. Automations left by an
+earlier holder of the username end, and those bound to no registration are paused.
 
 Google links (``google_identity_links``) are removed instead of rewritten; OIDC does not
 use them. Connections are removed too, because their secret is encrypted for the old name,
 and so are MCP event subscriptions. Agent accounts and device sign-ins of moved users are
 revoked. Their owners connect and create new ones, and a revoked agent account keeps its
-handle. The names in approval records stay as they were.
+handle. The names in approval records
+and ticket history stay as they were.
 Deleted users are never moved, and nobody is moved onto one.
 
 Spaces are not moved: their ownership, shelves and authorship live in the space store
@@ -66,6 +68,7 @@ from sqlalchemy import ColumnElement, Engine, and_, delete, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import InstrumentedAttribute, Session, aliased
 
+from omnigent.db.account_authority import lock_account
 from omnigent.db.db_models import (
     SqlAccountToken,
     SqlAgent,
@@ -100,7 +103,7 @@ from omnigent.db.db_models import (
     SqlWorkflowShare,
     current_workspace_id,
 )
-from omnigent.db.enum_codecs import encode_memory_actor_type
+from omnigent.db.enum_codecs import encode_memory_actor_type, encode_scheduled_task_state
 from omnigent.db.query_context import query_name_scope
 from omnigent.entities.workflow import WORKFLOW_NAME_MAX_CHARS
 from omnigent.server.auth import _RESERVED_USERS
@@ -407,9 +410,54 @@ def _rename_clashing_workflows(session: Session, old_id: str, new_id: str) -> No
     session.flush()
 
 
-def _move_owned_rows(
-    session: Session, report: RemapReport, old_id: str, new_id: str, generation: str | None
+def _move_automations(
+    session: Session,
+    report: RemapReport,
+    old_id: str,
+    new_id: str,
+    *,
+    old_generation: str | None,
+    new_generation: str | None,
 ) -> None:
+    """Move *old_id*'s automations, and let only those of its own registration go on.
+
+    Those of an earlier holder of the name end. Those bound to no registration, which
+    may be anyone's, are paused.
+    """
+    bound = SqlScheduledTask.account_generation
+    mine = (
+        SqlScheduledTask.workspace_id == current_workspace_id(),
+        SqlScheduledTask.user_id == old_id,
+    )
+    foreign = bound.is_not(None) if old_generation is None else bound != old_generation
+    session.execute(
+        update(SqlScheduledTask)
+        .where(*mine, foreign)
+        .values(state=encode_scheduled_task_state("deleted"), next_run_at=None)
+        .execution_options(synchronize_session=False)
+    )
+    if old_generation is not None:
+        session.execute(
+            update(SqlScheduledTask)
+            .where(
+                *mine,
+                bound.is_(None),
+                SqlScheduledTask.state == encode_scheduled_task_state("active"),
+            )
+            .values(state=encode_scheduled_task_state("paused"), next_run_at=None)
+            .execution_options(synchronize_session=False)
+        )
+    _bulk_repoint(
+        session,
+        report,
+        SqlScheduledTask.user_id,
+        old_id,
+        new_id,
+        account_generation=new_generation,
+    )
+
+
+def _move_owned_rows(session: Session, report: RemapReport, old_id: str, new_id: str) -> None:
     """Move what *old_id* owns, holds a grant on, or created to *new_id*."""
     for column in (
         SqlProject.user_id,
@@ -422,10 +470,6 @@ def _move_owned_rows(
         SqlPolicy.created_by,
     ):
         _bulk_repoint(session, report, column, old_id, new_id)
-    # An automation runs only while its generation is its owner's.
-    _bulk_repoint(
-        session, report, SqlScheduledTask.user_id, old_id, new_id, account_generation=generation
-    )
     _rename_clashing_workflows(session, old_id, new_id)
     _bulk_repoint(session, report, SqlWorkflow.user_id, old_id, new_id)
 
@@ -595,6 +639,9 @@ def remap_identities(
     ):
         if engine.dialect.name == "sqlite":
             session.execute(text("BEGIN IMMEDIATE"))
+        # Held to the end, so nothing is written under a name while its rows move.
+        for user_id in sorted({*mapping, *mapping.values()}):
+            lock_account(session, user_id)
         for old_id, new_id in mapping.items():
             if old_id == new_id:
                 continue
@@ -700,7 +747,17 @@ def remap_identities(
                 report._bump("session_permissions")
             session.flush()
 
-            _move_owned_rows(session, report, old_id, new_id, new_user.account_generation)
+            old_generation = old_user.account_generation
+            new_generation = new_user.account_generation
+            _move_automations(
+                session,
+                report,
+                old_id,
+                new_id,
+                old_generation=old_generation,
+                new_generation=new_generation,
+            )
+            _move_owned_rows(session, report, old_id, new_id)
             _move_chats(session, report, old_id, new_id)
 
             # account_tokens has two id columns to repoint.
@@ -748,6 +805,8 @@ def remap_identities(
                     session.delete(host)  # new owner already has this host name
                 else:
                     host.user_id = new_id
+                    if host.account_generation == old_generation:
+                        host.account_generation = new_generation
                 report._bump("hosts")
             session.flush()
 

@@ -51,6 +51,7 @@ from omnigent.db.db_models import (
     SqlWorkflowShare,
 )
 from omnigent.db.enum_codecs import (
+    decode_scheduled_task_state,
     encode_account_token_kind,
     encode_comment_status,
     encode_device_grant_status,
@@ -217,6 +218,20 @@ def _new_id() -> str:
     return uuid.uuid4().hex
 
 
+def _automation(user_id: str, generation: str | None, name: str = "build") -> SqlScheduledTask:
+    return SqlScheduledTask(
+        id=_new_id(),
+        name=name,
+        prompt="p",
+        rrule="FREQ=DAILY",
+        agent_id=_new_id(),
+        user_id=user_id,
+        account_generation=generation,
+        next_run_at=1,
+        created_at=1,
+    )
+
+
 def _owned_rows(user_id: str, *, name: str) -> list[Any]:
     """One row of each kind that names its owner only by username."""
     project_id = _new_id()
@@ -240,16 +255,7 @@ def _owned_rows(user_id: str, *, name: str) -> list[Any]:
         SqlAgent(
             id=_new_id(), created_at=1, name=name, bundle_location="b", kind=1, created_by=user_id
         ),
-        SqlScheduledTask(
-            id=_new_id(),
-            name=name,
-            prompt="p",
-            rrule="FREQ=DAILY",
-            agent_id=_new_id(),
-            user_id=user_id,
-            account_generation="former",
-            created_at=1,
-        ),
+        _automation(user_id, None, name),
         SqlWorkflow(
             id=_new_id(),
             user_id=user_id,
@@ -308,7 +314,7 @@ _GRANT_COLUMNS = (SqlProjectShare.user_id, SqlScheduledTaskShare.user_id, SqlWor
 
 
 def test_remap_moves_what_a_user_owns(db_uri: str) -> None:
-    """Owned rows and grants follow the user, and automations stay runnable."""
+    """Owned rows and grants follow the user."""
     SqlAlchemyAccountStore(db_uri).create_user_with_password("jens", hash_password("password123"))
     engine = get_or_create_engine(db_uri)
     with Session(engine) as session:
@@ -321,12 +327,70 @@ def test_remap_moves_what_a_user_owns(db_uri: str) -> None:
     with Session(engine) as session:
         for column in (*_OWNER_COLUMNS, *_GRANT_COLUMNS):
             assert session.scalars(select(column)).all() == ["jens@example.com"], column
-        user = session.get(SqlUser, (0, "jens@example.com"))
-        assert user is not None
-        assert session.scalars(select(SqlScheduledTask.account_generation)).all() == [
-            user.account_generation
-        ]
     assert report.per_table["projects"] == 1
+
+
+@pytest.mark.parametrize("merge", [False, True])
+def test_remap_keeps_only_the_users_own_automations_running(db_uri: str, merge: bool) -> None:
+    """Automations and hosts keep their account; an earlier holder's automation ends."""
+    accounts = SqlAlchemyAccountStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    jens = accounts.create_user_with_password("jens", hash_password("password123"))
+    if merge:
+        accounts.create_user_with_password("robert", hash_password("password123"))
+    with Session(engine) as session:
+        session.add_all(
+            [
+                _automation("jens", jens.account_generation, "own"),
+                _automation("jens", "former", "earlier"),
+                _automation("jens", None, "unbound"),
+                SqlHost(
+                    host_id=_new_id(),
+                    user_id="jens",
+                    name="laptop",
+                    account_generation=jens.account_generation,
+                    status=encode_host_status("online"),
+                    created_at=1,
+                    updated_at=1,
+                ),
+            ]
+        )
+        session.commit()
+
+    remap_identities(engine, {"jens": "robert"}, dry_run=False, force=merge)
+
+    with Session(engine) as session:
+        user = session.get(SqlUser, (0, "robert"))
+        assert user is not None
+        tasks = {task.name: task for task in session.scalars(select(SqlScheduledTask))}
+        states = {name: decode_scheduled_task_state(task.state) for name, task in tasks.items()}
+        assert states == {"own": "active", "earlier": "deleted", "unbound": "paused"}
+        assert tasks["earlier"].next_run_at is None and tasks["unbound"].next_run_at is None
+        assert tasks["own"].account_generation == user.account_generation
+        host = session.scalars(select(SqlHost)).one()
+        assert (host.user_id, host.account_generation) == ("robert", user.account_generation)
+
+
+def test_remap_locks_every_account_first(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both sides of every pair are locked in one order before anything moves."""
+    from omnigent.server import identity_migration
+
+    accounts = SqlAlchemyAccountStore(db_uri)
+    for name in ("jens", "bob"):
+        accounts.create_user_with_password(name, hash_password("password123"))
+    lock, locked = identity_migration.lock_account, []
+
+    def record(session: Session, user_id: str) -> SqlUser | None:
+        assert set(session.scalars(select(SqlUser.id))) >= {"jens", "bob"}
+        locked.append(user_id)
+        return lock(session, user_id)
+
+    monkeypatch.setattr(identity_migration, "lock_account", record)
+    remap_identities(
+        get_or_create_engine(db_uri), {"jens": "robert", "bob": "carol"}, dry_run=False
+    )
+
+    assert locked == ["bob", "carol", "jens", "robert"]
 
 
 def test_remap_merge_combines_owned_rows(db_uri: str) -> None:

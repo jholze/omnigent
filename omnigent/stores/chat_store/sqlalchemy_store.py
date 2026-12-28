@@ -1486,12 +1486,21 @@ def release_principal_chats(session: Session, principal_id: str) -> int:
     ).all()
     for member in members:
         session.delete(member)
-    for model in (SqlChatRead, SqlChatUserPref):
-        session.execute(
-            delete(model).where(
-                model.workspace_id == workspace_id, model.principal_id == principal_id
-            )
+    # Naming the channels lets the delete use the primary key, which starts with them.
+    channels = select(SqlChatChannel.id).where(SqlChatChannel.workspace_id == workspace_id)
+    session.execute(
+        delete(SqlChatRead).where(
+            SqlChatRead.workspace_id == workspace_id,
+            SqlChatRead.channel_id.in_(channels),
+            SqlChatRead.principal_id == principal_id,
         )
+    )
+    session.execute(
+        delete(SqlChatUserPref).where(
+            SqlChatUserPref.workspace_id == workspace_id,
+            SqlChatUserPref.principal_id == principal_id,
+        )
+    )
     session.flush()
     return len(members)
 

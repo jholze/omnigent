@@ -684,6 +684,10 @@ users are revoked; their owners create new ones after the switch, with a new
 handle, because a revoked agent account keeps its handle. Connections such as
 GitHub are removed, so users connect them again.
 
+Device and CLI sign-ins end, and MCP event subscriptions are removed. With
+`--force`, when both users have the same preference, memory, or Inbox item,
+only the target's stays. Automations that belong to no account are paused.
+
 For the provider-specific walkthroughs (GitHub OAuth, Google Workspace,
 generic OIDC), see
 [`docker/README.md#multi-user-mode-oidc`](docker/README.md#multi-user-mode-oidc).
