@@ -36,19 +36,45 @@ def delegated_callback(
     store: OnboardingStore, pushes: BotPushStore, account: AccountRef
 ) -> DelegatedCallback | None:
     """Who set the current callback, or ``None`` when no delegate did."""
-    found = store.latest_account_audit(account.id, {CALLBACK_REGISTERED})
-    if found is None:
-        return None
-    record, entry = found
     target = pushes.get_account(account.id)
     if target is None or not target.webhook_url:
         return None
-    if entry.actor_kind != "agent_account" or entry.actor_id == account.principal_id:
+    found = store.latest_callback_audit(
+        account.id,
+        action=CALLBACK_REGISTERED,
+        fingerprint=bot_push.callback_fingerprint(target.callback_type, target.webhook_url),
+    )
+    if found is None:
         return None
-    if entry.detail.get("callback") != bot_push.callback_fingerprint(target):
+    record, entry = found
+    if entry.actor_kind != "agent_account" or entry.actor_id == account.principal_id:
         return None
     setter = store.account_by_principal(entry.actor_id)
     return DelegatedCallback(record, entry.actor_id, setter, target.webhook_url)
+
+
+def clear_delegated_callback(
+    store: OnboardingStore,
+    pushes: BotPushStore,
+    account: AccountRef,
+    found: DelegatedCallback,
+    *,
+    actor_kind: str,
+    actor_id: str,
+) -> bool:
+    """Clear *found* unless the callback changed meanwhile, and audit it."""
+    if not pushes.clear_callback(account.id, webhook_url=found.url):
+        return False
+    store.add_audit(
+        found.record,
+        at=time.time_ns() // 1000,
+        actor_kind=actor_kind,
+        actor_id=actor_id,
+        action=CALLBACK_CLEARED,
+        detail={**audit_identity(account), "set_by": found.setter_principal},
+    )
+    _logger.info("cleared a delegated callback account=%s", account.id)
+    return True
 
 
 def drop_unreachable_callbacks(location: str, account_id: str, changed_by: str) -> list[str]:
@@ -71,16 +97,8 @@ def drop_unreachable_callbacks(location: str, account_id: str, changed_by: str) 
             continue
         if found.setter is not None and scope_covers(found.setter, account):
             continue
-        if not pushes.clear_callback(account.id, webhook_url=found.url):
-            continue
-        store.add_audit(
-            found.record,
-            at=time.time_ns() // 1000,
-            actor_kind="user",
-            actor_id=changed_by,
-            action=CALLBACK_CLEARED,
-            detail={**audit_identity(account), "set_by": found.setter_principal},
-        )
-        _logger.info("cleared delegated callback account=%s after a scope change", account.id)
-        cleared.append(account.id)
+        if clear_delegated_callback(
+            store, pushes, account, found, actor_kind="user", actor_id=changed_by
+        ):
+            cleared.append(account.id)
     return cleared

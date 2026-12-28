@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import bot_push, event_catalog
 from omnigent.server.agent_account_tokens import (
@@ -63,10 +65,14 @@ from omnigent.server.bot_credentials import (
     require_private_directory,
     write_credentials,
 )
-from omnigent.server.delegated_callbacks import CALLBACK_REGISTERED, delegated_callback
+from omnigent.server.delegated_callbacks import (
+    CALLBACK_REGISTERED,
+    clear_delegated_callback,
+    delegated_callback,
+)
 from omnigent.server.mcp_tool_meta import MCP_PRESETS, preset_allows
 from omnigent.stores.chat_store import AccountStatus, AgentTokenIssue, ChatStore
-from omnigent.stores.onboarding_store import AccountRef, OnboardingRecord
+from omnigent.stores.onboarding_store import AccountRef, OnboardingRecord, append_audit
 
 _logger = logging.getLogger(__name__)
 
@@ -613,39 +619,54 @@ class ProvisioningService(OnboardingService):
                 auth=self._callback_auth(account, callback, auth_file),
                 events=callback.events,
             )
-        view = self._apply_callback(account, callback, keep_events=True) or {}
+
+        def audit(session: Session, changed: bool) -> None:
+            detail: dict[str, object] = {
+                **audit_identity(account),
+                "registered_by": caller.principal_id,
+                "callback_type": callback_type,
+                "callback_changed": changed,
+                "callback_auth_changed": bool(callback.auth),
+            }
+            # Names who set the callback; a delegate that repeats one did not set it.
+            if changed or caller.kind == "user":
+                detail["callback"] = bot_push.callback_fingerprint(
+                    callback_type, callback.url or ""
+                )
+            append_audit(
+                session,
+                record,
+                at=self._now(None),
+                actor_kind=caller.kind,
+                actor_id=caller.principal_id,
+                action=CALLBACK_REGISTERED,
+                detail=detail,
+                supersedes={CALLBACK_REGISTERED},
+            )
+
+        view = self._apply_callback(account, callback, keep_events=True, also=audit) or {}
         # The signing secret never leaves through here; normally the file has it.
         view.pop("signing_secret_notice", None)
         if view.pop("signing_secret", None) is not None:
             view["signing_secret_notice"] = "Nobody has it yet: use bot_push_rotate_secret."
         if auth_file is not None and callback.auth:
             auth_file.unlink(missing_ok=True)
-        self._audit(
-            caller,
-            record,
-            CALLBACK_REGISTERED,
-            self._now(None),
-            {
-                **audit_identity(account),
-                "registered_by": caller.principal_id,
-                "callback_type": callback_type,
-                "callback_changed": bool(view.get("callback_changed")),
-                "callback_auth_stored": bool(view.get("callback_auth_stored")),
-                "callback": self._stored_fingerprint(account),
-            },
-            supersedes=frozenset({CALLBACK_REGISTERED}),
-        )
         try:
             # Again after storing: the owner may have changed a scope meanwhile.
             self._registrable(caller, account_ref, project_id)
         except OnboardingError:
-            self._pushes().clear_callback(account.id, webhook_url=callback.url or "")
+            found = delegated_callback(self._store, self._pushes(), account)
+            if found is not None and found.setter_principal == caller.principal_id:
+                clear_delegated_callback(
+                    self._store,
+                    self._pushes(),
+                    account,
+                    found,
+                    actor_kind=caller.kind,
+                    actor_id=caller.principal_id,
+                )
             raise
         return account, view
-
-    def _stored_fingerprint(self, account: AccountRef) -> str:
-        target = self._pushes().get_account(account.id)
-        return "" if target is None else bot_push.callback_fingerprint(target)
 
     def _registrable(
         self, caller: Caller, account_ref: str, project_id: str
@@ -653,9 +674,9 @@ class ProvisioningService(OnboardingService):
         account = self._require_account(account_ref, include_revoked=False)
         record = self._store.get(account.id, project_id)
         if not _is_owner(caller, account):
-            if self._same_owner_agent(caller, account, project_id) is None:
+            if record is None or self._same_owner_agent(caller, account, project_id) is None:
                 raise OnboardingError("not_found")
-            if record is None or not self._delegated(caller, account, record):
+            if not self._delegated(caller, account, record):
                 raise OnboardingError(
                     "delegation_required",
                     "no usable delegation: the owner has not granted it, the account reaches "

@@ -6,6 +6,7 @@ line of a scenario is kept, so a test can prove that no secret is among them.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import stat
@@ -22,6 +23,7 @@ import pytest_asyncio
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import bot_push, project_provisioning
 from omnigent.server.agent_account_tokens import decrypt_callback_auth
+from omnigent.server.delegated_callbacks import delegated_callback
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
 from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
 from omnigent.stores.onboarding_store import OnboardingStore
@@ -468,22 +470,64 @@ async def test_ac_pv_03_a_scope_change_during_registration_wins(
     other = uuid.uuid4().hex
     SqlAlchemyProjectStore(stage.db_uri).create(other, "Other", JENS)
     account_id = stage.push_account("coder").account_id
-    real = project_provisioning.ProvisioningService._stored_fingerprint
+    real = bot_push.BotPushStore.set_callback
 
-    def moved_meanwhile(self: Any, account: Any) -> str:
+    def moved_meanwhile(self: Any, account_ref: str, **callback: Any) -> bool:
         store = SqlAlchemyChatStore(stage.db_uri)
         store.update_agent_account_limits(account_id, JENS, project_ids=(other,))
-        return real(self, account)
+        return real(self, account_ref, **callback)
 
-    monkeypatch.setattr(
-        project_provisioning.ProvisioningService, "_stored_fingerprint", moved_meanwhile
-    )
+    monkeypatch.setattr(bot_push.BotPushStore, "set_callback", moved_meanwhile)
 
     refused = await stage.register("coder", project_id, 9428, token=stage.token("lead"))
 
     assert refused.code == "delegation_required"
     assert stage.push_account("coder").webhook_url == ""
+    assert stage.audits("coder", project_id)[-1].action == "callback_cleared"
     assert not stage.receivers.requests[9428]
+
+
+async def test_ac_pv_03_parallel_registrations_cannot_hide_the_setter(stage: Stage) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    lead = stage.token("lead")
+    account = stage.store.account_by_ref("coder")
+    pushes = bot_push.store_for(stage.db_uri)
+    assert account is not None and pushes is not None
+
+    for _ in range(4):
+        calls = [stage.register("coder", project_id, 9500 + n, token=lead) for n in range(4)]
+        assert all(outcome.ok for outcome in await asyncio.gather(*calls))
+        found = delegated_callback(stage.store, pushes, account)
+        assert found is not None and found.setter is not None
+        assert found.setter.handle == "lead"
+
+
+async def test_ac_pv_03_a_callback_is_not_stored_without_its_audit_row(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise OmnigentError("database is locked", code=ErrorCode.INTERNAL_ERROR)
+
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    monkeypatch.setattr(project_provisioning, "append_audit", broken)
+
+    assert not (await stage.register("coder", project_id, 9510, token=stage.token("lead"))).ok
+    assert stage.push_account("coder").webhook_url == ""
+
+
+async def test_ac_pv_03_repeating_the_owners_callback_does_not_take_it_over(stage: Stage) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    assert (await stage.register("coder", project_id, 9511, token=None)).ok
+    assert (await stage.register("coder", project_id, 9511, token=stage.token("lead"))).ok
+
+    unscoped = await stage.client.patch(
+        f"/v1/agent-accounts/{stage.push_account('coder').account_id}",
+        json={"project_ids": None},
+        headers=headers_for(JENS),
+    )
+
+    assert unscoped.status_code == 200, unscoped.text
+    assert stage.push_account("coder").webhook_url == HOOK.format(port=9511)
 
 
 async def test_the_owner_sees_whose_callback_an_account_has(stage: Stage) -> None:

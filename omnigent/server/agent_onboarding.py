@@ -31,6 +31,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 from omnigent.db.utils import now_epoch_us
 from omnigent.server.agent_onboarding_guide import (
     OnboardingGuide,
@@ -388,11 +390,13 @@ class OnboardingService:
         callback: CallbackInput | None,
         *,
         keep_events: bool = False,
+        also: Callable[[Session, bool], None] | None = None,
     ) -> dict[str, Any] | None:
         """Validate and store a callback; issue the signing secret on first use.
 
         :param keep_events: Omitted ``events`` keep the stored list instead of
             subscribing to every default event.
+        :param also: See :meth:`BotPushStore.set_callback`.
         :returns: The bot-push view, with ``signing_secret`` only when issued now.
         """
         from omnigent.server import bot_push
@@ -433,6 +437,7 @@ class OnboardingService:
             callback_type=callback_type,
             callback_auth=sealed,
             push_events=events,
+            also=also,
         )
         if not updated:
             raise OnboardingError("not_found")

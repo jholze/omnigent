@@ -179,32 +179,18 @@ class OnboardingStore:
         detail: dict[str, object],
         supersedes: Collection[str] = (),
     ) -> None:
-        """Append one audit row. *detail* must not contain answer text or secrets.
-
-        :param supersedes: Actions this row must sort after, whatever the clock
-            says, because :meth:`latest_audit` reads the newest one as the state.
-        """
+        """Append one audit row in its own transaction. See :func:`append_audit`."""
 
         def _write(session: Session) -> None:
-            latest = None
-            if supersedes:
-                latest = session.scalar(
-                    select(func.max(SqlAgentOnboardingAudit.at)).where(
-                        *_audit_filter(record.id, supersedes)
-                    )
-                )
-            session.add(
-                SqlAgentOnboardingAudit(
-                    id=uuid.uuid4().hex,
-                    onboarding_id=record.id,
-                    at=at if latest is None else max(at, latest + 1),
-                    actor_kind=actor_kind,
-                    actor_id=actor_id,
-                    action=action,
-                    status_after=record.status,
-                    guide_hash=record.guide_hash,
-                    detail_json=json.dumps(detail, separators=(",", ":"), sort_keys=True),
-                )
+            append_audit(
+                session,
+                record,
+                at=at,
+                actor_kind=actor_kind,
+                actor_id=actor_id,
+                action=action,
+                detail=detail,
+                supersedes=supersedes,
             )
 
         run_write_transaction(self._session_immediate, "audit_agent_onboarding", _write)
@@ -247,10 +233,13 @@ class OnboardingStore:
                     return _to_account(row)
         return None
 
-    def latest_account_audit(
-        self, account_id: str, actions: Collection[str]
+    def latest_callback_audit(
+        self, account_id: str, *, action: str, fingerprint: str
     ) -> tuple[OnboardingRecord, AuditEntry] | None:
-        """The newest audit row with one of *actions* over all projects of an account."""
+        """The newest *action* row that stored the callback with *fingerprint*.
+
+        Rows about other callbacks are skipped, so later calls cannot hide it.
+        """
         with self._session("latest_account_onboarding_audit") as session:
             row = session.execute(
                 select(SqlAgentOnboarding, SqlAgentOnboardingAudit)
@@ -262,7 +251,10 @@ class OnboardingStore:
                 .where(
                     SqlAgentOnboarding.workspace_id == current_workspace_id(),
                     SqlAgentOnboarding.account_id == account_id,
-                    SqlAgentOnboardingAudit.action.in_(sorted(actions)),
+                    SqlAgentOnboardingAudit.action == action,
+                    SqlAgentOnboardingAudit.detail_json.contains(
+                        f'"callback":"{fingerprint}"', autoescape=True
+                    ),
                 )
                 .order_by(SqlAgentOnboardingAudit.at.desc(), SqlAgentOnboardingAudit.id.desc())
                 .limit(1)
@@ -316,6 +308,44 @@ class OnboardingStore:
                 )
             ).scalar_one_or_none()
             return _to_account(row) if row is not None else None
+
+
+def append_audit(
+    session: Session,
+    record: OnboardingRecord,
+    *,
+    at: int,
+    actor_kind: str,
+    actor_id: str,
+    action: str,
+    detail: dict[str, object],
+    supersedes: Collection[str] = (),
+) -> None:
+    """Add one audit row to *session*. *detail* must not contain answer text or secrets.
+
+    :param supersedes: Actions this row must sort after, whatever the clock
+        says, because the newest one is read as the state.
+    """
+    latest = None
+    if supersedes:
+        latest = session.scalar(
+            select(func.max(SqlAgentOnboardingAudit.at)).where(
+                *_audit_filter(record.id, supersedes)
+            )
+        )
+    session.add(
+        SqlAgentOnboardingAudit(
+            id=uuid.uuid4().hex,
+            onboarding_id=record.id,
+            at=at if latest is None else max(at, latest + 1),
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            action=action,
+            status_after=record.status,
+            guide_hash=record.guide_hash,
+            detail_json=json.dumps(detail, separators=(",", ":"), sort_keys=True),
+        )
+    )
 
 
 def _audit_filter(onboarding_id: str, actions: Collection[str]) -> tuple[Any, ...]:

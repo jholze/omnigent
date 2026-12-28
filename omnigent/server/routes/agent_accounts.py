@@ -361,6 +361,7 @@ def register_agent_account_routes(
         ``[]`` is 400. A project the caller does not own is 404. ``null``
         returns the account to unscoped owner rights. A callback that a delegated
         orchestrator set is cleared when that orchestrator does not reach the new scope.
+        That happens after the scope is stored; after a 500, send the request again.
         """
         caller = resolve_caller(request)
         _require_human(caller)
@@ -382,12 +383,6 @@ def register_agent_account_routes(
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if result.account is None:
             raise OmnigentError("agent account was not updated", code=ErrorCode.INTERNAL_ERROR)
-        if "project_ids" in limits:
-            from omnigent.server.delegated_callbacks import drop_unreachable_callbacks
-
-            await asyncio.to_thread(
-                drop_unreachable_callbacks, chat_store.storage_location, account_id, caller
-            )
         preset = (limits["mcp_preset"] or "cleared") if "mcp_preset" in limits else None
         if "project_ids" in limits:
             action = "chat.agent_account.scope"
@@ -401,6 +396,12 @@ def register_agent_account_routes(
             outcome=outcome,
             mcp_preset=preset,
         )
+        if "project_ids" in limits:
+            from omnigent.server.delegated_callbacks import drop_unreachable_callbacks
+
+            await asyncio.to_thread(
+                drop_unreachable_callbacks, chat_store.storage_location, account_id, caller
+            )
         return _agent_account_response(result.account)
 
     async def _revoke(caller: str, account_id: str) -> None:

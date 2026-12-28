@@ -10,7 +10,7 @@ the last attempt. Times are epoch microseconds. Payloads carry no model text.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from sqlalchemy import func, or_, select, update
@@ -133,10 +133,14 @@ class BotPushStore:
         callback_type: str,
         callback_auth: str | None,
         push_events: Iterable[str] | None,
+        also: Callable[[Session, bool], None] | None = None,
     ) -> bool:
         """Store the callback of a live account. ``callback_auth`` is ciphertext.
 
         A ``None`` ``callback_auth`` keeps the stored value for the same callback.
+
+        :param also: Runs in the same transaction after the write; gets whether
+            the URL or type changed. If it raises, nothing is stored.
         """
         events = None if push_events is None else json.dumps(sorted(set(push_events)))
 
@@ -144,16 +148,15 @@ class BotPushStore:
             row = _account_row(session, account_id)
             if row is None or row.revoked_at is not None:
                 return False
-            if (
-                callback_auth is not None
-                or row.webhook_url != webhook_url
-                or row.callback_type != callback_type
-            ):
+            changed = row.webhook_url != webhook_url or row.callback_type != callback_type
+            if callback_auth is not None or changed:
                 row.callback_auth = callback_auth
             row.webhook_url = webhook_url
             row.callback_type = callback_type
             row.push_events = events
             session.flush()
+            if also is not None:
+                also(session, changed)
             return True
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback", _write)

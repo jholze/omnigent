@@ -158,7 +158,8 @@ so a bot cannot send the value elsewhere. Neither changes anything.
 
 `onboarding_delegate` with `action: grant` or `revoke` changes who may do this,
 for one `account` or for every provisioned account of the project. A revocation
-takes effect on the next call. A delegation also stops working while the
+takes effect on the next call. Repeating the card does not bring it back; grant
+it again with `onboarding_delegate`. A delegation also stops working while the
 orchestrator does not reach every project of the account, because a callback gets
 the events of all of them, or while its own onboarding in the project is
 `suspended`, `blocked`, or `access_failed`.
@@ -166,12 +167,12 @@ the events of all of them, or while its own onboarding in the project is
 Changing the project scope of a bot or of its orchestrator clears a callback that
 the orchestrator set, if the orchestrator does not reach every project of the bot
 afterwards. The audit log then has `callback_cleared`; register a callback again.
+If the scope change fails with a server error, repeat it, because the callback is
+cleared after the new scope is stored.
+
 Revoking the delegation, or the orchestrator's account, does not clear callbacks
 it set before. The result of `onboarding_delegate` names them with
 `callback_set_by` and `callback_host`; register another one if you no longer trust it.
-
-Repeating the card does not bring it back; grant
-it again with `onboarding_delegate`.
 
 ### Approval needs a working callback
 
