@@ -14544,8 +14544,9 @@ def debug_migrate_accounts_to_oidc(
         )
     if report.refused_leftovers:
         click.echo(
-            "  REFUSED (NEW id has no user but data is stored under it — check it, or re-run "
-            "with --force to give it to the moved user): " + ", ".join(report.refused_leftovers)
+            "  REFUSED (NEW id has no user but data is stored under it — check it, or run just "
+            "this pair with --map OLD=NEW --force to give it to the moved user): "
+            + ", ".join(report.refused_leftovers)
         )
     if report.refused_spaces:
         click.echo(

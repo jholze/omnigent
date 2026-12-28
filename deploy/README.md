@@ -741,6 +741,11 @@ forwarding, anyone can impersonate anyone by sending the header themselves.
 Getting this wrong exposes every user's sessions, conversation history, tool
 output, and files to every other caller.
 
+Switching from header mode to `accounts` later: when someone registers a
+username, the chat memberships, project shares, and memories already stored
+under that name end, its agent accounts are revoked, and its agents lose their
+owner. The server cannot tell whether it is the same person.
+
 **For almost everyone, use built-in `accounts` (the default in these
 deploys) or `oidc`**; both authenticate users at the server with no proxy to
 get right. Only choose `header` when you already operate a proxy you trust

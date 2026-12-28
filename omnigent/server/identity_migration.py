@@ -423,10 +423,16 @@ def _rename_clashing_workflows(session: Session, old_id: str, new_id: str) -> No
 
 
 def _has_leftovers(session: Session, user_id: str) -> bool:
-    """Whether data the move would hand over is stored under *user_id*."""
+    """Whether anything the move would hand over is stored under *user_id*."""
     workspace_id = current_workspace_id()
     for column, *only in (
+        (SqlSessionPermission.user_id,),
         (SqlProject.user_id,),
+        (SqlProjectTicket.owner_id,),
+        (SqlProjectTicket.requested_by,),
+        (SqlComment.created_by,),
+        (SqlPolicy.created_by,),
+        (SqlUserDailyCost.user_id,),
         (SqlAgent.created_by, SqlAgent.kind == encode_agent_kind("user")),
         (
             SqlScheduledTask.user_id,
@@ -754,6 +760,15 @@ def remap_identities(
             if new_user is None:
                 drop_access_by_name(session, new_id)
                 _pause_automations(session, report, SqlScheduledTask.user_id == new_id)
+                # The new row has no generation, so the moved user can resume them.
+                _bulk_repoint(
+                    session,
+                    report,
+                    SqlScheduledTask.user_id,
+                    new_id,
+                    new_id,
+                    account_generation=None,
+                )
             links = cast(
                 CursorResult[tuple[object]],
                 session.execute(

@@ -46,6 +46,7 @@ from omnigent.db.db_models import (
     SqlScheduledTask,
     SqlScheduledTaskRun,
     SqlScheduledTaskShare,
+    SqlSessionPermission,
     SqlUser,
     SqlUserDailyCost,
     SqlWorkflow,
@@ -420,17 +421,13 @@ def test_remap_skips_waiting_runs_of_unbound_automations(db_uri: str) -> None:
     assert (report.automations_paused, report.automations_ended) == (1, 0)
 
 
-@pytest.mark.parametrize("kind", range(10))
+@pytest.mark.parametrize("kind", range(14))
 def test_remap_refuses_a_name_with_data_but_no_user(db_uri: str, kind: int) -> None:
     """Each kind of data stored under a new name without a user row stops the move."""
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("jens", hash_password("password123"))
     engine = get_or_create_engine(db_uri)
-    leftovers = [
-        row
-        for row in _owned_rows("robert", name="old")
-        if not isinstance(row, SqlProjectTicket | SqlUserDailyCost)
-    ]
+    leftovers = _owned_rows("robert", name="old")
     leftovers += _shares("robert", 1, _new_id(), _new_id(), _new_id())[1:]
     leftovers.append(
         SqlHost(
@@ -442,7 +439,22 @@ def test_remap_refuses_a_name_with_data_but_no_user(db_uri: str, kind: int) -> N
             updated_at=1,
         )
     )
-    assert len(leftovers) == 10
+    leftovers.append(SqlSessionPermission(user_id="robert", conversation_id=_new_id(), level=4))
+    leftovers.append(
+        SqlComment(
+            id=_new_id(),
+            conversation_id=_new_id(),
+            path="a.py",
+            start_index=0,
+            end_index=1,
+            body="b",
+            status=encode_comment_status("draft"),
+            created_at=1,
+            updated_at=1,
+            created_by="robert",
+        )
+    )
+    assert len(leftovers) == 14
     with Session(engine) as session:
         session.add(leftovers[kind])
         session.commit()
@@ -458,7 +470,7 @@ def test_remap_with_force_takes_leftovers_but_stops_their_automations(db_uri: st
     """With force the moved user gets the data, and nothing in it starts by itself."""
     SqlAlchemyAccountStore(db_uri).create_user_with_password("jens", hash_password("password123"))
     engine = get_or_create_engine(db_uri)
-    leftover = _automation("robert", None, "old")
+    leftover = _automation("robert", "former", "old")
     with Session(engine) as session:
         session.add(_waiting_run(leftover))
         session.add(leftover)
@@ -473,6 +485,9 @@ def test_remap_with_force_takes_leftovers_but_stops_their_automations(db_uri: st
         assert session.scalars(select(SqlProject.user_id)).all() == ["robert"]
         task = session.scalars(select(SqlScheduledTask)).one()
         assert decode_scheduled_task_state(task.state) == "paused"
+        user = session.get(SqlUser, (0, "robert"))
+        # The same registration, so the moved user can resume it.
+        assert user is not None and task.account_generation == user.account_generation
         run = session.scalars(select(SqlScheduledTaskRun)).one()
         assert decode_scheduled_task_run_status(run.status) == "skipped"
 
