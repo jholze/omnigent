@@ -12872,6 +12872,7 @@ def _record_fallback_decision(
 
     :returns: AC-14 How the turn ends, to add to the card, when nothing took it over.
     """
+    from omnigent.server import session_outbox
     from omnigent.server.model_availability import QUOTA_REASONS
 
     monitor = get_caps().provider_monitor
@@ -12883,6 +12884,7 @@ def _record_fallback_decision(
     destination = item.get("would_switch_to")
     if item.get("applied") is True and isinstance(destination, str):
         monitor.note_move(session_id, destination)
+        session_outbox.record_provider_failover(session_id, item)
     conv = store.get_conversation(session_id)
     if conv is None:
         return {}

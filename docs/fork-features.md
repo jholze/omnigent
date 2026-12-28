@@ -52,6 +52,7 @@ See the [upstream drift audit](fork/upstream-drift-audit.md) for sync dispositio
 |---|---|---|---|
 | Approval policy | Server-side gate on native harness permission cards: workspace R/W approved, risky → bot escalation (`pending_bot`), dangerous → deny; every decision audited (ADR-0012) | (always on when server boots) | [docs/APPROVAL_POLICY.md](APPROVAL_POLICY.md) |
 | Bot push | Durable outbox pushes approval requests to project member bots; `bot_push_*` tools; `OMNIGENT_BOT_PUSH_ALLOW_LOCALHOST` for local testing | `OMNIGENT_BOT_PUSH_ALLOW_LOCALHOST` | [docs/APPROVAL_POLICY.md — Bot push](APPROVAL_POLICY.md#bot-push) |
+| MCP Events | `/mcp` speaks the MCP Events extension (`events/list`, `events/poll`, `events/subscribe`) for sessions, approvals, CI, PR checks, failovers, mentions, and onboarding; off by default | `mcp_events.enabled` in the server config | [docs/mcp.md — MCP Events](mcp.md#mcp-events) |
 
 ### Session lifecycle
 

@@ -3646,6 +3646,49 @@ class SqlChatAgentOutbox(OmnigentBase):
     )
 
 
+class SqlMcpEventSubscription(OmnigentBase):
+    """One MCP Events webhook subscription; written only while MCP Events is on.
+
+    ``id`` is derived from ``(principal_id, url, event_name, arguments)``.
+    ``project_id`` and ``session_id`` repeat ``arguments`` so matching stays in
+    SQL. The signing secrets are encrypted. Times are epoch microseconds.
+    ``account_generation`` binds it to a person's account generation, or to an
+    agent account's token version and its owner's account.
+    """
+
+    __tablename__ = "mcp_event_subscriptions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    principal_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    account_generation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    event_name: Mapped[str] = mapped_column(String(32), nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    project_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    secret: Mapped[str] = mapped_column(Text, nullable=False)
+    previous_secret: Mapped[str | None] = mapped_column(Text, nullable=True)
+    secret_rotated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    refresh_before: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_mcp_event_subscriptions_event_expiry",
+            "workspace_id",
+            "event_name",
+            "refresh_before",
+        ),
+        Index("ix_mcp_event_subscriptions_principal", "workspace_id", "principal_id"),
+    )
+
+
 class SqlChatUserPref(OmnigentBase):
     """Per-principal team-chat preferences.
 

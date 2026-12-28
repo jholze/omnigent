@@ -10,7 +10,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
-from omnigent.server import approval_gate, bot_push
+from omnigent.server import approval_gate, bot_push, mcp_events
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.auto_approvals.testkit import MockReceivers, World
@@ -28,9 +28,28 @@ from tests.server.helpers import create_test_agent
 def _reset_aap_modules():
     approval_gate.reset_for_tests()
     bot_push.reset_for_tests()
+    mcp_events.reset_for_tests()
     yield
     approval_gate.reset_for_tests()
     bot_push.reset_for_tests()
+    mcp_events.reset_for_tests()
+
+
+@pytest.fixture()
+def config_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The server config this test writes."""
+    path = tmp_path / "server-config.yaml"
+    path.write_text("")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(path))
+    return path
+
+
+@pytest.fixture()
+def events_on(world: World, config_file: Path) -> None:
+    """Turn MCP Events on after the app was built, as a config edit does."""
+    del world
+    config_file.write_text("mcp_events:\n  enabled: true\n")
+    mcp_events.reset_for_tests()
 
 
 @pytest_asyncio.fixture()

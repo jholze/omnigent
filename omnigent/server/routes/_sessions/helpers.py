@@ -10283,6 +10283,11 @@ async def _emit_server_routing_decision(
             },
         },
     )
+    # A decision mirrored into the parent session names the agent; it is not a second one.
+    if router_source == "fallback" and agent is None:
+        from omnigent.server import session_outbox
+
+        await asyncio.to_thread(session_outbox.record_provider_failover, session_id, item_data)
     return resolved_decision_id
 
 

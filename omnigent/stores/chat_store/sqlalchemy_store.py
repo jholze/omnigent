@@ -826,14 +826,7 @@ class SqlAlchemyChatStore(ChatStore):
             row = _owned_account(session, account_id, owner_id)
             if row is None:
                 return AccountWriteResult(AccountStatus.NOT_FOUND)
-            if row.revoked_at is None:
-                row.revoked_at = now_epoch_us()
-            session.execute(
-                delete(SqlChatMember).where(
-                    SqlChatMember.workspace_id == current_workspace_id(),
-                    SqlChatMember.principal_id == row.principal_id,
-                )
-            )
+            _revoke_account(session, row)
             return AccountWriteResult(AccountStatus.REVOKED, None)
 
         return run_write_transaction(self._session_immediate, "revoke_chat_agent_account", _write)
@@ -1425,6 +1418,31 @@ def _owned_account(session: Session, account_id: str, owner_id: str) -> SqlChatA
             SqlChatAgentAccount.owner_id == owner_id,
         )
     ).scalar_one_or_none()
+
+
+def _revoke_account(session: Session, row: SqlChatAgentAccount) -> None:
+    """Revoke one agent account and remove it from every channel."""
+    if row.revoked_at is None:
+        row.revoked_at = now_epoch_us()
+    session.execute(
+        delete(SqlChatMember).where(
+            SqlChatMember.workspace_id == current_workspace_id(),
+            SqlChatMember.principal_id == row.principal_id,
+        )
+    )
+
+
+def revoke_owner_agent_accounts(session: Session, owner_id: str) -> None:
+    """Revoke every active agent account of *owner_id* in the caller's transaction."""
+    rows = session.scalars(
+        select(SqlChatAgentAccount).where(
+            SqlChatAgentAccount.workspace_id == current_workspace_id(),
+            SqlChatAgentAccount.owner_id == owner_id,
+            SqlChatAgentAccount.revoked_at.is_(None),
+        )
+    ).all()
+    for row in rows:
+        _revoke_account(session, row)
 
 
 def _to_cursor(row: SqlChatRead) -> ReadCursor:

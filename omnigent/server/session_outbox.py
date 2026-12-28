@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -474,6 +474,27 @@ def _push_to_bots(
         )
     except Exception:  # bot push must not break the lifecycle write
         _logger.exception("bot push outbox write failed for %s", session_id)
+
+
+def record_provider_failover(session_id: str, decision: Mapping[str, Any]) -> None:
+    """Announce an applied fallback decision; other routing decisions are ignored.
+
+    :param decision: The fields of a ``routing_decision`` item.
+    """
+    if decision.get("router_source") != "fallback" or decision.get("applied") is not True:
+        return
+    _push_to_bots(
+        session_id=session_id,
+        event_type="provider.failover",
+        data={
+            "from_target": decision.get("from_target"),
+            "to_target": decision.get("would_switch_to"),
+            "reason": decision.get("reason"),
+            "chain_id": decision.get("chain_id"),
+        },
+        dedupe_key=f"failover:{decision.get('decision_id') or uuid.uuid4().hex}",
+        message="failover",
+    )
 
 
 def _final_message_has_result(session_id: str) -> bool:
