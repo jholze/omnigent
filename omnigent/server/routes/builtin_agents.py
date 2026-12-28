@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Callable, Coroutine
+from itertools import count
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
@@ -274,7 +275,9 @@ def install_user_agent(
     The id comes from owner and name (:func:`installed_agent_id`), so a
     reinstall updates the same row in place (stable id, bumped version) and
     the primary key keeps that identity atomic under concurrent installs.
-    Sessions using the agent pick up the new bundle on their next turn.
+    Sessions using the agent pick up the new bundle on their next turn. An agent
+    at that id that *owner* does not own (left by an earlier holder of the
+    username, or moved to another name) stays as it is, and the next id is used.
 
     :param owner: Installing user, or ``None`` on an auth-less server.
     :param name: Agent name from the bundle's spec, e.g. ``"orion"``.
@@ -289,22 +292,25 @@ def install_user_agent(
             f"{name!r} is a server agent; rename your agent to install it.",
             code=ErrorCode.CONFLICT,
         )
-    agent_id = installed_agent_id(owner, name)
-    # Named by content, so reinstalling the same files is a no-op however the
-    # client tarred them.
-    location = content_bundle_location(agent_id, bundle_bytes)
-    existing = agent_store.get(agent_id)
-    if existing is None:
-        artifact_store.put(location, bundle_bytes)
-        try:
-            # No stored description: the listing reads it from the current
-            # bundle's spec, so a reinstall never shows a stale one.
-            return agent_store.create_user_agent(agent_id, name, location, owner=owner)
-        except IntegrityError:
-            # A concurrent install of the same agent won; update that row instead.
-            existing = agent_store.get(agent_id)
-            if existing is None:
-                raise
+    for attempt in count():
+        agent_id = installed_agent_id(owner, name, attempt)
+        # Named by content, so reinstalling the same files is a no-op however the
+        # client tarred them.
+        location = content_bundle_location(agent_id, bundle_bytes)
+        existing = agent_store.get(agent_id)
+        if existing is None:
+            artifact_store.put(location, bundle_bytes)
+            try:
+                # No stored description: the listing reads it from the current
+                # bundle's spec, so a reinstall never shows a stale one.
+                return agent_store.create_user_agent(agent_id, name, location, owner=owner)
+            except IntegrityError:
+                # A concurrent install of the same agent won; update that row instead.
+                existing = agent_store.get(agent_id)
+                if existing is None:
+                    raise
+        if existing.created_by == owner:
+            break
     if existing.bundle_location == location:
         # Same files: restore the blob if it vanished while the row survived.
         if not artifact_store.exists(location):

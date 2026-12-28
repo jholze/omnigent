@@ -1,6 +1,7 @@
 {
   "project_scopes": {
     "agents": [
+      "omnigent.server.accounts_store:_release_username",
       "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.create_project_agent",
       "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.promote_project_agent",
       "omnigent.stores.agent_store.sqlalchemy_store:SqlAlchemyAgentStore.detach_project_agents",

@@ -1,8 +1,10 @@
 # A reviewed baseline: add new triples and remove stale triples.
 DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:SqlAlchemyAccountStore.delete_user.write | preferences
+DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:_release_username | agents
 DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:_revoke_durable_authority | omnigent_conversation_metadata[project_id]
 DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:_revoke_durable_authority | projects
 DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:_revoke_durable_authority | scheduled_tasks
+DELETE /auth/users/{user_id} [omnigent.server.routes.accounts_auth:create_accounts_auth_router.delete_user] | omnigent.server.accounts_store:drop_access_by_name | project_shares
 DELETE /mcp [omnigent.server.mcp_endpoint:create_mcp_router.mcp_http] | omnigent.stores.onboarding_store:OnboardingStore.save._write | agent_onboarding
 DELETE /mcp [omnigent.server.mcp_endpoint:create_mcp_router.mcp_http] | omnigent.stores.onboarding_store:_apply | agent_onboarding
 DELETE /v1/projects/{project_id} [omnigent.server.routes.projects:create_projects_router.delete_project] | omnigent.factory.file_lifecycle:FactoryFileLifecycle.finish_delete | files
@@ -136,7 +138,13 @@ PATCH /v1/sessions/{session_id}/resources/environments/{environment_id}/filesyst
 PATCH /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.edit_environment_file] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.replace_runner_id.write | omnigent_conversation_metadata[project_id]
 PATCH /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.edit_environment_file] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.update_conversation_with_changes.update_metadata | omnigent_conversation_metadata[project_id]
 PATCH /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.edit_environment_file] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
+POST /auth/google/create [omnigent.server.google_accounts:register_google_routes.google_create] | omnigent.server.accounts_store:_release_username | agents
+POST /auth/google/create [omnigent.server.google_accounts:register_google_routes.google_create] | omnigent.server.accounts_store:drop_access_by_name | project_shares
 POST /auth/login [omnigent.server.routes.accounts_auth:create_accounts_auth_router.login] | omnigent.server.accounts_store:_carry_registration_work | scheduled_tasks
+POST /auth/register [omnigent.server.routes.accounts_auth:create_accounts_auth_router.register] | omnigent.server.accounts_store:_release_username | agents
+POST /auth/register [omnigent.server.routes.accounts_auth:create_accounts_auth_router.register] | omnigent.server.accounts_store:drop_access_by_name | project_shares
+POST /auth/setup [omnigent.server.routes.accounts_auth:create_accounts_auth_router.setup] | omnigent.server.accounts_store:_release_username | agents
+POST /auth/setup [omnigent.server.routes.accounts_auth:create_accounts_auth_router.setup] | omnigent.server.accounts_store:drop_access_by_name | project_shares
 POST /auth/users/me/password [omnigent.server.routes.accounts_auth:create_accounts_auth_router.change_own_password] | omnigent.server.accounts_store:_carry_registration_work | scheduled_tasks
 POST /auth/users/{user_id}/reset [omnigent.server.routes.accounts_auth:create_accounts_auth_router.reset_user_password] | omnigent.server.accounts_store:_carry_registration_work | scheduled_tasks
 POST /mcp [omnigent.server.mcp_endpoint:create_mcp_router.mcp_http] | omnigent.stores.onboarding_store:OnboardingStore.save._write | agent_onboarding

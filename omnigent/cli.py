@@ -14673,8 +14673,10 @@ def debug_migrate_accounts_to_oidc(
     them by IdP email (``alice@example.com``). This rewrites every
     user-id-bearing row (permission grants, comments, policies, tokens,
     host ownership) so the team keeps its admin and data across the
-    switch. Provider-agnostic: it touches only the database, so run it
-    against your live DB *before* flipping ``OMNIGENT_AUTH_PROVIDER``.
+    switch. Provider-agnostic: it touches only the database. Stop the
+    server before you apply it, because rows written during the move can
+    stay under the old name, and run it *before* flipping
+    ``OMNIGENT_AUTH_PROVIDER``.
 
     URL is a SQLAlchemy database URL, e.g.
     ``sqlite:////absolute/path/to/chat.db`` or
@@ -14710,7 +14712,9 @@ def debug_migrate_accounts_to_oidc(
     Device and CLI sign-ins end, and MCP event subscriptions are
     removed. With --force, when both users have the same preference,
     memory, or Inbox item, only the target's stays. Automations that
-    belong to no account are paused.
+    belong to no account are paused, and those of an earlier holder of a
+    username end. A new name that has no user but still has data stored
+    under it is refused; --force gives that data to the moved user.
 
     \b
     IMPORTANT: always back up your database before running with
@@ -14780,6 +14784,11 @@ def debug_migrate_accounts_to_oidc(
     else:
         click.echo("  rows changed: none")
 
+    if report.automations_ended:
+        click.echo(f"  automations ended (earlier holder of the name): {report.automations_ended}")
+    if report.automations_paused:
+        click.echo(f"  automations paused (belong to no account): {report.automations_paused}")
+
     if report.skipped_missing:
         click.echo(f"  skipped (no user row): {', '.join(report.skipped_missing)}")
     if report.skipped_deleted:
@@ -14793,6 +14802,12 @@ def debug_migrate_accounts_to_oidc(
         click.echo(
             "  REFUSED (NEW id belongs to a deleted user — pick another one): "
             + ", ".join(report.refused_deleted)
+        )
+    if report.refused_leftovers:
+        click.echo(
+            "  REFUSED (NEW id has no user but data is stored under it — check it, or run just "
+            "this pair with --map OLD=NEW --force to give it to the moved user): "
+            + ", ".join(report.refused_leftovers)
         )
     if report.refused_spaces:
         click.echo(
