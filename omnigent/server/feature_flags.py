@@ -119,6 +119,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    MCP_FEEDBACK = "mcp_feedback"
 
 
 class FeatureIntent(StrEnum):
@@ -144,6 +145,16 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.MCP_FEEDBACK,
+        description=(
+            "Record failed and unconfirmed /mcp tool calls and agent feedback locally, "
+            "and deliver a weekly digest of the top issues"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
         description="Store credentials over 4096 serialized bytes with a KMS data key",

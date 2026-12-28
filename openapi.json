@@ -25313,6 +25313,48 @@
         ]
       }
     },
+    "/v1/mcp-feedback/digest": {
+      "get": {
+        "operationId": "get_digest_v1_mcp_feedback_digest_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 7,
+              "title": "Days",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Digest V1 Mcp Feedback Digest Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Digest"
+      }
+    },
     "/v1/mcp/{service_id}": {
       "post": {
         "operationId": "gateway_v1_mcp__service_id__post",

@@ -42,7 +42,7 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.server import mcp_events
 from omnigent.server.agent_account_tokens import consume_mcp_request
-from omnigent.server.auth import LEVEL_EDIT, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.chat_rate_limit import (
     MCP_TOOL_LIMITS,
@@ -55,6 +55,20 @@ from omnigent.server.chat_rate_limit import (
 from omnigent.server.event_retry import retry_same_key
 from omnigent.server.feature_flags import Feature
 from omnigent.server.mcp_error_hints import id_format, recovery, set_argument
+from omnigent.server.mcp_feedback import (
+    FEEDBACK_DIGEST,
+    INTENT_ARG,
+    INTENT_MAX_CHARS,
+    SEND_FEEDBACK,
+    SignalCaller,
+    digest_days,
+    feedback_enabled,
+    feedback_tool_definitions,
+    observe_call,
+    send_feedback,
+    with_intent,
+)
+from omnigent.server.mcp_feedback_digest import maybe_deliver_digests, owner_digest
 from omnigent.server.mcp_idempotency import (
     IDEMPOTENT_TOOLS,
     IMPLICIT_DEDUPE_TOOLS,
@@ -76,6 +90,7 @@ from omnigent.server.mcp_progress import (
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
     ALIAS_PROPERTIES,
+    FEEDBACK_TOOLS,
     FILE_CONTENT_ACTIONS,
     MIXED_ALIASES,
     READ_HEAVY_TOOLS,
@@ -868,6 +883,8 @@ def _instructions(tools: list[dict[str, Any]]) -> str:
             "Write tools do nothing unless confirm is boolean true; "
             "they return the method, path, and body they would send."
         )
+    if SEND_FEEDBACK in names:
+        parts.append("send_feedback writes at once; use it to report tool friction.")
     if any(tool["annotations"]["destructiveHint"] for tool in tools):
         parts.append("Deletes and revokes include will_lose, naming what would be destroyed.")
     if "send_message" in names:
@@ -1110,6 +1127,8 @@ def _visible_tools(request: Request, auth_provider: AuthProvider | None) -> list
             *tools,
             *chat_tool_definitions(include_output_schema=include_schema),
         ]
+    if feedback_enabled(request.app.state):
+        tools = with_intent([*tools, *feedback_tool_definitions()])
     if include_schema:
         for tool in tools:
             if _has_output_schema(tool["name"]):
@@ -1342,8 +1361,12 @@ def _tool_result(
     return result
 
 
-def _declared_tool_properties() -> dict[str, frozenset[str]]:
-    """Argument names each tool declares, from the same catalogs ``tools/list`` serves."""
+def _declared_tool_properties(*, feedback: bool = False) -> dict[str, frozenset[str]]:
+    """Argument names each tool declares, from the same catalogs ``tools/list`` serves.
+
+    :param feedback: Whether ``mcp_feedback`` is on: adds its tools, and the
+        optional ``intent`` to every tool and hidden alias.
+    """
     from omnigent.server.agent_onboarding import onboarding_tool_definitions
     from omnigent.server.mcp_chat import chat_tool_definitions
     from omnigent.server.mcp_extensions import (
@@ -1359,12 +1382,15 @@ def _declared_tool_properties() -> dict[str, frozenset[str]]:
         *chat_tool_definitions(),
         *onboarding_tool_definitions(),
         *provisioning_tool_definitions(),
+        *(feedback_tool_definitions() if feedback else ()),
     ]
     declared = {
         tool["name"]: frozenset(tool["inputSchema"].get("properties", {})) for tool in tools
     }
     for alias, props in ALIAS_PROPERTIES.items():
         declared.setdefault(alias, props)
+    if feedback:
+        return {name: props | {INTENT_ARG} for name, props in declared.items()}
     return declared
 
 
@@ -1391,7 +1417,7 @@ def _dispatchable(name: str) -> bool:
 
 
 def validate_tool_arguments(
-    name: str, args: Mapping[str, Any], *, dispatchable: bool = False
+    name: str, args: Mapping[str, Any], *, dispatchable: bool = False, feedback: bool = False
 ) -> None:
     """Refuse arguments outside the called tool's schema before any side effect.
 
@@ -1408,10 +1434,11 @@ def validate_tool_arguments(
         though no catalog declares it (a monkeypatched or plugin handler).
         Such a name fails closed with ``invalid_arguments`` instead of
         skipping validation.
+    :param feedback: Whether ``mcp_feedback`` is on, so ``intent`` and its tools exist.
     :raises ToolFailure: ``invalid_arguments`` on an unknown key, a
         non-boolean ``confirm``/``wait``, or a dispatchable-but-undeclared name.
     """
-    properties = _declared_tool_properties().get(name)
+    properties = _declared_tool_properties(feedback=feedback).get(name)
     if properties is None:
         if dispatchable:
             raise ToolFailure(
@@ -1427,6 +1454,15 @@ def validate_tool_arguments(
             code="invalid_arguments",
             fix=f"Remove {', '.join(unknown)}. {name} accepts: "
             f"{', '.join(sorted(properties)) or 'no arguments'}.",
+        )
+    intent = args.get(INTENT_ARG) if feedback else None
+    if intent is not None and (not isinstance(intent, str) or len(intent) > INTENT_MAX_CHARS):
+        expected = f"a string of at most {INTENT_MAX_CHARS} characters"
+        raise InvalidArgument(
+            f"invalid arguments for {name}: intent must be {expected}",
+            INTENT_ARG,
+            expected,
+            code="invalid_arguments",
         )
     allowed_actions = SPLIT_TOOL_ACTIONS.get(name)
     if allowed_actions is not None:
@@ -1674,21 +1710,29 @@ async def _perform_call(
     user_id = _caller_id(request, auth_provider)
     outcome = "ok"
     error_code: str | None = None
+    # What the feedback signal says about a failure, besides the audited code.
+    failure: str | None = None
     confirm = False
+    intent: Any = None
+    scope_name: str | None = None
+    feedback_on = feedback_enabled(request.app.state)
     replay: dict[str, Any] = {}
     try:
         if not isinstance(name, str) or not name:
-            outcome, error_code = "error", "validation_error"
-            return _tool_result("tool name is required", is_error=True)
+            outcome, error_code, failure = "error", "validation_error", "tool name is required"
+            return _tool_result(failure, is_error=True)
         if args is None:
             args = {}
         if not isinstance(args, dict):
             outcome, error_code = "error", "validation_error"
-            return _tool_result("arguments must be an object", is_error=True)
+            failure = "arguments must be an object"
+            return _tool_result(failure, is_error=True)
         confirm = args.get("confirm") is True
+        if feedback_on:
+            intent = request.state.mcp_intent = args.get(INTENT_ARG)
         if getattr(request.state, "mcp_rate_limited", False):
             retry = int(getattr(request.state, "mcp_retry_after", 1))
-            outcome, error_code = "error", "rate_limited"
+            outcome, error_code, failure = "error", "rate_limited", "rate limit exceeded"
             return _chat_failure_result(
                 "rate limit exceeded",
                 code="rate_limited",
@@ -1697,7 +1741,7 @@ async def _perform_call(
                 retry_after_s=retry,
             )
         if name in CHAT_TOOL_NAMES and not _team_chat_enabled(request):
-            outcome, error_code = "error", "not_found"
+            outcome, error_code, failure = "error", "not_found", "team chat is disabled"
             return _chat_failure_result(
                 "team chat is disabled",
                 code="not_found",
@@ -1710,7 +1754,7 @@ async def _perform_call(
             # Checked before the scope, so ?toolsets= and ?read_only= do not
             # report a tool that does not exist as merely filtered out.
             dispatchable = _dispatchable(name)
-            if not dispatchable and name not in _declared_tool_properties():
+            if not dispatchable and name not in _declared_tool_properties(feedback=feedback_on):
                 raise _UnknownTool(name)
             # Fail closed: a name _call_tool can dispatch (e.g. a patched-in
             # handler) but no catalog declares must not skip validation.
@@ -1725,7 +1769,9 @@ async def _perform_call(
             refusal = scope.refusal(name, scope_name)
             if refusal is not None:
                 raise refusal
-            validate_tool_arguments(name, args, dispatchable=dispatchable)
+            validate_tool_arguments(name, args, dispatchable=dispatchable, feedback=feedback_on)
+            if feedback_on:
+                args = {key: value for key, value in args.items() if key != INTENT_ARG}
             reject_blocked_write(request, auth_provider, name, args)
 
             async def run() -> Any:
@@ -1746,7 +1792,7 @@ async def _perform_call(
                 )
             hint = advice.hint if advice else exc.hint
             retryable = advice.retryable if advice else exc.retryable
-            outcome, error_code = "error", code
+            outcome, error_code, failure = "error", code, str(exc)
             if code == "bot_session_quota" or name in CHAT_TOOL_NAMES:
                 return _chat_failure_result(
                     str(exc),
@@ -1780,6 +1826,7 @@ async def _perform_call(
             result = _chat_success_result(name, data, version)
             if result.get("isError"):
                 outcome, error_code = "error", "response_too_large"
+                failure = "response exceeded size cap"
             return result
         # Fixed-shape results where null is part of the contract
         # (e.g. manage_session reports a cleared runner_id as null).
@@ -1798,6 +1845,8 @@ async def _perform_call(
         # A watched turn that ended failed keeps its observed fields but is
         # an error result; the marker never reaches the serialized payload.
         failed_turn = isinstance(data, dict) and data.pop("_mcp_is_error", False) is True
+        if failed_turn:
+            outcome, error_code, failure = "error", "turn_failed", "watched turn failed"
         payload, text = _capped_payload(data, strip_none=not keep_nulls)
         if replay and isinstance(payload, dict):
             payload = replay | payload
@@ -1819,29 +1868,71 @@ async def _perform_call(
             error_code = "omnigent_error"
         else:
             error_code = "internal_error"
+        if not isinstance(exc, _RpcFailure):
+            failure = type(exc).__name__
         raise
     finally:
+        account_id, owner_id = _agent_identity(request, agent, user_id)
         if isinstance(name, str) and name:
-            account_id = request.scope.get("mcp_account_id") if agent else None
-            if (
-                agent
-                and not isinstance(account_id, str)
-                and isinstance(user_id, str)
-                and user_id.startswith("agent:")
-            ):
-                account_id = user_id.removeprefix("agent:")
-            owner_id = request.scope.get("mcp_owner_id") if agent else None
             add_audit_attrs(
                 action="mcp.tools_call",
                 tool=name,
                 principal_kind="agent_account" if agent else "user",
                 account_id=account_id,
-                owner_id=owner_id if isinstance(owner_id, str) else None,
+                owner_id=owner_id,
                 confirm="true" if confirm else "false",
                 idempotent_replay="true" if replay else None,
                 outcome=outcome,
                 error_code=error_code,
             )
+        # A read-only caller stores nothing, and a caller that went away did not fail.
+        if feedback_on and error_code != "cancelled" and not read_only_requested(request):
+            tool = name if isinstance(name, str) else ""
+            try:
+                await observe_call(
+                    request.app.state,
+                    _signal_caller(agent, user_id, account_id, owner_id),
+                    tool=tool,
+                    args=args if isinstance(args, dict) else {},
+                    intent=intent,
+                    outcome=outcome,
+                    error_code="internal" if error_code == "internal_error" else error_code,
+                    error_message=failure,
+                    confirm=confirm,
+                    read_only=scope_name is not None and is_read_only(scope_name),
+                    declared_args=_declared_tool_properties(feedback=True).get(tool),
+                )
+                maybe_deliver_digests(request.app.state)
+            except Exception:  # best effort; it must not replace the tool result
+                _logger.warning("mcp feedback: observing a call failed", exc_info=True)
+
+
+def _agent_identity(
+    request: Request, agent: bool, user_id: str | None
+) -> tuple[str | None, str | None]:
+    """``(account_id, owner_id)`` of an agent-account caller; ``(None, None)`` for a user."""
+    if not agent:
+        return None, None
+    account_id = request.scope.get("mcp_account_id")
+    if not isinstance(account_id, str) and isinstance(user_id, str):
+        if user_id.startswith("agent:"):
+            account_id = user_id.removeprefix("agent:")
+    owner_id = request.scope.get("mcp_owner_id")
+    return (
+        account_id if isinstance(account_id, str) else None,
+        owner_id if isinstance(owner_id, str) else None,
+    )
+
+
+def _signal_caller(
+    agent: bool, user_id: str | None, account_id: str | None, owner_id: str | None
+) -> SignalCaller:
+    """Who a feedback signal belongs to: a bot's owner, or the calling user."""
+    if agent:
+        # Never None for a bot: a digest without an account shows all of the owner's data.
+        account = account_id or "unknown"
+        return SignalCaller("agent_account", owner_id or f"agent:{account}", account)
+    return SignalCaller("user", user_id or RESERVED_USER_LOCAL, None)
 
 
 def _compact_payload(data: Any) -> Any:
@@ -2367,6 +2458,8 @@ async def _call_tool(
     from omnigent.server.agent_onboarding import NOT_ONBOARDING, call_onboarding_tool
     from omnigent.server.mcp_chat import NOT_A_CHAT_TOOL, call_chat_tool
 
+    if name in FEEDBACK_TOOLS and feedback_enabled(request.app.state):
+        return await _call_feedback_tool(request, auth_provider, api, name, args)
     onboarding_result = await call_onboarding_tool(request, auth_provider, name, args)
     if onboarding_result is not NOT_ONBOARDING:
         return onboarding_result
@@ -2486,6 +2579,44 @@ async def _call_tool(
     if extended is not NOT_AN_EXTENSION:
         return extended
     raise _UnknownTool(name)
+
+
+async def _call_feedback_tool(
+    request: Request,
+    auth_provider: AuthProvider | None,
+    api: _Api,
+    name: str,
+    args: dict[str, Any],
+) -> Any:
+    """``send_feedback`` and ``feedback_digest`` for the authenticated caller."""
+    user_id = _caller_id(request, auth_provider)
+    agent = _caller_is_agent(request, auth_provider)
+    caller = _signal_caller(agent, user_id, *_agent_identity(request, agent, user_id))
+    state = request.app.state
+    if name == FEEDBACK_DIGEST:
+        return await asyncio.to_thread(
+            owner_digest,
+            state.mcp_signal_store,
+            getattr(state, "mcp_feedback_conversation_store", None),
+            caller.owner_key,
+            days=digest_days(args),
+            account_id=caller.account_id,
+        )
+    session_id = args.get("session_id")
+    readable = False
+    if isinstance(session_id, str) and session_id:
+        with contextlib.suppress(ToolFailure):
+            path = _session_path(_require_id(session_id, "session_id"))
+            await api.call("GET", f"{path}?include_items=false")
+            readable = True
+    return await send_feedback(
+        state,
+        caller,
+        args,
+        intent=getattr(request.state, "mcp_intent", None),
+        session_readable=readable,
+        known_tools=frozenset(_declared_tool_properties(feedback=True)),
+    )
 
 
 def _require_present_str(value: Any, name: str) -> str:

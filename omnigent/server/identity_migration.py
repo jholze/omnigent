@@ -25,7 +25,7 @@ User-id-bearing columns rewritten (the full set as of this schema):
 - ``policies.created_by``
 - ``hosts.user_id`` (unique-constraint part)
 - what a user owns: projects, agents, automations, saved workflows, memories in this
-  database, preferences, Inbox items and daily cost
+  database, preferences, Inbox items, MCP feedback signals and daily cost
 - the project, automation and workflow shares they hold, and their part in tickets
 - their chats: memberships, messages, mentions, read state and preferences
 
@@ -88,6 +88,7 @@ from omnigent.db.db_models import (
     SqlHost,
     SqlInboxItem,
     SqlMcpEventSubscription,
+    SqlMcpToolSignal,
     SqlMemory,
     SqlPolicy,
     SqlPreference,
@@ -444,6 +445,7 @@ def _has_leftovers(session: Session, user_id: str) -> bool:
         (SqlHost.user_id, SqlHost.deleted_at.is_(None)),
         (SqlPreference.user_id,),
         (SqlInboxItem.user_id,),
+        (SqlMcpToolSignal.owner_key,),
         (SqlMemory.actor_id, SqlMemory.actor_type == encode_memory_actor_type("user")),
     ):
         model: Any = column.class_
@@ -527,6 +529,7 @@ def _move_owned_rows(session: Session, report: RemapReport, old_id: str, new_id:
         SqlAgent.created_by,
         SqlComment.created_by,
         SqlPolicy.created_by,
+        SqlMcpToolSignal.owner_key,
     ):
         _bulk_repoint(session, report, column, old_id, new_id)
     _rename_clashing_workflows(session, old_id, new_id)

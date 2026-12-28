@@ -143,6 +143,7 @@ includes `will_lose`, a sentence naming what that call removes.
 | `automation_delete` | `DELETE /v1/scheduled-tasks/{id}`. The preview's `will_lose` names the task and its run history; sessions its runs created stay. Dry-run unless `confirm` is true |
 | `automation_run_now` | `POST /v1/scheduled-tasks/{id}/run`, also for a paused task. Returns the 202 payload. Dry-run unless `confirm` is true |
 | `automation_runs_list` | `GET /v1/scheduled-tasks/{id}/runs`. `limit` 1–100 (default 20) and `after` (the previous page's `next_cursor`) |
+| `send_feedback`, `feedback_digest` | Only with the `mcp_feedback` feature. See [Agent feedback](#agent-feedback) |
 
 **Hidden aliases (backward-compat):** The 11 old mixed-action names (`session_files`,
 `session_workspace`, `session_github`, `manage_session`, `session_comments`, `host_fs`,
@@ -185,7 +186,7 @@ to plain `/mcp`.
 | `observer` | Every read tool, no write tool | 35 | 20,689 | 5,172 | 64 % |
 | `admin` | The full catalog of an agent account | 66 | 54,357 | 13,589 | 6 % |
 
-Sizes are the compact JSON of the tool list with all features (and `provisioning`) on and protocol
+Sizes are the compact JSON of the tool list with all features except `mcp_feedback` (and with `provisioning`) on and protocol
 `2025-11-25`, without the output schemas of the tools under
 [Structured results](#structured-results); tokens are bytes divided by 4.
 `tests/server/test_mcp_tool_budget.py` fails when a catalog grows past its limit.
@@ -905,6 +906,28 @@ the default `text` until then. The default also means that `session_workspace_re
 or `diff` no longer sends the `structuredContent` it had before; its text block still decodes to
 the exact content.
 
+### Agent feedback
+
+With the `mcp_feedback` feature on (`OMNIGENT_FEATURES=mcp_feedback`, off by default), the server
+collects what goes wrong for agents on `/mcp` and turns it into a weekly list of fixes. Everything
+stays in the server's own database. Successful calls are never stored.
+
+* `send_feedback` reports friction: `tool`, `tried`, `happened`, and optional `severity` (`low`, `medium`, `high`, `blocker`), `suggestion`, and `session_id`. It writes at once, without `confirm`, and returns `{"id": …, "recorded": true}`. Each caller can send 20 reports a day. A `session_id` the caller cannot read is dropped.
+* Every tool accepts an optional `intent`, a string of at most 200 characters that says why it is called. It never reaches a route, and it is stored only with a failed call, an unconfirmed dry run, or a report.
+* Failed calls are recorded, also refused and rate-limited ones, unknown tool names, and watched turns that failed. The same failure of one caller is stored at most once a minute.
+* A dry run without a `confirm: true` call to the same tool within 10 minutes is recorded as `dry_run_only`. Waiting dry runs are kept in memory, so a restart drops them.
+* `feedback_digest` (`days` 1–30, default 7) and `GET /v1/mcp-feedback/digest?days=7` return the top 10 groups with count, agents, first and last time, two samples, and a fix hint. A person sees their own calls, those of their bots, and `sys_*` tool errors from their sessions. A bot sees only its own calls.
+* Once a week, each owner with rows gets the digest as a new revision of their "MCP Feedback" space and as an Inbox card, where these features are on. The check runs after an `/mcp` call, at most once an hour. Rows older than 30 days are deleted then.
+
+Stored rows have the names of declared arguments, never their values. Tokens, emails, paths, ids,
+and argument values in messages are replaced. An `observer` token and `?read_only=true` store
+nothing, so their failures are not recorded; they can read the digest. A `lead` can use both tools.
+Deleting a user deletes the rows of that user and their bots.
+
+The feature adds about 2,150 tokens to the full `tools/list`, most of it for `intent`. The sizes
+[above](#toolset-profiles-and-role-presets) are without it. While it is off, `tools/list` and all
+calls are as before, and `intent` is refused as an unknown argument.
+
 ### Untrusted content
 
 Some read tools return text that other people, agents, repositories, or files wrote. That text can contain instructions meant for the calling model. A successful result of these tools has its text block wrapped as untrusted data, on every protocol version:
@@ -913,6 +936,7 @@ Some read tools return text that other people, agents, repositories, or files wr
 * Files and code: `session_files_read`, `session_workspace_read`, `session_github_read`, `host_fs_read`
 * Agents, hosts, and settings: `list_agents`, `list_hosts`, `list_skills`, `list_projects`, `project_read`, `policy_read`
 * Automations and onboarding: `automation_list`, `automation_get`, `automation_runs_list`, `onboarding_status`
+* Agent feedback: `feedback_digest`
 * Chat: `chat_read`, `chat_unread`, `chat_list_channels`, `chat_list_members`
 
 Names count as such text too: a session title, a working-directory label, or a project name is stored as written and can contain an instruction.

@@ -26,6 +26,7 @@ from omnigent.server.chat_rate_limit import (
 from omnigent.server.mcp_endpoint import ToolFailure, tool_definitions
 from omnigent.server.mcp_error_hints import recovery
 from omnigent.server.mcp_extensions import automation_tool_definitions, bot_push_tool_definitions
+from omnigent.server.mcp_feedback import feedback_tool_definitions
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_tool_meta import TOOLSET_BY_TOOL
 from omnigent.stores.bot_push_store import DEAD_LETTER, BotPushStore, NewOutboxRow
@@ -134,6 +135,7 @@ def test_a_schema_refuses_a_result_of_another_shape() -> None:
             *tool_definitions(),
             *automation_tool_definitions(),
             *bot_push_tool_definitions(),
+            *feedback_tool_definitions(),
         ]
         (tool,) = [tool for tool in catalog if tool["name"] == name]
         assert writes is ("confirm" in tool["inputSchema"]["properties"]), name

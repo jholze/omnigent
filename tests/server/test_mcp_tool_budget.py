@@ -1,6 +1,7 @@
 """Size budget of ``tools/list`` and the role presets bound to agent accounts.
 
-Sizes are measured on the served catalog with every feature on, as compact JSON.
+Sizes are measured on the served catalog with every feature but ``mcp_feedback`` on, as
+compact JSON; that one has a limit of its own.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from omnigent.server.feature_flags import FEATURES_ENV_VAR
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.server.mcp_tool_meta import (
     AGENT_HIDDEN_TOOLS,
+    FEEDBACK_TOOLS,
     MCP_PRESETS,
     MIXED_ALIASES,
     READ_ONLY_TOOLS,
@@ -45,6 +47,9 @@ from tests.server.chat_testkit import (
 )
 
 _CHARS_PER_TOKEN = 4
+# The world runs without mcp_feedback, whose two tools are then not in the catalog.
+_CATALOG = set(TOOLSET_BY_TOOL) - FEEDBACK_TOOLS
+_READS = READ_ONLY_TOOLS - FEEDBACK_TOOLS
 _CHAT = {name for name, toolset in TOOLSET_BY_TOOL.items() if toolset == "chat"}
 _LEAD_EXCLUDED = {
     "session_workspace_write",
@@ -212,6 +217,22 @@ async def test_tools_list_stays_inside_its_token_budget(
         assert tokens <= limit, f"{len(catalog)} tools, {size} bytes, ~{tokens} tokens"
 
 
+async def test_feedback_adds_a_bounded_amount_to_the_catalog(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``mcp_feedback`` puts ``intent`` on every tool, so its cost grows with the catalog."""
+    before = _size(await world.tools())
+    monkeypatch.setattr(mcp_endpoint, "feedback_enabled", lambda state: True)
+    tools = await world.tools()
+
+    assert {tool["name"] for tool in tools} == set(TOOLSET_BY_TOOL)
+    added = (_size(tools) - before) // _CHARS_PER_TOKEN
+    assert 0 < added <= 2800, f"~{added} tokens"
+    for tool in tools:
+        if tool["name"] in FEEDBACK_TOOLS:
+            assert len(tool["description"]) <= 220, tool["name"]
+
+
 async def test_descriptions_are_short_and_writes_name_confirm(world: _World) -> None:
     for tool in await world.tools():
         name, description = tool["name"], tool["description"]
@@ -253,7 +274,7 @@ async def test_no_preset_and_admin_keep_the_full_catalog(world: _World) -> None:
     _, plain = await world.account("plain")
     _, admin = await world.account("admin", mcp_preset="admin")
 
-    assert {tool["name"] for tool in owner} == set(TOOLSET_BY_TOOL)
+    assert {tool["name"] for tool in owner} == _CATALOG
     expected = [tool for tool in owner if tool["name"] not in AGENT_HIDDEN_TOOLS]
     assert await world.tools(token=plain) == expected
     assert await world.tools(token=admin) == expected
@@ -270,7 +291,7 @@ async def test_lead_catalog(world: _World) -> None:
 
 async def test_observer_catalog_is_every_read_tool(world: _World) -> None:
     _, token = await world.account("observer", mcp_preset="observer")
-    assert await world.names(token=token) == READ_ONLY_TOOLS
+    assert await world.names(token=token) == _READS
 
 
 @pytest.mark.parametrize(
@@ -281,7 +302,7 @@ async def test_calls_outside_the_preset_are_refused_before_the_backend(
 ) -> None:
     _, token = await world.account(preset, mcp_preset=preset)
     allowed = await world.names(token=token)
-    refused = set(TOOLSET_BY_TOOL) - allowed - AGENT_HIDDEN_TOOLS
+    refused = _CATALOG - allowed - AGENT_HIDDEN_TOOLS
     assert refused
     with _no_backend(monkeypatch) as reached:
         for name in sorted(refused):
@@ -320,7 +341,7 @@ async def test_the_query_narrows_a_preset_but_never_widens_it(world: _World) -> 
     assert await world.names(token=token, query="?toolsets=core,workspace,admin") == {
         name for name in full if TOOLSET_BY_TOOL[name] in {"core", "workspace", "admin"}
     }
-    assert await world.names(token=token, query="?read_only=true") == full & READ_ONLY_TOOLS
+    assert await world.names(token=token, query="?read_only=true") == full & _READS
     refused = await world.call(
         "project_write", {"action": "create"}, token=token, query="?toolsets=admin"
     )
@@ -347,7 +368,7 @@ async def test_a_change_applies_to_the_next_request_and_keeps_other_fields(world
     assert changed.status_code == 200, changed.text
     assert changed.json()["mcp_preset"] == "observer"
     assert changed.json()["project_ids"] == [project_id]
-    assert await world.names(token=token) == READ_ONLY_TOOLS
+    assert await world.names(token=token) == _READS
 
     unscoped = await world.patch(account_id, {"project_ids": None})
     assert unscoped.json()["mcp_preset"] == "observer"
@@ -374,7 +395,7 @@ async def test_a_rejected_change_leaves_the_preset(world: _World) -> None:
             f"{path}/{account_id}", json={"mcp_preset": None}, headers=headers_for(None, token)
         )
         assert by_bot.status_code in {401, 403}, by_bot.text
-    assert await world.names(token=token) == READ_ONLY_TOOLS
+    assert await world.names(token=token) == _READS
 
 
 async def test_rotating_the_token_keeps_the_preset(world: _World) -> None:
@@ -382,7 +403,7 @@ async def test_rotating_the_token_keeps_the_preset(world: _World) -> None:
     rotated = await world.client.post(
         f"/v1/agent-accounts/{account_id}/rotate", headers=headers_for(JENS)
     )
-    assert await world.names(token=rotated.json()["token"]) == READ_ONLY_TOOLS
+    assert await world.names(token=rotated.json()["token"]) == _READS
 
 
 async def test_an_unknown_stored_preset_permits_nothing(world: _World) -> None:
