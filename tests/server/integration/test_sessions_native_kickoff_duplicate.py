@@ -18,10 +18,11 @@ from omnigent.harness_plugins import (
 )
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions import orchestration
-from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
 from omnigent.server.routes._sessions.helpers import _build_new_item, _NativeTerminalEnsureOutcome
 from omnigent.server.routes._sessions.orchestration import deliver_unsent_seed
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.conversation_store import UNSENT_SEED_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.polling import poll_until_async
 from tests.server.helpers import create_test_agent
@@ -283,6 +284,94 @@ async def test_seed_whose_terminal_cannot_start_fails_visibly_once(
     assert [item["message"] for item in items if item["type"] == "error"] == ["sign-in required"]
     refreshed = store.get_conversation(session_id)
     assert refreshed is not None and UNSENT_SEED_LABEL_KEY not in refreshed.labels
+
+
+async def test_seed_refused_by_a_strict_chain_is_not_copied(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, seed_id = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+
+    async def _no_refusal_card(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(
+        orchestration, "_native_strict_check", lambda *_args: ("outside the strict chain", None)
+    )
+    monkeypatch.setattr(orchestration, "_emit_strict_refusal", _no_refusal_card)
+
+    assert not await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+
+    assert not any(KICKOFF_MARKER in json.dumps(post) for post in bound_runner.posts)
+    assert await _kickoff_message_count(client, session_id, KICKOFF_MARKER) == 1
+    assert (session_id, seed_id) not in orchestration._dispatched_seed_ids
+    refreshed = store.get_conversation(session_id)
+    assert refreshed is not None and UNSENT_SEED_LABEL_KEY not in refreshed.labels
+
+
+async def test_seed_turn_carries_the_agent_revision(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+) -> None:
+    """The runner drops a stale cached spec only when the turn names its revision."""
+    store = SqlAlchemyConversationStore(db_uri)
+    agent_store = SqlAlchemyAgentStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None and conv.agent_id is not None
+    agent = agent_store.get(conv.agent_id)
+    assert agent is not None
+
+    assert await deliver_unsent_seed(
+        conv,
+        bound_runner,  # type: ignore[arg-type]
+        store,
+        agent_store=agent_store,
+    )
+
+    [seed_turn] = [post for post in bound_runner.posts if KICKOFF_MARKER in json.dumps(post)]
+    assert seed_turn["agent_revision"] == agent.bundle_location
+
+
+async def test_seed_echo_retried_after_a_failed_save_still_settles_the_bubble(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    assert await deliver_unsent_seed(conv, bound_runner, store)  # type: ignore[arg-type]
+    echo = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {"role": "user", "content": _kickoff_item(KICKOFF)["data"]["content"]},
+            "response_id": "resp_claude_echo",
+            "source_id": "claude-transcript-uuid-1",
+        },
+    )
+
+    def _database_down(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("database unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(store, "append", _database_down)
+        with pytest.raises(RuntimeError):
+            await orchestration._persist_external_conversation_item(session_id, conv, echo, store)
+    await orchestration._persist_external_conversation_item(session_id, conv, echo, store)
+
+    assert await _kickoff_message_count(client, session_id, KICKOFF_MARKER) == 1
+    snapshot = (await client.get(f"/v1/sessions/{session_id}")).json()
+    assert snapshot["pending_inputs"] == []
 
 
 def _delivery_lock_users(session_id: str) -> int:

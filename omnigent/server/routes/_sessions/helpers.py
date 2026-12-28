@@ -400,6 +400,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    UNSENT_SEED_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
@@ -12782,8 +12783,6 @@ def _reject_server_reserved_label_seed(
             f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
-    from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
-
     if UNSENT_SEED_LABEL_KEY in labels:
         raise OmnigentError(
             f"label {UNSENT_SEED_LABEL_KEY!r} is server-internal and cannot be set by clients",

@@ -167,6 +167,7 @@ from omnigent.runtime.policies.builder import (
     load_session_usage_and_tree_usage,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.runtime.prompt import sender_context_enabled
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import model_fallback, session_live_state, shutdown_state
@@ -277,7 +278,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
     SEED_RESPONSE_ID,
-    UNSENT_SEED_LABEL_KEY,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -553,6 +553,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    UNSENT_SEED_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     SessionActivity,
@@ -4256,12 +4257,8 @@ async def _persist_external_conversation_item_unlocked(
     echoes_saved_item = (
         seed_echo_id is not None and (session_id, seed_echo_id) in _dispatched_seed_ids
     )
+    echo_stable_id = item.stable_id
     if echoes_saved_item:
-        if item.stable_id is not None:
-            _folded_seed_echoes[(session_id, item.stable_id)] = (
-                cast("str", seed_echo_id),
-                time.monotonic(),
-            )
         item = item.model_copy(update={"stable_id": seed_echo_id})
     # Build the batch: skipped entries first (their positions must precede
     # the matched item to match broadcast order), then the anchor. Each
@@ -4292,6 +4289,9 @@ async def _persist_external_conversation_item_unlocked(
         raise
     persisted = persisted_items[len(skipped_new_items)]
     if echoes_saved_item:
+        # Recorded only now, so a retry after a failed append still settles the bubble.
+        if echo_stable_id is not None:
+            _folded_seed_echoes[(session_id, echo_stable_id)] = (persisted.id, time.monotonic())
         _dispatched_seed_ids.pop((session_id, persisted.id), None)
     if persisted.deduplicated and not echoes_saved_item:
         # A re-post of an already-committed item: nothing new to render or
@@ -10757,6 +10757,8 @@ async def deliver_unsent_seed(
     runner_client: httpx.AsyncClient,
     conversation_store: ConversationStore,
     *,
+    agent_store: AgentStore | None = None,
+    factory: FactoryRuntime | None = None,
     runner_router: RunnerRouter | None = None,
     file_store: FileStore | None = None,
     artifact_store: ArtifactStore | None = None,
@@ -10774,7 +10776,9 @@ async def deliver_unsent_seed(
     :param conv: The session, with its labels, bound to *runner_client*'s runner.
     :param runner_client: Client for the session's connected runner.
     :param conversation_store: Store holding the seed item and the label.
-    :returns: Whether this call dispatched the seed.
+    :param agent_store: Resolves the agent revision stamped on the turn.
+    :param factory: Decides whether the turn names its sender and records its actor.
+    :returns: Whether this call dispatched the seed and the runner took it.
     """
     seed_id = conv.labels.get(UNSENT_SEED_LABEL_KEY)
     if seed_id is None and conv.id not in _seed_delivery_locks:
@@ -10791,6 +10795,8 @@ async def deliver_unsent_seed(
                 seed_id,
                 runner_client,
                 conversation_store,
+                agent_store=agent_store,
+                factory=factory,
                 runner_router=runner_router,
                 file_store=file_store,
                 artifact_store=artifact_store,
@@ -10810,6 +10816,8 @@ async def _claim_and_dispatch_seed(
     runner_client: httpx.AsyncClient,
     conversation_store: ConversationStore,
     *,
+    agent_store: AgentStore | None,
+    factory: FactoryRuntime | None,
     runner_router: RunnerRouter | None,
     file_store: FileStore | None,
     artifact_store: ArtifactStore | None,
@@ -10871,9 +10879,15 @@ async def _claim_and_dispatch_seed(
             return False
         if ready.policy_notice is not None:
             await _persist_native_policy_notice(conv.id, conversation_store, ready.policy_notice)
+        agent = (
+            await asyncio.to_thread(agent_store.get, conv.agent_id)
+            if agent_store is not None and conv.agent_id
+            else None
+        )
+        sender_context = await sender_context_enabled(factory, conv)
         _forget_stale_seed_echoes()
         _dispatched_seed_ids[(conv.id, seed_id)] = time.monotonic()
-        await _dispatch_session_event_to_runner(
+        dispatch = await _dispatch_session_event_to_runner(
             conv.id,
             conv,
             event,
@@ -10886,6 +10900,11 @@ async def _claim_and_dispatch_seed(
             runner_router=runner_router,
             native_terminal_ready=True,
             host_store=host_store,
+            agent_revision=mcp_selection_revision(agent.bundle_location, conv.labels)
+            if agent is not None
+            else None,
+            sender_context=sender_context,
+            factory=factory,
         )
     except BaseException as exc:
         if not _seed_may_have_reached_runner(exc):
@@ -10893,7 +10912,9 @@ async def _claim_and_dispatch_seed(
             _dispatched_seed_ids.pop((conv.id, seed_id), None)
             await unclaim()
         raise
-    return True
+    if not dispatch.accepted:
+        _dispatched_seed_ids.pop((conv.id, seed_id), None)
+    return dispatch.accepted
 
 
 def _codex_side_chat_thread_id(conv: Conversation) -> str | None:
@@ -11422,6 +11443,8 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 runner_router,
                 created_by=created_by,
+                # A refused seed is already stored; don't save a second copy.
+                adopt_stable_id=(session_id, web_stable_id) in _dispatched_seed_ids,
             )
             return _SessionEventDispatchResult(
                 item_id=item_id, pending_id=None, accepted=False, rejected=_native_refusal
@@ -17723,7 +17746,7 @@ async def _create_session_from_existing_agent(
                 and target.host_id is not None
                 and isinstance(last.data, MessageData)
                 and last.data.role == "user"
-                and _is_native_terminal_session(target)
+                and await _NativeTerminalCheck(agent)(target)
             ):
                 # A native runner replays no history, so the seed is sent once it connects.
                 await to_thread_joined(

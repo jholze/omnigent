@@ -228,10 +228,6 @@ _CLAUDE_NATIVE_DESCRIPTION_LABEL_KEY = "omnigent.claude_native.description"
 # Response id of initial_items stored as history before a session has a runner.
 SEED_RESPONSE_ID = "seed"
 
-# Server-internal: the id of a native session's seed message stored before its
-# runner existed. Removed when the seed is dispatched as the first turn.
-UNSENT_SEED_LABEL_KEY = "omnigent.seed.unsent"
-
 
 _EXTERNAL_CODEX_SUBAGENT_START_TYPE: str = "external_codex_subagent_start"
 

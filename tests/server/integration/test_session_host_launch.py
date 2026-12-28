@@ -695,7 +695,7 @@ async def test_inline_launch_marks_a_native_seed_unsent(
     A native runner replays no history, so without the mark the seed never
     becomes a turn; SDK runners resume it from history and stay unmarked.
     """
-    from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
+    from omnigent.stores.conversation_store import UNSENT_SEED_LABEL_KEY
 
     comm = await _connect_host(app)
     agent = await create_test_agent(

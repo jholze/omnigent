@@ -6906,7 +6906,6 @@ def create_app(
             restore_active_children,
         )
         from omnigent.server.routes._sessions.common import (
-            UNSENT_SEED_LABEL_KEY,
             _next_status_intake,
             _session_sandbox_status_cache,
             _session_status_cache,
@@ -6924,6 +6923,7 @@ def create_app(
             _publish_sandbox_status,
             prefetch_session_routing_catalogs,
         )
+        from omnigent.stores.conversation_store import UNSENT_SEED_LABEL_KEY
 
         if tunnel_registry.get(runner_id) is not connection:
             return
@@ -7264,6 +7264,8 @@ def create_app(
                             conv,
                             client,
                             conversation_store,
+                            agent_store=agent_store,
+                            factory=app.state.factory,
                             runner_router=runner_router,
                             file_store=file_store,
                             artifact_store=artifact_store,

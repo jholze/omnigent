@@ -3320,7 +3320,7 @@ async def test_on_runner_connect_sends_an_unsent_seed_of_an_idle_session(
     from omnigent.runner.routing import RoutedRunner
     from omnigent.server.routes import sessions as sessions_routes
     from omnigent.server.routes._sessions import orchestration
-    from omnigent.server.routes._sessions.common import UNSENT_SEED_LABEL_KEY
+    from omnigent.stores.conversation_store import UNSENT_SEED_LABEL_KEY
 
     app, captured = _build_minimal_app(db_uri, tmp_path, monkeypatch)
     runner_id = "runner_unsent_seed_test"

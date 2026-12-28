@@ -5142,6 +5142,8 @@ def register_events_routes(
                 conv,
                 runner_client,
                 conversation_store,
+                agent_store=agent_store,
+                factory=getattr(request.app.state, "factory", None),
                 runner_router=runner_router,
                 file_store=file_store,
                 artifact_store=artifact_store,
