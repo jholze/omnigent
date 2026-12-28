@@ -163,6 +163,23 @@ def test_the_strip_is_pinned_and_fits(
     assert box["y"] + box["height"] <= composer["y"]
     assert _fits_width(page)
 
+    strip.get_by_role("button", name="Hide CI details").click()
+    pinned = strip.bounding_box()
+    # Messages taller than the viewport, as a long or streaming answer adds them.
+    page.evaluate(
+        """() => {
+            const messages = document.createElement("div");
+            messages.style.cssText = "height: 5000px; flex: none";
+            document.querySelector(".transcript-hide-native-scrollbar").append(messages);
+        }"""
+    )
+    for top in (0, 100_000):
+        scrolled = page.locator(".transcript-hide-native-scrollbar").first.evaluate(
+            "(element, top) => { element.scrollTop = top; return element.scrollTop; }", top
+        )
+        assert (scrolled > 0) == (top > 0)
+        assert strip.bounding_box() == pinned
+
 
 def test_the_overview_opens_from_the_sidebar(page: Page, seeded_session: tuple[str, str]) -> None:
     base_url, session_id = seeded_session

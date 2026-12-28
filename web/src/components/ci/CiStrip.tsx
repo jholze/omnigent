@@ -125,6 +125,11 @@ export const CiStrip = memo(function CiStrip({
             )}{" "}
             <code>{shortSha(commit.sha)}</code>
           </span>
+          {commit.superseded_by && (
+            <span className="text-foreground text-xs">
+              older commit, no run yet for <code>{shortSha(commit.superseded_by)}</code>
+            </span>
+          )}
           <CiFreshnessNote freshness={ci} now={now} settled={settled} />
         </div>
         <Button

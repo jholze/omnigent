@@ -297,16 +297,19 @@ export function CiSidebarIndicator({
   );
 }
 
-/** The CI state of a session's open pull request, beside its title in the session list. */
-export function CiSessionBadge({
-  pullRequest,
-}: {
-  pullRequest: { url: string; state?: string | null } | null | undefined;
-}) {
-  const closed = pullRequest?.state === "CLOSED" || pullRequest?.state === "MERGED";
-  const state = useCiStateOfPullRequest(closed ? null : pullRequest?.url);
-  if (state === null) return null;
-  const label = `CI ${CI_OVERALL_LABEL[state]}`;
+function SessionBadge({
+  state,
+  receivedAt,
+  ...freshness
+}: NonNullable<ReturnType<typeof useCiStateOfPullRequest>>) {
+  const now = useCiNow(freshness, receivedAt, false);
+  const stale = isCiStale(freshness, now);
+  const label = [
+    `CI ${CI_OVERALL_LABEL[state]}`,
+    stale ? `stale, as of ${formatCiClock(freshness.updated_at!)}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   return (
     <span
       role="img"
@@ -316,8 +319,19 @@ export function CiSessionBadge({
       data-state-ci={state}
       className="ml-1.5 inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs"
     >
-      <CiStateIcon state={state} className="size-3" />
-      CI
+      <CiStateIcon state={state} still={stale} className="size-3" />
+      {stale ? "CI stale" : "CI"}
     </span>
   );
+}
+
+/** The CI state of a session's open pull request, beside its title in the session list. */
+export function CiSessionBadge({
+  pullRequest,
+}: {
+  pullRequest: { url: string; state?: string | null } | null | undefined;
+}) {
+  const closed = pullRequest?.state === "CLOSED" || pullRequest?.state === "MERGED";
+  const shown = useCiStateOfPullRequest(closed ? null : pullRequest?.url);
+  return shown && <SessionBadge {...shown} />;
 }

@@ -7,6 +7,7 @@ import {
   type CiPush,
   ciCommitOfPush,
   ciPushFrom,
+  isCiPushWaiting,
   isCiSettled,
   type SessionCi,
   shortSha,
@@ -102,13 +103,19 @@ function PushCi({ conversationId, push }: { conversationId: string; push: CiPush
       />
     );
   }
-  if (push.checksUrl === null || push.sha === null) return null;
+  const waiting = ci !== undefined && isCiPushWaiting(ci, push);
+  const link = push.checksUrl !== null && push.sha !== null;
+  if (!waiting && !link) return null;
   // Its runs haven't started, or the session has moved on by several commits.
   return (
     <p data-testid="ci-push-link" className="mt-1 mb-1.5 text-muted-foreground text-xs">
-      <CiLink href={push.checksUrl} label={`CI of ${shortSha(push.sha)} on GitHub`}>
-        CI of {shortSha(push.sha)} on GitHub
-      </CiLink>
+      {waiting && "No CI run started yet"}
+      {waiting && link && " · "}
+      {link && (
+        <CiLink href={push.checksUrl!} label={`CI of ${shortSha(push.sha!)} on GitHub`}>
+          CI of {shortSha(push.sha!)} on GitHub
+        </CiLink>
+      )}
     </p>
   );
 }

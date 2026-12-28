@@ -24,10 +24,12 @@ self-hosted runners; without it they show as "not available".
 
 - **Strip above the chat:** the newest commit's workflows, each job with its state in words,
   required checks passed, elapsed and usual duration, and links to the runs. It takes its own
-  room, so messages never run under it. On a phone it is one line that expands.
+  room, so messages never run under it. On a phone it is one line that expands. When the
+  newest commit has no run yet, the strip shows the one before it and says so.
 - **Card below a push:** under a `git push` or `gh pr create` command, the CI of the commit it
   pushed. A finished commit keeps its result and total duration; an older one says which
-  commit superseded it. The session goes back six commits; older pushes link to GitHub.
+  commit superseded it. The session goes back six commits; older pushes link to GitHub, and
+  so does a `git push` to a pull request other than the session's first.
 - **Failed checks:** the last 30 lines of the failed step, with credentials removed, and a
   link to the full log. Reading a log needs edit access or shared session files.
 - **Sidebar:** "CI 3 active" with busy runners and queued jobs. It opens every run, grouped as
@@ -70,7 +72,8 @@ Without it, every check counts as required except those whose name says "non-blo
 
 The MCP tool `session_github_read` with action `ci` returns the first of these unchanged.
 Answers carry `updated_at`, `stale` and `error`, whose `reason` is `rate_limited` (with
-`retry_at`), `auth_required`, `not_found`, `github_unreachable`, `host_offline` or
+`retry_at`), `auth_required`, `not_found`, `github_unreachable`, `host_offline`,
+`workspace_missing` or
 `unsupported` for a host that needs an update.
 
 ## Load and limits
@@ -80,7 +83,9 @@ Answers carry `updated_at`, `stale` and `error`, whose `reason` is `rate_limited
   refused view asks every five minutes.
 - The server reads the same thing at most once every 8 seconds, however many people watch.
 - Jobs and logs of finished runs are read once. One read fetches the jobs of at most 12 runs.
-- After a rate limit, reads pause until GitHub's reset, or 60 seconds doubling to 15 minutes.
+- After a rate limit, every CI read through that host pauses until the reset, when GitHub names
+  one, else for 60 seconds doubling to 15 minutes. An unreachable GitHub is tried again after 15
+  seconds, doubling to a minute.
 - The overview covers the first three repositories linked by your 100 most recent sessions and
   the newest 100 runs of each. Runs queued for over a day are left out: GitHub drops them.
 - CPU and memory show only when a self-hosted runner works on the session's own host.

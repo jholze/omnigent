@@ -234,10 +234,12 @@ async def test_clients_asking_together_share_one_read() -> None:
     snapshots = ci_status.CiSnapshots(now=clock)
     read = _Reader({"commits": []})
 
-    await asyncio.gather(*(snapshots.get(("session", "s"), read) for _ in range(5)))
+    await asyncio.gather(
+        *(snapshots.get(("session", "s"), read, account="host") for _ in range(5))
+    )
     assert read.calls == 1
     clock.now += ci_status.FRESH_S
-    await snapshots.get(("session", "s"), read)
+    await snapshots.get(("session", "s"), read, account="host")
     assert read.calls == 2
 
 
@@ -246,15 +248,15 @@ async def test_a_failed_read_keeps_the_last_answer_until_it_is_stale() -> None:
     snapshots = ci_status.CiSnapshots(now=clock)
     read = _Reader({"commits": ["kept"]}, HTTPException(status_code=502, detail="down"))
 
-    await snapshots.get(("k",), read)
+    await snapshots.get(("k",), read, account="host")
     clock.now += 30
-    payload, freshness = await snapshots.get(("k",), read)
+    payload, freshness = await snapshots.get(("k",), read, account="host")
     assert payload == {"commits": ["kept"]}
     assert (freshness["updated_at"], freshness["stale"]) == (1_000.0, False)
     assert freshness["error"]["reason"] == "github_unreachable"
 
     clock.now += 31
-    _, freshness = await snapshots.get(("k",), read)
+    _, freshness = await snapshots.get(("k",), read, account="host")
     assert freshness["stale"] is True
 
 
@@ -264,13 +266,13 @@ async def test_a_rate_limit_pauses_reads_until_githubs_reset() -> None:
     limited = {"error": {"reason": "rate_limited", "retry_at": 1_500.0}}
     read = _Reader(limited, {"commits": []})
 
-    _, freshness = await snapshots.get(("k",), read)
+    _, freshness = await snapshots.get(("k",), read, account="host")
     assert freshness["error"] == {"reason": "rate_limited", "retry_at": 1_500.0}
     clock.now = 1_499.0
-    await snapshots.get(("k",), read)
+    await snapshots.get(("k",), read, account="host")
     assert read.calls == 1
     clock.now = 1_500.0
-    _, freshness = await snapshots.get(("k",), read)
+    _, freshness = await snapshots.get(("k",), read, account="host")
     assert (read.calls, freshness["error"]) == (2, None)
 
 
@@ -280,11 +282,62 @@ async def test_a_rate_limit_without_a_reset_waits_longer_each_time() -> None:
     read = _Reader({"error": {"reason": "rate_limited", "retry_at": None}})
     waits = []
     for _ in range(6):
-        _, freshness = await snapshots.get(("k",), read)
+        _, freshness = await snapshots.get(("k",), read, account="host")
         waits.append(freshness["error"]["retry_at"] - clock.now)
         clock.now = freshness["error"]["retry_at"]
 
     assert waits == [60, 120, 240, 480, 900, 900]
+
+
+async def test_a_rate_limit_pauses_every_read_of_the_same_account() -> None:
+    clock = _Clock()
+    snapshots = ci_status.CiSnapshots(now=clock)
+    limited = _Reader({"error": {"reason": "rate_limited", "retry_at": 1_500.0}})
+    other = _Reader({"commits": []})
+
+    await snapshots.get(("session", "a"), limited, account="host")
+    _, paused = await snapshots.get(("session", "b"), other, account="host")
+    _, free = await snapshots.get(("session", "c"), other, account="another")
+
+    assert paused["error"] == {"reason": "rate_limited", "retry_at": 1_500.0}
+    assert (free["error"], other.calls) == (None, 1)
+    clock.now = 1_500.0
+    _, resumed = await snapshots.get(("session", "b"), other, account="host")
+    assert (resumed["error"], other.calls) == (None, 2)
+
+
+async def test_an_unreachable_github_is_tried_less_and_less_up_to_a_minute() -> None:
+    clock = _Clock()
+    snapshots = ci_status.CiSnapshots(now=clock)
+    read = _Reader(HTTPException(status_code=502, detail="down"))
+    waits = []
+    for _ in range(4):
+        _, freshness = await snapshots.get(("k",), read, account="host")
+        waits.append(freshness["error"]["retry_at"] - clock.now)
+        clock.now = freshness["error"]["retry_at"]
+
+    assert waits == [15, 30, 60, 60]
+
+
+def test_a_commit_without_runs_supersedes_the_ones_before_it() -> None:
+    commit = {"sha": "old", "runs": [_run([_job("Tests")])]}
+
+    view = ci_status.session_view({"head_sha": "new", "commits": [commit]})
+    assert view["commits"][0]["superseded_by"] == "new"
+    view = ci_status.session_view({"head_sha": "old", "commits": [commit]})
+    assert view["commits"][0]["superseded_by"] is None
+
+
+def test_a_rerun_of_an_old_commit_stays_superseded_in_the_overview() -> None:
+    pr = {"number": 7, "title": "Add", "url": _link(7).url, "branch": "feature"}
+    payload = {
+        "pull_requests": [pr],
+        "head_runs": [_run([_job("Tests", *FAILED)], id=9, pr_number=7, sha="new")],
+        "runs": [_run([_job("Tests")], id=3, pr_number=7, sha="old")],
+    }
+
+    entry = ci_status.repository_view(payload, {})["entries"][0]
+    assert (entry["sha"], entry["superseded_by"]) == ("old", "new")
 
 
 @pytest.mark.parametrize(
@@ -292,14 +345,19 @@ async def test_a_rate_limit_without_a_reset_waits_longer_each_time() -> None:
     [
         (OmnigentError("offline", code=ErrorCode.RUNNER_UNAVAILABLE), "host_offline"),
         # A host or runner from before CI status doesn't know the read.
-        (OmnigentError("no route", code=ErrorCode.NOT_FOUND), "unsupported"),
+        (OmnigentError("Resource not found", code=ErrorCode.NOT_FOUND), "unsupported"),
+        (OmnigentError("unknown fs op: x", code=ErrorCode.NOT_FOUND), "unsupported"),
+        (OmnigentError("Workspace is gone", code=ErrorCode.NOT_FOUND), "workspace_missing"),
+        (OmnigentError("not bound", code=ErrorCode.CONFLICT), "host_offline"),
         (HTTPException(status_code=400, detail="unknown host"), "unsupported"),
     ],
 )
 async def test_a_host_that_cannot_answer_is_an_error_state_not_a_failure(
     raised: Exception, reason: str
 ) -> None:
-    payload, freshness = await ci_status.CiSnapshots(now=_Clock()).get(("k",), _Reader(raised))
+    payload, freshness = await ci_status.CiSnapshots(now=_Clock()).get(
+        ("k",), _Reader(raised), account="host"
+    )
 
     assert payload is None
     assert freshness["error"]["reason"] == reason and freshness["updated_at"] is None
@@ -309,4 +367,4 @@ async def test_a_refusal_is_not_turned_into_a_state() -> None:
     refused = OmnigentError("no", code=ErrorCode.FORBIDDEN)
 
     with pytest.raises(OmnigentError):
-        await ci_status.CiSnapshots().get(("k",), _Reader(refused))
+        await ci_status.CiSnapshots().get(("k",), _Reader(refused), account="host")

@@ -111,7 +111,8 @@ def gh(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[FakeGitHub]:
         "html_url": PR_URL,
         "state": "open",
         "merged_at": None,
-        "head": {"ref": "feature", "repo": {"full_name": REPOSITORY}},
+        "created_at": _iso(time.time() - 1000),
+        "head": {"ref": "feature", "sha": NEW_SHA, "repo": {"full_name": REPOSITORY}},
     }
     monkeypatch.setattr(github, "_run", fake.run)
     github_ci.forget_reads()
@@ -149,6 +150,7 @@ def test_session_ci_groups_a_branchs_runs_by_commit(gh: FakeGitHub, tmp_path: Pa
         "title": "Add a feature",
         "url": PR_URL,
         "state": "OPEN",
+        "opened_sha": OLD_SHA,
     }
     assert (payload["host"], payload["repository"], payload["branch"]) == (
         "github.com",
@@ -170,6 +172,60 @@ def test_session_ci_groups_a_branchs_runs_by_commit(gh: FakeGitHub, tmp_path: Pa
     # An older green commit keeps its run-level result and costs no read.
     assert payload["commits"][1]["runs"][0]["jobs"] is None
     assert "actions/runs/1/jobs?per_page=100" not in gh.calls
+
+
+def _rerun(run_id: int, sha: str, *, created: float) -> dict[str, Any]:
+    """An older commit's run, started again just now."""
+    now = time.time()
+    return _run(run_id, head_sha=sha, started=now - 200, created_at=_iso(created))
+
+
+def test_a_rerun_does_not_make_an_old_commit_the_newest(gh: FakeGitHub, tmp_path: Path) -> None:
+    now = time.time()
+    gh.answers["actions/runs?"] = {
+        "workflow_runs": [
+            _rerun(1, OLD_SHA, created=now - 5000),
+            _run(2, conclusion="failure", started=now - 900),
+        ]
+    }
+    gh.answers["pulls?"] = [{**gh.answers["pulls/7"], "number": 7}]
+
+    session = _session_ci(tmp_path)
+    overview = github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)
+
+    assert [commit["sha"] for commit in session["commits"]] == [NEW_SHA, OLD_SHA]
+    assert session["head_sha"] == NEW_SHA
+    assert [run["sha"] for run in overview["head_runs"]] == [NEW_SHA]
+
+
+def test_a_push_without_runs_yet_is_still_the_newest_commit(
+    gh: FakeGitHub, tmp_path: Path
+) -> None:
+    gh.answers["actions/runs?"] = {"workflow_runs": [_run(1, head_sha=OLD_SHA)]}
+    gh.answers["pulls?"] = [{**gh.answers["pulls/7"], "number": 7}]
+
+    session = _session_ci(tmp_path)
+    overview = github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)
+
+    assert (session["head_sha"], [c["sha"] for c in session["commits"]]) == (NEW_SHA, [OLD_SHA])
+    # The old commit's result would pass for the pull request's.
+    assert overview["head_runs"] == []
+
+
+def test_a_skipped_run_does_not_hide_the_failure_before_it(gh: FakeGitHub, tmp_path: Path) -> None:
+    now = time.time()
+    gh.answers["actions/runs?"] = {
+        "workflow_runs": [
+            _run(2, conclusion="skipped", started=now - 60),
+            _run(1, conclusion="failure", started=now - 300),
+        ]
+    }
+    gh.answers["pulls?"] = [{**gh.answers["pulls/7"], "number": 7}]
+
+    overview = github_ci.repository_ci(str(tmp_path), "github.com", REPOSITORY)
+
+    assert [run["id"] for run in overview["runs"]] == [1]
+    assert [run["id"] for run in overview["head_runs"]] == [1]
 
 
 def test_a_finished_runs_jobs_are_read_once(gh: FakeGitHub, tmp_path: Path) -> None:
@@ -234,7 +290,7 @@ def test_repository_ci_lists_what_runs_now_and_finished_lately(
             "title": "Add a feature",
             "html_url": PR_URL.replace("/7", f"/{number}"),
             "state": state,
-            "head": {"ref": branch, "repo": {"full_name": REPOSITORY}},
+            "head": {"ref": branch, "sha": NEW_SHA, "repo": {"full_name": REPOSITORY}},
         }
         # The branch's closed pull request was updated last, but the open one owns its runs.
         for number, state, branch in (
@@ -355,6 +411,12 @@ def test_a_job_that_did_not_fail_has_no_log_excerpt(gh: FakeGitHub, tmp_path: Pa
         ("Authorization: Bearer abcdef0123456789abcdef", "abcdef0123456789abcdef"),
         ("token ghp_" + "a1" * 18, "ghp_" + "a1" * 18),
         ("DB_PASSWORD_PROD=hunter2hunter2", "hunter2hunter2"),
+        ("> Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA"),
+        ("Authorization: token 0123456789abcdef", "0123456789abcdef"),
+        ("found npm_" + "a1" * 18, "a1a1"),
+        ("using glpat-" + "a1" * 10, "a1a1"),
+        ("key AKIA" + "ABCDEFGH23456789", "ABCDEFGH23456789"),
+        ("curl -u deploy:hunter2 https://example.com", "hunter2"),
         ('"client_secret_value": "s3cr3t-value"', "s3cr3t-value"),
         ("-----BEGIN RSA PRIVATE KEY-----\nMIIabc\n-----END RSA PRIVATE KEY-----", "MIIabc"),
     ],

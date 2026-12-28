@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { ciCheck, ciCommit, NEW_SHA, OLD_SHA, PR_URL, sessionCi } from "@/test/ciStatusFixtures";
-import { ciCommitOfPush, ciErrorText, ciPushFrom, formatCiClock, isCiSettled } from "./ciStatus";
+import {
+  ciCommitOfPush,
+  ciErrorText,
+  ciPushFrom,
+  formatCiClock,
+  isCiPushWaiting,
+  isCiSettled,
+} from "./ciStatus";
 
 const REMOTE = "To github.com:example-org/example-repo.git";
 
@@ -57,18 +64,30 @@ describe("ciCommitOfPush", () => {
     ciCommit([ciCheck()], { sha: OLD_SHA, superseded_by: NEW_SHA }),
   ]);
 
-  it("matches an abbreviated commit, a new branch's first, and a new pull request", () => {
+  it("matches an abbreviated commit, a new branch's first, and the one a PR opened with", () => {
     expect(ciCommitOfPush(ci, { ...push, sha: "aaaaaaaa" })?.sha).toBe(OLD_SHA);
     expect(ciCommitOfPush(ci, { ...push, branch: "feature" })?.sha).toBe(OLD_SHA);
-    expect(ciCommitOfPush(ci, { ...push, prUrl: PR_URL })?.sha).toBe(NEW_SHA);
+    const pr = { ...ci.pr!, opened_sha: OLD_SHA };
+    expect(ciCommitOfPush({ ...ci, pr }, { ...push, prUrl: PR_URL })?.sha).toBe(OLD_SHA);
   });
 
   it("matches nothing it can't be sure of", () => {
     expect(ciCommitOfPush(ci, { ...push, sha: "ccccccc" })).toBeNull();
     expect(ciCommitOfPush(ci, { ...push, branch: "other" })).toBeNull();
+    expect(ciCommitOfPush(ci, { ...push, prUrl: PR_URL })).toBeNull();
     const full = sessionCi(Array.from({ length: 6 }, () => ciCommit([ciCheck()])));
     expect(ciCommitOfPush(full, { ...push, branch: "feature" })).toBeNull();
   });
+});
+
+it("knows a push GitHub started nothing for yet", () => {
+  const push = { sha: "ccccccc", branch: "feature", prUrl: null, checksUrl: null };
+  const listed = sessionCi([ciCommit([ciCheck()])]);
+  expect(isCiPushWaiting(listed, push)).toBe(true);
+  expect(isCiPushWaiting(listed, { ...push, sha: "bbbbbbb" })).toBe(false);
+  expect(isCiPushWaiting(listed, { ...push, branch: "other" })).toBe(false);
+  const full = sessionCi(Array.from({ length: 6 }, () => ciCommit([ciCheck()])));
+  expect(isCiPushWaiting(full, push)).toBe(false);
 });
 
 it("shows times in Berlin, in summer and winter", () => {

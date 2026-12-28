@@ -7,9 +7,9 @@ import {
   CI_STALE_SECONDS,
   type CiFreshness,
   type CiJobLog,
-  type CiOverallState,
   type CiOverview,
-  ciStateByPullRequest,
+  type CiPullRequestState,
+  ciStateOfPullRequest,
   isCiSettled,
   type SessionCi,
 } from "@/lib/ciStatus";
@@ -83,16 +83,19 @@ export function useCiOverview() {
 }
 
 /** A pull request's CI state from the overview already loaded; it never fetches. */
-export function useCiStateOfPullRequest(url: string | null | undefined): CiOverallState | null {
+export function useCiStateOfPullRequest(
+  url: string | null | undefined,
+): (CiPullRequestState & { receivedAt: number }) | null {
   const featureOn = useCiStatusEnabled();
-  const { data } = useQuery({
+  const { data, dataUpdatedAt, error } = useQuery({
     queryKey: OVERVIEW_KEY,
     queryFn: ({ signal }) => fetchCi<CiOverview>("/v1/ci/status", signal),
     enabled: false,
-    select: (overview) =>
-      url ? (ciStateByPullRequest(overview).get(url.toLowerCase()) ?? null) : null,
+    select: (overview) => (url ? ciStateOfPullRequest(overview, url) : null),
   });
-  return featureOn ? (data ?? null) : null;
+  return featureOn && data && !isLastingRefusal(error)
+    ? { ...data, receivedAt: dataUpdatedAt }
+    : null;
 }
 
 /** The end of a failed check's log, read once it is asked for. */
@@ -133,6 +136,6 @@ export function useCiNow(
 }
 
 /** Whether the last answer is older than a view that should be current may show. */
-export function isCiStale(freshness: CiFreshness, now: number): boolean {
+export function isCiStale(freshness: Pick<CiFreshness, "updated_at">, now: number): boolean {
   return freshness.updated_at !== null && now - freshness.updated_at > CI_STALE_SECONDS;
 }

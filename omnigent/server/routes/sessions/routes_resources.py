@@ -4731,6 +4731,7 @@ def register_resources_routes(
                 runner_path=f"/v1/sessions/{session_id}/resources/github/ci",
                 runner_timeout=25.0,
             ),
+            account=conv.host_id or session_id,
         )
 
     @router.get("/sessions/{session_id}/resources/github/ci", response_model=None)
@@ -4864,7 +4865,7 @@ def register_resources_routes(
         target = {"host": host, "repository": name}
 
         async def read() -> dict[str, Any]:
-            offline: OmnigentError | None = None
+            unreadable: OmnigentError | HTTPException | None = None
             for conv in readers[: ci_status.MAX_READERS]:
                 try:
                     return await _fs_get_with_host_fallback(
@@ -4877,14 +4878,18 @@ def register_resources_routes(
                         runner_timeout=25.0,
                     )
                 except OmnigentError as exc:
-                    if exc.code not in (ErrorCode.RUNNER_UNAVAILABLE, ErrorCode.NOT_FOUND):
+                    if exc.code not in ci_status.UNREADABLE_CODES:
                         raise
-                    offline = exc
-            assert offline is not None
-            raise offline
+                    unreadable = exc
+                except HTTPException as exc:
+                    unreadable = exc
+            assert unreadable is not None
+            raise unreadable
 
         payload, freshness = await ci_snapshots.get(
-            ("repository", user_id or "", host, name), read
+            ("repository", user_id or "", host, name),
+            read,
+            account=readers[0].host_id or readers[0].id,
         )
         return {
             **ci_status.repository_view(payload or {}, links),

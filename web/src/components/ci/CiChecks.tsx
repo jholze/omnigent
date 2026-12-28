@@ -254,7 +254,8 @@ export function CiCheckRow({
         <span className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-x-2 text-muted-foreground text-xs tabular-nums">
           {check.runner && <span className="break-all">{check.runner}</span>}
           {ran && <span>{ran}</span>}
-          {check.url && (
+          {check.state === "queued" && <span>waiting for a runner</span>}
+          {check.url && check.state !== "queued" && (
             <CiLink href={check.url} label={`Log of ${check.name}`}>
               Log
             </CiLink>

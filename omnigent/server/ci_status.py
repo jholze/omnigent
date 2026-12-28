@@ -36,6 +36,7 @@ FRESH_S = 8.0
 #: An answer older than this is shown as stale.
 STALE_S = 60.0
 _UNREACHABLE_RETRY_S = 15.0
+_UNREACHABLE_RETRY_MAX_S = 60.0
 _RATE_LIMIT_RETRY_S = 60.0
 _RATE_LIMIT_RETRY_MAX_S = 900.0
 #: Repositories one overview covers, and sessions tried to read each through.
@@ -43,6 +44,16 @@ MAX_REPOSITORIES = 3
 MAX_READERS = 3
 #: The caller's most recent sessions an overview looks for pull requests in.
 MAX_SESSIONS = 100
+
+#: A session whose runner, host or workspace is gone; another one may still answer.
+UNREADABLE_CODES = frozenset(
+    {
+        ErrorCode.RUNNER_UNAVAILABLE,
+        ErrorCode.CONFLICT,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.SESSION_AGENT_MISSING,
+    }
+)
 
 # Job names that say a failure doesn't block, for repositories without a configured list.
 _NON_BLOCKING_NAME = re.compile(r"\b(?:non-?blocking|warn-?only|allowed to fail)\b", re.I)
@@ -224,12 +235,13 @@ def session_view(payload: Mapping[str, Any]) -> Annotated:
         {"sha": commit["sha"], **summarize_runs(commit["runs"], configured)}
         for commit in payload.get("commits") or []
     ]
+    newest = payload.get("head_sha") or (commits[0]["sha"] if commits else None)
     return {
         **{key: payload.get(key) for key in ("repository", "branch", "pr")},
         "commits": [
             # A newer push replaces what an older commit's checks said.
-            {**commit, "superseded_by": commits[0]["sha"] if index else None}
-            for index, commit in enumerate(commits)
+            {**commit, "superseded_by": newest if commit["sha"] != newest else None}
+            for commit in commits
         ],
     }
 
@@ -303,7 +315,9 @@ def repository_view(
         key = ("pr", number, run.get("sha")) if number else ("run", run.get("id"))
         groups.setdefault(key, []).append(run)
     entries: list[Annotated] = []
-    newest: dict[Any, str | None] = {}
+    newest: dict[Any, str | None] = {
+        run["pr_number"]: run.get("sha") for run in payload.get("head_runs") or []
+    }
     for key, runs in groups.items():
         pr = pull_requests.get(key[1]) if key[0] == "pr" else None
         link = sessions.get(str(pr["url"]).lower()) if pr else None
@@ -408,6 +422,12 @@ class _Kept:
     failures: int = 0
 
 
+@dataclass(frozen=True)
+class _RateLimit:
+    retry_at: float
+    failures: int
+
+
 class CiSnapshots:
     """The last good CI answers, read again at most every :data:`FRESH_S` seconds."""
 
@@ -416,18 +436,27 @@ class CiSnapshots:
         self._kept: WorkspaceScopedCache[tuple[str, ...], _Kept] = WorkspaceScopedCache(
             lambda: LRUCache(maxsize=512)
         )
+        # GitHub limits an account, so one refused read pauses every read of its host.
+        self._limits: WorkspaceScopedCache[str, _RateLimit] = WorkspaceScopedCache(
+            lambda: LRUCache(maxsize=512)
+        )
         self._locks: WorkspaceScopedCache[tuple[str, ...], asyncio.Lock] = WorkspaceScopedCache(
             WeakValueDictionary
         )
 
     async def get(
-        self, key: tuple[str, ...], read: Callable[[], Awaitable[dict[str, Any]]]
+        self,
+        key: tuple[str, ...],
+        read: Callable[[], Awaitable[dict[str, Any]]],
+        *,
+        account: str,
     ) -> tuple[dict[str, Any] | None, Annotated]:
         """The runner's answer for *key* and how fresh it is.
 
         A failed read keeps the last good answer and pauses reads: until GitHub's reset when
-        it named one, longer each time for a limit without one, briefly otherwise.
+        it named one, longer each time otherwise. A rate limit pauses every key of *account*.
 
+        :param account: Whose GitHub login the read uses, e.g. the session's host id.
         :returns: The payload (``None`` until one read worked) and ``updated_at``,
             ``server_time``, ``stale`` and ``error`` for the client.
         """
@@ -435,8 +464,12 @@ class CiSnapshots:
             kept = self._kept.get(key) or _Kept()
             now = self._now()
             due = now >= (kept.retry_at if kept.retry_at is not None else kept.read_at + FRESH_S)
+            limit = self._limits.get(account)
+            if due and limit is not None and now < limit.retry_at:
+                kept.error, kept.retry_at = "rate_limited", limit.retry_at
+            elif due:
+                await self._read(kept, read, account)
             if due:
-                await self._read(kept, read)
                 self._kept[key] = kept
         now = self._now()
         error = None
@@ -450,19 +483,21 @@ class CiSnapshots:
             "error": error,
         }
 
-    async def _read(self, kept: _Kept, read: Callable[[], Awaitable[dict[str, Any]]]) -> None:
+    async def _read(
+        self, kept: _Kept, read: Callable[[], Awaitable[dict[str, Any]]], account: str
+    ) -> None:
         started = self._now()
         reason, retry_at = None, None
         try:
             payload = await read()
         except OmnigentError as exc:
-            if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
-                reason = "host_offline"
-            elif exc.code == ErrorCode.NOT_FOUND:
-                # A host or runner from before CI status doesn't know the read.
-                reason = "unsupported"
-            else:
+            if exc.code not in UNREADABLE_CODES:
                 raise
+            reason = "host_offline"
+            if exc.code == ErrorCode.NOT_FOUND:
+                # A host or runner from before CI status doesn't know the read.
+                unknown = str(exc).startswith(("unknown fs op", "Resource not found"))
+                reason = "unsupported" if unknown else "workspace_missing"
         except HTTPException as exc:
             # The host refuses a repository on a GitHub it isn't set up for.
             reason = "github_unreachable" if exc.status_code >= 500 else "unsupported"
@@ -479,6 +514,9 @@ class CiSnapshots:
                 kept.payload = payload
                 kept.error, kept.retry_at, kept.failures = None, None, 0
                 kept.read_at = self._now()
+                limit = self._limits.get(account)
+                if limit is not None and kept.read_at >= limit.retry_at:
+                    self._limits.pop(account, None)
                 return
             reason = str(failure.get("reason") or "github_unreachable")
             retry_at = failure.get("retry_at")
@@ -486,10 +524,24 @@ class CiSnapshots:
         now = self._now()
         kept.read_at = now
         kept.error = reason
-        if isinstance(retry_at, int | float) and retry_at > now:
-            kept.retry_at = min(float(retry_at), now + 3600.0)
-        elif reason == "rate_limited":
-            wait = _RATE_LIMIT_RETRY_S * 2 ** min(kept.failures - 1, 4)
-            kept.retry_at = now + min(wait, _RATE_LIMIT_RETRY_MAX_S)
+        if reason == "rate_limited":
+            kept.retry_at = self._pause(account, retry_at)
         else:
-            kept.retry_at = now + _UNREACHABLE_RETRY_S
+            wait = _UNREACHABLE_RETRY_S * 2 ** min(kept.failures - 1, 2)
+            kept.retry_at = now + min(wait, _UNREACHABLE_RETRY_MAX_S)
+
+    def _pause(self, account: str, reset: object) -> float:
+        """When *account* may read again: at GitHub's *reset* if named, else ever later."""
+        now = self._now()
+        limit = self._limits.get(account)
+        if limit is not None and now < limit.retry_at:
+            # Reads that failed together count once.
+            return limit.retry_at
+        failures = limit.failures + 1 if limit else 1
+        if isinstance(reset, int | float) and reset > now:
+            retry_at = min(float(reset), now + 3600.0)
+        else:
+            wait = _RATE_LIMIT_RETRY_S * 2 ** min(failures - 1, 4)
+            retry_at = now + min(wait, _RATE_LIMIT_RETRY_MAX_S)
+        self._limits[account] = _RateLimit(retry_at, failures)
+        return retry_at

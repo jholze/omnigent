@@ -166,6 +166,31 @@ describe("CiStrip", () => {
     expect(screen.getByTestId("ci-overall")).toHaveTextContent("Red");
   });
 
+  it("says when the newest commit has no run yet", async () => {
+    answers["/github/ci"] = sessionCi([
+      ciCommit([ciCheck()], { sha: OLD_SHA, superseded_by: NEW_SHA }),
+    ]);
+    render(wrap(<PinnedStrip />));
+    expect(await screen.findByTestId("ci-strip")).toHaveTextContent(
+      "older commit, no run yet for bbbbbbb",
+    );
+  });
+
+  it("offers no log for a check that waits for a runner", async () => {
+    const waiting = ciCheck({
+      state: "queued",
+      runner: null,
+      started_at: null,
+      completed_at: null,
+    });
+    answers["/github/ci"] = sessionCi([ciCommit([waiting], { state: "queued" })]);
+    render(wrap(<PinnedStrip />));
+    await userEvent.click(await screen.findByRole("button", { name: "Show CI details" }));
+    const row = screen.getByTestId("ci-check");
+    expect(row).toHaveTextContent("waiting for a runner");
+    expect(within(row).queryByRole("link")).toBeNull();
+  });
+
   it("lists who ran each check and reads a failed one's log only when asked", async () => {
     answers["/github/ci"] = sessionCi([
       ciCommit([FAILED, ciCheck({ id: 8, name: "E2E", required: false })], { state: "failed" }),
@@ -212,6 +237,28 @@ describe("CiPushCard", () => {
     expect(current).not.toHaveTextContent("superseded");
     // Both cards share the session's one read.
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the card of gh pr create on the commit it opened with", async () => {
+    const ci = sessionCi([
+      ciCommit([RUNNING], { state: "running" }),
+      ciCommit([ciCheck()], { sha: OLD_SHA, superseded_by: NEW_SHA }),
+    ]);
+    answers["/github/ci"] = { ...ci, pr: { ...ci.pr!, opened_sha: OLD_SHA } };
+    const output = `To x\n * [new branch]      feature -> feature\n${PR_URL}`;
+    render(
+      wrap(<CiPushCard command="git push -u origin feature && gh pr create" output={output} />),
+    );
+    const card = await screen.findByTestId("ci-push-card");
+    expect(card).toHaveTextContent("aaaaaaa");
+    expect(card).toHaveTextContent("superseded by bbbbbbb");
+  });
+
+  it("says that a fresh push has no run yet", async () => {
+    answers["/github/ci"] = sessionCi([ciCommit([ciCheck()])]);
+    const output = "   1111111..ccccccc  feature -> feature";
+    render(wrap(<CiPushCard command="git push" output={output} />));
+    expect(await screen.findByText("No CI run started yet")).toBeInTheDocument();
   });
 
   it("links to GitHub for a commit the session's CI doesn't list", async () => {
@@ -316,5 +363,32 @@ describe("CiSidebarIndicator", () => {
     );
     expect(await screen.findAllByRole("img", { name: "CI Red" })).toHaveLength(1);
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("marks a session row's badge as stale and stops its spinner", async () => {
+    const overview = ciOverview([]);
+    const [repository] = overview.repositories;
+    answers["/ci/status"] = {
+      ...overview,
+      repositories: [
+        {
+          ...repository!,
+          updated_at: Date.UTC(2026, 11, 1, 12, 5) / 1000,
+          server_time: Date.UTC(2026, 11, 1, 12, 7) / 1000,
+          pull_requests: [{ url: PR_URL, sha: NEW_SHA, state: "running" }],
+        },
+      ],
+    };
+    render(
+      wrap(
+        <>
+          <CiSidebarIndicator />
+          <CiSessionBadge pullRequest={{ url: PR_URL, state: "OPEN" }} />
+        </>,
+      ),
+    );
+    const badge = await screen.findByRole("img", { name: "CI Running · stale, as of 13:05" });
+    expect(badge).toHaveTextContent("CI stale");
+    expect(badge.querySelector('[class*="animate-spin"]')).toBeNull();
   });
 });

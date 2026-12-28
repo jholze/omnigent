@@ -25,9 +25,9 @@ from typing import Any, TypeVar
 import psutil
 from cachetools import LRUCache, TTLCache
 
-from omnigent.process_logging import redact_log_text
 from omnigent.runner import github_rate_limit, github_resource
 from omnigent.runner.session_prs import PullRequestRef
+from omnigent.server.mcp_feedback_scrub import redact_credentials
 
 SESSION_CI_OBJECT = "session.github.ci"
 REPOSITORY_CI_OBJECT = "github.ci.repository"
@@ -48,6 +48,8 @@ _MAX_JOB_READS = 12
 #: GitHub drops a job no runner took within a day; a run queued longer never starts.
 _QUEUE_LIMIT_SECONDS = 24 * 3600
 _READ_DEADLINE_SECONDS = 18.0
+#: Opening a pull request starts its first runs within this time.
+_OPENING_SECONDS = 120
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/(?!\.+$)[A-Za-z0-9_.-]+")
 _DEFAULT_BRANCHES = frozenset({"main", "master"})
 
@@ -173,6 +175,8 @@ def _shape_run(run: dict[str, Any]) -> dict[str, Any]:
         "sha": _text(run.get("head_sha")),
         "branch": _text(run.get("head_branch")),
         "title": _text(run.get("display_title")),
+        # A re-run resets the start, never this, so it says which run came first.
+        "created_at": _epoch(run.get("created_at")),
         "started_at": _epoch(run.get("run_started_at")) or _epoch(run.get("created_at")),
         "completed_at": _epoch(run.get("updated_at")) if completed else None,
         "jobs": None,
@@ -214,7 +218,7 @@ def _abandoned(run: dict[str, Any]) -> bool:
 
 
 def _newest_first(runs: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
-    return sorted(runs, key=lambda run: (run["started_at"] or 0, run["id"] or 0), reverse=True)
+    return sorted(runs, key=lambda run: (run["created_at"] or 0, run["id"] or 0), reverse=True)
 
 
 def _latest_per_workflow(runs: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -282,7 +286,7 @@ def _add_jobs(repository: Repository, runs: Sequence[dict[str, Any]]) -> None:
                     raise
 
 
-def _pull_request(repository: Repository, number: int) -> dict[str, Any]:
+def _pull_request(repository: Repository, number: int, *, fresh: bool = False) -> dict[str, Any]:
     def read() -> dict[str, Any]:
         answer = repository.get(f"pulls/{number}")
         head = answer.get("head") if isinstance(answer, dict) else None
@@ -296,11 +300,29 @@ def _pull_request(repository: Repository, number: int) -> dict[str, Any]:
             "title": _text(answer.get("title")),
             "url": _text(answer.get("html_url")),
             "state": state,
+            "created_at": _epoch(answer.get("created_at")),
             "branch": head["ref"],
+            "head_sha": _text(head.get("sha")),
             "head_repository": source.get("full_name") if isinstance(source, dict) else None,
         }
 
-    return _kept(_minute_kept, ("pull", repository.host, repository.name, number), read)
+    key = ("pull", repository.host, repository.name, number)
+    if fresh:
+        with _kept_lock:
+            _minute_kept.pop(key, None)
+    return _kept(_minute_kept, key, read)
+
+
+def _opened_sha(runs: Sequence[dict[str, Any]], created_at: float | None) -> str | None:
+    """The commit a pull request was opened with: the first one it started a run for."""
+    started = [
+        run
+        for run in runs
+        if (run["event"] or "").startswith("pull_request")
+        and created_at is not None
+        and created_at <= (run["created_at"] or 0) <= created_at + _OPENING_SECONDS
+    ]
+    return min(started, key=lambda run: run["created_at"])["sha"] if started else None
 
 
 def _checkout_branch(root: str) -> tuple[str, str, str] | None:
@@ -326,7 +348,8 @@ def session_ci(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
     :param root: The session's workspace.
     :param reference: The session's pull request, or ``None`` when it has none.
     :returns: ``pr`` (or ``None``), ``branch`` and ``commits``, each with its ``runs``. The
-        newest commit's runs and older failed ones carry their jobs.
+        newest commit's runs and older failed ones carry their jobs. ``head_sha`` is the pull
+        request's newest commit, which may have no runs yet.
     :raises CiReadError: When GitHub doesn't answer.
     """
     payload: dict[str, Any] = {
@@ -334,10 +357,12 @@ def session_ci(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
         "host": None,
         "repository": None,
         "branch": None,
+        "head_sha": None,
         "pr": None,
         "commits": [],
     }
     with github_resource._gh_deadline_scope(time.monotonic() + _READ_DEADLINE_SECONDS):
+        pr = None
         if reference is None:
             checkout = _checkout_branch(root)
             if checkout is None:
@@ -350,7 +375,6 @@ def session_ci(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
             repository = _repository(root, reference.host, reference.repository)
             pr = _pull_request(repository, reference.number)
             branch, source = pr["branch"], pr["head_repository"]
-            payload["pr"] = {key: pr[key] for key in ("number", "title", "url", "state")}
         query = urllib.parse.urlencode({"branch": branch, "per_page": 100})
         listed = _entries(repository.get(f"actions/runs?{query}"), "workflow_runs")
         # A fork may use the same branch name.
@@ -364,6 +388,18 @@ def session_ci(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
         for run in _latest_per_workflow(run for run in own if not _skipped(run)):
             if run["sha"]:
                 commits.setdefault(run["sha"], []).append(run)
+        if pr is not None:
+            if next(iter(commits), None) != pr["head_sha"]:
+                # Kept from before the last push, or the newest commit has no runs yet.
+                pr = _pull_request(repository, pr["number"], fresh=True)
+            payload["pr"] = {
+                **{key: pr[key] for key in ("number", "title", "url", "state")},
+                # Older runs may be missing from a full page.
+                "opened_sha": _opened_sha(own, pr["created_at"]) if len(listed) < 100 else None,
+            }
+            payload["head_sha"] = pr["head_sha"]
+            if pr["head_sha"] in commits:
+                commits = {pr["head_sha"]: commits[pr["head_sha"]], **commits}
         shown = list(commits.items())[:_MAX_COMMITS]
         _add_jobs(
             repository,
@@ -395,6 +431,7 @@ def _recent_pull_requests(repository: Repository) -> list[dict[str, Any]]:
                 "url": _text(pr.get("html_url")),
                 "open": pr.get("state") == "open",
                 "branch": (pr.get("head") or {}).get("ref"),
+                "head_sha": (pr.get("head") or {}).get("sha"),
                 "head_repository": ((pr.get("head") or {}).get("repo") or {}).get("full_name"),
             }
             for pr in _entries(answer, "")
@@ -483,32 +520,29 @@ def repository_ci(root: str, host: str, name: str) -> dict[str, Any]:
         raw = {run_id: _shape_run(run) for run_id, run in listed.items()}
         _add_typical_durations(list(raw.values()))
         since = time.time() - RECENT_SECONDS
-        latest = _latest_per_workflow(raw.values())
-        runs = [
-            run
-            for run in latest
-            if (_active(run) and not _abandoned(run))
-            or (not _active(run) and not _skipped(run) and (run["completed_at"] or 0) >= since)
-        ]
+        latest = _latest_per_workflow(
+            run for run in raw.values() if not _skipped(run) and not _abandoned(run)
+        )
+        runs = [run for run in latest if _active(run) or (run["completed_at"] or 0) >= since]
         pull_requests = _recent_pull_requests(repository)
         # A branch can have had several: its open one counts, else the last updated.
         by_branch: dict[tuple[Any, Any], int] = {}
         for pr in sorted(pull_requests, key=lambda pr: not pr["open"]):
             by_branch.setdefault((pr["head_repository"], pr["branch"]), pr["number"])
-        open_numbers = {pr["number"] for pr in pull_requests if pr["open"]}
+        open_heads = {pr["number"]: pr["head_sha"] for pr in pull_requests if pr["open"]}
         heads: dict[int, list[dict[str, Any]]] = {}
         for run in latest:
             source = (listed[run["id"]].get("head_repository") or {}).get("full_name")
             number = run["pr_number"] = by_branch.get((source, run["branch"]))
-            if (
-                number is not None
-                and number in open_numbers
-                and not _skipped(run)
-                and not _abandoned(run)
-            ):
+            if number in open_heads:
                 head = heads.setdefault(number, [])
                 if not head or head[0]["sha"] == run["sha"]:
                     head.append(run)
+        # Without a run for its head, an open pull request's checks say nothing about it yet.
+        known = {(run["pr_number"], run["sha"]) for run in latest}
+        heads = {
+            number: head for number, head in heads.items() if (number, open_heads[number]) in known
+        }
         # Unfinished runs first: their jobs name the busy runners and the queue.
         _add_jobs(
             repository,
@@ -533,20 +567,17 @@ def repository_ci(root: str, host: str, name: str) -> dict[str, Any]:
 _LOG_STAMP = re.compile(r"^\ufeff?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d+)?Z ?")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _LOG_COMMAND = re.compile(r"^##\[(?:group|endgroup|command|debug)\]|^\[command\]")
-_PRIVATE_KEY = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S
-)
 # Names the shared redactor misses because the secret word isn't their last one.
 _SECRET_NAME = re.compile(
     r"(?i)(?<![\w.-])([\w.-]*(?:secret|token|passw(?:or)?d|credential|(?:api|access|private)_?key)"
     r"[\w.-]*[\"']?\s*[:=]\s*)(?!\[REDACTED\])(\"[^\"\n]*\"|'[^'\n]*'|\S+)"
 )
+_USER_PASSWORD = re.compile(r"(?<!\S)((?:-u|--user)(?:[ =][\"']?|[\"']?)[^\s:\"']+:)[^\s\"']+")
 
 
 def redact_log_excerpt(text: str) -> str:
     """*text* without private keys and credential-shaped values."""
-    text = _PRIVATE_KEY.sub("[REDACTED PRIVATE KEY]", text)
-    text = redact_log_text(text, include_whitespace_credentials=True)
+    text = _USER_PASSWORD.sub(r"\1[REDACTED]", redact_credentials(text))
     return _SECRET_NAME.sub(r"\1[REDACTED]", text)
 
 

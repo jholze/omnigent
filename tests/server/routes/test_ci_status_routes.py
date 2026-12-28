@@ -13,6 +13,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import set_runner_router
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
@@ -170,6 +171,27 @@ async def test_a_host_from_before_ci_status_is_an_error_state(
     assert session.json()["error"]["reason"] == "unsupported"
     assert overview.json()["loaded"] is False
     assert overview.json()["error"]["reason"] == "unsupported"
+
+
+@pytest.mark.parametrize("code", [ErrorCode.CONFLICT, ErrorCode.SESSION_AGENT_MISSING])
+async def test_the_overview_survives_a_session_without_a_runner(
+    client: httpx.AsyncClient,
+    host: _Host,
+    owned: None,
+    monkeypatch: pytest.MonkeyPatch,
+    code: str,
+) -> None:
+    del owned, host
+
+    async def refuse(**_: Any) -> dict[str, Any]:
+        raise OmnigentError("not bound", code=code)
+
+    monkeypatch.setattr(_host_filesystem, "read_workspace_from_host", refuse)
+
+    answered = await _get(client, _OVERVIEW, shared._OWNER)
+
+    assert answered.status_code == 200
+    assert answered.json()["error"]["reason"] == "host_offline"
 
 
 async def test_a_log_is_for_people_who_may_read_the_sessions_files(

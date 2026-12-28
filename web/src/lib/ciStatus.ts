@@ -67,6 +67,7 @@ export type CiErrorReason =
   | "not_found"
   | "github_unreachable"
   | "host_offline"
+  | "workspace_missing"
   | "unsupported";
 
 export interface CiFreshness {
@@ -80,7 +81,14 @@ export interface CiFreshness {
 export interface SessionCi extends CiFreshness {
   repository: string | null;
   branch: string | null;
-  pr: { number: number; title: string | null; url: string; state: string } | null;
+  pr: {
+    number: number;
+    title: string | null;
+    url: string;
+    state: string;
+    /** The commit it was opened with; null when its first runs aren't listed any more. */
+    opened_sha?: string | null;
+  } | null;
   commits: CiCommit[];
 }
 
@@ -176,6 +184,8 @@ export function ciErrorText(error: NonNullable<CiFreshness["error"]>): string {
       return "GitHub does not show this repository's CI to the host's account";
     case "host_offline":
       return "Host offline";
+    case "workspace_missing":
+      return "The session's workspace is gone";
     case "unsupported":
       return "Update Omnigent on the host to see CI";
     default:
@@ -250,18 +260,34 @@ const CI_COMMIT_LIMIT = 6;
 export function ciCommitOfPush(ci: SessionCi, push: CiPush): CiCommit | null {
   const { sha, branch } = push;
   if (sha !== null) return ci.commits.find((commit) => commit.sha.startsWith(sha)) ?? null;
-  if (push.prUrl !== null) return ci.pr?.url === push.prUrl ? (ci.commits[0] ?? null) : null;
+  if (push.prUrl !== null) {
+    const opened = ci.pr?.url === push.prUrl ? ci.pr.opened_sha : null;
+    return ci.commits.find((commit) => commit.sha === opened) ?? null;
+  }
   // git names no commit for a new branch.
   return branch !== null && branch === ci.branch && ci.commits.length < CI_COMMIT_LIMIT
     ? (ci.commits.at(-1) ?? null)
     : null;
 }
 
-/** The overall state of each pull request the overview knows, by lowercase URL. */
-export function ciStateByPullRequest(overview: CiOverview): Map<string, CiOverallState> {
-  const states = new Map<string, CiOverallState>();
-  for (const repository of overview.repositories) {
-    for (const pr of repository.pull_requests) states.set(pr.url.toLowerCase(), pr.state);
+/** Whether *push* is on the shown branch, newer than anything GitHub started a run for. */
+export function isCiPushWaiting(ci: SessionCi, push: CiPush): boolean {
+  if (isCiSettled(ci) || push.branch === null || push.branch !== ci.branch) return false;
+  // A full list may have dropped the commit instead.
+  return ci.commits.length < CI_COMMIT_LIMIT && ciCommitOfPush(ci, push) === null;
+}
+
+export interface CiPullRequestState {
+  state: CiOverallState;
+  updated_at: number | null;
+  server_time: number;
+}
+
+/** A pull request's overall state in the overview and how fresh it is, or null. */
+export function ciStateOfPullRequest(overview: CiOverview, url: string): CiPullRequestState | null {
+  for (const { pull_requests, updated_at, server_time } of overview.repositories) {
+    const found = pull_requests.find((pr) => pr.url.toLowerCase() === url.toLowerCase());
+    if (found) return { state: found.state, updated_at, server_time };
   }
-  return states;
+  return null;
 }
