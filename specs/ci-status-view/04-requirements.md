@@ -753,6 +753,8 @@ Safety (25010): keine Safety-Anforderungen identifiziert. Das Feature ist rein l
 
 ## 12. Offene Fragen
 
+Die Antworten vom 2026-12-28 beschreiben, was die Umsetzung gewählt hat. Jens hat sie noch nicht bestätigt; der Owner einer Frage kann anders entscheiden.
+
 | ID | Frage | Owner | Blockiert | Fällig | Vorschlag (Default, keine Entscheidung) | Antwort |
 |---|---|---|---|---|---|---|
 | Q-1 | Datenquelle und Aktualisierungsmechanismus für den CI-Status: (a) Polling GitHub REST/GraphQL über `gh` bzw. bestehendes Token, (b) GitHub-Webhooks (`workflow_run`/`workflow_job`/`check_run`), (c) lokaler Runner-Status? | Jens | FR-050, FR-060, NFR-001, NFR-004 | vor Design | (a) Ein zentraler Server-Poller mit adaptivem Intervall (kurz, solange etwas läuft; lang im Leerlauf) und Conditional Requests. Push an die UI über den bestehenden WebSocket. Webhooks erst, wenn Omnigent öffentlich erreichbar ist. API-Aufrufe sind kostenlos (C-1). | (a), ohne Dauer-Poller: Der Host liest über `gh`, nur solange eine Ansicht oder ein Client fragt. Kein WebSocket-Push. |
@@ -760,7 +762,7 @@ Safety (25010): keine Safety-Anforderungen identifiziert. Das Feature ist rein l
 | Q-3 | Datenquelle für die Runner-Sicht: GitHub API (Jobs mit Runner-Name; die Runner-Liste braucht ggf. Admin-Rechte) oder lokal (`_diag`-Logs, `Runner.Worker`-Prozesse in `~/actions-runner-omnigent*/`)? | Jens | FR-040, FR-041, FR-045 | vor Design | Kombination: Belegung aus den Jobs der laufenden Workflow-Läufe (GitHub API). Online/Offline zusätzlich lokal und nur lesend per Prozess-Check, falls A-7 zutrifft. | GitHub API (Jobs mit Runner-Name, Runner-Liste). Die Runner-Verzeichnisse werden nicht gelesen. |
 | Q-4 | Wer darf was sehen (Jens, Lead-Agent, Sub-Agenten, später Ranga)? Sehen Sub-Agenten fremde PRs? | Jens | FR-051, FR-067, NFR-010 | vor R1-Freigabe | R1: nur der Owner und die Agenten in Jens' Omnigent, alle lesend auf alles. Teammitglieder später read-only, Session-Titel nur bei Zugriff. | Übersicht: nur Repos der eigenen Sessions. Sitzung: Leserecht. Log-Auszug: Recht auf die Dateien der Session. |
 | Q-5 | Startzeitpunkt: PR #34 ist auf main gemerged (`4b212fa`). Erst nach der R0-Demo am 21.10. starten? | Jens | Planung | 2026-10-20 | Spec und Design jetzt, Umsetzung nach der R0-Demo am 21.10. | Nach PR #223 begonnen (2026-12-28). |
-| Q-6 | Wo genau sitzt die Session-Karte: unter dem `git push`-Tool-Call oder unter `gh pr create`? Was passiert bei mehreren Pushes? | Jens / ux-builder | FR-020, FR-024 | vor UI-Build | Unter der ersten Agenten-Nachricht, nach der die Registry den PR kennt. Jeder weitere Push auf denselben PR erzeugt eine neue Karte (A-16). | Direkt unter dem Shell-Aufruf mit `git push` oder `gh pr create`. Jeder Push hat seine eigene Karte. |
+| Q-6 | Wo genau sitzt die Session-Karte: unter dem `git push`-Tool-Call oder unter `gh pr create`? Was passiert bei mehreren Pushes? | Jens / ux-builder | FR-020, FR-024 | vor UI-Build | Unter der ersten Agenten-Nachricht, nach der die Registry den PR kennt. Jeder weitere Push auf denselben PR erzeugt eine neue Karte (A-16). | Direkt unter dem Shell-Aufruf mit `git push` oder `gh pr create`. Jeder Push hat seine eigene Karte, bis zu sechs Commits zurück. |
 | Q-7 | Woher kommt die Pflicht-Check-Liste: Konfiguration in Omnigent oder Branch Protection/Rulesets von GitHub? | Jens | FR-035, FR-036 | vor Design | Konfiguration mit den drei Namen als Default. Später optional Abgleich mit GitHub. | Konfiguration `OMNIGENT_CI_REQUIRED_CHECKS` (JSON-Liste). Ohne sie gilt jeder Check als Pflicht, dessen Name nicht „non-blocking“, „warn-only“ oder „allowed to fail“ enthält. |
 | Q-8 | Was bedeutet der Filter „Nur meine“ im Mockup? | Jens | FR-007 | vor UI-Build | PRs, die Sessions des angemeldeten Nutzers zugeordnet sind. | |
 | Q-9 | Session-Liste ohne PR: Text „kein PR“ (Mockup) oder leer (weniger Rauschen)? | ux-builder / Jens | FR-033 | vor UI-Build | Leer lassen, „kein PR“ nur im Hover. | Leer. |
@@ -798,20 +800,25 @@ Die Spec wurde gegen den Code von 2026-10-19 geschrieben. Seitdem kam die Live-A
 
 | Anforderung | Stand | Abweichung |
 |---|---|---|
-| FR-001, FR-003, FR-004, FR-006, FR-009, FR-010 | umgesetzt | Repos kommen aus den PRs der eigenen Sessions, nicht aus einer festen Angabe. ETA als „verstrichen / typische Dauer“. |
-| FR-002 | umgesetzt | Text „CI 0 active“, erst nach dem ersten Datenstand. |
+| FR-001, FR-004, FR-006, FR-009, FR-010 | umgesetzt | Repos kommen aus den PRs der 100 zuletzt genutzten eigenen Sessions, höchstens drei. ETA als „verstrichen / typische Dauer“. |
+| FR-002 | teilweise | Text „CI 0 active“ statt eines Textes ohne Zahl (AC-003), erst nach dem ersten Datenstand. |
+| FR-003 | teilweise | Das Panel ist ein modaler Dialog. Solange es offen ist, ist die Eingabe nicht bedienbar (AC-005). |
 | FR-005 | teilweise | Zustand je PR in der Liste, die Checks nach dem Aufklappen. Keine Kurzlabels. |
 | FR-008 | teilweise | Öffnet die Session, scrollt nicht zur Karte. |
-| FR-020, FR-022 bis FR-025 | umgesetzt | |
-| FR-021 | teilweise | Kein segmentierter Balken; Zustand, Pflicht-Checks und Laufzeit als Text. |
-| FR-030, FR-031, FR-033, FR-035 | umgesetzt | Zusätzlich „Pflicht-Check fehlt“ und „Abgebrochen“. Bei mehreren Zuständen gilt die Reihenfolge Rot, Läuft, Wartet, Pflicht-Check fehlt, Abgebrochen, Rot · nicht blockierend, Grün. |
+| FR-020 | teilweise | Ein Push ohne PR bekommt ebenfalls eine Karte, wenn sein Branch Läufe hat (gegen AC-022). Vor dem ersten Lauf steht „No CI run started yet“ ohne Zeitpunkt des Pushs (AC-021). Ein `git push` auf einen anderen als den ersten PR der Session und Pushes, die mehr als sechs Commits zurückliegen, bekommen nur einen Link. |
+| FR-022 | teilweise | Die typische Dauer steht je Commit, nicht je Check (AC-025). Wartende Checks zeigen „waiting for a runner“ und keinen Log-Link (AC-026). |
+| FR-023 bis FR-025 | umgesetzt | |
+| FR-021 | teilweise | Kein segmentierter Balken; Kurz-SHA, Zustand, Pflicht-Checks und Laufzeit als Text. PR-Titel, PR-Nummer, Branch und Startzeit fehlen auf der Karte. |
+| FR-030, FR-035 | umgesetzt | Zusätzlich „Pflicht-Check fehlt“ und „Abgebrochen“. Bei mehreren Zuständen gilt die Reihenfolge Rot, Läuft, Wartet, Pflicht-Check fehlt, Abgebrochen, Rot · nicht blockierend, Grün. |
+| FR-031, FR-033 | teilweise | Keine getrennten Größen mit 24 und 20 px (AC-032). In der Session-Liste stehen Icon und „CI“, der Zustand als Text nur im Tooltip und für Screenreader (AC-034). |
 | FR-034 | umgesetzt | Leiste über dem Chat statt Pill im Header (Ticket #97). |
 | FR-036 | umgesetzt | Keine festen Namen im Code, siehe Q-7. |
-| FR-040, FR-041, FR-042 | teilweise | Runner mit Zustand und Warnung bei offline. Keine letzte Aktivität, keine Restzeit je Runner; die Warteschlange ist die Gruppe „Queued“. |
-| FR-043 bis FR-045 | umgesetzt | Siehe Q-2. |
-| FR-050 bis FR-052 | umgesetzt | MCP liefert die Daten je Session; die Übersicht gibt es nur über HTTP. |
+| FR-040, FR-041, FR-042 | teilweise | Runner mit Zustand und Warnung bei offline. Es fehlen aktueller Job, PR, verstrichene Zeit und Restzeit je Runner und die letzte Aktivität. Die Gruppe „Queued“ enthält nur PRs, bei denen noch nichts läuft; Position und Wartezeit fehlen. |
+| FR-043 bis FR-045 | umgesetzt | Siehe Q-2. Der Messzeitpunkt der Last wird nicht angezeigt (AC-045). |
+| FR-050 bis FR-052 | umgesetzt | MCP liefert die Daten je Session; die Übersicht gibt es nur über HTTP. Abweichende Form: `running` statt `in_progress`, Zeiten in Epoch-Sekunden, `error` als Objekt mit `reason` und `retry_at` (AC-052, AC-054). |
 | FR-053 | offen | Das Pflicht-Kennzeichen steht in der neuen Antwort, nicht in `session.github.info`. |
-| FR-060 bis FR-067 | umgesetzt | |
+| FR-060 bis FR-064, FR-066, FR-067 | umgesetzt | Die Limit-Pause gilt für alle CI-Abfragen über denselben Host. Nennt GitHub keinen Reset, wartet Omnigent 60 s, verdoppelt bis 15 Min. |
+| FR-065 | teilweise | Hinweis auf `gh auth login` auf dem Host statt Link in die Einstellungen. |
 | FR-007, FR-011, FR-032 (Could) | nicht umgesetzt | |
 | FR-026, FR-070, FR-071 | nicht begonnen | Team-Chat pausiert (Ticket #101). |
 | FR-072 | nicht begonnen | R2. |
