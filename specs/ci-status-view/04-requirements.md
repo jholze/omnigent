@@ -1,6 +1,6 @@
 # CI-Status-Ansicht – Requirements Spec (Quick Path, Stufe 4)
 
-Version: 0.2 · Datum: 2026-10-19 · Status: Entwurf · Owner: Jens Holze · Autor: Spec
+Version: 0.3 · Datum: 2026-12-28 · Status: R1 umgesetzt (Review offen), siehe §14 · Owner: Jens Holze · Autor: Spec
 Vorstufe: `intake.md` v0.2 · Visuelle Referenz: `mockups/` (siehe §5.1) · Design-Optionen: `05-design-notes.md` · Nächster Schritt: spec-quality-review
 
 **Schreibkonventionen dieses Dokuments**
@@ -755,20 +755,20 @@ Safety (25010): keine Safety-Anforderungen identifiziert. Das Feature ist rein l
 
 | ID | Frage | Owner | Blockiert | Fällig | Vorschlag (Default, keine Entscheidung) | Antwort |
 |---|---|---|---|---|---|---|
-| Q-1 | Datenquelle und Aktualisierungsmechanismus für den CI-Status: (a) Polling GitHub REST/GraphQL über `gh` bzw. bestehendes Token, (b) GitHub-Webhooks (`workflow_run`/`workflow_job`/`check_run`), (c) lokaler Runner-Status? | Jens | FR-050, FR-060, NFR-001, NFR-004 | vor Design | (a) Ein zentraler Server-Poller mit adaptivem Intervall (kurz, solange etwas läuft; lang im Leerlauf) und Conditional Requests. Push an die UI über den bestehenden WebSocket. Webhooks erst, wenn Omnigent öffentlich erreichbar ist. API-Aufrufe sind kostenlos (C-1). | |
-| Q-2 | Gehört die Mac-Last (CPU/RAM des Runner-Hosts) zu R1? | Jens | FR-043, FR-044 | vor Design | Ja, als Should (im Mockup enthalten, Kern des Problems vom 18.10.). Quelle: psutil auf dem Runner-Host. | |
-| Q-3 | Datenquelle für die Runner-Sicht: GitHub API (Jobs mit Runner-Name; die Runner-Liste braucht ggf. Admin-Rechte) oder lokal (`_diag`-Logs, `Runner.Worker`-Prozesse in `~/actions-runner-omnigent*/`)? | Jens | FR-040, FR-041, FR-045 | vor Design | Kombination: Belegung aus den Jobs der laufenden Workflow-Läufe (GitHub API). Online/Offline zusätzlich lokal und nur lesend per Prozess-Check, falls A-7 zutrifft. | |
-| Q-4 | Wer darf was sehen (Jens, Lead-Agent, Sub-Agenten, später Ranga)? Sehen Sub-Agenten fremde PRs? | Jens | FR-051, FR-067, NFR-010 | vor R1-Freigabe | R1: nur der Owner und die Agenten in Jens' Omnigent, alle lesend auf alles. Teammitglieder später read-only, Session-Titel nur bei Zugriff. | |
-| Q-5 | Startzeitpunkt: PR #34 ist auf main gemerged (`4b212fa`). Erst nach der R0-Demo am 21.10. starten? | Jens | Planung | 2026-10-20 | Spec und Design jetzt, Umsetzung nach der R0-Demo am 21.10. | |
-| Q-6 | Wo genau sitzt die Session-Karte: unter dem `git push`-Tool-Call oder unter `gh pr create`? Was passiert bei mehreren Pushes? | Jens / ux-builder | FR-020, FR-024 | vor UI-Build | Unter der ersten Agenten-Nachricht, nach der die Registry den PR kennt. Jeder weitere Push auf denselben PR erzeugt eine neue Karte (A-16). | |
-| Q-7 | Woher kommt die Pflicht-Check-Liste: Konfiguration in Omnigent oder Branch Protection/Rulesets von GitHub? | Jens | FR-035, FR-036 | vor Design | Konfiguration mit den drei Namen als Default. Später optional Abgleich mit GitHub. | |
+| Q-1 | Datenquelle und Aktualisierungsmechanismus für den CI-Status: (a) Polling GitHub REST/GraphQL über `gh` bzw. bestehendes Token, (b) GitHub-Webhooks (`workflow_run`/`workflow_job`/`check_run`), (c) lokaler Runner-Status? | Jens | FR-050, FR-060, NFR-001, NFR-004 | vor Design | (a) Ein zentraler Server-Poller mit adaptivem Intervall (kurz, solange etwas läuft; lang im Leerlauf) und Conditional Requests. Push an die UI über den bestehenden WebSocket. Webhooks erst, wenn Omnigent öffentlich erreichbar ist. API-Aufrufe sind kostenlos (C-1). | (a), ohne Dauer-Poller: Der Host liest über `gh`, nur solange eine Ansicht oder ein Client fragt. Kein WebSocket-Push. |
+| Q-2 | Gehört die Mac-Last (CPU/RAM des Runner-Hosts) zu R1? | Jens | FR-043, FR-044 | vor Design | Ja, als Should (im Mockup enthalten, Kern des Problems vom 18.10.). Quelle: psutil auf dem Runner-Host. | Ja, wenn die Runner nachweislich auf dem Host der Session laufen, sonst „nicht verfügbar“. |
+| Q-3 | Datenquelle für die Runner-Sicht: GitHub API (Jobs mit Runner-Name; die Runner-Liste braucht ggf. Admin-Rechte) oder lokal (`_diag`-Logs, `Runner.Worker`-Prozesse in `~/actions-runner-omnigent*/`)? | Jens | FR-040, FR-041, FR-045 | vor Design | Kombination: Belegung aus den Jobs der laufenden Workflow-Läufe (GitHub API). Online/Offline zusätzlich lokal und nur lesend per Prozess-Check, falls A-7 zutrifft. | GitHub API (Jobs mit Runner-Name, Runner-Liste). Die Runner-Verzeichnisse werden nicht gelesen. |
+| Q-4 | Wer darf was sehen (Jens, Lead-Agent, Sub-Agenten, später Ranga)? Sehen Sub-Agenten fremde PRs? | Jens | FR-051, FR-067, NFR-010 | vor R1-Freigabe | R1: nur der Owner und die Agenten in Jens' Omnigent, alle lesend auf alles. Teammitglieder später read-only, Session-Titel nur bei Zugriff. | Übersicht: nur Repos der eigenen Sessions. Sitzung: Leserecht. Log-Auszug: Recht auf die Dateien der Session. |
+| Q-5 | Startzeitpunkt: PR #34 ist auf main gemerged (`4b212fa`). Erst nach der R0-Demo am 21.10. starten? | Jens | Planung | 2026-10-20 | Spec und Design jetzt, Umsetzung nach der R0-Demo am 21.10. | Nach PR #223 begonnen (2026-12-28). |
+| Q-6 | Wo genau sitzt die Session-Karte: unter dem `git push`-Tool-Call oder unter `gh pr create`? Was passiert bei mehreren Pushes? | Jens / ux-builder | FR-020, FR-024 | vor UI-Build | Unter der ersten Agenten-Nachricht, nach der die Registry den PR kennt. Jeder weitere Push auf denselben PR erzeugt eine neue Karte (A-16). | Direkt unter dem Shell-Aufruf mit `git push` oder `gh pr create`. Jeder Push hat seine eigene Karte. |
+| Q-7 | Woher kommt die Pflicht-Check-Liste: Konfiguration in Omnigent oder Branch Protection/Rulesets von GitHub? | Jens | FR-035, FR-036 | vor Design | Konfiguration mit den drei Namen als Default. Später optional Abgleich mit GitHub. | Konfiguration `OMNIGENT_CI_REQUIRED_CHECKS` (JSON-Liste). Ohne sie gilt jeder Check als Pflicht, dessen Name nicht „non-blocking“, „warn-only“ oder „allowed to fail“ enthält. |
 | Q-8 | Was bedeutet der Filter „Nur meine“ im Mockup? | Jens | FR-007 | vor UI-Build | PRs, die Sessions des angemeldeten Nutzers zugeordnet sind. | |
-| Q-9 | Session-Liste ohne PR: Text „kein PR“ (Mockup) oder leer (weniger Rauschen)? | ux-builder / Jens | FR-033 | vor UI-Build | Leer lassen, „kein PR“ nur im Hover. | |
-| Q-10 | Darf `motion` als neue Web-Abhängigkeit für interior.dev-Komponenten dazukommen? | Jens | NFR-020, C-11 | vor UI-Build | Ja, beschränkt auf CI-Komponenten; Bundle-Größe vorher/nachher im PR ausweisen. Alternative: Fallback mit CSS/tw-animate-css. | |
-| Q-11 | Ort des CI-Panels: eigenes globales rechtes Panel oder Tab im bestehenden `WorkspacePanel` (dort liegt das PR-Panel pro Session)? | ux-builder / Jens | FR-003 | vor UI-Build | Eigenes globales Panel, weil die Sicht sessionübergreifend ist. Die Resize-Infrastruktur (`useResizablePanel`) wird wiederverwendet. | |
-| Q-12 | Index PR → Session für die globale Sicht: Scan der Registry-Dateien oder neue DB-Tabelle? | Design | FR-008, FR-009, FR-052 | Design | In R1 Scan + Cache. DB nur, wenn der Scan zu langsam ist. | |
-| Q-13 | MCP: neue Action in `session_github` oder ein neues Tool (z. B. `ci_status`)? | Jens / Design | FR-051 | Design | Neues, sessionunabhängiges Tool, weil die Sicht sessionübergreifend ist. `session_github info` bekommt nur das Pflicht-Flag (FR-053). | |
-| Q-14 | Welche Themes müssen unterstützt werden? Die Mockups sind nur dunkel. | Jens / ux-builder | NFR-012 | vor UI-Build | Alle vorhandenen Omnigent-Themes über Tokens. ux-builder liefert eine helle Variante zur Abnahme. | |
+| Q-9 | Session-Liste ohne PR: Text „kein PR“ (Mockup) oder leer (weniger Rauschen)? | ux-builder / Jens | FR-033 | vor UI-Build | Leer lassen, „kein PR“ nur im Hover. | Leer. |
+| Q-10 | Darf `motion` als neue Web-Abhängigkeit für interior.dev-Komponenten dazukommen? | Jens | NFR-020, C-11 | vor UI-Build | Ja, beschränkt auf CI-Komponenten; Bundle-Größe vorher/nachher im PR ausweisen. Alternative: Fallback mit CSS/tw-animate-css. | Nein. Vorhandene Bausteine und CSS reichen. |
+| Q-11 | Ort des CI-Panels: eigenes globales rechtes Panel oder Tab im bestehenden `WorkspacePanel` (dort liegt das PR-Panel pro Session)? | ux-builder / Jens | FR-003 | vor UI-Build | Eigenes globales Panel, weil die Sicht sessionübergreifend ist. Die Resize-Infrastruktur (`useResizablePanel`) wird wiederverwendet. | Eigenes globales Panel rechts. |
+| Q-12 | Index PR → Session für die globale Sicht: Scan der Registry-Dateien oder neue DB-Tabelle? | Design | FR-008, FR-009, FR-052 | Design | In R1 Scan + Cache. DB nur, wenn der Scan zu langsam ist. | Weder noch: Die PRs je Session liegen inzwischen in der Server-Datenbank. |
+| Q-13 | MCP: neue Action in `session_github` oder ein neues Tool (z. B. `ci_status`)? | Jens / Design | FR-051 | Design | Neues, sessionunabhängiges Tool, weil die Sicht sessionübergreifend ist. `session_github info` bekommt nur das Pflicht-Flag (FR-053). | Action `ci` in `session_github_read`, je Session. Kein neues Tool, damit der Werkzeugkatalog klein bleibt. |
+| Q-14 | Welche Themes müssen unterstützt werden? Die Mockups sind nur dunkel. | Jens / ux-builder | NFR-012 | vor UI-Build | Alle vorhandenen Omnigent-Themes über Tokens. ux-builder liefert eine helle Variante zur Abnahme. | Alle Themes über Tokens. Text nutzt die Textfarben, nur Icons sind farbig. |
 | Q-15 | Was zeigt der Panel-Tab „Verlauf“? | Jens | FR-011 | vor UI-Build | Abgeschlossene Läufe der letzten 24 h als Liste mit Badges, oder den Tab in R1 weglassen. | |
 
 ## 13. Risiken
@@ -786,9 +786,42 @@ Safety (25010): keine Safety-Anforderungen identifiziert. Das Feature ist rein l
 | R-9 | R2-Arbeiten schalten `team_chat` versehentlich ein. | niedrig | mittel | C-6, Feature-Flag-Guard, Review |
 | R-10 | Umbenannte Job-Namen in der Workflow-Datei lassen Pflicht-Checks „verschwinden“, und ein PR wirkt fälschlich grün. | mittel | hoch | AC-039 („Pflicht-Check fehlt“), Konfiguration (FR-036) |
 
+## 14. Umsetzungsstand (2026-12-28, main `c41880c8d8`)
+
+Die Spec wurde gegen den Code von 2026-10-19 geschrieben. Seitdem kam die Live-Anzeige lokaler Testläufe (`omnigent ci run`, PR #216) dazu. Sie zeigt keine GitHub-Läufe und ersetzt R1 nicht. Die Tabelle gilt für den Feature-Branch `feat/102-ci-status-sessions` mit dem Flag `ci_status` (aus als Voreinstellung).
+
+| Bereich | Auf main | R1-Branch |
+|---|---|---|
+| Zähler passing/failing/pending je Session-PR, Zuordnung Session ↔ PR, Erkennung von Rate-Limits | exists | genutzt |
+| GitHub-Routen je Session, `session_github_read`, Tool-Zeilen, Sidebar, Chat-Ansicht | exists | adapt |
+| Workflow-Läufe, Jobs, Runner, Logs, Pflicht-Kennzeichen, Gesamtzustand, Übersicht | fehlt | new |
+
+| Anforderung | Stand | Abweichung |
+|---|---|---|
+| FR-001, FR-003, FR-004, FR-006, FR-009, FR-010 | umgesetzt | Repos kommen aus den PRs der eigenen Sessions, nicht aus einer festen Angabe. ETA als „verstrichen / typische Dauer“. |
+| FR-002 | umgesetzt | Text „CI 0 active“, erst nach dem ersten Datenstand. |
+| FR-005 | teilweise | Zustand je PR in der Liste, die Checks nach dem Aufklappen. Keine Kurzlabels. |
+| FR-008 | teilweise | Öffnet die Session, scrollt nicht zur Karte. |
+| FR-020, FR-022 bis FR-025 | umgesetzt | |
+| FR-021 | teilweise | Kein segmentierter Balken; Zustand, Pflicht-Checks und Laufzeit als Text. |
+| FR-030, FR-031, FR-033, FR-035 | umgesetzt | Zusätzlich „Pflicht-Check fehlt“ und „Abgebrochen“. Bei mehreren Zuständen gilt die Reihenfolge Rot, Läuft, Wartet, Pflicht-Check fehlt, Abgebrochen, Rot · nicht blockierend, Grün. |
+| FR-034 | umgesetzt | Leiste über dem Chat statt Pill im Header (Ticket #97). |
+| FR-036 | umgesetzt | Keine festen Namen im Code, siehe Q-7. |
+| FR-040, FR-041, FR-042 | teilweise | Runner mit Zustand und Warnung bei offline. Keine letzte Aktivität, keine Restzeit je Runner; die Warteschlange ist die Gruppe „Queued“. |
+| FR-043 bis FR-045 | umgesetzt | Siehe Q-2. |
+| FR-050 bis FR-052 | umgesetzt | MCP liefert die Daten je Session; die Übersicht gibt es nur über HTTP. |
+| FR-053 | offen | Das Pflicht-Kennzeichen steht in der neuen Antwort, nicht in `session.github.info`. |
+| FR-060 bis FR-067 | umgesetzt | |
+| FR-007, FR-011, FR-032 (Could) | nicht umgesetzt | |
+| FR-026, FR-070, FR-071 | nicht begonnen | Team-Chat pausiert (Ticket #101). |
+| FR-072 | nicht begonnen | R2. |
+
+Nicht gemessen sind NFR-001 bis NFR-007 und NFR-016. NFR-004 (höchstens 1.000 Abfragen je Stunde) kann überschritten werden: Eine offene Session mit fünf laufenden Workflows braucht rund 1.100 Abfragen je Stunde, die Übersicht dazu rund 1.000. Geschlossene und verborgene Tabs fragen nicht ab.
+
 ## Changelog
 
 | Version | Datum | Änderung |
 |---|---|---|
 | 0.1 | 2026-10-19 | Vorstufe: `intake.md` v0.1 (Idee, Anlass, Defaults, Einordnung). |
 | 0.2 | 2026-10-19 | Erstfassung der Requirements Spec (Quick Path, Stufe 4). Inhalt: Ziele G-1–G-7, Rollen P-1–P-4, Story-Map-lite, 46 FR (27 Must; 42 FR für R1, 4 FR für R2: FR-026, FR-070–FR-072), 64 AC, 21 NFR, Constraints C-1–C-11, Bestandsaufnahme im Code (@`4b212fa`), Annahmen A-1–A-18, offene Fragen Q-1–Q-15, Risiken R-1–R-10. Release-Schnitt nach Jens' Entscheidung: R1 = Nr. 1 + Nr. 2 + Nr. 5, R2 = Nr. 4 (nur mit `team_chat`) + Nr. 3. interior.dev als bevorzugte Komponentenquelle (C-11, NFR-020). |
+| 0.3 | 2026-12-28 | Umsetzungsstand gegen main `c41880c8d8` (§14), Antworten zu Q-1 bis Q-7 und Q-9 bis Q-14. Team-Chat (Ticket #101) bleibt pausiert. |

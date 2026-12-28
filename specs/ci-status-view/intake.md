@@ -42,3 +42,4 @@ Start mit 1+2; Karte als wiederverwendbare Komponente, damit 3 ohne Umbau geht.
 - 0.1 (2026-10-19): Erstfassung aus Chat.
 - 0.1+ (2026-10-19 00:12): Abschnitt „Einordnung“ ergänzt.
 - 0.2 (2026-10-19): Entscheidungen von Jens zu Mockups und Release-Schnitt eingetragen, interior.dev als Komponentenquelle, offene Fragen in die Requirements Spec v0.2 übertragen.
+- 0.3 (2026-12-28): Stand der Umsetzung und Antworten auf die offenen Fragen stehen in `04-requirements.md` §12 und §14.
