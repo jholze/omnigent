@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
+from omnigent.inner.executor import ToolCallComplete, ToolCallStatus
+from omnigent.runtime.harnesses import _executor_adapter
 from omnigent.server import mcp_feedback_digest as digest_module
 from omnigent.server.mcp_feedback import (
     DryRunTracker,
@@ -16,7 +21,7 @@ from omnigent.server.mcp_feedback import (
     WriteThrottle,
     argument_names,
     observe_call,
-    scrub_text,
+    sys_tool_name,
     with_intent,
 )
 from omnigent.server.mcp_feedback_digest import (
@@ -26,6 +31,7 @@ from omnigent.server.mcp_feedback_digest import (
     deliver_due_digests,
     mine_sys_tool_errors,
 )
+from omnigent.server.mcp_feedback_scrub import scrub_text
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
     KIND_DRY_RUN_ONLY,
@@ -309,6 +315,86 @@ def test_mine_sys_tool_errors_reads_error_outputs_of_owned_sessions() -> None:
     assert build_digest(mined, now=5_000, days=7)["groups"][0]["rule"] == "buffered_send"
 
 
+_BUFFERED = {"error": "session is busy, message buffered"}
+
+
+def _claude_native_items(tmp_path: Path, content: Any) -> list[Any]:
+    """Items the real transcript parser makes of one Omnigent tool call and its result."""
+    call = {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "mcp__omnigent__sys_session_send",
+        "input": {"session_id": "s-9"},
+    }
+    result = {"type": "tool_result", "tool_use_id": "toolu_1", "content": content}
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        "".join(
+            json.dumps({"type": role, "uuid": role, "message": {"role": role, "content": [block]}})
+            + "\n"
+            for role, block in (("assistant", call), ("user", result))
+        ),
+        encoding="utf-8",
+    )
+    _cursor, _response, items = read_transcript_items_since(transcript, 0, agent_name="claude")
+    return [(item.item_type, item.data) for item in items]
+
+
+def _claude_sdk_items(tmp_path: Path, content: Any) -> list[Any]:
+    """The same call as the SDK's executor adapter stores it."""
+    del tmp_path
+    done = ToolCallComplete(
+        name="mcp__omnigent__sys_session_send", status=ToolCallStatus.ERROR, result=content
+    )
+    name = _executor_adapter._strip_mcp_tool_prefix(done.name)
+    output = _executor_adapter._serialize_tool_result(done)
+    return [
+        ("function_call", {"call_id": "c1", "name": name, "arguments": "{}"}),
+        ("function_call_output", {"call_id": "c1", "output": output}),
+    ]
+
+
+@pytest.mark.parametrize("stored_by", [_claude_native_items, _claude_sdk_items])
+@pytest.mark.parametrize(
+    "content",
+    [
+        json.dumps(_BUFFERED),
+        [{"type": "text", "text": json.dumps(_BUFFERED)}],
+        [{"type": "text", "text": json.dumps({"result": json.dumps(_BUFFERED)})}],
+    ],
+    ids=["string", "text-block", "result-envelope"],
+)
+def test_sys_tool_errors_of_both_claude_harnesses_are_mined(
+    tmp_path: Path, stored_by: Callable[[Path, Any], list[Any]], content: Any
+) -> None:
+    """AC-5: claude-native stores the MCP name and text blocks, claude-sdk the bare name."""
+    items: dict[tuple[str, str], list[Any]] = {}
+    for item_type, data in stored_by(tmp_path, content):
+        items.setdefault(("s-1", item_type), []).append(_item(4_000, **data))
+    store = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=5_000, agent_id="a-1")], items=items
+    )
+
+    (signal,) = mine_sys_tool_errors(store, _OWNER, since=1_000)
+
+    assert signal.tool == "sys_session_send"
+    assert signal.error_template == "session is busy, message buffered"
+
+
+@pytest.mark.parametrize(
+    "output", ["", "not json", "[]", '{"result": "ok"}', '{"error": null}', "[" * 50_000, "7"]
+)
+def test_other_tool_outputs_are_no_errors(output: str) -> None:
+    assert digest_module._error_text(output) is None
+
+
+def test_only_sys_tools_omnigent_ships_count() -> None:
+    assert sys_tool_name("mcp__omnigent__sys_session_send") == "sys_session_send"
+    assert sys_tool_name("sys_terminal_launch") == "sys_terminal_launch"
+    for other in ("sys_acme_payroll_sam", "mcp__acme__sys_session_send", "web_search", None):
+        assert sys_tool_name(other) is None
+
+
 class _FakeInbox:
     def __init__(self) -> None:
         self.items: list[Any] = []
@@ -490,6 +576,36 @@ def test_failed_delivery_is_retried_and_a_period_is_claimed_once(db_uri: str) ->
     assert len(inbox.items) == 1
     assert store.claim_delivery(_OWNER, "2026-W50", 6_000) is not None
     assert store.claim_delivery(_OWNER, "2026-W50", 6_001) is None
+
+
+def test_turning_the_flag_off_ends_a_running_pass(db_uri: str) -> None:
+    """The flag is read again before each owner and target; the claimed week is given back."""
+    store = McpSignalStore(db_uri)
+    store.record(replace(_SIGNAL, created_at=1_000))
+    store.record(replace(_SIGNAL, owner_key="second@example.com", created_at=1_000))
+    conversations = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=1_000, agent_id="a-1")]
+    )
+    inbox = _FakeInbox()
+    targets = DeliveryTargets(inbox_item_store=inbox, inbox_available=lambda: True)
+
+    for checks_passed in range(3):
+        answers = iter([True] * checks_passed)
+        delivered = deliver_due_digests(
+            store,
+            conversations,
+            targets,
+            now=2_000,
+            enabled=lambda: next(answers, False),  # noqa: B023
+        )
+        assert (delivered, inbox.items) == ([], [])
+        assert store.last_delivery(_OWNER) is None
+
+    answers = iter([True] * 3)
+    assert deliver_due_digests(
+        store, conversations, targets, now=2_000, enabled=lambda: next(answers, False)
+    ) == [_OWNER]
+    assert store.last_delivery("second@example.com") is None
 
 
 def test_bots_without_an_owner_get_no_delivery(db_uri: str) -> None:

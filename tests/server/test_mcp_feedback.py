@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -265,6 +266,28 @@ async def test_ac4_dry_run_without_confirm_becomes_a_signal(
     )
 
 
+async def test_ac4_every_unconfirmed_dry_run_is_stored_and_a_digest_shows_the_last(
+    feedback_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A repeated dry run must not replace an expired one before that is stored."""
+    ensure_live_user(db_uri, JENS)
+    clock = {"now": 1_000_000.0}
+    monkeypatch.setattr(mcp_feedback.time, "time", lambda: clock["now"])
+    for _ in range(5):
+        await tools_call(feedback_client, "interrupt_turn", {"session_id": "conv_1"}, user=JENS)
+        clock["now"] += 3_600
+    assert [row.kind for row in _rows(db_uri)] == [KIND_DRY_RUN_ONLY] * 4
+
+    called = await tools_call(feedback_client, "feedback_digest", {}, user=JENS)
+    (group,) = result_json(tool_result(called))["groups"]
+    assert (group["tool"], group["count"]) == ("interrupt_turn", 5)
+
+    await tools_call(feedback_client, "interrupt_turn", {"session_id": "conv_1"}, user=JENS)
+    clock["now"] += 3_600
+    route = await feedback_client.get("/v1/mcp-feedback/digest", headers=headers_for(JENS))
+    assert route.json()["groups"][0]["count"] == 6
+
+
 async def test_ac6_digest_tool_and_route_show_the_owner_top_groups(
     feedback_client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -306,7 +329,13 @@ async def test_ac7_no_stored_field_holds_secrets_or_argument_values(
         "email": "someone.private@example.com",
         "path": "/Users/someone/private/notes.txt",
         "title": "MY-PRIVATE-TITLE",
+        "windows": r"C:\Users\someone\payroll.xlsx",
+        "home": "~/payroll.txt",
+        "relative": "reports/q3/payroll.csv",
+        "aws": "AKIAIOSFODNN7EXAMPLE",
+        "gitlab": "glpat-abcdefghij1234567890",
     }
+    more = " and ".join(list(planted.values())[5:])
     await tools_call(
         feedback_client,
         "interrupt_turn",
@@ -324,9 +353,10 @@ async def test_ac7_no_stored_field_holds_secrets_or_argument_values(
         "send_feedback",
         {
             "tool": planted["email"],
-            "tried": f"Authorization: Bearer {planted['token']} at {planted['path']}",
-            "happened": f"api_key={planted['key']} mailed {planted['email']}",
-            "suggestion": planted["path"],
+            "tried": f"Authorization: Bearer {planted['token']} at {planted['path']} {more}",
+            "happened": f"api_key={planted['key']} mailed {planted['email']} {more}",
+            "suggestion": f"{planted['path']} {more}",
+            "intent": more,
         },
         user=JENS,
     )
@@ -392,6 +422,9 @@ async def test_ac6_a_bot_digest_shows_only_that_bot(
         ("made_up_tool", "general"),
         ("create_session", "create_session"),
         ("sys_session_send", "sys_session_send"),
+        ("mcp__omnigent__sys_session_send", "sys_session_send"),
+        ("sys_acme_payroll_sam", "general"),
+        ("mcp__acme__sys_session_send", "general"),
     ],
 )
 async def test_ac7_send_feedback_stores_only_known_tool_names(
@@ -416,6 +449,20 @@ async def test_ac2_intent_must_be_a_short_string(
     result = tool_result(called)
     assert result.get("isError") is True
     assert "intent must be a string" in json.dumps(result)
+
+
+async def test_ac2_a_huge_refused_intent_does_not_block_the_server(
+    feedback_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The refused call is still recorded, and its text may not cost quadratic time."""
+    ensure_live_user(db_uri, JENS)
+    started = time.perf_counter()
+    called = await tools_call(feedback_client, "health", {"intent": "a." * 200_000}, user=JENS)
+    assert time.perf_counter() - started < 5
+    assert "intent must be a string" in json.dumps(tool_result(called))
+    (row,) = _rows(db_uri)
+    assert (row.kind, row.error_code) == (KIND_CALL_ERROR, "invalid_arguments")
+    assert row.intent is None
 
 
 async def test_ac3_an_unknown_tool_is_recorded_without_its_name(

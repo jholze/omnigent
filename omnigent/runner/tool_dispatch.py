@@ -1249,6 +1249,11 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     return tool_name in _ALL_LOCAL_TOOLS
 
 
+def builtin_sys_tool_names() -> frozenset[str]:
+    """Names of the ``sys_*`` tools Omnigent ships, whatever a session's spec grants."""
+    return frozenset(name for name in _ALL_LOCAL_TOOLS if name.startswith("sys_"))
+
+
 # Granted tool names per live AgentSpec, effective harness, and routing answer,
 # keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
 # guards against id reuse after the spec is garbage-collected. The routing answer

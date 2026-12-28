@@ -25,18 +25,19 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import deployment_gate_enabled
 from omnigent.server.mcp_feedback import (
-    SYS_TOOL,
     TEMPLATE_MAX_CHARS,
-    dry_run_tracker,
     feedback_enabled,
     fingerprint,
-    scrub_text,
+    flush_dry_runs,
+    sys_tool_name,
 )
+from omnigent.server.mcp_feedback_scrub import scrub_text
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
     KIND_DIGEST_DELIVERED,
     KIND_DRY_RUN_ONLY,
     KIND_FEEDBACK,
+    PART_SPACE,
     SOURCE_SYS_TOOL,
     McpSignal,
     McpSignalStore,
@@ -260,13 +261,32 @@ def _call_arguments(data: Any) -> list[Any]:
     return list(parsed.values()) if isinstance(parsed, dict) else []
 
 
-def _error_text(output: str) -> str | None:
-    try:
-        payload = json.loads(output)
-    except (TypeError, ValueError):
-        return None
-    if isinstance(payload, dict) and isinstance(payload.get("error"), str):
-        return payload["error"]
+def _error_text(output: Any) -> str | None:
+    """The message of an ``{"error": ...}`` tool output, in any form a harness stores it.
+
+    claude-sdk stores the JSON itself, claude-native the MCP text blocks around it; a
+    result may also sit in a ``{"result": ...}`` envelope.
+    """
+    payload = output
+    for _layer in range(4):
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except (ValueError, RecursionError):
+                return None
+        if isinstance(payload, list):
+            texts = [
+                block["text"]
+                for block in payload
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            ]
+            payload = texts[0] if len(texts) == 1 else None
+        elif isinstance(payload, dict):
+            if isinstance(payload.get("error"), str):
+                return payload["error"]
+            payload = payload["result"] if set(payload) == {"result"} else None
+        else:
+            return None
     return None
 
 
@@ -275,6 +295,8 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
     owner's sessions updated at or after *since*. Reads at most
     :data:`SESSIONS_MINED` sessions and :data:`ITEMS_PER_SESSION` items of each type.
     """
+    from omnigent.runner.tool_dispatch import builtin_sys_tool_names
+
     page = conversation_store.list_conversations(
         limit=SESSIONS_MINED, kind=None, owned_by=owner_key, sort_by="updated_at"
     )
@@ -286,9 +308,9 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
             conversation.id, limit=ITEMS_PER_SESSION, order="desc", type="function_call"
         )
         names = {
-            item.data.call_id: (item.data.name, _call_arguments(item.data))
+            item.data.call_id: (name, _call_arguments(item.data))
             for item in calls.data
-            if SYS_TOOL.match(str(getattr(item.data, "name", "")))
+            if (name := sys_tool_name(getattr(item.data, "name", None))) is not None
         }
         if not names:
             continue
@@ -301,7 +323,12 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
             if call is None or error is None or item.created_at < since:
                 continue
             tool, arguments = call
-            template = scrub_text(error, TEMPLATE_MAX_CHARS, argument_values=arguments)
+            template = scrub_text(
+                error,
+                TEMPLATE_MAX_CHARS,
+                argument_values=arguments,
+                known_names=builtin_sys_tool_names(),
+            )
             signals.append(
                 McpSignal(
                     kind=KIND_CALL_ERROR,
@@ -465,6 +492,26 @@ def _deliver_space(
     return True
 
 
+def _deliver_space_once(
+    store: McpSignalStore,
+    targets: DeliveryTargets,
+    owner_key: str,
+    digest: dict[str, Any],
+    period: str,
+) -> bool | None:
+    """:func:`_deliver_space`, unless an earlier try this *period* already published.
+
+    A pass is retried until every target succeeds; without this, each retry for a
+    failing Inbox would add another revision.
+    """
+    if store.has_delivery(owner_key, period, PART_SPACE):
+        return True
+    space = _deliver_space(targets, owner_key, digest)
+    if space:
+        store.claim_delivery(owner_key, period, digest["generated_at"], part=PART_SPACE)
+    return space
+
+
 def _deliver_inbox(
     targets: DeliveryTargets,
     owner_key: str,
@@ -528,9 +575,12 @@ def deliver_due_digests(
     *,
     now: int | None = None,
     owners: Sequence[str] | None = None,
+    enabled: Callable[[], bool] = lambda: True,
 ) -> list[str]:
     """Prune old rows and deliver each owner's digest when the last one is a week old.
 
+    :param enabled: The live feature flag, read before each owner and each target;
+        turning it off ends the pass.
     :returns: Owners whose digest was delivered.
     """
     stamp = int(time.time()) if now is None else now
@@ -541,6 +591,8 @@ def deliver_due_digests(
     for owner_key in (
         owners if owners is not None else store.owners_since(stamp - DELIVERY_INTERVAL_S)
     ):
+        if not enabled():
+            break
         if owner_key.startswith("agent:"):
             continue  # a bot without an owner has no Space or Inbox
         last = store.last_delivery(owner_key)
@@ -553,11 +605,17 @@ def deliver_due_digests(
         marker_id = store.claim_delivery(owner_key, period, stamp)
         if marker_id is None:
             continue  # another process delivered this period
+        if not enabled():
+            store.release_delivery(marker_id)
+            break
         try:
-            space = _deliver_space(targets, owner_key, digest)
+            space = _deliver_space_once(store, targets, owner_key, digest, period)
         except Exception:  # try the Inbox anyway and retry next pass
             _logger.warning("mcp feedback: Space delivery failed", exc_info=True)
             space = False
+        if not enabled():
+            store.release_delivery(marker_id)
+            break
         try:
             inbox = _deliver_inbox(
                 targets, owner_key, digest, _inbox_credit(conversation_store, owner_key)
@@ -566,7 +624,7 @@ def deliver_due_digests(
             _logger.warning("mcp feedback: Inbox delivery failed", exc_info=True)
             inbox = False
         if space is False or inbox is False or not (space or inbox):
-            # Retry next pass; a repeated Inbox card for the week is deduplicated.
+            # Retry next pass; neither target gets the same week twice.
             store.release_delivery(marker_id)
             continue
         delivered.append(owner_key)
@@ -592,9 +650,14 @@ def maybe_deliver_digests(app_state: Any, *, now: float | None = None) -> asynci
 
     async def run() -> None:
         try:
-            for signal in dry_run_tracker(app_state).expired(int(time.time())):
-                await asyncio.to_thread(store.record, signal)
-            await asyncio.to_thread(deliver_due_digests, store, conversation_store, targets)
+            await flush_dry_runs(app_state)
+            await asyncio.to_thread(
+                deliver_due_digests,
+                store,
+                conversation_store,
+                targets,
+                enabled=lambda: feedback_enabled(app_state),
+            )
         except Exception:  # a failed pass retries on the next check
             _logger.warning("mcp feedback: delivery pass failed", exc_info=True)
 
@@ -623,6 +686,7 @@ def create_mcp_feedback_router(auth_provider: Any) -> APIRouter:
         owner = request.scope.get("mcp_owner_id")
         account = request.scope.get("mcp_account_id")
         is_bot = isinstance(owner, str) and bool(owner)
+        await flush_dry_runs(state)
         return await asyncio.to_thread(
             owner_digest,
             state.mcp_signal_store,

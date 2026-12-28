@@ -64,6 +64,7 @@ from omnigent.server.mcp_feedback import (
     digest_days,
     feedback_enabled,
     feedback_tool_definitions,
+    flush_dry_runs,
     observe_call,
     send_feedback,
     with_intent,
@@ -1889,6 +1890,7 @@ async def _perform_call(
         if feedback_on and error_code != "cancelled" and not read_only_requested(request):
             tool = name if isinstance(name, str) else ""
             try:
+                declared = _declared_tool_properties(feedback=True)
                 await observe_call(
                     request.app.state,
                     _signal_caller(agent, user_id, account_id, owner_id),
@@ -1900,7 +1902,8 @@ async def _perform_call(
                     error_message=failure,
                     confirm=confirm,
                     read_only=scope_name is not None and is_read_only(scope_name),
-                    declared_args=_declared_tool_properties(feedback=True).get(tool),
+                    declared_args=declared.get(tool),
+                    known_names=frozenset(declared).union(*declared.values()),
                 )
                 maybe_deliver_digests(request.app.state)
             except Exception:  # best effort; it must not replace the tool result
@@ -2594,6 +2597,7 @@ async def _call_feedback_tool(
     caller = _signal_caller(agent, user_id, *_agent_identity(request, agent, user_id))
     state = request.app.state
     if name == FEEDBACK_DIGEST:
+        await flush_dry_runs(state)
         return await asyncio.to_thread(
             owner_digest,
             state.mcp_signal_store,

@@ -8,6 +8,7 @@ from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
     KIND_DIGEST_DELIVERED,
     KIND_FEEDBACK,
+    PART_SPACE,
     SOURCE_MCP_HTTP,
     SOURCE_SERVER,
     McpSignal,
@@ -61,12 +62,14 @@ def test_last_delivery_and_prune(db_uri: str) -> None:
     store = McpSignalStore(db_uri)
     assert store.last_delivery("owner@example.com") is None
     store.record(_BASE)
-    store.record(
-        replace(_BASE, kind=KIND_DIGEST_DELIVERED, source=SOURCE_SERVER, created_at=7_000)
-    )
+    assert store.claim_delivery("owner@example.com", "2026-W50", 7_000) is not None
+    # One finished target is not yet a delivery.
+    assert not store.has_delivery("owner@example.com", "2026-W51", PART_SPACE)
+    store.claim_delivery("owner@example.com", "2026-W51", 7_500, part=PART_SPACE)
+    assert store.has_delivery("owner@example.com", "2026-W51", PART_SPACE)
     store.record(replace(_BASE, created_at=9_000))
 
     assert store.last_delivery("owner@example.com") == 7_000
-    assert store.prune(8_000) == 2
+    assert store.prune(8_000) == 3
     assert [row.created_at for row in store.list_since("owner@example.com", 0)] == [9_000]
     assert store.last_delivery("owner@example.com") is None

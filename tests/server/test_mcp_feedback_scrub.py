@@ -1,0 +1,120 @@
+"""Redaction of MCP feedback text: what must never be stored, and how long it may take."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from omnigent.server.mcp_feedback_scrub import SCRUB_INPUT_MAX_CHARS, scrub_text
+
+
+@pytest.mark.parametrize(
+    ("raw", "scrubbed"),
+    [
+        (r"C:\Users\sam\Documents\payroll.xlsx", "<path>"),
+        (r"C:\Users\Sam Doe\Documents\pay roll.xlsx", "<path>"),
+        (r"\\server\share\payroll", "<path>"),
+        ("open ~/payroll.txt now", "open <path> now"),
+        ("reports/q3/payroll.csv", "<path>"),
+        ("see /secret.txt.", "see <path>."),
+        ("at /home/sam/My Documents/pay roll.xlsx failed", "at <path> failed"),
+        ("folder /home/sam/My Documents is gone", "folder <path> is gone"),
+        (r"/home/sam/pay\ roll is gone", "<path> is gone"),
+        ("'/home/sam/pay roll' is gone", "'<path>' is gone"),
+        ("wrote /tmp/a.txt and sent it", "wrote <path> and sent it"),
+        ("GET https://example.com/t/s3cr3t/x failed", "GET <url> failed"),
+        ("AKIAIOSFODNN7EXAMPLE", "<token>"),
+        ("glpat-abcdefghij1234567890", "<token>"),
+        ("npm_abcdefghijklmnopqrstuvwxyz0123456789", "<token>"),
+        ("use abcdefghij0123456789 here", "use <token> here"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nabc\ndef", "<token>"),
+        ("mail sam%40example.com", "mail <email>"),
+        ("create_session started no turn in 12 tries", None),
+    ],
+)
+def test_paths_tokens_and_addresses_are_replaced_in_any_text(
+    raw: str, scrubbed: str | None
+) -> None:
+    assert scrub_text(raw, 300) == (raw if scrubbed is None else scrubbed)
+
+
+@pytest.mark.parametrize("unit", ["a.", "a-", "a/", "a@", "a%40", "/a A ", "'a", "token ", "aA1"])
+def test_a_huge_text_costs_no_more_than_the_input_cap(unit: str) -> None:
+    """Quadratic patterns needed minutes for this; the limit leaves room for a busy machine."""
+    huge = unit * 500_000
+    started = time.perf_counter()
+    scrubbed = scrub_text(huge, 200, argument_values=[huge])
+    assert time.perf_counter() - started < 2
+    assert scrubbed is None or len(scrubbed) <= 200
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "glpat-abcdefghij1234567890",
+        "sam.doe@example.com",
+        "password='correct horse battery staple'",
+        "/home/sam/pay roll/final list.xlsx",
+        "https://example.com/t/s3cr3t",
+    ],
+)
+def test_a_secret_split_by_the_input_cap_is_still_removed(secret: str) -> None:
+    for visible in range(1, len(secret)):
+        filler = "https://example.com/x " * SCRUB_INPUT_MAX_CHARS
+        text = filler[: SCRUB_INPUT_MAX_CHARS - visible - 1] + " " + secret + " tail" * 50
+        # The filler shrinks a lot, so the cut position is well inside the stored length.
+        scrubbed = scrub_text(text, SCRUB_INPUT_MAX_CHARS) or ""
+        words = set(scrubbed.replace("<url>", "").replace("…", "").split())
+        assert words <= {"<path>", "http", "https:", "h", "ht", "htt", "https"}, (visible, words)
+
+
+def test_an_argument_value_split_by_the_input_cap_is_still_removed() -> None:
+    title = "Quarterly bonus plan for the whole sales team " * 3
+    for visible in (5, 20, 31, 32, 33, 60, 100):
+        text = "ok " * SCRUB_INPUT_MAX_CHARS
+        text = text[: SCRUB_INPUT_MAX_CHARS - visible] + title + "tail " * 50
+        scrubbed = scrub_text(text, SCRUB_INPUT_MAX_CHARS, argument_values=[title]) or ""
+        assert set(scrubbed.split()) <= {"ok", "o", "<value>", "ok<value>", "o<value>"}
+
+
+def test_argument_values_are_replaced_in_every_form() -> None:
+    arguments = [
+        "  Alpha Plan ",
+        {"Beta Key": [42, 3.5, "x"]},
+        "M\u00fcller & Co",
+        'say "hi"\nnow',
+        True,
+        None,
+    ]
+    message = (
+        "Alpha Plan, Beta Key, 42 of 1420, 3.5, x in max, M%C3%BCller%20%26%20Co, "
+        'M\\u00fcller & Co, say \\"hi\\"\\nnow, True'
+    )
+    assert scrub_text(message, 300, argument_values=arguments) == (
+        "<value>, <value>, <value> of 1420, <value>, <value> in max, <value>, <value>, "
+        "<value>, True"
+    )
+
+
+def test_a_value_cut_short_by_the_message_is_replaced() -> None:
+    title = "Quarterly bonus plan for the whole sales team"
+    assert scrub_text(f"bad title {title[:40]}...", 300, argument_values=[title]) == (
+        "bad title <value>..."
+    )
+
+
+def test_a_short_value_does_not_damage_public_names() -> None:
+    known = {"session_files_read", "session_id"}
+    message = "session_files_read: read failed, session_id is required"
+    assert scrub_text(message, 300, argument_values=["read", "session"], known_names=known) == (
+        "session_files_read: <value> failed, session_id is required"
+    )
+
+
+def test_too_many_argument_values_drop_the_message() -> None:
+    assert scrub_text("bad item 7", 300, argument_values=[list(range(100_000))]) is None
+
+
+def test_lone_surrogates_do_not_break_storing() -> None:
+    assert scrub_text("bad \ud800 text", 300, argument_values=["\udfff"]) == "bad <value> text"

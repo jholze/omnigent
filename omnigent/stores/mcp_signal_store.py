@@ -26,6 +26,10 @@ KIND_FEEDBACK = "feedback"
 KIND_DIGEST_DELIVERED = "digest_delivered"
 SIGNAL_KINDS = (KIND_CALL_ERROR, KIND_DRY_RUN_ONLY, KIND_FEEDBACK)
 
+# ``tool`` of a delivery marker: the whole digest, or one target that is already done.
+PART_ALL = "-"
+PART_SPACE = "space"
+
 SOURCE_MCP_HTTP = "mcp_http"
 SOURCE_SYS_TOOL = "sys_tool"
 SOURCE_SERVER = "server"
@@ -139,26 +143,37 @@ class McpSignalStore:
                     SqlMcpToolSignal.workspace_id == current_workspace_id(),
                     SqlMcpToolSignal.owner_key == owner_key,
                     SqlMcpToolSignal.kind == KIND_DIGEST_DELIVERED,
+                    SqlMcpToolSignal.tool == PART_ALL,
                 )
             ).scalar_one_or_none()
 
-    def claim_delivery(self, owner_key: str, period: str, now: int) -> str | None:
+    def has_delivery(self, owner_key: str, period: str, part: str) -> bool:
+        """Whether *part* of the digest for *period* is marked as delivered."""
+        with self._session("get_mcp_digest_delivery_part") as session:
+            row = session.get(
+                SqlMcpToolSignal,
+                (current_workspace_id(), _marker_id(owner_key, period, part)),
+            )
+            return row is not None
+
+    def claim_delivery(
+        self, owner_key: str, period: str, now: int, *, part: str = PART_ALL
+    ) -> str | None:
         """Insert the delivery marker for *owner_key* and *period* (e.g. ``2026-W50``).
 
         The id is derived from both, so only one process wins a period; the loser gets
         ``None``. Call :meth:`release_delivery` when the delivery then fails.
+
+        :param part: One target only; such a marker does not count as the delivery.
         """
-        marker_id = uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"omnigent:mcp-digest:{current_workspace_id()}:{owner_key}:{period}",
-        ).hex
+        marker_id = _marker_id(owner_key, period, part)
         try:
             self.record(
                 McpSignal(
                     id=marker_id,
                     kind=KIND_DIGEST_DELIVERED,
                     source=SOURCE_SERVER,
-                    tool="-",
+                    tool=part,
                     principal_kind="server",
                     owner_key=owner_key,
                     fingerprint=period,
@@ -195,6 +210,14 @@ class McpSignalStore:
             return int(getattr(result, "rowcount", 0) or 0)
 
         return run_write_transaction(self._session, "prune_mcp_signals", _write)
+
+
+def _marker_id(owner_key: str, period: str, part: str) -> str:
+    suffix = "" if part == PART_ALL else f":{part}"
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL,
+        f"omnigent:mcp-digest:{current_workspace_id()}:{owner_key}:{period}{suffix}",
+    ).hex
 
 
 def _to_row(signal: McpSignal, signal_id: str) -> SqlMcpToolSignal:

@@ -18,13 +18,12 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
-from urllib.parse import quote
 
-from omnigent.process_logging import redact_log_text
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
+from omnigent.server.mcp_feedback_scrub import scrub_text
 from omnigent.server.mcp_tool_meta import annotate_tools
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
@@ -57,26 +56,10 @@ _INTENT_PROPERTY = {
     "description": "Optional: why you call this, in one line.",
 }
 
-# Normalizers run after the shared secret redaction; order matters (URLs before paths).
-_OGC_TOKEN = re.compile(r"\bogc_[A-Za-z0-9_-]+")
-_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
-_URL = re.compile(r"\bhttps?://[^\s\"'<>]+")
-_UUID = re.compile(
-    r"\b[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}\b"
-)
-_HEX_ID = re.compile(r"\b[0-9a-fA-F]{16,}\b")
-_PREFIXED_ID = re.compile(r"\b(?:conv|sess|call|resp|msg|item|run|task)_[A-Za-z0-9]{6,}\b")
-_ABS_PATH = re.compile(r"(?<![\w.:/])(?:~|/)(?:[\w.@+-]+/)+[\w.@+-]*")
-_LONG_NUMBER = re.compile(r"\b\d{5,}\b")
-_WHITESPACE = re.compile(r"\s+")
-# Only for error messages: they may quote an argument value back.
-_QUOTED = re.compile(r"'[^'\n]{1,200}'|\"[^\"\n]{1,200}\"|`[^`\n]{1,200}`")
-_WINDOWS_PATH = re.compile(r"\b[A-Za-z]:\\[^\s\"']+")
-_RELATIVE_PATH = re.compile(r"(?<![\w<])(?:\.{1,2}/|[\w.-]+/)[\w./-]*[\w-]")
-SYS_TOOL = re.compile(r"^sys_[a-z][a-z_]{1,59}$")
 _SESSION_ID = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$")
 UNKNOWN_TOOL = "<unknown_tool>"
 UNKNOWN_ARG = "<unknown>"
+_OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
 
 
 def feedback_enabled(app_state: Any) -> bool:
@@ -88,63 +71,6 @@ def feedback_enabled(app_state: Any) -> bool:
     if enabled is None:
         return False
     return deployment_gate_enabled(lambda: enabled(Feature.MCP_FEEDBACK), "mcp_feedback")
-
-
-def scrub_text(
-    value: Any, max_chars: int, *, argument_values: Iterable[Any] | None = None
-) -> str | None:
-    """Redact secrets, replace ids, emails, URLs, paths and long numbers, and cap length.
-
-    :param value: Free text from an agent or an error message; non-strings give ``None``.
-    :param max_chars: Length cap after normalizing, e.g. ``300``.
-    :param argument_values: For an error message: the call's argument values. Each one,
-        and every quoted or relative-path fragment, becomes ``<value>``/``<path>``.
-    :returns: The scrubbed text, or ``None`` when nothing is left.
-    """
-    if not isinstance(value, str):
-        return None
-    text = value
-    if argument_values is not None:
-        echoed = _strings(argument_values)
-        # A route path in the message holds the value percent-encoded.
-        echoed |= {quote(argument, safe="") for argument in echoed}
-        for argument in sorted(echoed, key=len, reverse=True):
-            text = text.replace(argument, "<value>")
-        text = _QUOTED.sub("<value>", text)
-        text = _WINDOWS_PATH.sub("<path>", text)
-        text = _RELATIVE_PATH.sub("<path>", text)
-    text = redact_log_text(text, include_whitespace_credentials=True)
-    text = _OGC_TOKEN.sub("<token>", text)
-    text = _EMAIL.sub("<email>", text)
-    text = _URL.sub(_scrub_url, text)
-    text = _UUID.sub("<id>", text)
-    text = _PREFIXED_ID.sub("<id>", text)
-    text = _HEX_ID.sub("<id>", text)
-    text = _ABS_PATH.sub("<path>", text)
-    text = _LONG_NUMBER.sub("<n>", text)
-    text = _WHITESPACE.sub(" ", text).strip()
-    if not text:
-        return None
-    return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
-
-
-def _strings(values: Iterable[Any]) -> set[str]:
-    """String leaves of argument values that are long enough to recognize in a message."""
-    found: set[str] = set()
-    for value in values:
-        if isinstance(value, str) and len(value) >= 3:
-            found.add(value)
-        elif isinstance(value, Mapping):
-            found |= _strings(value.values())
-        elif isinstance(value, list | tuple):
-            found |= _strings(value)
-    return found
-
-
-def _scrub_url(match: re.Match[str]) -> str:
-    # Keep scheme, host and path shape; queries and fragments often carry tokens.
-    url = match.group(0).split("?", 1)[0].split("#", 1)[0]
-    return _UUID.sub("<id>", url)
 
 
 def argument_names(args: Mapping[str, Any], declared: frozenset[str] | None = None) -> str | None:
@@ -173,6 +99,20 @@ def _known_name(name: str, declared: frozenset[str] | None) -> bool:
 def safe_tool_name(name: str, declared: frozenset[str] | None) -> str:
     """*name* when the server declares that tool, else ``<unknown_tool>``."""
     return name[:64] if declared is not None else UNKNOWN_TOOL
+
+
+def sys_tool_name(name: Any) -> str | None:
+    """The bare name when *name* is an in-session ``sys_*`` tool Omnigent ships, else ``None``.
+
+    claude-native sessions store ``mcp__omnigent__sys_session_send``, claude-sdk ones the
+    bare name. The first call imports the runner's tool list, so call it off the loop.
+    """
+    from omnigent.runner.tool_dispatch import builtin_sys_tool_names
+
+    if not isinstance(name, str):
+        return None
+    bare = name.removeprefix(_OMNIGENT_MCP_PREFIX)
+    return bare if bare in builtin_sys_tool_names() else None
 
 
 def fingerprint(*parts: str | None) -> str:
@@ -357,6 +297,13 @@ def dry_run_tracker(app_state: Any) -> DryRunTracker:
     return tracker
 
 
+async def flush_dry_runs(app_state: Any, *, now: int | None = None) -> None:
+    """Store the dry runs whose time to confirm has passed, so a digest includes them."""
+    stamp = int(time.time()) if now is None else now
+    for signal in dry_run_tracker(app_state).expired(stamp):
+        await asyncio.to_thread(app_state.mcp_signal_store.record, signal)
+
+
 async def observe_call(
     app_state: Any,
     caller: SignalCaller,
@@ -369,6 +316,7 @@ async def observe_call(
     error_message: str | None,
     confirm: bool,
     declared_args: frozenset[str] | None,
+    known_names: Collection[str] = frozenset(),
     read_only: bool = False,
     now: int | None = None,
 ) -> None:
@@ -376,10 +324,11 @@ async def observe_call(
 
     A failed call writes a ``call_error`` row; a successful write-tool dry run
     waits in the tracker; any ``confirm:true`` call clears it. Expired dry runs
-    are written as ``dry_run_only`` rows on every pass.
+    are written as ``dry_run_only`` rows first, before a new dry run replaces them.
 
     :param declared_args: The tool's declared argument names; ``None`` for a tool
         the server does not declare, whose agent-chosen name is not stored.
+    :param known_names: Public tool and argument names an error message may keep.
     :param read_only: Whether the call can never write, e.g. the ``list`` action of a
         hidden alias that also declares ``confirm``; it is then no dry run.
     """
@@ -387,10 +336,10 @@ async def observe_call(
         store: McpSignalStore = app_state.mcp_signal_store
         stamp = int(time.time()) if now is None else now
         tracker = dry_run_tracker(app_state)
+        await flush_dry_runs(app_state, now=stamp)
         write_tool = not read_only and declared_args is not None and "confirm" in declared_args
         if write_tool and confirm:
             tracker.confirm(caller, tool, stamp)
-        rows: list[McpSignal] = []
         # The caller chose these words, so an error message may not carry them either.
         chosen_names = [key for key in args if not _known_name(key, declared_args)]
         if declared_args is None:
@@ -411,19 +360,23 @@ async def observe_call(
         )
         if outcome == "error":
             values = [*args.values(), *chosen_names]
-            template = scrub_text(error_message, TEMPLATE_MAX_CHARS, argument_values=values)
+            template = scrub_text(
+                error_message,
+                TEMPLATE_MAX_CHARS,
+                argument_values=values,
+                known_names=known_names,
+            )
             group = fingerprint(tool, error_code, template)
             if write_throttle(app_state).allow(
                 (caller.owner_key, caller.account_id, group), stamp
             ):
-                rows.append(
-                    replace(
-                        base,
-                        error_code=(error_code or "error")[:64],
-                        error_template=template,
-                        fingerprint=group,
-                    )
+                row = replace(
+                    base,
+                    error_code=(error_code or "error")[:64],
+                    error_template=template,
+                    fingerprint=group,
                 )
+                await asyncio.to_thread(store.record, row)
         elif write_tool and not confirm:
             tracker.note(
                 caller,
@@ -435,9 +388,7 @@ async def observe_call(
                     fingerprint=fingerprint(tool, "dry_run_only", None),
                 ),
             )
-        rows.extend(tracker.expired(stamp))
-        for row in rows:
-            await asyncio.to_thread(store.record, row)
+            await flush_dry_runs(app_state, now=stamp)  # the oldest, if over the cap
     except Exception:  # a signal must never change the tool result
         _logger.warning("mcp feedback: recording a signal failed", exc_info=True)
 
@@ -480,15 +431,17 @@ async def send_feedback(
     :param session_readable: Whether the caller may read ``args["session_id"]``;
         an unreadable session id is dropped, not refused.
     :param known_tools: ``/mcp`` tool names; ``tool`` is stored only if it is one of
-        them or an in-session ``sys_*`` name, else as ``general``.
+        them or a ``sys_*`` tool that sessions have, else as ``general``.
     :raises ToolFailure: ``invalid_arguments`` on missing or oversized fields,
         ``rate_limited`` past :data:`FEEDBACK_PER_DAY`.
     """
     from omnigent.server.mcp_endpoint import ToolFailure
 
-    raw_tool = _required_text(args, "tool").strip()
-    known = raw_tool in known_tools or bool(SYS_TOOL.match(raw_tool))
-    tool = raw_tool if known else "general"
+    raw_tool = _required_text(args, "tool").strip().removeprefix(_OMNIGENT_MCP_PREFIX)
+    if raw_tool in known_tools:
+        tool = raw_tool
+    else:
+        tool = await asyncio.to_thread(sys_tool_name, raw_tool) or "general"
     tried = _required_text(args, "tried")
     happened = _required_text(args, "happened")
     suggestion = args.get("suggestion")
