@@ -21,7 +21,7 @@ import pytest
 import pytest_asyncio
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server import bot_push, project_provisioning
+from omnigent.server import bot_push, delegated_callbacks, project_provisioning
 from omnigent.server.agent_account_tokens import decrypt_callback_auth
 from omnigent.server.delegated_callbacks import delegated_callback
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
@@ -513,6 +513,79 @@ async def test_ac_pv_03_a_callback_is_not_stored_without_its_audit_row(
 
     assert not (await stage.register("coder", project_id, 9510, token=stage.token("lead"))).ok
     assert stage.push_account("coder").webhook_url == ""
+
+
+async def test_ac_pv_03_a_failed_second_check_keeps_no_callback(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    real = project_provisioning.ProvisioningService._registrable
+    checks = 0
+
+    def second_fails(self: Any, *args: Any) -> Any:
+        nonlocal checks
+        checks += 1
+        if checks == 2:
+            raise OmnigentError("database is locked", code=ErrorCode.INTERNAL_ERROR)
+        return real(self, *args)
+
+    monkeypatch.setattr(project_provisioning.ProvisioningService, "_registrable", second_fails)
+
+    assert not (await stage.register("coder", project_id, 9512, token=stage.token("lead"))).ok
+    assert stage.push_account("coder").webhook_url == ""
+
+
+async def test_ac_pv_03_a_failed_clear_is_finished_by_repeating_the_scope_change(
+    stage: Stage, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*args: Any, **kwargs: Any) -> None:
+        raise OmnigentError("database is locked", code=ErrorCode.INTERNAL_ERROR)
+
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    assert (await stage.register("coder", project_id, 9513, token=stage.token("lead"))).ok
+    path = f"/v1/agent-accounts/{stage.push_account('coder').account_id}"
+    unscope = {"json": {"project_ids": None}, "headers": headers_for(JENS)}
+    with monkeypatch.context() as patched:
+        patched.setattr(delegated_callbacks, "append_audit", broken)
+        assert (await stage.client.patch(path, **unscope)).status_code == 500
+
+    assert (await stage.client.patch(path, **unscope)).status_code == 200
+    assert stage.push_account("coder").webhook_url == ""
+    assert stage.audits("coder", project_id)[-1].action == "callback_cleared"
+
+
+async def test_a_queued_event_of_a_removed_project_is_not_delivered(stage: Stage) -> None:
+    project_id = (await stage.provision(orchestrator="lead")).payload["project"]["id"]
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(stage.db_uri).create(other, "Other", JENS)
+    chats = SqlAlchemyChatStore(stage.db_uri)
+    account_id = stage.push_account("coder").account_id
+    assert (await stage.register("coder", project_id, 9514, token=None)).ok
+    assert (await stage.submit("coder", project_id)).ok
+    assert (await stage.review_and_approve("coder", project_id)).payload["status"] == "active"
+    chats.update_agent_account_limits(account_id, JENS, project_ids=(project_id, other))
+    for project in (project_id, other):
+        bot_push.publish(
+            event_type="session.completed",
+            project_id=project,
+            session_id=uuid.uuid4().hex,
+            data={},
+            dedupe_key=project,
+            location=stage.db_uri,
+        )
+    pushes = bot_push.store_for(stage.db_uri)
+    assert pushes is not None
+    queued = pushes.list_deliveries(account_ids=[account_id], event_type="session.completed")
+    assert len(queued) == 2
+    chats.update_agent_account_limits(account_id, JENS, project_ids=(project_id,))
+    assert (await stage.register("coder", project_id, 9515, token=stage.token("lead"))).ok
+
+    transport = httpx.MockTransport(stage.receivers.handle)
+    async with httpx.AsyncClient(transport=transport) as http:
+        await bot_push.run_once(http, pushes)
+
+    delivered = stage.receivers.events(9515, "session.completed")
+    assert [json.loads(event.content)["project_id"] for event in delivered] == [project_id]
 
 
 async def test_ac_pv_03_repeating_the_owners_callback_does_not_take_it_over(stage: Stage) -> None:

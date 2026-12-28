@@ -24,6 +24,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.stores.approval_store import decode_push_events
+from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids
 
 PENDING = "pending"
 LEASED = "leased"
@@ -47,6 +48,7 @@ class PushAccount:
     push_secret_previous_version: int | None
     push_secret_rotated_at: int | None
     revoked: bool
+    project_ids: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -161,8 +163,13 @@ class BotPushStore:
 
         return run_write_transaction(self._session_immediate, "set_bot_push_callback", _write)
 
-    def clear_callback(self, account_id: str, *, webhook_url: str) -> bool:
-        """Remove the callback and its Bearer value, unless it changed from *webhook_url*."""
+    def clear_callback(
+        self, account_id: str, *, webhook_url: str, also: Callable[[Session], None]
+    ) -> bool:
+        """Remove the callback and its Bearer value, unless it changed from *webhook_url*.
+
+        :param also: Runs in the same transaction. If it raises, nothing is cleared.
+        """
 
         def _write(session: Session) -> bool:
             row = _account_row(session, account_id)
@@ -172,6 +179,7 @@ class BotPushStore:
             row.callback_type = None
             row.callback_auth = None
             session.flush()
+            also(session)
             return True
 
         return run_write_transaction(self._session_immediate, "clear_bot_push_callback", _write)
@@ -496,6 +504,7 @@ def _to_account(row: SqlChatAgentAccount) -> PushAccount:
         push_secret_previous_version=row.push_secret_previous_version,
         push_secret_rotated_at=row.push_secret_rotated_at,
         revoked=row.revoked_at is not None,
+        project_ids=decode_project_ids(row.project_ids),
     )
 
 

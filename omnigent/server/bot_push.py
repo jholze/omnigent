@@ -730,6 +730,10 @@ def _build_request(
         return "account_revoked"
     if not account.webhook_url:
         return "no_callback"
+    # Queued before the account lost the project: its callback may be another's now.
+    project_id = envelope.get("project_id")
+    if project_id and account.project_ids is not None and project_id not in account.project_ids:
+        return "out_of_scope"
     if callback_url_rejected(account.webhook_url):
         return "callback_rejected"
     if (account.callback_type or OMNIGENT_SIGNED) == GROKBOT_ROUTINE:

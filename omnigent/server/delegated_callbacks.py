@@ -8,13 +8,20 @@ orchestrator, the callback it set must not carry that project's events to it.
 from __future__ import annotations
 
 import logging
-import time
 from dataclasses import dataclass
 
+from sqlalchemy.orm import Session
+
+from omnigent.db.utils import now_epoch_us
 from omnigent.server import bot_push
 from omnigent.server.agent_onboarding import audit_identity, scope_covers
 from omnigent.stores.bot_push_store import BotPushStore
-from omnigent.stores.onboarding_store import AccountRef, OnboardingRecord, OnboardingStore
+from omnigent.stores.onboarding_store import (
+    AccountRef,
+    OnboardingRecord,
+    OnboardingStore,
+    append_audit,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -54,7 +61,6 @@ def delegated_callback(
 
 
 def clear_delegated_callback(
-    store: OnboardingStore,
     pushes: BotPushStore,
     account: AccountRef,
     found: DelegatedCallback,
@@ -63,16 +69,20 @@ def clear_delegated_callback(
     actor_id: str,
 ) -> bool:
     """Clear *found* unless the callback changed meanwhile, and audit it."""
-    if not pushes.clear_callback(account.id, webhook_url=found.url):
+
+    def audit(session: Session) -> None:
+        append_audit(
+            session,
+            found.record,
+            at=now_epoch_us(),
+            actor_kind=actor_kind,
+            actor_id=actor_id,
+            action=CALLBACK_CLEARED,
+            detail={**audit_identity(account), "set_by": found.setter_principal},
+        )
+
+    if not pushes.clear_callback(account.id, webhook_url=found.url, also=audit):
         return False
-    store.add_audit(
-        found.record,
-        at=time.time_ns() // 1000,
-        actor_kind=actor_kind,
-        actor_id=actor_id,
-        action=CALLBACK_CLEARED,
-        detail={**audit_identity(account), "set_by": found.setter_principal},
-    )
     _logger.info("cleared a delegated callback account=%s", account.id)
     return True
 
@@ -98,7 +108,7 @@ def drop_unreachable_callbacks(location: str, account_id: str, changed_by: str) 
         if found.setter is not None and scope_covers(found.setter, account):
             continue
         if clear_delegated_callback(
-            store, pushes, account, found, actor_kind="user", actor_id=changed_by
+            pushes, account, found, actor_kind="user", actor_id=changed_by
         ):
             cleared.append(account.id)
     return cleared

@@ -654,11 +654,10 @@ class ProvisioningService(OnboardingService):
         try:
             # Again after storing: the owner may have changed a scope meanwhile.
             self._registrable(caller, account_ref, project_id)
-        except OnboardingError:
+        except Exception:  # also when the check itself fails: never keep an unchecked callback
             found = delegated_callback(self._store, self._pushes(), account)
             if found is not None and found.setter_principal == caller.principal_id:
                 clear_delegated_callback(
-                    self._store,
                     self._pushes(),
                     account,
                     found,
