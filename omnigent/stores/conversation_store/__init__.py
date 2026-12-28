@@ -115,6 +115,10 @@ class SessionListCursor:
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
+# Server-internal: the id of a native session's seed message stored before its
+# runner existed, plus ":untitled" when its creator turned background titles off.
+# Removed when the seed is dispatched as the first turn.
+UNSENT_SEED_LABEL_KEY = "omnigent.seed.unsent"
 # The move claim a startup was withdrawn or failed under. A move settles while
 # it still holds the session, so a message held for it can be saved after; this
 # tells that message the startup is settled, while a later move's claim, held
@@ -516,6 +520,8 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.last_context_window",
         STARTUP_LABEL,
         STARTUP_SETTLED_BY_LABEL,
+        # A fork gets the seed with the history it carries.
+        UNSENT_SEED_LABEL_KEY,
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     }
 )
