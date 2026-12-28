@@ -180,6 +180,7 @@ def test_no_listener_is_not_adopted(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_overflow_uid_inside_user_namespace_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ambient, "_has_passwd_entry", lambda uid: True)
     monkeypatch.setattr(ambient, "_listener_uids", lambda port: [65534])
     monkeypatch.setattr(ambient, "_trusted_listener_uids", lambda: frozenset({1000, 0}))
     monkeypatch.setattr(ambient, "_unmapped_listener_uids", lambda: frozenset({65534}))

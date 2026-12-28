@@ -622,10 +622,9 @@ def _loopback_listener_uids(port: int) -> set[int] | None:
 def _darwin_listener_uids(port: int) -> set[int] | None:
     """Return the owner uids of the loopback listeners on *port* on macOS.
 
-    ``lsof`` run without root omits other users' sockets, so an empty ``lsof``
-    result doesn't prove nothing listens. ``netstat`` lists every socket, so it
-    decides whether anything listens, and a listener ``lsof`` can't attribute
-    is unverifiable rather than absent.
+    Check positive loopback ownership even when the earlier netstat snapshot
+    missed the listener. An unprivileged lsof can omit other users' sockets,
+    so a listener only netstat sees remains unverifiable.
 
     :param port: Loopback TCP port, e.g. ``6767``.
     :returns: The owner uids (empty when nothing listens), or ``None`` when the
@@ -640,7 +639,7 @@ def _darwin_listener_uids(port: int) -> set[int] | None:
             timeout=5.0,
         )
         lsof = subprocess.run(
-            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpu"],
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpun"],
             capture_output=True,
             text=True,
             check=False,
@@ -650,14 +649,16 @@ def _darwin_listener_uids(port: int) -> set[int] | None:
         return None
     if netstat.returncode != 0:
         return None
-    if not any(_netstat_line_listens_on(line, port) for line in netstat.stdout.splitlines()):
-        return set()
-    uids = {
-        int(line[1:])
-        for line in lsof.stdout.splitlines()
-        if line.startswith("u") and line[1:].isdigit()
-    }
-    return uids or None
+    from omnigent.onboarding.ambient import _parse_lsof_listener_uids
+
+    uids = set(_parse_lsof_listener_uids(lsof.stdout, port))
+    if uids:
+        return uids
+    if not netstat.stdout.strip() or any(
+        _netstat_line_listens_on(line, port) for line in netstat.stdout.splitlines()
+    ):
+        return None
+    return set()
 
 
 def _netstat_line_listens_on(line: str, port: int) -> bool:

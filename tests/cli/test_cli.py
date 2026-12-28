@@ -6984,7 +6984,7 @@ def test_claude_applies_auto_open_conversation_config(
         _fake_run_claude_native_capture(captured),
     )
 
-    result = CliRunner().invoke(cli, ["claude"])
+    result = CliRunner().invoke(cli, ["claude", "--server", "https://example.com"])
 
     assert result.exit_code == 0, result.output
     assert captured["auto_open_conversation"] is True

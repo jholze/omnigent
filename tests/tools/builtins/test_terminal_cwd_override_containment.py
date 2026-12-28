@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -154,7 +155,11 @@ def test_sandbox_decision_is_the_one_the_refusal_relies_on(tmp_path: Path) -> No
         _UNSANDBOXED, cwd_override=None, sandbox_override="linux_bwrap"
     )
     assert not resolve_sandbox(unsandboxed, workspace).active
-    assert resolve_sandbox(forced, workspace).active
+    if sys.platform == "linux":
+        assert resolve_sandbox(forced, workspace).active
+    else:
+        with pytest.raises(OSError, match="only available on Linux"):
+            resolve_sandbox(forced, workspace)
 
 
 def test_unsandboxed_launch_tool_keeps_an_outside_cwd(tmp_path: Path) -> None:

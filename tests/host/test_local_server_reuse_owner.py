@@ -329,11 +329,16 @@ def _fake_subprocess_run(outputs: dict[str, tuple[int, str]]):
     return run
 
 
-def test_darwin_listener_owner_comes_from_lsof(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("snapshot", [_NETSTAT_LISTEN_6767, ""])
+def test_darwin_listener_owner_comes_from_lsof(
+    monkeypatch: pytest.MonkeyPatch, snapshot: str
+) -> None:
     monkeypatch.setattr(
         local_server.subprocess,
         "run",
-        _fake_subprocess_run({"netstat": (0, _NETSTAT_LISTEN_6767), "lsof": (0, "p123\nu501\n")}),
+        _fake_subprocess_run(
+            {"netstat": (0, snapshot), "lsof": (0, "p123\nu501\nn127.0.0.1:6767\n")}
+        ),
     )
     assert local_server._darwin_listener_uids(6767) == {501}
 

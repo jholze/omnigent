@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import socket
 import subprocess
@@ -16,6 +17,11 @@ import click
 from omnigent import cli
 from omnigent.host import local_server
 from omnigent.server_listener import inherited_server_listener
+
+
+def _accepts_connection(listener: socket.socket) -> bool:
+    with socket.create_connection(listener.getsockname(), timeout=2):
+        return True
 
 
 def _rebind_and_listen(port: int) -> bool:
@@ -47,14 +53,14 @@ class ListenerTest(unittest.TestCase):
     def test_bind_loopback_listener_listens_before_returning(self) -> None:
         listener = local_server.bind_loopback_listener(0)
         try:
-            self.assertTrue(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertTrue(_accepts_connection(listener))
             self.assertFalse(_rebind_and_listen(listener.getsockname()[1]))
         finally:
             listener.close()
 
     def test_server_listener_listens_right_after_bind(self) -> None:
         with cli._bind_server_listener("127.0.0.1", 0) as listener:
-            self.assertTrue(listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertTrue(_accepts_connection(listener))
             self.assertFalse(_rebind_and_listen(listener.getsockname()[1]))
 
     def test_inherited_listener_without_so_acceptconn_listens(self) -> None:
@@ -64,13 +70,13 @@ class ListenerTest(unittest.TestCase):
 
         def getsockopt(sock: socket.socket, level: int, option: int, *args: int) -> int:
             if option == socket.SO_ACCEPTCONN:
-                raise OSError(92, "Protocol not available")
+                raise OSError(errno.ENOPROTOOPT, "Protocol not available")
             return real_getsockopt(sock, level, option, *args)
 
         with mock.patch.object(socket.socket, "getsockopt", getsockopt):
             adopted = inherited_server_listener(listener.detach())
         try:
-            self.assertTrue(real_getsockopt(adopted, socket.SOL_SOCKET, socket.SO_ACCEPTCONN))
+            self.assertTrue(_accepts_connection(adopted))
             self.assertFalse(_rebind_and_listen(adopted.getsockname()[1]))
         finally:
             adopted.close()
@@ -92,6 +98,9 @@ class ListenerTest(unittest.TestCase):
             self.assertEqual(adopted.getsockname(), expected)
         finally:
             adopted.close()
+
+    @unittest.skipIf(sys.platform == "darwin", "Darwin cannot distinguish bound from listening")
+    def test_inherited_listener_rejects_bound_socket(self) -> None:
         not_listening = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         not_listening.bind(("127.0.0.1", 0))
         with self.assertRaisesRegex(click.UsageError, "must already be listening"):
@@ -136,9 +145,7 @@ class SpawnTest(unittest.TestCase):
                 fd = int(argv[argv.index("--listen-fd") + 1])
                 probe = socket.socket(fileno=fd)
                 try:
-                    captured["listening_at_spawn"] = bool(
-                        probe.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
-                    )
+                    captured["listening_at_spawn"] = _accepts_connection(probe)
                     captured["port_at_spawn"] = probe.getsockname()[1]
                 finally:
                     probe.detach()
