@@ -1492,6 +1492,14 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
         ([{"type": "input_text", "text": "Fix it"}], "Fix it now", False),
         ([{"type": "input_text", "text": "Fix it"}], "Fix it\n\nAnd the docs", False),
         ([{"type": "input_text", "text": "???"}], " ???\n", True),
+        (
+            [{"type": "input_text", "text": 'say "a - b..."\x07'}],
+            "say \u201ca \u2013 b\u2026\u201d",
+            True,
+        ),
+        ([{"type": "input_text", "text": "Explain C"}], "Explain C++", False),
+        ([{"type": "input_text", "text": "Set it to 1.5"}], "Set it to 15", False),
+        ([{"type": "input_text", "text": "Run rm ./build"}], "Run rm /build", False),
         ([{"type": "input_text", "text": "???"}], "!!!", False),
         ([{"type": "input_image", "file_id": "f"}], "[Attached: /tmp/x.png]", True),
         ([{"type": "input_image", "file_id": "f"}], "typed instead", False),
@@ -1501,6 +1509,10 @@ def test_queued_plain_prompt_recorded_after_a_later_one_is_still_lost(
         "more-text",
         "more-paragraphs",
         "no-letters-same",
+        "typography",
+        "more-symbols",
+        "fewer-symbols",
+        "other-path",
         "no-letters",
         "image-only",
         "image-vs-text",
@@ -1510,3 +1522,19 @@ def test_mirror_must_carry_the_queued_content_only(
     content: list[dict[str, Any]], mirror: str, same: bool
 ) -> None:
     assert pending_inputs.carries_only_content(content, mirror) is same
+
+
+def test_foreign_prompts_use_up_one_vouching_entry_each() -> None:
+    first = pending_inputs.record("conv_vouch", [{"type": "input_text", "text": "first"}])
+    pending_inputs.record("conv_vouch", [{"type": "input_text", "text": "second"}])
+    pending_inputs.stop_vouching("conv_vouch")
+    assert pending_inputs.has_recent_web_input("conv_vouch")
+    pending_inputs.stop_vouching("conv_vouch")
+    assert not pending_inputs.has_recent_web_input("conv_vouch")
+
+    # Both still wait for their echo, and putting one back doesn't make it vouch again.
+    drained = pending_inputs.resolve("conv_vouch", first)
+    assert drained is not None
+    pending_inputs.restore("conv_vouch", drained)
+    assert len(pending_inputs.pending_ids("conv_vouch")) == 2
+    assert not pending_inputs.has_recent_web_input("conv_vouch")

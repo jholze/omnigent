@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
 import httpx
@@ -418,6 +418,8 @@ async def test_repeated_seed_the_runner_already_took_keeps_its_echo_match(
     assert await _deliver(conv, runner, store)  # type: ignore[arg-type]
     assert _seed_posts(runner) == 1
 
+    # Nothing was typed by this attempt, so it vouches for no terminal prompt.
+    assert not pending_inputs.has_recent_web_input(session_id)
     await _simulate_transcript_forwarder_echo(client, session_id, KICKOFF, source_id="echo-1")
     assert await _user_texts(client, session_id) == [KICKOFF]
     assert await _pending(client, session_id) == []
@@ -541,15 +543,16 @@ async def test_seed_echo_the_cli_reformatted_still_lands_on_it(
     db_uri: str,
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
-    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    seed = f"{KICKOFF} - don't stop..."
+    session_id, _ = await _native_session_with_unsent_seed(client, store, seed)
     conv = store.get_conversation(session_id)
     assert conv is not None
     assert await _deliver(conv, bound_runner, store)  # type: ignore[arg-type]
 
-    rewritten = KICKOFF.replace("[", "(").replace("]", ")")
+    rewritten = f"{KICKOFF}  \u2013 don\u2019t stop\u2026"
     await _simulate_transcript_forwarder_echo(client, session_id, rewritten, source_id="echo-1")
 
-    assert await _user_texts(client, session_id) == [KICKOFF]
+    assert await _user_texts(client, session_id) == [seed]
     assert await _pending(client, session_id) == []
 
 
@@ -952,3 +955,96 @@ async def test_stop_while_the_terminal_boots_drops_the_seed(
 
     assert _seed_posts(bound_runner) == 0
     assert _unsent_label(store, session_id) is None
+
+
+async def _terminal_prompt_verdict(client: httpx.AsyncClient, session_id: str) -> str:
+    """What the terminal's prompt hook gets for a prompt with a social security number."""
+    response = await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json={"event": {"type": "PHASE_REQUEST", "data": {"text": "my SSN is 123-45-6789"}}},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["result"]
+
+
+@pytest.mark.parametrize(
+    "runner",
+    [
+        lambda: _RunnerDroppingSeed(httpx.ReadTimeout("no answer")),
+        lambda: _RunnerDroppingSeed(ConnectionError("tunnel closed")),
+        lambda: _RunnerAnsweringSeed(503, {}),
+        lambda: _RunnerAnsweringSeed(409, {}),
+    ],
+    ids=["response-lost", "tunnel-closed", "unavailable", "conflict"],
+)
+async def test_terminal_prompts_stay_checked_after_an_unclear_seed_delivery(
+    policy_client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    runner: Callable[[], _StubRunner],
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(policy_client, store)
+    await _attach_policy(policy_client, session_id, "builtins.safety.deny_pii_in_llm_request")
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+
+    with pytest.raises(HTTPException):
+        await _deliver(conv, runner(), store)
+
+    assert await _terminal_prompt_verdict(policy_client, session_id) == "POLICY_ACTION_DENY"
+    # The entry still waits for a late echo.
+    await _simulate_transcript_forwarder_echo(
+        policy_client, session_id, KICKOFF, source_id="echo-1"
+    )
+    assert await _user_texts(policy_client, session_id) == [KICKOFF]
+    assert await _pending(policy_client, session_id) == []
+
+
+@pytest.mark.parametrize("typed", ["typed in the terminal", f"{KICKOFF}\n\nand more"])
+async def test_terminal_prompts_stay_checked_after_text_typed_before_the_seed_echo(
+    policy_client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    typed: str,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(policy_client, store)
+    await _attach_policy(policy_client, session_id, "builtins.safety.deny_pii_in_llm_request")
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    assert await _deliver(conv, bound_runner, store)
+    # The seed itself was checked on the server.
+    assert await _terminal_prompt_verdict(policy_client, session_id) == "POLICY_ACTION_ALLOW"
+
+    await _simulate_transcript_forwarder_echo(
+        policy_client, session_id, typed, source_id="typed-1"
+    )
+
+    assert await _terminal_prompt_verdict(policy_client, session_id) == "POLICY_ACTION_DENY"
+
+
+async def test_stop_right_before_the_request_drops_the_seed(
+    client: httpx.AsyncClient,
+    bound_runner: _StubRunner,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id, _ = await _native_session_with_unsent_seed(client, store)
+    conv = store.get_conversation(session_id)
+    assert conv is not None
+    strict_check = orchestration._native_strict_check
+
+    def _stop_then_check(*args: Any, **kwargs: Any) -> Any:
+        # Runs in a worker thread, inside the dispatch.
+        asyncio.run(orchestration.cancel_unsent_seed(session_id, store))
+        return strict_check(*args, **kwargs)
+
+    monkeypatch.setattr(orchestration, "_native_strict_check", _stop_then_check)
+
+    assert not await _deliver(conv, bound_runner, store)
+
+    assert _seed_posts(bound_runner) == 0
+    assert _unsent_label(store, session_id) is None
+    assert await _pending(client, session_id) == []

@@ -4188,6 +4188,7 @@ async def _persist_external_conversation_item_unlocked(
                 session_id, [*skipped_pending, *uncertain_pending, *held_older], drained
             )
             pending_inputs.mark_uncertain(session_id)
+            pending_inputs.stop_vouching(session_id)
             drained, match_method = None, None
             skipped_pending, uncertain_pending, held_older = [], [], []
         if drained is not None:
@@ -4238,6 +4239,7 @@ async def _persist_external_conversation_item_unlocked(
                 _restore_drained_inputs(
                     session_id, [*matched.skipped, *matched.uncertain], matched.matched
                 )
+                pending_inputs.stop_vouching(session_id)
                 matched = pending_inputs.MatchedDrain(matched=None, skipped=[])
             if matched.matched is not None:
                 break
@@ -8894,6 +8896,10 @@ def _build_native_terminal_message_event(
     return event
 
 
+class _SeedStopped(Exception):
+    """The user pressed Stop before the seed's request went out."""
+
+
 class _NativeForwardRefused(HTTPException):
     """The runner answered a native message with a failure, so it was reached."""
 
@@ -9025,6 +9031,8 @@ async def _forward_native_terminal_message(
 
         forward_options["headers"] = {CODEX_SHELL_AUTHORIZED_HEADER: "1"}
     if seed_dispatch is not None:
+        if seed_dispatch.cancelled:
+            raise _SeedStopped
         seed_dispatch.posted = True
     try:
         resp = await runner_client.post(
@@ -10760,7 +10768,7 @@ class _SeedDispatch:
     :param at: When the attempt started (monotonic).
     :param posted: The request to the runner went out, so the runner may have the seed.
     :param echoed: The transcript echo landed on the stored seed.
-    :param cancelled: The user pressed Stop before the message was dispatched.
+    :param cancelled: The user pressed Stop; no request goes out after that.
     """
 
     at: float = field(default_factory=time.monotonic)
@@ -11072,8 +11080,6 @@ async def _claim_and_dispatch_seed(
         if earlier is not None and earlier.echoed:
             # An attempt the runner answered with an error reached the terminal after all.
             return False
-        if attempt.cancelled:
-            return False
         _dispatched_seeds[(conv.id, seed_id)] = attempt
         try:
             dispatch = await _dispatch_session_event_to_runner(
@@ -11097,6 +11103,9 @@ async def _claim_and_dispatch_seed(
                 background_titles_enabled=not label.endswith(_UNTITLED_SEED_SUFFIX),
                 seed_dispatch=attempt,
             )
+        except _SeedStopped:
+            _dispatched_seeds.pop((conv.id, seed_id), None)
+            return False
         except _NativeForwardRefused as exc:
             if exc.runner_status not in _FINAL_REFUSAL_STATUSES:
                 raise
@@ -11716,15 +11725,17 @@ async def _dispatch_session_event_to_runner_impl(
                 and isinstance(fresh_attempt, str)
                 and accepted_attempt is not None
                 and accepted_attempt != fresh_attempt
-                # The accepted attempt's own entry may be gone; a seed's echo needs this one.
-                and (seed_dispatch is None or seed_dispatch.echoed)
             ):
-                # This attempt injected nothing. Preserve an entry replaced during the forward.
-                removed = pending_inputs.resolve(
-                    session_id, pending_id, delivery_attempt_id=fresh_attempt
-                )
-                if removed is not None:
-                    pending_id = None
+                if seed_dispatch is not None and not seed_dispatch.echoed:
+                    # The accepted attempt's own entry may be gone; the seed's echo needs this one.
+                    pending_inputs.stop_vouching(session_id, pending_id)
+                else:
+                    # This attempt injected nothing. Preserve an entry replaced during the forward.
+                    removed = pending_inputs.resolve(
+                        session_id, pending_id, delivery_attempt_id=fresh_attempt
+                    )
+                    if removed is not None:
+                        pending_id = None
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
             log_input_event(
@@ -11738,6 +11749,9 @@ async def _dispatch_session_event_to_runner_impl(
             echo_may_follow = seed_dispatch is not None and _seed_may_have_reached_runner(
                 seed_dispatch, exc
             )
+            if echo_may_follow and pending_id is not None:
+                # Kept for a late echo only; prompts typed meanwhile are checked.
+                pending_inputs.stop_vouching(session_id, pending_id)
             log_input_event(
                 _logger,
                 "native_input_forward_finished",

@@ -116,6 +116,7 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -279,6 +280,7 @@ class DrainedInput:
     native_turn_id: str | None = None
     lifecycle_response_id: str | None = None
     uncertain: bool = False
+    vouches: bool = True
     created_at: float | None = None
     recorded_at: float | None = None
     delivery_held_at: float | None = None
@@ -343,6 +345,8 @@ class _Entry:
     :param uncertain: ``True`` once an unmatched mirror drained by position
         while this entry was queued. That mirror may have been this entry's
         own, so a later match that jumps over it must not call it undelivered.
+    :param vouches: ``False`` once this entry no longer shows that the next prompt
+        in the terminal was checked on the server, see :func:`stop_vouching`.
     :param interrupted: ``True`` once the person interrupted the session's turn
         while this entry was queued, so they cancelled it. It stops counting as
         pending, is left out of the snapshot, and a later match that jumps over
@@ -362,6 +366,7 @@ class _Entry:
     recorded_at: float = field(default_factory=lambda: _now())
     held: bool = False
     uncertain: bool = False
+    vouches: bool = True
     interrupted: bool = False
     input_enqueued_at_ms: int | None = field(default_factory=lambda: int(time.time() * 1000))
     delivery_attempt_id: str | None = field(default_factory=lambda: uuid.uuid4().hex)
@@ -901,6 +906,31 @@ def mark_uncertain(conversation_id: str) -> None:
                 entry.uncertain = True
 
 
+def stop_vouching(conversation_id: str, pending_id: str | None = None) -> None:
+    """
+    Let the policy hook check terminal prompts again while an entry stays queued.
+
+    An entry kept only to match a late echo says nothing about the next prompt: its
+    delivery is unclear, or that prompt turned out to be someone else's text. A late
+    delivery of the entry itself is then checked a second time.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :param pending_id: The entry, or ``None`` for the oldest one that still vouches,
+        used up by a terminal prompt that settled no entry.
+    """
+    with _lock:
+        entries = _pending.get(conversation_id, {})
+        if pending_id is not None:
+            entry = entries.get(pending_id)
+        else:
+            entry = next(
+                (e for e in entries.values() if e.vouches and not (e.interrupted or e.retired)),
+                None,
+            )
+        if entry is not None:
+            entry.vouches = False
+
+
 def pending_ids(conversation_id: str) -> list[str]:
     """
     Return the ids of the session's queued, unheld entries, oldest first.
@@ -997,6 +1027,7 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         background_titles_enabled=drained.background_titles_enabled,
         interrupted=drained.interrupted,
         uncertain=drained.uncertain,
+        vouches=drained.vouches,
         input_enqueued_at_ms=drained.input_enqueued_at_ms,
         delivery_attempt_id=drained.delivery_attempt_id,
         last_delivery_stage=drained.last_delivery_stage,
@@ -1227,14 +1258,14 @@ def has_recent_web_input(conversation_id: str) -> bool:
 
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
     :returns: ``True`` iff an entry whose record or hold time is within
-        :data:`_TTL_S` is live and not cancelled by interrupting (see
-        :func:`mark_interrupted`).
+        :data:`_TTL_S` is live, not cancelled by interrupting (see
+        :func:`mark_interrupted`) and still vouches (see :func:`stop_vouching`).
     """
     with _lock:
         now = _now()
         _evict_stale_locked(conversation_id, now)
         return any(
-            not entry.interrupted and now - _policy_clock(entry) <= _TTL_S
+            not entry.interrupted and entry.vouches and now - _policy_clock(entry) <= _TTL_S
             for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
         )
 
@@ -1315,6 +1346,7 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         background_titles_enabled=entry.background_titles_enabled,
         interrupted=entry.interrupted,
         uncertain=entry.uncertain,
+        vouches=entry.vouches,
         input_enqueued_at_ms=entry.input_enqueued_at_ms,
         delivery_attempt_id=entry.delivery_attempt_id,
         last_delivery_stage=entry.last_delivery_stage,
@@ -1512,14 +1544,32 @@ def _strip_generated_markers(text: str, count: int) -> str:
     return text
 
 
+_TYPOGRAPHY = str.maketrans(
+    {
+        **dict.fromkeys("\u201c\u201d\u201e\u201f", '"'),
+        **dict.fromkeys("\u2018\u2019\u201a\u201b", "'"),
+        **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2212", "-"),
+        "\u2026": "...",
+    }
+)
+
+
+def _plain_typography(text: str) -> str:
+    """Drop differences a paste makes: spacing, control characters and smart punctuation."""
+    visible = "".join(
+        char for char in text if char.isspace() or unicodedata.category(char) not in {"Cc", "Cf"}
+    )
+    return _collapse_whitespace(unicodedata.normalize("NFC", visible).translate(_TYPOGRAPHY))
+
+
 def carries_only_content(content: list[dict[str, Any]], text: str) -> bool:
     """
     Whether a mirrored text is the queued content as a whole, as the TUI may have rewritten it.
 
-    Unlike :func:`resolve_matching_text`, a matching paragraph is not enough. The
-    texts must be equal except for whitespace, or agree in every letter and digit once
-    vendor wrappers and generated attachment markers are gone. Content without text,
-    e.g. an image, equals a mirror of markers alone.
+    Unlike :func:`resolve_matching_text`, a matching paragraph is not enough. The texts
+    must be equal once vendor wrappers and generated attachment markers are gone, except
+    for whitespace, control characters and typographic quotes, dashes and ellipses.
+    Content without text, e.g. an image, equals a mirror of markers alone.
 
     :param content: Queued content blocks, e.g. ``[{"type": "input_text", "text": "Don't"}]``.
     :param text: Mirrored transcript text, e.g. ``"Don’t"``.
@@ -1529,14 +1579,10 @@ def carries_only_content(content: list[dict[str, Any]], text: str) -> bool:
     cleaned = _strip_generated_markers(
         _strip_vendor_injected_xml(_strip_pasted_content(text)), attachments
     )
-    mirrored = re.sub(r"[\W_]+", "", cleaned)
-    queued = _content_text(content)
-    if not queued.strip():
-        return attachments > 0 and not mirrored
-    if _collapse_whitespace(queued) in (_collapse_whitespace(text), _collapse_whitespace(cleaned)):
-        return True
-    sent = re.sub(r"[\W_]+", "", queued)
-    return bool(sent) and mirrored == sent
+    queued = _plain_typography(_content_text(content))
+    if not queued:
+        return attachments > 0 and not _plain_typography(cleaned)
+    return queued in (_plain_typography(text), _plain_typography(cleaned))
 
 
 def _shell_command_text(content: list[dict[str, Any]]) -> str:
