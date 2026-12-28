@@ -38,6 +38,8 @@ class AccountRef:
     principal_id: str
     project_ids: tuple[str, ...] | None
     revoked: bool
+    secret_version: int
+    mcp_preset: str | None
 
 
 @dataclass
@@ -317,6 +319,8 @@ def _to_account(row: SqlChatAgentAccount) -> AccountRef:
         principal_id=row.principal_id,
         project_ids=decode_project_ids(row.project_ids),
         revoked=row.revoked_at is not None,
+        secret_version=row.secret_version,
+        mcp_preset=row.mcp_preset,
     )
 
 

@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import httpx
@@ -4306,8 +4306,11 @@ async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
     """A turn's end still asks for a refresh after a link that read no PR states."""
     del runner_globals_reset
     noted: list[str] = []
+    observe = AsyncMock()
 
     class _Refresher:
+        checks = Mock(observe=observe)
+
         def bind(self, _refresh: Any) -> None:
             pass
 
@@ -4329,6 +4332,9 @@ async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
         runner._payload = _pr_info()
         assert (await client.get(path)).status_code == 200
         assert noted == [_PR_SESSION]
+        # The checks watcher sees the host's payload, including the pull request.
+        session_id, info = observe.await_args.args
+        assert session_id == _PR_SESSION and info["pr"] == _pr_info()["pr"]
 
 
 @pytest.mark.asyncio

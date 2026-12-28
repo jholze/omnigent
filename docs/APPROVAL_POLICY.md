@@ -241,6 +241,11 @@ and a claim takes only as many rows as fit in that lease.
 Payloads carry ids, the class, `rule_id`, the tool name, and a structured
 argument summary. They never carry model text.
 
+With [MCP Events](mcp.md#mcp-events) turned on, a callback can also ask for
+`provider.failover`, `chat.mention`, `ci.pr_checks_settled`, `onboarding.approved`,
+and `onboarding.rework`. It gets them only if `events` names them. A mention goes
+only to the mentioned bot, never to a server-level target.
+
 ### Callback setup (onboarding)
 
 Pass the callback to `onboarding_submit_answers`:
@@ -249,7 +254,7 @@ Pass the callback to `onboarding_submit_answers`:
 | --- | --- |
 | `callback_url` | `https` URL on a public host (FR-065). Also accepted as an answer. |
 | `callback_type` | `omnigent_signed` (default) or `grokbot_routine` |
-| `events` | Event subscriptions. Omitted means every event. |
+| `events` | Event subscriptions. Omitted means every event in the table above. |
 
 For `grokbot_routine`, a human account owner or admin sets the Bearer token
 with `PATCH /v1/agent-accounts/{id}/callback-auth`. Send a JSON object with
