@@ -17332,6 +17332,7 @@ async def _create_session_from_existing_agent(
     from omnigent.server.routes._session_create_validation import (
         IdentitySessionTaken,
         authorize_role_continuation,
+        project_id_from_parent,
         resolve_project_session_create,
         server_sandbox_providers,
     )
@@ -17624,6 +17625,14 @@ async def _create_session_from_existing_agent(
         if body.parent_session_id is not None
         else None
     )
+    if _parent_for_routing is not None and not body.project_id:
+        project_id = await project_id_from_parent(
+            request,
+            requested=body.project_id,
+            parent=_parent_for_routing,
+            user_id=user_id,
+            project_store=project_store,
+        )
     parent_runner_id = (
         await _inheritable_parent_runner_id(
             _parent_for_routing,

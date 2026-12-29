@@ -766,6 +766,8 @@ class AgentSessionScope:
         """Resolve the creation project without allowing an agent to change its scope."""
         if not agent_scope_enabled(connection):
             return project_id
+        # "" names no project, as null does.
+        project_id = project_id or None
         cache: dict[str, Any] = connection.scope.get(_FORK_ANCESTRY_KEY, {})
         if parent_id:
             self.require(connection, parent_id, "change", cache=cache)
@@ -777,7 +779,7 @@ class AgentSessionScope:
                 )
             selected = next((item.project_id for item in lineage if item.project_id), None)
             # Only a project other than the parent's needs the caller's origins, unfiled or not.
-            if explicit_project and (project_id or None) != selected:
+            if explicit_project and project_id != selected:
                 source = self.source(connection, cache, include_unfiled=True)
                 if source is not None and self.ordinary_scope(
                     connection, source, selected, project_id
@@ -797,7 +799,7 @@ class AgentSessionScope:
                     "A single verified project is required", code=ErrorCode.FORBIDDEN
                 )
             selected = projects.pop()
-        if explicit_project and (project_id or None) != selected:
+        if explicit_project and project_id != selected:
             raise OmnigentError(
                 "Agent-created sessions stay in their source project", code=ErrorCode.FORBIDDEN
             )

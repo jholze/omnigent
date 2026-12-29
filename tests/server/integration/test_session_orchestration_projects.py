@@ -258,7 +258,8 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         assert response.status_code == 201, response.text
         sender = response.json()
         child = SqlAlchemyConversationStore(db_uri).get_conversation(sender["id"])
-        assert child.project_id is None
+        # With agent scope on, a child stays unfiled and follows its parent's filing.
+        assert child.project_id == (None if factory else project_id)
         assert child.workspace != "/project-default"
         assert child.git_branch is None
     worker_id = await _start_worker(
@@ -269,9 +270,7 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
     assert worker.labels[CREATED_BY_SESSION_LABEL_KEY] == sender["id"]
     assert worker.family_id == (source["id"] if orchestration_environment else None)
     assert worker.parent_conversation_id is None
-    assert worker.project_id == (
-        project_id if factory or orchestration_environment or not child_sender else None
-    )
+    assert worker.project_id == project_id
     # Only the filing carries over: the worker keeps its own agent and placement.
     assert worker.agent_id == source["agent_id"]
     assert worker.workspace != "/project-default"
@@ -408,10 +407,13 @@ async def test_a_project_named_in_the_request_wins_over_the_source_project(
     [
         ("off", "other"),
         ("off", "none"),
+        ("off", "empty"),
         ("ordinary", "other"),
         ("ordinary", "none"),
+        ("ordinary", "empty"),
         ("factory_parent", "other"),
         ("factory_parent", "none"),
+        ("factory_parent", "empty"),
         ("factory_destination", "other"),
     ],
 )
@@ -436,7 +438,9 @@ async def test_unfiled_runner_can_choose_an_ordinary_childs_project(
     auth_app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "sibling_sessions" + (",factory" if mode != "off" else "")}
     )
-    project_id = other_project if destination == "other" else None
+    project_id = {"other": other_project, "none": None, "empty": ""}[destination]
+    # Without agent scope, null inherits the parent's project; "" always means none.
+    expected = parent_project if (mode, destination) == ("off", "none") else project_id or None
     response = await auth_client.post(
         "/v1/sessions",
         json={
@@ -452,7 +456,7 @@ async def test_unfiled_runner_can_choose_an_ordinary_childs_project(
     else:
         child = store.get_conversation(response.json()["id"])
         assert child.parent_conversation_id == parent["id"]
-        assert child.project_id == project_id
+        assert child.project_id == expected
     assert store.get_conversation(source["id"]).project_id is None
     assert store.get_conversation(parent["id"]).project_id == parent_project
 
