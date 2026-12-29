@@ -173,6 +173,19 @@ When the rules are unsure, they report. Unknown programs, unknown
 options on wrappers and project tools, and shell forms they cannot parse
 are all reported.
 
+## Known limits
+
+Settle these before enabling the watcher on a live server. The webhook payload
+carries only the card message, not the full Codex request:
+
+- **No `cwd`.** The server does not send the directory a command runs in. The
+  cwd checks above apply only when a card has one. Without it, relative paths
+  and project tools such as `npm test` are trusted as if the agent were inside
+  a workspace root.
+- **No extra grants.** Codex can attach `additionalPermissions`,
+  `networkApprovalContext`, or `environmentId` to a command. The watcher cannot
+  see them, so it may approve a harmless-looking command that also grants more.
+
 ## Environment
 
 | Variable | Required | Meaning |
