@@ -1000,9 +1000,15 @@ async def test_frames_queued_behind_a_busy_event_pump_dont_set_the_quality() -> 
 async def test_a_quality_restart_that_fails_is_retried(
     failure: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.05)
+    class RestartChrome(_FakeChrome):
+        async def send(self, message: str) -> None:
+            await super().send(message)
+            # Chrome applied the command. Only the missing reply times out.
+            if self.commands[-1]["method"] in self.lost_replies:
+                raise TimeoutError("screencast reply lost")
+
     clock = _RetryClock(monkeypatch)
-    chrome = _FakeChrome()
+    chrome = RestartChrome()
     viewer, task = await _start(chrome)
     viewer.say(type="resize", width=1280, height=800, device_scale_factor=2)
     await _settle()

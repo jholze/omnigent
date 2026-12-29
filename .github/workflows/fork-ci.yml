@@ -143,14 +143,15 @@ jobs:
           export OMNIGENT_ADMIN_CREDENTIALS_PATH="${data_dir}/admin-credentials"
           export OMNIGENT_OIDC_ALLOWED_DOMAINS_PATH="${data_dir}/allowed_domains"
           : > "$OMNIGENT_OIDC_ALLOWED_DOMAINS_PATH"
-          export PYTEST_PROGRESS_LOG_DIR="${GITHUB_WORKSPACE}/artifacts/progress"
+          suites_failed=0
 
           run_suite() {
             local name="$1"
+            export PYTEST_PROGRESS_LOG_DIR="${GITHUB_WORKSPACE}/artifacts/progress/${name}"
             shift
             # sun_path allows 103 chars. oa-<letter>-<last 6 run-id digits>
             # keeps the tmux socket near 99 and isolates concurrent PRs.
-            # main=m, inner=i, integration=n (both suites start with i).
+            # Each suite needs a separate short path.
             # Positive slice: macOS bash 3.2 rejects ${var: -6}.
             local rid="${GITHUB_RUN_ID:-local}"
             if [ "${#rid}" -gt 6 ]; then
@@ -165,10 +166,19 @@ jobs:
             uv run pytest "$@" \
               --basetemp="$base" \
               -m "not databricks" \
-              --timeout=300 \
+              --timeout=300 -o faulthandler_timeout=120 \
               --junitxml="artifacts/pytest-${name}.xml" \
               -v --tb=short -r a \
-              || { rc=$?; [ "$rc" -eq 5 ] && echo "::notice::No tests collected in ${name}; treating as a pass." || exit "$rc"; }
+              || {
+                rc=$?
+                if [ "$rc" -eq 5 ]; then
+                  echo "::notice::No tests collected in ${name}; treating as a pass."
+                elif [ "$rc" -eq 1 ]; then
+                  suites_failed=1
+                else
+                  exit "$rc"
+                fi
+              }
           }
 
           # tests/inner prepends the tests directory to sys.path at import and
@@ -182,9 +192,15 @@ jobs:
           # Capture these failures before the long parallel suite can exhaust the job budget.
           run_suite focused tests/host/test_workspace_pull_requests.py \
             tests/server/integration/test_sessions_rewind.py
+          # Release worker threads, database handles and caches between server groups.
+          run_suite routes tests/server/routes -n 2 --dist=worksteal
+          run_suite api tests/server/integration \
+            --ignore=tests/server/integration/test_sessions_rewind.py -n 2 --dist=worksteal
+          run_suite server tests/server --ignore=tests/server/routes \
+            --ignore=tests/server/integration -n 2 --dist=worksteal
           run_suite main tests \
             --ignore=tests/host/test_workspace_pull_requests.py \
-            --ignore=tests/server/integration/test_sessions_rewind.py \
+            --ignore=tests/server \
             --ignore=tests/e2e \
             --ignore=tests/e2e_ui \
             --ignore=tests/codex_parity \
@@ -194,6 +210,7 @@ jobs:
             --dist=worksteal
           run_suite inner tests/inner -n 4 --dist=worksteal
           run_suite integration tests/integration
+          exit "$suites_failed"
       - name: Upload pytest artifacts
         if: always()
         continue-on-error: true
