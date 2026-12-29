@@ -1315,7 +1315,14 @@ def test_ac_ap1_03_unparseable_allow_removes_card_for_hidden_writes(command: str
 
 @pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
 @pytest.mark.parametrize(
-    "command", [*_UNPARSEABLE_BENIGN, "echo $(git --no-pager log tag) $(gh pr view 1)"]
+    "command",
+    [
+        *_UNPARSEABLE_BENIGN,
+        "echo $(git --no-pager log tag) $(gh pr view 1)",
+        "git -C $(git rev-parse --show-toplevel) status",
+        "git -C `git rev-parse --show-toplevel` log --merges",
+        "git --git-dir=$(git rev-parse --git-dir) diff --stat",
+    ],
 )
 def test_ac_ap1_01_ux_agents_run_benign_unparseable_commands(
     agent: str, guard: str, command: str
@@ -1335,6 +1342,11 @@ def test_ac_ap1_03_ux_agents_deny_hidden_writes(agent: str, guard: str, form: st
         "git --no-pager push origin main",
         "git -c user.name=x -C /tmp/repo push origin main",
         "git \\\n  push origin main",
+        "git -C $(git rev-parse --show-toplevel) push --force origin main",
+        "git -C `git rev-parse --show-toplevel` merge feature",
+        "git --git-dir=$(git rev-parse --git-dir) merge feature",
+        "git -C $(dirname $(git rev-parse --git-dir)) merge feature",
+        "$(which git) merge feature",
         "gh -R octo/hello pr merge 1",
         "gh pr -R octo/hello merge 1",
         "gh api repos/octo/hello/pulls -X POST",
@@ -1362,6 +1374,8 @@ def test_ac_ap1_03_ux_agents_deny_hidden_writes(agent: str, guard: str, form: st
         "spawn('gh', ['label', 'create', 'x'])",
         "git -c user.name='Example User' merge feature",
         "gh 'label' \"create\" x",
+        "printf 'set -e\\ngit merge feature\\n' | bash",
+        "bash -c $'cd x\\ngit merge feature'",
     ],
 )
 def test_ac_ap1_03_ux_agents_deny_quoted_and_listed_writes(
