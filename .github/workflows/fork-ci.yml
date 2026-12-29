@@ -90,7 +90,7 @@ jobs:
     name: Pytest (SQLite)
     if: ${{ github.repository == 'jholze/omnigent' && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
-    timeout-minutes: 180
+    timeout-minutes: 270
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -179,7 +179,12 @@ jobs:
           # -n 4, not -n auto: this Mac also runs the other jobs, and auto
           # spawned enough workers that xdist reported them "not properly
           # terminated" for the rest of the suite.
+          # Capture these failures before the long parallel suite can exhaust the job budget.
+          run_suite focused tests/host/test_workspace_pull_requests.py \
+            tests/server/integration/test_sessions_rewind.py
           run_suite main tests \
+            --ignore=tests/host/test_workspace_pull_requests.py \
+            --ignore=tests/server/integration/test_sessions_rewind.py \
             --ignore=tests/e2e \
             --ignore=tests/e2e_ui \
             --ignore=tests/codex_parity \

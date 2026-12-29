@@ -20407,25 +20407,45 @@ async def test_budget_follows_requested_timeout(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_MAX_TIMEOUT_S", 1.0)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_MARGIN_S", 0.0)
 
-    async def executor(name: str, arguments: dict[str, object]) -> object:
-        if name == "slow__wait":
-            cover_tool_call_deadline(0.5)
-        await asyncio.sleep(0.2)
-        return {"ok": True}
-
     loop = asyncio.get_running_loop()
-    default = await asyncio.to_thread(
-        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {}
-    )
-    extended = await asyncio.to_thread(
-        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.5}
-    )
-    covered = await asyncio.to_thread(
-        claude_native_bridge._run_relay_tool, executor, loop, "slow__wait", {}
-    )
-    outlived = await asyncio.to_thread(
-        claude_native_bridge._run_relay_tool, executor, loop, "sys_os_shell", {"timeout": 0.08}
-    )
+    now = 0.0
+    monkeypatch.setattr("omnigent.runtime.tool_call_deadline.monotonic", lambda: now)
+
+    async def run(name: str, arguments: dict[str, object]) -> dict[str, Any]:
+        started = threading.Event()
+        finish = asyncio.Event()
+
+        async def executor(tool: str, _: dict[str, object]) -> object:
+            if tool == "slow__wait":
+                cover_tool_call_deadline(0.5)
+            started.set()
+            await finish.wait()
+            return {"ok": True}
+
+        def advance() -> None:
+            nonlocal now
+            if not started.is_set():
+                return
+            if now == start:
+                # Let the relay check the elapsed work before the executor can finish.
+                now += 0.2
+            else:
+                loop.call_soon_threadsafe(finish.set)
+
+        start = now
+        return await asyncio.to_thread(
+            claude_native_bridge._run_relay_tool,
+            executor,
+            loop,
+            name,
+            arguments,
+            keep_alive=advance,
+        )
+
+    default = await run("sys_os_shell", {})
+    extended = await run("sys_os_shell", {"timeout": 0.5})
+    covered = await run("slow__wait", {})
+    outlived = await run("sys_os_shell", {"timeout": 0.08})
 
     assert default["isError"]
     assert "timed out after 0.05s" in json.loads(default["content"][0]["text"])["error"]
