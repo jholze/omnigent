@@ -53,11 +53,9 @@ guardrails:
           deny_force_push: true
           deny_tag_push: true
           unparseable_action: allow
-    # Hard stop for local merges, hard resets, branch/worktree deletion and
-    # any push/gh write that the policies above might classify as ASK.
-    # It is the only guard for writes hidden in here-documents or $(...), because
-    # github_no_writes abstains on those. Keep its gh list in step with
-    # _GH_WRITE_ACTIONS in omnigent/policies/builtins/github.py.
+    # Hard stop for local merges, hard resets, branch/worktree deletion, pushes and
+    # gh writes. Only guard for writes hidden in here-documents or $(...), so keep
+    # it in step with SHELL_TOOLS and _GH_WRITE_ACTIONS in omnigent/policies/builtins.
     ux_builder_git:
       type: function
       on: [tool_call]
@@ -65,7 +63,7 @@ guardrails:
         path: omnigent.policies.builtins.cel.cel_policy
         arguments:
           expression: |-
-            event.type == "tool_call" && event.data.name in ["Bash","Shell","bash","shell","sys_os_shell","terminal","developer__shell"] && has(event.data.arguments.command) && event.data.arguments.command.matches("(^|[;&|(`\"'\\s/])(git([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(merge|push|reset\\s+--hard|tag\\s+-|branch\\s+-[dD]|worktree\\s+remove|clean\\s+-[a-zA-Z]*f)|gh([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(pr([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(create|merge|comment|review|edit|close|ready|reopen|lock|unlock|update-branch)|issue|release|repo|api|(workflow|run|secret|variable|label|gist|cache|codespace|project|ssh-key|gpg-key)([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(run|enable|disable|rerun|cancel|set|create|delete|edit|clone|rename|stop|rebuild|add|close|copy|link|unlink|mark-template|field-create|field-delete|item-(add|archive|create|delete|edit))))") ? {"result": "DENY", "reason": "ux-builder: no push, merge, hard reset, branch/worktree deletion or GitHub writes. Commit locally on your feature branch and report back."} : {"result": "ALLOW"}
+            event.type == "tool_call" && event.data.name in ["Bash","Shell","bash","shell","sys_os_shell","terminal","developer__shell","sys_watch_set","mcp__omnigent__sys_watch_set"] && has(event.data.arguments.command) && event.data.arguments.command.matches("(^|[;&|(`\"'\\s/])(git[\"',\\\\\\s\\[]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"',\\\\\\s\\[]+([^\\s\"']|\"[^\"]*\"|'[^']*')+[\"',\\\\\\s\\[]+|-\\S+[\"',\\\\\\s\\[]+)*(merge|push|reset[\"',\\\\\\s\\[]+--hard|tag[\"',\\\\\\s\\[]+-|branch[\"',\\\\\\s\\[]+-[dD]|worktree[\"',\\\\\\s\\[]+remove|clean[\"',\\\\\\s\\[]+-[a-zA-Z]*f)|gh[\"',\\\\\\s\\[]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"',\\\\\\s\\[]+([^\\s\"']|\"[^\"]*\"|'[^']*')+[\"',\\\\\\s\\[]+|-\\S+[\"',\\\\\\s\\[]+)*(pr[\"',\\\\\\s\\[]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"',\\\\\\s\\[]+([^\\s\"']|\"[^\"]*\"|'[^']*')+[\"',\\\\\\s\\[]+|-\\S+[\"',\\\\\\s\\[]+)*(create|merge|comment|review|edit|close|ready|reopen|lock|unlock|revert|update-branch)|issue|release|repo|api|(workflow|run|secret|variable|label|gist|cache|cs|codespace|project|ssh-key|gpg-key)[\"',\\\\\\s\\[]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"',\\\\\\s\\[]+([^\\s\"']|\"[^\"]*\"|'[^']*')+[\"',\\\\\\s\\[]+|-\\S+[\"',\\\\\\s\\[]+)*(run|enable|disable|rerun|cancel|set|remove|create|delete|edit|clone|rename|stop|rebuild|add|close|copy|link|unlink|mark-template|field-create|field-delete|item-(add|archive|create|delete|edit))))") ? {"result": "DENY", "reason": "ux-builder: no push, merge, hard reset, branch/worktree deletion or GitHub writes. Commit locally on your feature branch and report back."} : {"result": "ALLOW"}
 
 tools:
   # Process memory for the Omnigent fork (Hindsight). Recall/search only --

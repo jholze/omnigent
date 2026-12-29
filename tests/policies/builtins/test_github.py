@@ -1314,7 +1314,9 @@ def test_ac_ap1_03_unparseable_allow_removes_card_for_hidden_writes(command: str
 
 
 @pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
-@pytest.mark.parametrize("command", [*_UNPARSEABLE_BENIGN, "echo $(git log -1) $(gh pr view 1)"])
+@pytest.mark.parametrize(
+    "command", [*_UNPARSEABLE_BENIGN, "echo $(git --no-pager log tag) $(gh pr view 1)"]
+)
 def test_ac_ap1_01_ux_agents_run_benign_unparseable_commands(
     agent: str, guard: str, command: str
 ) -> None:
@@ -1351,9 +1353,30 @@ def test_ac_ap1_03_ux_agents_deny_hidden_writes(agent: str, guard: str, form: st
 
 
 @pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
-def test_ac_ap1_03_ux_agents_deny_push_as_argument_list(agent: str, guard: str) -> None:
-    command = "python3 <<'PY'\nimport subprocess\nsubprocess.run(['git', 'push'])\nPY"
+@pytest.mark.parametrize(
+    "call",
+    [
+        "subprocess.run(['git', 'push'])",
+        'subprocess.run(["git", "-C", repo, "push", "origin"])',
+        'subprocess.run(["gh", "pr", "--repo", repo, "comment", "1"])',
+        "spawn('gh', ['label', 'create', 'x'])",
+        "git -c user.name='Example User' merge feature",
+        "gh 'label' \"create\" x",
+    ],
+)
+def test_ac_ap1_03_ux_agents_deny_quoted_and_listed_writes(
+    agent: str, guard: str, call: str
+) -> None:
+    command = f"cat <<'EOF'\n{call}\nEOF"
     assert _action(_agent_policy(agent, guard)(_sh(command))) == "DENY"
+
+
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+@pytest.mark.parametrize("tool", sorted(SHELL_TOOLS))
+def test_ac_ap1_03_ux_agents_guard_every_shell_tool(agent: str, guard: str, tool: str) -> None:
+    event = tc(tool, {"command": "echo $(gh issue create -t x)"})
+    assert _action(_agent_policy(agent, "github_no_writes")(event)) == "ALLOW"
+    assert _action(_agent_policy(agent, guard)(event)) == "DENY"
 
 
 @pytest.mark.parametrize(
