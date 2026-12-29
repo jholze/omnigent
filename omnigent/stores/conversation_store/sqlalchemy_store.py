@@ -7881,11 +7881,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         return settled
 
     def list_orphaned_session_ids(self, stale_before: int, *, limit: int = 1000) -> list[str]:
-        """List the top-level sessions whose stored turn outlived its runner, in id order."""
+        """List sessions, except hostless sub-agents, whose stored turn outlived its runner."""
         statement = (
             select(SqlConversationMetadata.id)
             .where(
-                SqlConversationMetadata.kind == encode_conversation_kind("default"),
+                or_(
+                    SqlConversationMetadata.kind == encode_conversation_kind("default"),
+                    SqlConversationMetadata.host_id.is_not(None),
+                ),
                 *_orphaned_turn_conditions(stale_before),
             )
             .order_by(SqlConversationMetadata.id)

@@ -320,6 +320,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
+    _undelivered_stop_sessions,
     get_caps,
     get_server_runner_router,
     session_stream,
@@ -11925,9 +11926,10 @@ async def _settle_orphaned_running_rows(
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
     host_store: HostStore | None,
     may_settle: Callable[[Conversation], bool],
+    host_registry: HostRegistry | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     request: Request | None = None,
-) -> list[str]:
+) -> set[str]:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
 
@@ -11941,10 +11943,12 @@ async def _settle_orphaned_running_rows(
     :param liveness_lookup: Bulk runner/host liveness lookup; ``None`` skips.
     :param host_store: Host registrations, for the sleeping-host hold.
     :param may_settle: Whether the caller may settle a row, e.g. owners only.
-    :returns: Ids left running because their offline host may still resume them.
+    :param host_registry: Hosts connected here; one that just returned gives its
+        runner the usual lease to reconnect before the turn counts as lost.
+    :returns: Hosts whose sessions stay running because they may still resume them.
     """
     if liveness_lookup is None or _startup_reconnect_leases:
-        return []
+        return set()
     suspects = [
         conv
         for conv in convs
@@ -11967,8 +11971,8 @@ async def _settle_orphaned_running_rows(
                 changeable.append(conv)
         suspects = changeable
     if not suspects:
-        return []
-    held: list[str] = []
+        return set()
+    held: set[str] = set()
     liveness = await asyncio.to_thread(liveness_lookup, [conv.id for conv in suspects])
     offline_hosts: dict[str, bool | None] = {}
     now = int(time.time())
@@ -11984,7 +11988,12 @@ async def _settle_orphaned_running_rows(
         host_id = conv.host_id or await asyncio.to_thread(
             routing_host_id, conv, conversation_store
         )
-        if host_id is not None and result.host_online is not True:
+        connection = host_registry.get(host_id) if host_registry is not None and host_id else None
+        if host_id is not None and connection is not None:
+            if now - connection.connected_at < RUNNER_DISCONNECT_GRACE_S:
+                held.add(host_id)
+                continue
+        elif host_id is not None and result.host_online is not True:
             # A sleeping host can resume its runner; a read must not end that
             # bounded wait on another replica.
             if host_id not in offline_hosts:
@@ -11992,7 +12001,7 @@ async def _settle_orphaned_running_rows(
                     host_store, host_id, updated_since=hold_stale_before
                 )
             if offline_hosts[host_id] is not False:
-                held.append(conv.id)
+                held.add(host_id)
                 continue
         settled = await asyncio.to_thread(
             reconcile_orphaned_running_status,
@@ -12001,7 +12010,7 @@ async def _settle_orphaned_running_rows(
             now - RUNNER_LIVENESS_TTL_S,
             host_session_recoverer=host_session_recoverer,
         )
-        if settled:
+        if settled and _undelivered_stop_sessions.pop(conv.id, None) != conv.runner_id:
             await _report_orphaned_turn(conv, conversation_store, host_session_recoverer)
     return held
 
@@ -12025,8 +12034,10 @@ async def _report_orphaned_turn(
     if host_session_recoverer is not None and await asyncio.to_thread(
         host_session_recoverer.enabled, conv.host_id
     ):
+        # Recovery may have bound a new runner since this row was read.
+        current = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
         recovery = await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
-        if _host_recovery_owns_turn(recovery, conv):
+        if _host_recovery_owns_turn(recovery, current or conv):
             return
     _logger.warning(
         "Session %s lost its turn with runner %s while no server was watching",

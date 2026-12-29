@@ -2624,10 +2624,10 @@ class ConversationStore(ABC):
         limit: int = 1000,  # noqa: ARG002
     ) -> list[str]:
         """
-        List top-level sessions :meth:`settle_orphaned_live_status` would settle, in id order.
+        List sessions :meth:`settle_orphaned_live_status` would settle, in id order.
 
-        Sub-agents are left out: relaunching their parent restores the ones still
-        stored as running.
+        Sub-agents without a host of their own are left out: relaunching their parent
+        restores the ones still stored as running.
 
         :param stale_before: Runner stamps at or after this epoch are fresh.
         :param limit: Maximum ids to return.

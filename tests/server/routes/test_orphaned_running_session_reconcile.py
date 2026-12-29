@@ -502,6 +502,17 @@ async def test_child_sessions_leaves_child_with_fresh_runner(
 # ── Facet 5: a starting server settles what died while it was down ───────
 
 
+def _registry(connected: dict[str, float]) -> Mock:
+    """A host registry over ``{host_id: connected_at}``, which the test may change."""
+
+    def get(host_id: str) -> SimpleNamespace | None:
+        if host_id not in connected:
+            return None
+        return SimpleNamespace(connected_at=connected[host_id])
+
+    return Mock(get=Mock(side_effect=get))
+
+
 def _sweep(db_uri: str, host_registry: Mock) -> Coroutine[None, None, None]:
     """Build the startup sweep over real stores with no runner connected."""
     store = SqlAlchemyConversationStore(db_uri)
@@ -539,7 +550,7 @@ async def test_startup_sweep_reports_a_lost_turn_without_any_read(
     lost_id = _seed_running_session(db_uri, runner_fresh=False)
     live_id, child_id = _seed_running_child(db_uri, runner_fresh=False)
 
-    await asyncio.wait_for(_sweep(db_uri, Mock(online_host_ids=Mock(return_value=[]))), 10)
+    await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
 
     await _drain_outbox_writes()
     assert failures == [(lost_id, "runner_disconnected")]
@@ -551,35 +562,158 @@ async def test_startup_sweep_reports_a_lost_turn_without_any_read(
     }
 
 
-async def test_startup_sweep_waits_for_an_offline_host_then_reports(
+async def test_startup_sweep_includes_a_sub_agent_with_its_own_host(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A turn on a sleeping host is held, then reported once the host is back alone."""
+    """Relaunching the parent does not restore such a child, so its loss is reported."""
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    failures = _record_failures(monkeypatch)
+    _parent_id, child_id = _seed_running_child(db_uri, runner_fresh=False)
+    SqlAlchemyConversationStore(db_uri).set_host_id(child_id, _HOST_ID, workspace="/work/repo")
+    long_connected = {_HOST_ID: time.time() - 2 * RUNNER_LIVENESS_TTL_S}
+
+    await asyncio.wait_for(_sweep(db_uri, _registry(long_connected)), 10)
+
+    await _drain_outbox_writes()
+    assert failures == [(child_id, "runner_disconnected")]
+
+
+async def test_startup_sweep_gives_a_returning_host_a_full_lease(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The turn is held while its host is away and just back, then reported.
+
+    The host's row still reads offline after it reconnects, as when a loaded
+    machine writes heartbeats late, so only the live connection can end the hold.
+    """
     monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
     monkeypatch.setattr(orchestration, "HOST_OFFLINE_RECHECK_S", 0.01)
     failures = _record_failures(monkeypatch)
     session_id, _child_id = _seed_hostless_child_of_host_bound_parent(db_uri, host_age_s=60)
-    online: list[str] = []
-    polled = asyncio.Event()
+    connected: dict[str, float] = {}
+    registry = _registry(connected)
+    store = SqlAlchemyConversationStore(db_uri)
 
-    def online_host_ids() -> list[str]:
-        polled.set()
-        return list(online)
+    async def next_polls(count: int) -> None:
+        seen = registry.get.call_count
+        while registry.get.call_count < seen + count:
+            await asyncio.sleep(0.01)
 
-    sweep = asyncio.create_task(_sweep(db_uri, Mock(online_host_ids=online_host_ids)))
-    for _ in range(3):
-        polled.clear()
-        await asyncio.wait_for(polled.wait(), 10)
-    assert failures == []
-    held = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert held is not None and held.live_status == "running"
+    sweep = asyncio.create_task(_sweep(db_uri, registry))
+    for connected_at in (None, time.time()):
+        if connected_at is not None:
+            connected[_HOST_ID] = connected_at
+        await asyncio.wait_for(next_polls(4), 10)
+        assert failures == []
+        held = store.get_conversation(session_id)
+        assert held is not None and held.live_status == "running"
 
-    HostStore(db_uri).upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
-    online.append(_HOST_ID)
+    connected[_HOST_ID] = time.time() - 2 * RUNNER_LIVENESS_TTL_S
     await asyncio.wait_for(sweep, 10)
 
     await _drain_outbox_writes()
     assert failures == [(session_id, "runner_disconnected")]
+
+
+async def test_startup_sweep_survives_a_host_flap_during_its_pass(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host that drops during the pass and is back before the next poll still counts."""
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    monkeypatch.setattr(orchestration, "HOST_OFFLINE_RECHECK_S", 0.01)
+    failures = _record_failures(monkeypatch)
+    session_id, _child_id = _seed_hostless_child_of_host_bound_parent(db_uri, host_age_s=60)
+    connected = SimpleNamespace(connected_at=time.time() - 2 * RUNNER_LIVENESS_TTL_S)
+    lookups = iter([None])
+    registry = Mock(
+        get=Mock(side_effect=lambda _host_id: next(lookups, connected)),
+        online_host_ids=Mock(return_value=[_HOST_ID]),
+    )
+
+    await asyncio.wait_for(_sweep(db_uri, registry), 10)
+
+    await _drain_outbox_writes()
+    assert failures == [(session_id, "runner_disconnected")]
+
+
+async def test_cancelled_startup_sweep_releases_its_reconnect_lease(db_uri: str) -> None:
+    """Shutdown inside the lease must not keep reads from settling afterwards."""
+    sweep = asyncio.create_task(_sweep(db_uri, _registry({})))
+    await asyncio.sleep(0)
+    assert orchestration._startup_reconnect_leases == 1
+    sweep.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await sweep
+    assert orchestration._startup_reconnect_leases == 0
+
+
+@pytest.mark.parametrize("control", ["stop_session", "interrupt"])
+async def test_turn_the_user_stopped_during_the_lease_is_not_reported(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, control: str
+) -> None:
+    """The control reaches no runner, whose stamp only expires afterwards."""
+    failures = _record_failures(monkeypatch)
+    session_id = _seed_running_session(db_uri, runner_fresh=True)
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/events", json={"type": control, "data": {}}
+    )
+    assert 200 <= resp.status_code < 300
+    store = SqlAlchemyConversationStore(db_uri)
+    stopped = store.get_conversation(session_id)
+    assert stopped is not None and stopped.live_status == "running"
+    store.clear_runner_liveness(f"runner_{session_id}")
+
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
+
+    await _drain_outbox_writes()
+    assert failures == []
+    settled = store.get_conversation(session_id)
+    assert settled is not None and settled.live_status == "idle"
+    assert not settled.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+
+
+@pytest.mark.parametrize(
+    ("owner", "reported"),
+    [("recovery", False), ("parent-runtime", False), ("nobody", True)],
+)
+async def test_only_a_turn_nobody_continues_is_reported(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, owner: str, reported: bool
+) -> None:
+    """Host recovery and a native parent each own a turn that is not lost."""
+    failures = _record_failures(monkeypatch)
+    store = SqlAlchemyConversationStore(db_uri)
+    if owner == "parent-runtime":
+        _parent_id, session_id = _seed_running_child(db_uri, runner_fresh=False)
+        store.set_labels(session_id, {"omnigent.wrapper": "claude-code-native-ui-subagent"})
+    else:
+        session_id = _seed_running_session(db_uri, runner_fresh=False)
+    store.set_host_id(session_id, _HOST_ID, workspace="/work/repo")
+    conv = store.get_conversation(session_id)
+    assert conv is not None and conv.runner_id is not None
+    if owner == "recovery":
+        pending = SessionRecovery(
+            _HOST_ID, conv.runner_id, now_epoch(), phase="pending", response_id="turn"
+        )
+        assert store.replace_session_recovery(session_id, None, pending)
+
+    await orchestration._settle_orphaned_running_rows(
+        [conv],
+        conversation_store=store,
+        liveness_lookup=lambda ids: {
+            session_id: SessionLiveness(runner_online=False, host_online=True)
+            for session_id in ids
+        },
+        host_store=None,
+        may_settle=lambda _conv: True,
+        host_session_recoverer=Mock(enabled=Mock(return_value=True)),
+    )
+
+    await _drain_outbox_writes()
+    assert failures == ([(session_id, "runner_disconnected")] if reported else [])
+    settled = store.get_conversation(session_id)
+    assert settled is not None and settled.live_status == "idle"
+    assert bool(settled.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)) is reported
 
 
 async def test_startup_sweep_retries_after_a_failed_read(
@@ -600,7 +734,7 @@ async def test_startup_sweep_retries_after_a_failed_read(
 
     monkeypatch.setattr(SqlAlchemyConversationStore, "list_orphaned_session_ids", flaky)
 
-    await asyncio.wait_for(_sweep(db_uri, Mock(online_host_ids=Mock(return_value=[]))), 10)
+    await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
 
     await _drain_outbox_writes()
     assert failures == [(session_id, "runner_disconnected")]

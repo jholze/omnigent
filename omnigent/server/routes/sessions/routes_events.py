@@ -215,6 +215,7 @@ from omnigent.server.routes._sessions.common import (
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
+    _undelivered_stop_sessions,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -2966,6 +2967,8 @@ def register_events_routes(
                 # The turn keeps running and nothing else lifts the fence —
                 # remove it so the turn's remaining output isn't dropped.
                 _interrupt_fenced_sessions.discard(session_id)
+                if conv.runner_id is not None:
+                    _undelivered_stop_sessions[session_id] = conv.runner_id
             elif not codex_child:
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
             if stop_codex_side_chat:
@@ -3005,6 +3008,8 @@ def register_events_routes(
             if not stop_delivered:
                 # No runner resolved: nothing else lifts the fence (same as interrupt).
                 _interrupt_fenced_sessions.discard(session_id)
+                if conv.runner_id is not None:
+                    _undelivered_stop_sessions[session_id] = conv.runner_id
             stop_confirmed = stop_delivered
             stop_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if (
@@ -4397,6 +4402,8 @@ def register_events_routes(
             if runner_client is not None:
                 # The source's runner has never initialized this side chat.
                 _runner_needs_session_init = True
+        # New work after a Stop is no longer covered by it.
+        _undelivered_stop_sessions.pop(session_id, None)
         from omnigent.server.stall_watchdog import annotate_message_ack
 
         # Raw relay status, read before a relaunch. The list status
@@ -5643,6 +5650,7 @@ def register_events_routes(
             )
         _interrupt_fenced_sessions.discard(session_id)
         _intentional_stop_sessions.pop(session_id, None)
+        _undelivered_stop_sessions.pop(session_id, None)
         # Persist routing outcome before the conversation row is gone.
         _current_cost = (conv.session_usage or {}).get("total_cost_usd")
         try:
