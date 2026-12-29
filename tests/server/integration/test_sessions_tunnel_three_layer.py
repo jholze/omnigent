@@ -1302,7 +1302,7 @@ async def test_on_runner_connect_retains_idle_child_status_for_disconnect(
     get_conversation = store.get_conversation
     lookup_failed = False
 
-    def fail_disconnect_lookup(conversation_id: str):  # type: ignore[no-untyped-def]
+    def fail_disconnect_lookup(conversation_id: str, *, label_keys: tuple[str, ...] | None = None):  # type: ignore[no-untyped-def]
         nonlocal lookup_failed
         if conversation_id == child.id and not lookup_failed:
             lookup_failed = True

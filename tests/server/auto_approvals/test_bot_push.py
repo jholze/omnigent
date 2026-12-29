@@ -1035,3 +1035,30 @@ async def test_default_project_members_excludes_unscoped_accounts(world: World) 
     assert default == explicit == {scoped.account_id}
     assert outsider.account_id not in wide
     assert wide == {scoped.account_id, unscoped.account_id}
+
+
+@pytest.mark.parametrize("external", [True, False], ids=["external-write", "read-after-flush"])
+async def test_first_callback_after_negative_lookup(
+    world: World, monkeypatch: pytest.MonkeyPatch, external: bool
+) -> None:
+    from omnigent.server import mcp_events
+
+    _use_settings(monkeypatch, enabled=True)
+    monkeypatch.setattr(mcp_events, "enabled", lambda: False)
+    bot = world.make_bot("first-callback", callback=False)
+    url = "https://example.com/hook"
+    if external:
+        bot_push.prime_callback_account_cache(world.push_store)
+        # A bulk update bypasses the process-local ORM listeners, like a CLI write.
+        _set_account_columns(world, bot, webhook_url=url)
+    else:
+        with Session(get_or_create_engine(world.db_uri)) as session:
+            account = session.query(SqlChatAgentAccount).filter_by(id=bot.account_id).one()
+            account.webhook_url = url
+            session.flush()
+            assert not bot_push._cached_has_callback_account(world.push_store)
+            session.commit()
+    assert bot_push.publish_session_event(
+        session_id=world.session_id, event_type="session.completed", data={}, dedupe_key="first"
+    )
+    assert len(world.deliveries(bot)) == 1

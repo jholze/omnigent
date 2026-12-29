@@ -27,7 +27,7 @@ class _Rows:
             raise read
         return {} if read is None else {SESSION: read}
 
-    def get_conversation(self, _session_id: str):
+    def get_conversation(self, _session_id: str, *, label_keys: tuple[str, ...] | None = None):
         raise AssertionError("the wait must not load the whole conversation, labels included")
 
 

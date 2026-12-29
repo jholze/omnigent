@@ -160,7 +160,10 @@ async def test_registry_authorize_uses_two_arg_registry_user_with_registry_auth(
     monkeypatch.setattr(mcp_policy_adapter, "_load_agent_spec_for_session", lambda c, s: spec)
     monkeypatch.setattr(mcp_policy_adapter, "mcp_policy_actor", lambda request, conv, caller: None)
     adapter = McpPolicyAdapter(
-        SimpleNamespace(get_conversation=lambda session_id: conv), SimpleNamespace(), None, None
+        SimpleNamespace(get_conversation=lambda session_id, *, label_keys=None: conv),
+        SimpleNamespace(),
+        None,
+        None,
     )
     request = _FakeRequest({}, mcp_registry=_Registry(), mcp_registry_auth=registry_auth)
 

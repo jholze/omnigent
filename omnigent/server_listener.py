@@ -73,4 +73,6 @@ def inherited_server_listener(descriptor: int) -> socket.socket:
     except BaseException:
         listener.close()
         raise
+    # Keep a later exec'd child from holding the port after this server exits.
+    listener.set_inheritable(False)
     return listener

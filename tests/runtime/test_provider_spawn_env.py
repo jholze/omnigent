@@ -2810,7 +2810,8 @@ def test_live_ollama_cannot_shadow_codex_fallback(
         monkeypatch.setattr(ambient, "_OLLAMA_HOST", host)
         monkeypatch.setattr(ambient, "_OLLAMA_PORT", port)
 
-        # Calibration: the unpatched probe sees the live listener.
+        # Ownership is independent of the live connection and requires privileges on macOS.
+        monkeypatch.setattr(ambient, "_ollama_owner_for_adoption", lambda: "trusted")
         assert real_ambient_probes.ollama_reachable() is True
         # Isolation: the autouse patch, not a dead port, suppresses detection.
         assert ambient._ollama_reachable() is False

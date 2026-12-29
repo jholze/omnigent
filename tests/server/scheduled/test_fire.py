@@ -350,6 +350,7 @@ class FakeStartupInputs:
         headers: Headers,
         first: bool = True,
         factory_level_cap: int | None = None,
+        user_authored: bool = False,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
@@ -480,7 +481,9 @@ class FakeConversationStore:
             id=conversation_id, agent_id="ag_1", host_id=host_id, workspace=workspace
         )
 
-    def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> _FakeConversation | None:
         return _FakeConversation(id=conversation_id, agent_id="ag_1")
 
 
@@ -1402,10 +1405,14 @@ def _claude_agent_deps(
         ("devin-native", "accept-edits", ["--permission-mode", "accept-edits"], False),
         ("devin-native", "smart", ["--permission-mode", "smart"], False),
         ("devin-native", "dangerous", ["--permission-mode", "dangerous"], False),
+        # No saved mode: the harness default, except that nobody watches an automation's
+        # runs, so a Genie one lets Genie's reviewer approve rather than run with full access.
+        ("claude-native", None, None, False),
+        ("genie", None, ["--genie-permission-mode", "approve-for-me"], False),
     ],
 )
 async def test_permission_mode_launch_options(
-    harness: str, mode: str, args: list[str] | None, bypass: bool
+    harness: str, mode: str | None, args: list[str] | None, bypass: bool
 ) -> None:
     task = _task(permission_mode=mode)
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
@@ -1558,11 +1565,15 @@ async def test_fresh_factory_run_permission_mode(
         task = _task(**manager_configuration(project_id, "2" * 32, "C0FORWARD"))
     elif kind in ("role-copy", "role-plan", "source-plan"):
         task = replace(task, source_session_id="conv_source")
-        conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
-            id=conversation_id,
-            agent_id="ag_1",
-            labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
-            terminal_launch_args=["--permission-mode", "plan"] if kind != "role-copy" else None,
+        conv_store.get_conversation = lambda conversation_id, *, label_keys=None: (
+            _FakeConversation(  # type: ignore[method-assign]
+                id=conversation_id,
+                agent_id="ag_1",
+                labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if kind != "source-plan" else {},
+                terminal_launch_args=["--permission-mode", "plan"]
+                if kind != "role-copy"
+                else None,
+            )
         )
     store = FakeScheduledTaskStore(rows={task.id: task})
     deps = _claude_agent_deps(store, conv_store, harness="claude-native")
@@ -4563,7 +4574,9 @@ async def test_a_continued_dispatch_that_fails_keeps_the_label_honest(
     class _Conversations(_ExistingConversationStore):
         """The continued session's checks read the fake; its labels live in the database."""
 
-        def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
+        def get_conversation(
+            self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        ) -> _FakeConversation | None:
             conv = super().get_conversation(conversation_id)
             if conv is not None:
                 conv.labels = dict(real.get_conversation(conversation_id).labels)
@@ -5703,7 +5716,7 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
 
     conv_store = FakeConversationStore()
     labels = {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"} if role else {}
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id, agent_id="ag_1", labels=labels, harness_override=override
     )
     store = FakeScheduledTaskStore(
@@ -5776,7 +5789,7 @@ async def test_a_copied_run_uses_the_task_mcp_services_instead_of_the_source(
     task_services: tuple[str, ...], dropped: set[str], added: dict[str, str]
 ) -> None:
     conv_store = FakeConversationStore()
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id, agent_id="ag_1", labels={"omnigent.mcp_service.slack": "1"}
     )
     store = FakeScheduledTaskStore(
@@ -5828,7 +5841,7 @@ async def test_a_copied_run_keeps_its_source_selection_unless_the_task_has_one(
 ) -> None:
     selection = _ListLabelSelection()
     conv_store = FakeConversationStore()
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id, agent_id="ag_1", labels=source_labels
     )
     store = FakeScheduledTaskStore(
@@ -5882,7 +5895,7 @@ async def test_a_run_leaves_out_the_turn_running_in_its_source() -> None:
         last_id=None,
     )
     conv_store.list_items = lambda conversation_id, **kwargs: page  # type: ignore[method-assign]
-    conv_store.get_conversation = lambda conversation_id: _FakeConversation(  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: _FakeConversation(  # type: ignore[method-assign]
         id=conversation_id,
         agent_id="ag_1",
         live_status="running" if conversation_id == "conv_source" else None,
@@ -6120,7 +6133,7 @@ async def test_a_run_copy_that_cannot_take_every_file_is_deleted(tmp_path: Path)
 @pytest.mark.asyncio
 async def test_a_deleted_source_session_fails_the_run_and_pauses_the_task() -> None:
     conv_store = FakeConversationStore()
-    conv_store.get_conversation = lambda conversation_id: None  # type: ignore[method-assign]
+    conv_store.get_conversation = lambda conversation_id, *, label_keys=None: None  # type: ignore[method-assign]
     store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
     launched: list[Any] = []
 
@@ -7190,3 +7203,62 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
     assert [run["error_code"] for run in store.runs] == ["host_not_found"]
     assert store.released == []
     wake.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"), [("genie", "full-access"), ("codex-native", None), (None, None)]
+)
+def test_a_harness_the_caller_resolved_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, harness: str | None, expected: str | None
+) -> None:
+    """An unflagged session's mode depends on its harness; a caller that has it skips the read."""
+    agent_store = Mock()
+    agent_store.get.side_effect = AssertionError("the session's agent was read again")
+    monkeypatch.setattr("omnigent.runtime._globals._agent_store", agent_store)
+    conv = _FakeConversation(id="conv-1", agent_id="ag_1", terminal_launch_args=None)
+
+    assert fire_mod.session_approval_skipping_mode(conv, harness=harness) == expected
+    agent_store.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "harness_override", "refused"),
+    [
+        # An unflagged Genie session runs with full access, so an asking automation is refused.
+        (None, "genie", True),
+        (["--genie-permission-mode", "full-access"], "genie", True),
+        # Genie's flag names Genie even when the session's harness can't be resolved.
+        (["--genie-permission-mode", "full-access"], None, True),
+        (
+            [
+                "--genie-permission-mode",
+                "full-access",
+                "--genie-permission-mode",
+                "approve-for-me",
+            ],
+            "genie",
+            False,
+        ),
+        (["--genie-permission-mode", "ask-for-approval"], "genie", False),
+    ],
+)
+def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access(
+    launch_args: list[str] | None, harness_override: str | None, refused: bool
+) -> None:
+    task = _task(permission_mode="ask-for-approval")
+    # Where the automation pins it, so only the mode can refuse it.
+    conv = _FakeConversation(
+        id="conv-genie",
+        agent_id="ag_1",
+        terminal_launch_args=launch_args,
+        harness_override=harness_override,
+        host_id=task.host_id,
+        workspace=task.workspace,
+    )
+
+    problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
+
+    if refused:
+        assert problem is not None and problem[1] == "permission_mode_not_allowed"
+    else:
+        assert problem is None

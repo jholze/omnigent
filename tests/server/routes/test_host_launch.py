@@ -58,7 +58,9 @@ class _FakeConversationStore:
     convs: dict[str, Conversation] = field(default_factory=dict)
     reads: list[str] = field(default_factory=list)
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         self.reads.append(conversation_id)
         return self.convs.get(conversation_id)
 

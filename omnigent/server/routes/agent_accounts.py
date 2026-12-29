@@ -399,9 +399,8 @@ def register_agent_account_routes(
         if "project_ids" in limits:
             from omnigent.server.delegated_callbacks import drop_unreachable_callbacks
 
-            await asyncio.to_thread(
-                drop_unreachable_callbacks, chat_store.storage_location, account_id, caller
-            )
+            location_uri = chat_store.storage_location
+            await asyncio.to_thread(drop_unreachable_callbacks, location_uri, account_id, caller)
         return _agent_account_response(result.account)
 
     async def _revoke(caller: str, account_id: str) -> None:
@@ -443,7 +442,8 @@ def register_agent_account_routes(
 def _push_store(chat_store: ChatStore) -> BotPushStore:
     from omnigent.server import bot_push
 
-    store = bot_push.store_for(chat_store.storage_location)
+    location_uri = chat_store.storage_location
+    store = bot_push.store_for(location_uri)
     if store is None:
         raise OmnigentError("bot push is not available", code=ErrorCode.NOT_FOUND)
     return store

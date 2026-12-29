@@ -66,7 +66,7 @@ def test_incomplete_ancestry_is_not_reported_as_interactive(
     )
     if ancestry == "lookup_failure":
 
-        def unavailable(session_id: str):
+        def unavailable(session_id: str, *, label_keys: tuple[str, ...] | None = None):
             raise RuntimeError("Metadata database unavailable")
 
         # The committed journal fact remains observable during a metadata-read outage.
@@ -75,7 +75,7 @@ def test_incomplete_ancestry_is_not_reported_as_interactive(
     if ancestry == "over_budget":
         get_conversation = conversations.get_conversation
 
-        def count_lookup(session_id: str):
+        def count_lookup(session_id: str, *, label_keys: tuple[str, ...] | None = None):
             lookups.append(session_id)
             return get_conversation(session_id)
 

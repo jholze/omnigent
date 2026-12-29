@@ -1,3 +1,4 @@
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useMemo, useState } from "react";
 import { CalendarIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useOmnigentAnalytics } from "@/lib/analytics";
@@ -78,6 +79,7 @@ function filterSessions(
 }
 
 export function UsagePage() {
+  useDocumentTitle("Usage");
   const { data, isLoading, isError, refetch } = useUsageReport();
   const [resetError, setResetError] = useState(false);
   const { trackClick } = useOmnigentAnalytics();
