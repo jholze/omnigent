@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 from collections.abc import MutableMapping
@@ -13,6 +14,9 @@ from pathlib import Path
 from omnigent.inner import _claude_token_exec
 from omnigent.inner.claude_model_access import _is_claude_credential_env_name
 from omnigent.util.tmux_compat import CLAUDE_OAUTH_TOKEN_ENV
+
+# A name given a non-empty value, also inside an ``env -S`` string.
+_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(?=.)", re.DOTALL)
 
 
 @dataclass(frozen=True)
@@ -54,7 +58,7 @@ def take_claude_token(
     :param args: Its arguments, e.g. ``["-u", "ANTHROPIC_API_KEY", "claude"]``.
     :param env: Pane environment; the token is removed in place.
     :returns: The command to run and the payload for the pane launcher.
-    :raises RuntimeError: If an unsupported ``env`` wrapper assigns the token.
+    :raises RuntimeError: If an unsupported ``env`` wrapper assigns a credential.
     """
     from omnigent.host.harness_startup import env_wrapper_launch
 
@@ -68,19 +72,28 @@ def take_claude_token(
         if any(_is_claude_credential_env_name(name) for name in changes.variables):
             variables = dict(changes.variables)
             token = variables.pop(CLAUDE_OAUTH_TOKEN_ENV, token)
+            # PATH stays with a remaining ``env``: it picks which Claude runs, and
+            # must not change how the sandbox launcher finds its own tools.
+            search_path = variables.pop("PATH", None)
             environment = {
                 "inherit": changes.inherit,
-                "unset": changes.unset,
+                "unset": [name for name in changes.unset if name != "PATH"],
                 "variables": variables,
             }
-            command, args = wrapper.command, list(wrapper.args)
-            if wrapper.chdir is not None:
-                command, args = "env", ["-C", wrapper.chdir, "--", command, *args]
-    elif Path(command).name == "env" and any(f"{CLAUDE_OAUTH_TOKEN_ENV}=" in arg for arg in args):
-        raise RuntimeError(
-            f"The Claude env wrapper sets {CLAUDE_OAUTH_TOKEN_ENV} in a form that would expose "
-            "it on the command line. Set it in the host environment instead."
-        )
+            remaining = ["-C", wrapper.chdir] if wrapper.chdir is not None else []
+            if search_path is not None:
+                remaining += ["--", f"PATH={search_path}"]
+            else:
+                remaining += ["-u", "PATH", "--"] if "PATH" in changes.unset else ["--"]
+            command, args = "env", [*remaining, wrapper.command, *wrapper.args]
+    elif Path(command).name == "env":
+        assigned = {name for arg in args for name in _ASSIGNMENT.findall(arg)}
+        exposed = sorted(filter(_is_claude_credential_env_name, assigned))
+        if exposed:
+            raise RuntimeError(
+                f"The Claude env wrapper sets {', '.join(exposed)} in a form that would expose "
+                "it on the command line. Set it in the host environment instead."
+            )
     payload: dict[str, object] = {}
     if token:
         payload["token"] = token

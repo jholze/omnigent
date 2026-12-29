@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import subprocess
 import sys
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -38,7 +39,7 @@ descriptor = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")
 if login is None and descriptor is not None:
     login = pathlib.Path("/dev/fd", descriptor).read_text()
 names = {names!r}
-report = {{"pid": os.getpid(), "login": login, "api": {{n: os.environ.get(n) for n in names}}}}
+report = {{"login": login, "api": {{n: os.environ.get(n) for n in names}}}}
 pathlib.Path({report!r} + ".tmp").write_text(json.dumps(report))
 os.replace({report!r} + ".tmp", {report!r})
 time.sleep(60)
@@ -63,6 +64,8 @@ async def _launch_claude(
     monkeypatch: pytest.MonkeyPatch,
     wrapper: list[str] | None,
     secrets: Collection[str],
+    *,
+    sandbox: str = "none",
 ) -> _Launch:
     """Launch the native Claude terminal through the runner's registry and inspect it."""
     report = tmp_path / "report.json"
@@ -79,15 +82,28 @@ async def _launch_claude(
         spawned.append((argv, dict(os.environ if environment is None else environment)))
         return await create_process(*argv, **options)
 
+    run = subprocess.run
+
+    def record_run(argv: list[str], **options: object) -> subprocess.CompletedProcess:
+        environment = options.get("env")
+        spawned.append((tuple(argv), dict(os.environ if environment is None else environment)))
+        return run(argv, **options)
+
     monkeypatch.setattr(asyncio, "create_subprocess_exec", record_process)
+    monkeypatch.setattr(subprocess, "run", record_run)
     terminals = TerminalRegistry()
     registry = SessionResourceRegistry(terminal_registry=terminals)
-    command, args = (str(claude), []) if wrapper is None else ("env", [*wrapper, str(claude)])
+    target = str(claude) if sandbox == "none" else claude.name
+    command, args = (str(claude), []) if wrapper is None else ("env", [*wrapper, target])
     spec = TerminalEnvSpec(
         command=command,
         args=args,
         os_env=OSEnvSpec(
-            type="caller_process", cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none")
+            type="caller_process",
+            cwd=str(tmp_path),
+            sandbox=OSEnvSandboxSpec(
+                type=sandbox, write_paths=[str(tmp_path)], env_passthrough=[_TOKEN]
+            ),
         ),
         keep_alive_after_exit=True,
     )
@@ -108,7 +124,7 @@ async def _launch_claude(
         seen = json.loads(report.read_text())
         server = psutil.Process(server_pid)
         running = [server, *server.children(recursive=True)]
-        assert seen["pid"] in {process.pid for process in running}
+        assert any(str(claude) in process.cmdline() for process in running)
         files_dir = instance._launch_command_tmpdir
         # ``environ()`` is what ``ps -E`` prints: KERN_PROCARGS2 or /proc/PID/environ.
         places = {
@@ -181,10 +197,76 @@ async def test_api_credentials_never_reach_a_command_line(
     assert not launch.exposed_in & {"spawned argv", "running argv"}
 
 
-def test_unsupported_env_wrapper_cannot_put_the_login_on_the_command_line() -> None:
+async def test_sandboxed_env_wrapper_still_picks_claude_from_its_own_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Moving credentials out of the wrapper does not start another ``claude``."""
+    sandbox, tool = (
+        ("darwin_seatbelt", "sandbox-exec")
+        if sys.platform == "darwin"
+        else ("linux_bwrap", "bwrap")
+    )
+    if shutil.which(tool) is None:
+        pytest.skip(f"requires {tool}")
+    monkeypatch.setenv(_TOKEN, _DUMMY_TOKEN)
+    other = tmp_path / "other" / "claude"
+    other.parent.mkdir()
+    other.write_text("#!/bin/sh\nexit 9\n")
+    other.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{other.parent}{os.pathsep}{os.environ['PATH']}")
+    wrapper = [f"PATH={tmp_path / 'bin'}", "ANTHROPIC_API_KEY=dummy-api-key"]
+
+    launch = await _launch_claude(tmp_path, monkeypatch, wrapper, (_DUMMY_TOKEN,), sandbox=sandbox)
+
+    assert launch.login == _DUMMY_TOKEN
+    assert launch.api["ANTHROPIC_API_KEY"] == "dummy-api-key"
+    assert launch.exposed_in == set()
+
+
+async def test_message_delivery_and_attach_clients_do_not_inherit_the_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every tmux client started for a running pane leaves the login out."""
+    from omnigent.harnesses.claude_native import bridge, main
+
+    # Records each client's operation and which of the two variables it inherited.
+    log = tmp_path / "clients"
+    stub = tmp_path / "stub" / "tmux"
+    stub.parent.mkdir()
+    stub.write_text(
+        "#!/bin/sh\n"
+        'while [ "$1" = -S ] || [ "$1" = -f ]; do shift 2; done\n'
+        f'echo "$1 ${{{_TOKEN}+login}} ${{TMUX+tmux}}" >> "{log}"\n'
+        "echo 80 10 latest\n"
+    )
+    stub.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv(_TOKEN, _DUMMY_TOKEN)
+    monkeypatch.setenv("TMUX", "/fixture/outer,1,0")
+    socket = tmp_path / "tmux.sock"
+
+    with bridge._usable_composer_height(str(socket), "main") as grew:
+        assert grew
+    bridge._claude_pane_state(str(socket), "main")
+    bridge._capture_pane(str(socket), "main")
+    await main._attach_direct_tmux(socket, "main")
+
+    clients = [line.split() for line in log.read_text().splitlines()]
+    assert {client[0] for client in clients} >= {
+        "display-message",
+        "resize-window",
+        "capture-pane",
+        "attach",
+    }
+    assert [client[0] for client in clients if "login" in client] == []
+    assert ["attach"] in clients
+
+
+@pytest.mark.parametrize("name", [_TOKEN, *_API_CREDENTIALS])
+def test_unsupported_env_wrapper_cannot_put_a_credential_on_the_command_line(name: str) -> None:
     """A wrapper the parser cannot rewrite is refused without repeating the value."""
     from omnigent.inner.claude_token_launch import take_claude_token
 
     with pytest.raises(RuntimeError) as refusal:
-        take_claude_token("env", ["--unknown", f"{_TOKEN}={_DUMMY_TOKEN}", "claude"], {})
+        take_claude_token("env", ["-v", f"{name}={_DUMMY_TOKEN}", "claude"], {})
     assert _DUMMY_TOKEN not in str(refusal.value)

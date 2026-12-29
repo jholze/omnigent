@@ -8952,6 +8952,7 @@ def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
         lines = proc.stdout.splitlines()
         width, height, policy = lines[0].split()
@@ -9085,6 +9086,7 @@ def _claude_pane_state(socket_path: str, tmux_target: str) -> _ClaudePaneState:
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except (subprocess.SubprocessError, OSError):
         return _ClaudePaneState(None)
