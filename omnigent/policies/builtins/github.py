@@ -1516,7 +1516,8 @@ def _unparseable_op(detail: str) -> _ShellOp:
     Build the op for a git/gh command whose target cannot be determined.
 
     :param detail: Short reason, e.g. ``"conflicting gh repo selectors"``.
-    :returns: An ``unparseable`` :class:`_ShellOp`, which the policy sends to approval.
+    :returns: An ``unparseable`` :class:`_ShellOp`, which the policy
+        handles per ``unparseable_action``.
     """
     return _ShellOp(
         kind="unparseable",
@@ -1901,10 +1902,10 @@ def github_policy(
         (e.g. ``-uf``), and ``+refspec`` force prefixes are denied regardless
         of repo/branch allowlists. Set to ``False`` to allow force pushes
         through normal repo/branch gating.
-    :param unparseable_action: How to handle a shell command that mentions
-        ``git`` / ``gh`` but cannot be parsed into a classified operation
-        (here-documents, ``$(...)`` / backtick substitutions, unsupported
-        quoting, or opaque ``sh`` without ``-c``). One of ``"ask"`` (default —
+    :param unparseable_action: How to handle a shell command that cannot be
+        resolved to a classified operation (here-documents, ``$(...)`` /
+        backtick substitutions, unsupported quoting, opaque ``sh`` without
+        ``-c``, or ``gh`` options that name conflicting targets). One of ``"ask"`` (default —
         return an ASK for human approval), ``"allow"`` (abstain — no card; a
         real write must then be caught by a separate policy on the raw command
         string), or ``"deny"`` (return a DENY because the command could not be

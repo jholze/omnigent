@@ -404,7 +404,7 @@ quoting. Ordinary single-quoted or escaped literal delimiters remain arguments.
 | `write_branches` | string[] | `[]` | Branches writable within allowed repos (empty = any) |
 | `mcp_tool_prefixes` | string[] | `["mcp__github__", "github__"]` | Tool-name prefixes to match |
 | `shell_tools` | string[] | `["sys_os_shell"]` | Shell tools whose commands are parsed for git/gh |
-| `unparseable_action` | string | `"ask"` | Action for unparseable git/gh shell commands: `ask` (ASK), `allow` (abstain), or `deny` |
+| `unparseable_action` | string | `"ask"` | Action for unparseable git/gh shell commands: `ask` (ASK), `allow` (abstain), or `deny`. With `allow`, repo and branch allowlists no longer cover writes hidden in such commands, so pair it with a policy that denies writes in the raw command text |
 
 ```yaml
 github_access:

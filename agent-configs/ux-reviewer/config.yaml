@@ -43,7 +43,10 @@ guardrails:
           expression: |-
             event.type == "tool_call" && event.data.name in ["Write","Edit","MultiEdit","NotebookEdit","sys_os_write","sys_os_edit","write","edit"] && ((has(event.data.arguments.file_path) ? event.data.arguments.file_path : (has(event.data.arguments.path) ? event.data.arguments.path : (has(event.data.arguments.notebook_path) ? event.data.arguments.notebook_path : ""))).contains("..") || !(has(event.data.arguments.file_path) ? event.data.arguments.file_path : (has(event.data.arguments.path) ? event.data.arguments.path : (has(event.data.arguments.notebook_path) ? event.data.arguments.notebook_path : ""))).matches("^((.*/)?(docs/ux/design-plans|docs/ux/reviews)/[A-Za-z0-9._-]+\\.md|/tmp/omnigent-chat-ux/[A-Za-z0-9._/-]+\\.(md|png|json|txt))$")) ? {"result": "DENY", "reason": "ux-reviewer may only write design plans (docs/ux/design-plans/*.md), review notes (docs/ux/reviews/*.md) and artefacts under /tmp/omnigent-chat-ux/. Never product code."} : {"result": "ALLOW"}
     # No git mutations (commit, checkout, stash, reset ...), no installs,
-    # no GitHub writes from the shell.
+    # no GitHub writes from the shell. It is the only guard for writes hidden in
+    # here-documents or $(...), because github_no_writes abstains on those. Keep
+    # its gh list in step with _GH_WRITE_ACTIONS in
+    # omnigent/policies/builtins/github.py.
     ux_reviewer_git:
       type: function
       on: [tool_call]
@@ -51,7 +54,7 @@ guardrails:
         path: omnigent.policies.builtins.cel.cel_policy
         arguments:
           expression: |-
-            event.type == "tool_call" && event.data.name in ["Bash","Shell","bash","shell","sys_os_shell","terminal","developer__shell"] && has(event.data.arguments.command) && event.data.arguments.command.matches("(^|[;&|(`\"'\\s])(git\\s+(-C\\s+\\S+\\s+)?(commit|push|merge|rebase|reset|checkout|switch|stash|cherry-pick|revert|tag|am|apply|add|rm|mv|restore|clean|branch\\s+-|worktree\\s+(add|remove|prune))|gh\\s+(pr\\s+(create|merge|comment|review|edit|close|ready|reopen|checkout)|issue|release|repo|api|workflow\\s+run)|pnpm\\s+(add|install|i|remove|up|update)(\\s|$)|npm\\s+(install|i|uninstall)(\\s|$)|uv\\s+(add|remove|pip\\s+install))") ? {"result": "DENY", "reason": "ux-reviewer is read-only: no git mutations, installs or GitHub writes. Put the change into a design plan under docs/ux/design-plans/ instead."} : {"result": "ALLOW"}
+            event.type == "tool_call" && event.data.name in ["Bash","Shell","bash","shell","sys_os_shell","terminal","developer__shell"] && has(event.data.arguments.command) && event.data.arguments.command.matches("(^|[;&|(`\"'\\s/])(git([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(commit|push|merge|rebase|reset|checkout|switch|stash|cherry-pick|revert|tag|am|apply|add|rm|mv|restore|clean|branch\\s+-|worktree\\s+(add|remove|prune))|gh([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(pr([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(create|merge|comment|review|edit|close|ready|reopen|lock|unlock|update-branch|checkout)|issue|release|repo|api|(workflow|run|secret|variable|label|gist|cache|codespace|project|ssh-key|gpg-key)([\\\\\\s]+|[\"'],\\s*[\"'])(-\\S+([\\\\\\s]+|[\"'],\\s*[\"'])((\"[^\"]*\"|'[^']*'|\\S+)([\\\\\\s]+|[\"'],\\s*[\"']))?)*(run|enable|disable|rerun|cancel|set|create|delete|edit|clone|rename|stop|rebuild|add|close|copy|link|unlink|mark-template|field-create|field-delete|item-(add|archive|create|delete|edit)))|pnpm\\s+(add|install|i|remove|up|update)(\\s|$)|npm\\s+(install|i|uninstall)(\\s|$)|uv\\s+(add|remove|pip\\s+install))") ? {"result": "DENY", "reason": "ux-reviewer is read-only: no git mutations, installs or GitHub writes. Put the change into a design plan under docs/ux/design-plans/ instead."} : {"result": "ALLOW"}
     blast_radius:
       type: function
       on: [tool_call]

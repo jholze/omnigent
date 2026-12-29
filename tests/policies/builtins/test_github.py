@@ -23,6 +23,7 @@ unlike the Google builtin — there is no session_state round-trip layer.
 from __future__ import annotations
 
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +36,7 @@ from omnigent.policies.builtins._shell import (
     split_command_segments,
 )
 from omnigent.policies.builtins.github import _DEFAULT_SHELL_TOOLS as _github_default_shell_tools
-from omnigent.policies.builtins.github import _normalize_repo, github_policy
+from omnigent.policies.builtins.github import _GH_WRITE_ACTIONS, _normalize_repo, github_policy
 from omnigent.policies.builtins.orchestration import _SHELL_TOOLS as _orchestration_shell_tools
 from omnigent.policies.builtins.working_dir import (
     _DEFAULT_SHELL_TOOLS as _working_dir_default_shell_tools,
@@ -1270,21 +1271,29 @@ _UNPARSEABLE_GITHUB_WRITES = [
 ]
 
 
-def _agent_cel_guard(agent: str, policy_name: str) -> Callable[[PolicyEvent], Any]:
+_HIDING_FORMS = {
+    "heredoc": "cat <<EOF\n{command}\nEOF",
+    "python_heredoc": "python3 <<'PY'\nimport os\nos.system(\"{command}\")\nPY",
+    "substitution": "echo $({command})",
+    "backticks": "echo `{command}`",
+}
+
+_UX_SHELL_GUARDS = [("ux-builder", "ux_builder_git"), ("ux-reviewer", "ux_reviewer_git")]
+
+
+def _agent_policy(agent: str, policy_name: str) -> Callable[[PolicyEvent], Any]:
     """
-    Compile the CEL guard *policy_name* exactly as shipped in *agent*'s config.
+    Build the guardrail *policy_name* exactly as shipped in *agent*'s config.
 
     :param agent: Directory under ``agent-configs/``, e.g. ``"ux-builder"``.
     :param policy_name: Guardrail policy key, e.g. ``"ux_builder_git"``.
-    :returns: The compiled ``cel_policy`` callable.
+    :returns: The policy callable.
     """
-    pytest.importorskip("celpy", reason="cel-python not installed")
-    from omnigent.policies.builtins.cel import cel_policy
-
     config_path = _REPO_ROOT / "agent-configs" / agent / "config.yaml"
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    policy_spec = config["guardrails"]["policies"][policy_name]
-    return cel_policy(expression=policy_spec["function"]["arguments"]["expression"])
+    function = config["guardrails"]["policies"][policy_name]["function"]
+    module_name, factory_name = function["path"].rsplit(".", 1)
+    return getattr(import_module(module_name), factory_name)(**function["arguments"])
 
 
 @pytest.mark.parametrize("command", _UNPARSEABLE_BENIGN)
@@ -1304,15 +1313,47 @@ def test_ac_ap1_03_unparseable_allow_removes_card_for_hidden_writes(command: str
     assert policy(_sh(command)) is None
 
 
-@pytest.mark.parametrize("command", _UNPARSEABLE_GITHUB_WRITES)
-def test_ac_ap1_03_ux_builder_cel_denies_hidden_github_writes(command: str) -> None:
-    ux_builder_git = _agent_cel_guard("ux-builder", "ux_builder_git")
-    assert _action(ux_builder_git(_sh(command))) == "DENY"
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+@pytest.mark.parametrize("command", [*_UNPARSEABLE_BENIGN, "echo $(git log -1) $(gh pr view 1)"])
+def test_ac_ap1_01_ux_agents_run_benign_unparseable_commands(
+    agent: str, guard: str, command: str
+) -> None:
+    for policy_name in ("github_no_writes", guard):
+        assert _action(_agent_policy(agent, policy_name)(_sh(command))) == "ALLOW", policy_name
 
 
-def test_ac_ap1_03_ux_reviewer_cel_denies_heredoc_pr_merge() -> None:
-    ux_reviewer_git = _agent_cel_guard("ux-reviewer", "ux_reviewer_git")
-    assert _action(ux_reviewer_git(_sh("cat <<EOF\ngh pr merge 1\nEOF"))) == "DENY"
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+@pytest.mark.parametrize("form", _HIDING_FORMS)
+def test_ac_ap1_03_ux_agents_deny_hidden_writes(agent: str, guard: str, form: str) -> None:
+    policy = _agent_policy(agent, guard)
+    writes = [
+        "git push origin main",
+        "git merge feature",
+        "/usr/bin/git push origin main",
+        "git --no-pager push origin main",
+        "git -c user.name=x -C /tmp/repo push origin main",
+        "git \\\n  push origin main",
+        "gh -R octo/hello pr merge 1",
+        "gh pr -R octo/hello merge 1",
+        "gh api repos/octo/hello/pulls -X POST",
+        *(
+            f"gh {group} {action}"
+            for group in _GH_WRITE_ACTIONS
+            for action in _GH_WRITE_ACTIONS[group]
+        ),
+    ]
+    missed = [
+        write
+        for write in writes
+        if _action(policy(_sh(_HIDING_FORMS[form].format(command=write)))) != "DENY"
+    ]
+    assert missed == []
+
+
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+def test_ac_ap1_03_ux_agents_deny_push_as_argument_list(agent: str, guard: str) -> None:
+    command = "python3 <<'PY'\nimport subprocess\nsubprocess.run(['git', 'push'])\nPY"
+    assert _action(_agent_policy(agent, guard)(_sh(command))) == "DENY"
 
 
 @pytest.mark.parametrize(
