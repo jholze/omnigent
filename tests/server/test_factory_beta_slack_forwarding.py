@@ -1565,8 +1565,11 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     runner = _fake_runner(monkeypatch, sent, faults)
     env.conversations.update_conversation(env.router, harness_override="claude-native")
     env.conversations.set_runner_id(env.router, "lead-runner")
-    monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
-    monkeypatch.setattr(routes_events, "_RUNNER_SESSION_INIT_TIMEOUT_S", 0.2)
+    # Shorten only the deadline the fake runner deliberately misses.
+    if lead == "relay-fails":
+        monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", 0.2)
+    elif lead == "setup-stalls":
+        monkeypatch.setattr(routes_events, "_RUNNER_SESSION_INIT_TIMEOUT_S", 0.2)
     if lead == "starting":
         env.conversations.set_labels(env.router, {STARTUP_LABEL: "pending"})
     elif lead == "older-runtime":
