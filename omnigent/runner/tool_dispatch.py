@@ -541,6 +541,7 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
 
 # Answered by the server's session MCP proxy; the runner only advertises it.
 _FEEDBACK_TOOLS = frozenset({SysSendFeedbackTool.name()})
+
 # Spaces: the runner proxies the server's /v1/spaces routes
 # (see omnigent/runner/space_tools.py). Registered when the server enables spaces.
 _SPACE_TOOLS = SPACE_TOOL_NAMES
