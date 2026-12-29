@@ -55,7 +55,9 @@ class _FakeStore:
     def __init__(self, conv: Conversation | None) -> None:
         self.conv = conv
 
-    def get_conversation(self, session_id: str) -> Conversation | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         return self.conv
 
 

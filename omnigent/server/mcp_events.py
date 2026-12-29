@@ -131,6 +131,12 @@ def store_for(location: str | None = None) -> McpEventStore | None:
         return found
 
 
+def note_skipped_event(event_type: str) -> None:
+    """Remember a gap while events are off, even when bot push skips project lookup."""
+    if _was_on and event_type in EVENTS_BY_NAME:
+        _missed.add(current_workspace_id())
+
+
 def record(
     *,
     event_type: str,
@@ -149,8 +155,7 @@ def record(
     if event_type not in EVENTS_BY_NAME:
         return
     if not enabled():
-        if _was_on:
-            _missed.add(workspace)
+        note_skipped_event(event_type)
         return
     try:
         store = store_for(location)
@@ -206,6 +211,12 @@ class Viewer:
     read_only: bool = False
 
 
+def _event_storage_location() -> str | None:
+    """Use the event database for account and project access checks."""
+    store = store_for()
+    return store.storage_location if store is not None else None
+
+
 def viewer_for(app: Any, principal_id: str | None) -> Viewer | None:
     """The current rights of *principal_id*, ``None`` when it may no longer act."""
     from omnigent.server.chat_access import principal_kind
@@ -216,10 +227,10 @@ def viewer_for(app: Any, principal_id: str | None) -> Viewer | None:
     user_id, account_id, project_ids = principal_id, None, None
     credential, read_only = None, False
     if principal_kind(principal_id) == "agent_account":
-        store = store_for()
+        location_uri = _event_storage_location()
         account = (
-            OnboardingStore(store.storage_location).account_by_principal(principal_id)
-            if store is not None
+            OnboardingStore(location_uri).account_by_principal(principal_id)
+            if location_uri is not None
             else None
         )
         if account is None:
@@ -319,8 +330,8 @@ class Access:
             return True
         if effective_admin(permissions.is_admin(viewer.user_id)):
             return True
-        store = store_for()
-        return store is not None and OnboardingStore(store.storage_location).project_owned(
+        location_uri = _event_storage_location()
+        return location_uri is not None and OnboardingStore(location_uri).project_owned(
             viewer.user_id, project_id
         )
 
@@ -328,10 +339,10 @@ class Access:
         from omnigent.stores.approval_store import ApprovalStore
 
         if self._active is None:
-            store, account_id = store_for(), self._viewer.account_id
+            location_uri, account_id = _event_storage_location(), self._viewer.account_id
             self._active = (
-                frozenset(ApprovalStore(store.storage_location).member_project_ids(account_id))
-                if store is not None and account_id is not None
+                frozenset(ApprovalStore(location_uri).member_project_ids(account_id))
+                if location_uri is not None and account_id is not None
                 else frozenset()
             )
         return self._active

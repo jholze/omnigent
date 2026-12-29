@@ -456,9 +456,10 @@ async def test_ac2_a_huge_refused_intent_does_not_block_the_server(
 ) -> None:
     """The refused call is still recorded, and its text may not cost quadratic time."""
     ensure_live_user(db_uri, JENS)
-    started = time.perf_counter()
+    # Measure processing cost across threads without counting runner scheduling delays.
+    started = time.process_time()
     called = await tools_call(feedback_client, "health", {"intent": "a." * 200_000}, user=JENS)
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 5
     assert "intent must be a string" in json.dumps(tool_result(called))
     (row,) = _rows(db_uri)
     assert (row.kind, row.error_code) == (KIND_CALL_ERROR, "invalid_arguments")

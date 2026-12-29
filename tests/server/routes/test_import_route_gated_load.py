@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -54,6 +56,27 @@ def _requests(pair: TunnelPair) -> list[HostImportLocalFrame]:
 
 def _sessions(count: int) -> dict[str, Any]:
     return {f"s{i}": local_session(f"s{i}") for i in range(count)}
+
+
+@contextmanager
+def _deadline_after_first_session() -> Iterator[None]:
+    """Expire the route's clock after one session, independent of host startup latency."""
+    stream = imports_module._stream_local_sessions_from_host
+    now = 0.0
+
+    async def timed_stream(**kwargs: Any) -> AsyncIterator[Any]:
+        nonlocal now
+        async for item in stream(**kwargs):
+            yield item
+            if not isinstance(item, imports_module.ImportProgress):
+                now = 20.0
+
+    with (
+        mock.patch.object(imports_module, "time", SimpleNamespace(monotonic=lambda: now)),
+        mock.patch.object(imports_module, "_LOCAL_IMPORT_STREAM_DEADLINE_S", 10.0),
+        mock.patch.object(imports_module, "_stream_local_sessions_from_host", timed_stream),
+    ):
+        yield
 
 
 class ImportProgressLinesTest(ImportPatchTestCase):
@@ -133,8 +156,8 @@ class ImportTimeLimitTest(ImportPatchTestCase):
             app = imports_app(self.new_store(), host_registry=pair.registry, host=host_record())
             with (
                 serving_features({Feature.IMPORT_SKIP_KNOWN}),
-                mock.patch.object(imports_module, "_LOCAL_IMPORT_STREAM_DEADLINE_S", 0.35),
-                patch_local_sessions(_sessions(6), load_delay_s=0.2),
+                _deadline_after_first_session(),
+                patch_local_sessions(_sessions(6)),
             ):
                 async with pair:
                     events = await _stream(app)
@@ -155,8 +178,8 @@ class ImportTimeLimitTest(ImportPatchTestCase):
             pair = TunnelPair()
             app = imports_app(self.new_store(), host_registry=pair.registry, host=host_record())
             with (
-                mock.patch.object(imports_module, "_LOCAL_IMPORT_STREAM_DEADLINE_S", 0.35),
-                patch_local_sessions(_sessions(6), load_delay_s=0.2),
+                _deadline_after_first_session(),
+                patch_local_sessions(_sessions(6)),
             ):
                 async with pair:
                     async with client(app) as http:
@@ -252,8 +275,8 @@ class ImportSkipKnownTest(ImportPatchTestCase):
             app = imports_app(store, host_registry=pair.registry, host=host_record())
             with (
                 serving_features(features),
-                mock.patch.object(imports_module, "_LOCAL_IMPORT_STREAM_DEADLINE_S", 0.35),
-                patch_local_sessions(sessions, load_delay_s=0.2),
+                _deadline_after_first_session(),
+                patch_local_sessions(sessions),
             ):
                 async with pair:
                     events = await _stream(app)

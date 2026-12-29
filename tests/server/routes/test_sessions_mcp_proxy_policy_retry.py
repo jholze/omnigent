@@ -85,7 +85,9 @@ class _StubConversationStore:
 
     conv: Conversation
 
-    def get_conversation(self, session_id: str) -> Conversation | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return the canned conversation if the id matches.
 
