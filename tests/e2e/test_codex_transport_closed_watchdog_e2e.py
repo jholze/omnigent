@@ -4,7 +4,7 @@ The request-driven ``codex`` harness owns a ``codex app-server`` subprocess and
 reads its JSON-RPC stream in ``_CodexAppServerSession._reader_loop``. If stdout
 hits EOF while a turn is in flight, pending RPC futures and the turn-event
 consumer must be woken promptly with an error; a build without EOF wake-up
-leaves the turn idle until the scaffold's idle watchdog (3600s by default).
+leaves the turn idle until the scaffold's idle watchdog (1200s by default).
 
 These tests drive the real ``CodexExecutor`` against a scripted app-server
 child that closes stdout mid-turn, mirroring the fake-``codex`` pattern of
@@ -27,7 +27,7 @@ from omnigent import errors as omnigent_errors
 from omnigent.inner.codex_executor import CodexExecutor
 from omnigent.inner.executor import ExecutorError, ExecutorEvent
 
-# Bound well under the 3600s idle watchdog but far above a prompt EOF wake:
+# Bound well under the 1200s idle watchdog but far above a prompt EOF wake:
 # a build without EOF wake-up hangs indefinitely (times out here); a fixed
 # build wakes the waiter within one poll interval, so this cleanly separates
 # the two.
@@ -140,7 +140,7 @@ async def test_event_consumer_woken_when_app_server_closes_stdout(
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "src-codex-home"))
     try:
         events = await _drive_until_eof(tmp_path, mode="event_consumer")
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pytest.fail(
             "run_turn did not wake within "
             f"{_WAKE_BOUND_S}s after the app-server closed stdout mid-turn -- "
@@ -169,7 +169,7 @@ async def test_pending_rpc_failed_when_app_server_closes_stdout(
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "src-codex-home"))
     try:
         events = await _drive_until_eof(tmp_path, mode="pending_rpc")
-    except asyncio.TimeoutError:
+    except TimeoutError:
         pytest.fail(
             "run_turn did not wake within "
             f"{_WAKE_BOUND_S}s after the app-server closed stdout with a "

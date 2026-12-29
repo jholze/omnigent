@@ -21,6 +21,7 @@ from omnigent.host.runner_zygote import ZygoteManager
 from omnigent.runner._zygote import (
     _ZYGOTE_TEST_CHILD_EXIT_ENV_VAR,
     ZYGOTE_HARNESS_FD_ENV_VAR,
+    ZYGOTE_HARNESS_PID_ENV_VAR,
 )
 from omnigent.runtime.harnesses._harness_zygote_client import (
     HarnessZygoteClient,
@@ -86,6 +87,56 @@ async def test_from_env_absent_returns_none(monkeypatch) -> None:
     """
     monkeypatch.delenv(ZYGOTE_HARNESS_FD_ENV_VAR, raising=False)
     assert HarnessZygoteClient.from_env() is None
+
+
+@pytest.mark.parametrize("owner_pid", [None, "parent"], ids=["no-owner", "parent-owner"])
+async def test_from_env_ignores_fd_inherited_across_exec(monkeypatch, owner_pid) -> None:
+    """A process exec'd from a zygote-forked runner must not adopt the fd number.
+
+    There the number names an unrelated socket, such as the event loop's
+    non-blocking self-pipe; wrapping it would switch it to blocking mode.
+
+    :param monkeypatch: Env patch fixture.
+    :param owner_pid: Owner stamp the parent left behind, if any.
+    """
+    unrelated, peer = socket.socketpair()
+    unrelated.setblocking(False)
+    try:
+        monkeypatch.setenv(ZYGOTE_HARNESS_FD_ENV_VAR, str(unrelated.fileno()))
+        if owner_pid is None:
+            monkeypatch.delenv(ZYGOTE_HARNESS_PID_ENV_VAR, raising=False)
+        else:
+            monkeypatch.setenv(ZYGOTE_HARNESS_PID_ENV_VAR, str(os.getppid()))
+
+        assert HarnessZygoteClient.from_env() is None
+        assert unrelated.getblocking() is False
+        assert ZYGOTE_HARNESS_FD_ENV_VAR not in os.environ
+        assert ZYGOTE_HARNESS_PID_ENV_VAR not in os.environ
+    finally:
+        unrelated.close()
+        peer.close()
+
+
+async def test_from_env_adopts_fd_forked_for_this_process(
+    zygote: ZygoteManager, tmp_path, monkeypatch
+) -> None:
+    """The fd stamped for this pid is adopted and consumed from the env.
+
+    :param zygote: The started zygote fixture.
+    :param tmp_path: Temp dir for the harness log.
+    :param monkeypatch: Env patch fixture.
+    """
+    assert zygote._sock is not None
+    monkeypatch.setenv(ZYGOTE_HARNESS_FD_ENV_VAR, str(os.dup(zygote._sock.fileno())))
+    monkeypatch.setenv(ZYGOTE_HARNESS_PID_ENV_VAR, str(os.getpid()))
+
+    client = HarnessZygoteClient.from_env()
+
+    assert client is not None
+    assert ZYGOTE_HARNESS_FD_ENV_VAR not in os.environ
+    assert ZYGOTE_HARNESS_PID_ENV_VAR not in os.environ
+    proc = await client.fork_harness(["--harness", "x"], _harness_env(0, tmp_path / "h.log"))
+    assert await proc.wait() == 0
 
 
 async def test_fork_harness_runs_and_reports_exit(zygote: ZygoteManager, tmp_path) -> None:

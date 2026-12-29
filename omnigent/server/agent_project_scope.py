@@ -17,11 +17,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy.exc import StatementError
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.util.uuid import InvalidUuidError
 
 _logger = logging.getLogger(__name__)
 
@@ -129,7 +131,7 @@ def session_in_scope(
     """Whether the root of *conversation_id* is filed in an allowed project.
 
     Sub-agent sessions follow their root session. A missing session, a
-    missing store, or an unfiled root is out of scope.
+    malformed id, a missing store, or an unfiled root is out of scope.
     """
     if not scope.project_ids:
         return False
@@ -138,7 +140,13 @@ def session_in_scope(
         return False
     conv = conversation
     if conv is None or conv.id != conversation_id:
-        conv = store.get_conversation(conversation_id)
+        try:
+            conv = store.get_conversation(conversation_id)
+        except StatementError as exc:
+            # An id no uuid column can hold names no session; a database failure stays one.
+            if not isinstance(exc.orig, InvalidUuidError):
+                raise
+            return False
     if conv is None:
         return False
     root = _root_conversation(store, conv)
@@ -192,12 +200,34 @@ def require_create_in_scope(
 
 
 def _session_subpath_denial(method: str, rest: str) -> str | None:
-    """Classify ``/v1/sessions/{id}/<rest>``. Session access is checked by the route."""
+    """Classify ``/v1/sessions/{id}/<rest>``; the middleware checks the session itself."""
     if rest.startswith("resources/environments/") and rest.endswith("/shell"):
         return "workspace_shell"
     if rest == "permissions" or rest.startswith("permissions/"):
         return None if method == "GET" else "sharing"
     return None
+
+
+def _path_session_id(path: str) -> str | None:
+    """Return the session that ``/v1/sessions/{id}[/...]`` names, or ``None``."""
+    trimmed = path.rstrip("/")
+    if not trimmed.startswith("/v1/sessions/") or trimmed == "/v1/sessions/projects":
+        return None
+    return trimmed.removeprefix("/v1/sessions/").partition("/")[0]
+
+
+def _bot_push_path(method: str, path: str) -> bool:
+    """Bot-push self-service paths under either agent-account prefix (ADR-0012)."""
+    for prefix in ("/v1/chat/agent-accounts/", "/v1/agent-accounts/"):
+        if not path.startswith(prefix):
+            continue
+        parts = path.removeprefix(prefix).split("/")
+        if method in ("GET", "HEAD"):
+            return parts == ["deliveries"] or (len(parts) == 2 and parts[1] == "deliveries")
+        if method == "POST":
+            retry = len(parts) == 4 and parts[1] == "deliveries" and parts[3] == "retry"
+            return retry or parts[1:] == ["push-secret", "rotate"]
+    return False
 
 
 def denial_reason(method: str, path: str, query: dict[str, str]) -> str | None:
@@ -211,6 +241,9 @@ def denial_reason(method: str, path: str, query: dict[str, str]) -> str | None:
         return None
     if trimmed in ("/health", "/v1/info"):
         return None if read else "unscoped_endpoint"
+    if _bot_push_path(method, trimmed):
+        # Own delivery log, retry, and secret rotation; the route checks the account.
+        return None
     if trimmed == "/v1/chat/agent-accounts" or trimmed.startswith("/v1/chat/agent-accounts/"):
         return "agent_account_management"
     if trimmed == "/v1/chat" or trimmed.startswith("/v1/chat/"):
@@ -219,6 +252,9 @@ def denial_reason(method: str, path: str, query: dict[str, str]) -> str | None:
         return None if method in ("GET", "HEAD", "POST") else "unscoped_endpoint"
     if trimmed == "/v1/sessions/projects":
         return None if read else "project_management"
+    if trimmed == "/v1/approvals/pending":
+        # Membership is checked by the route (ADR-0012).
+        return None if read else "unscoped_endpoint"
     if trimmed.startswith("/v1/sessions/"):
         rest = trimmed.removeprefix("/v1/sessions/").partition("/")[2]
         return _session_subpath_denial(method, rest)
@@ -255,6 +291,9 @@ class AgentProjectScopeMiddleware:
     The account is re-read through the same ``ogc_`` resolution as
     authentication, so a list change, revoke, or rotate applies to the next
     request. A request without an ``ogc_`` bearer runs with no scope bound.
+    A session named in the path is checked here, before any route runs, so a
+    route that reads grants itself cannot reach outside the allow-list.
+    The account's role preset is applied to direct ``/v1/chat`` calls here too.
     """
 
     def __init__(self, app: ASGIApp, conversation_store: Any | None = None) -> None:
@@ -266,6 +305,9 @@ class AgentProjectScopeMiddleware:
             await self._app(scope, receive, send)
             return
         project_scope = await self._resolve(scope)
+        if not self._preset_permits(scope):
+            await self._refuse(scope, receive, send)
+            return
         if project_scope is not None:
             connection = HTTPConnection(scope)
             method = scope.get("method", "GET") if scope["type"] == "http" else "GET"
@@ -273,6 +315,20 @@ class AgentProjectScopeMiddleware:
             if reason is not None:
                 record_scope_denial(reason, project_scope)
                 await self._refuse(scope, receive, send)
+                return
+            session_id = _path_session_id(connection.url.path)
+            if session_id is not None and not await asyncio.to_thread(
+                session_in_scope, project_scope, session_id
+            ):
+                record_scope_denial("session_out_of_scope", project_scope)
+                await self._refuse(
+                    scope,
+                    receive,
+                    send,
+                    status_code=404,
+                    code=ErrorCode.NOT_FOUND,
+                    message="Conversation not found",
+                )
                 return
         with bind_project_scope(project_scope):
             await self._app(scope, receive, send)
@@ -298,17 +354,44 @@ class AgentProjectScopeMiddleware:
         )
 
     @staticmethod
-    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
+    def _preset_permits(scope: Scope) -> bool:
+        """Apply the token's role preset to direct ``/v1/chat`` calls.
+
+        ``/mcp`` checks each tool itself, and an in-process call already passed it.
+        """
+        from omnigent.server.mcp_tool_meta import preset_allows_chat_route
+
+        path = HTTPConnection(scope).url.path
+        if scope.get("mcp_inprocess") is True or not path.startswith("/v1/chat"):
+            return True
+        preset = scope.get("mcp_preset")
+        if preset_allows_chat_route(preset, scope.get("method", "GET"), path):
+            return True
+        import omnigent.debug_logging as debug_logging
+
+        debug_logging.add_audit_attrs(
+            actor_kind="agent_account",
+            account_id=scope.get("mcp_account_id"),
+            scope_denied="mcp_preset",
+            denied_route=path,
+        )
+        return False
+
+    @staticmethod
+    async def _refuse(
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        *,
+        status_code: int = 403,
+        code: str = ErrorCode.OUT_OF_SCOPE,
+        message: str = "Not allowed for this agent account",
+    ) -> None:
         if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 4403})
             return
         response = JSONResponse(
-            status_code=403,
-            content={
-                "error": {
-                    "code": ErrorCode.OUT_OF_SCOPE,
-                    "message": "Not allowed for this agent account",
-                }
-            },
+            status_code=status_code,
+            content={"error": {"code": code, "message": message}},
         )
         await response(scope, receive, send)

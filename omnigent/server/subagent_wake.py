@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakValueDictionary
 
 import cachetools
 from starlette.datastructures import Headers
@@ -53,7 +55,7 @@ _delivered: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache(
     lambda: cachetools.LRUCache(maxsize=_WAKE_MEMORY_MAX)
 )
 _locks: WorkspaceScopedCache[tuple[str, str], asyncio.Lock] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=_WAKE_MEMORY_MAX)
+    WeakValueDictionary
 )
 
 
@@ -77,6 +79,16 @@ class OwnerWakeContext:
     headers: Headers = field(default_factory=Headers)
 
 
+def _weak_callable(target: Any) -> Callable[[], Any]:
+    """Return a callable that yields *target* while it is alive, else ``None``."""
+    if target is None:
+        return lambda: None
+    try:
+        return weakref.WeakMethod(target) if hasattr(target, "__self__") else weakref.ref(target)
+    except TypeError:
+        return lambda: target
+
+
 def install_return_wake_delivery(delivery: Delivery) -> Callable[[], None]:
     """Install the events-route closure that actually posts a parent wake.
 
@@ -87,14 +99,16 @@ def install_return_wake_delivery(delivery: Delivery) -> Callable[[], None]:
     :returns: Callable that restores the prior delivery.
     """
     global _delivery, _delivery_uninstall
-    previous = _delivery
-    previous_uninstall = _delivery_uninstall
+    # Weak, so a server that never uninstalls (tests, embedders) does not chain
+    # every earlier server's closures, and the apps they capture, behind this one.
+    previous = _weak_callable(_delivery)
+    previous_uninstall = _weak_callable(_delivery_uninstall)
 
     def uninstall() -> None:
         global _delivery, _delivery_uninstall
         if _delivery is delivery:
-            _delivery = previous
-            _delivery_uninstall = previous_uninstall
+            _delivery = previous()
+            _delivery_uninstall = previous_uninstall()
 
     _delivery = delivery
     _delivery_uninstall = uninstall
@@ -261,7 +275,7 @@ async def _mark_delivered(store: ConversationStore, parent_id: str, wake_key: st
     _delivered[(parent_id, wake_key)] = True
     try:
         await asyncio.to_thread(store.set_labels, parent_id, {_label_key(wake_key): "1"})
-    except Exception:  # noqa: BLE001 — marker write must not fail a delivered wake
+    except Exception:
         _logger.warning(
             "Could not persist subagent wake marker for parent=%s",
             parent_id,
@@ -317,7 +331,7 @@ async def _wake_parent(
             },
         )
         await delivery(parent_id, body, user_id)
-    except Exception:  # noqa: BLE001 — parent wake must not fail child completion
+    except Exception:
         _logger.warning(
             "Subagent return wake failed for parent=%s child=%s",
             parent_id,

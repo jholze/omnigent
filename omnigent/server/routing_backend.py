@@ -29,8 +29,9 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 #: Which router produced a decision. ``"databricks-aigw"`` is the external
-#: ``task_v1`` service; ``"oss-llm"`` is the built-in judge.
-RouterSource = Literal["databricks-aigw", "oss-llm"]
+#: ``task_v1`` service; ``"oss-llm"`` is the built-in judge; ``"learned"``
+#: is the learned model router wrapping the judge.
+RouterSource = Literal["databricks-aigw", "oss-llm", "learned"]
 
 
 @dataclass(frozen=True)
@@ -155,14 +156,14 @@ async def route_with_fallback(
     if choice is None:
         return None
     if choice.source != "databricks-aigw" or backends.local is None:
-        return RoutedCall(
-            result=await choice.client.route(message, available_models),
-            source=choice.source,
-            client=choice.client,
+        raw = await choice.client.route(message, available_models)
+        effective_source: RouterSource = (
+            getattr(raw, "source", None) or choice.source  # type: ignore[assignment]
         )
+        return RoutedCall(result=raw, source=effective_source, client=choice.client)
     try:
         result = await choice.client.route(message, available_models)
-    except Exception:  # noqa: BLE001 — the judge is the fallback for any failure
+    except Exception:  # the judge is the fallback for any failure
         _logger.warning(
             "routing: the external router raised; falling back to the built-in judge",
             exc_info=True,
@@ -175,11 +176,11 @@ async def route_with_fallback(
             "falling back to the built-in judge",
             getattr(choice.client, "last_error", None),
         )
-    return RoutedCall(
-        result=await backends.local.route(message, available_models),
-        source="oss-llm",
-        client=backends.local,
+    local_result = await backends.local.route(message, available_models)
+    local_source: RouterSource = (
+        getattr(local_result, "source", None) or "oss-llm"  # type: ignore[assignment]
     )
+    return RoutedCall(result=local_result, source=local_source, client=backends.local)
 
 
 def reported_gateway_inference(
@@ -288,12 +289,21 @@ def routing_sources(caps: Any) -> dict[str, bool]:  # type: ignore[explicit-any]
 def routing_available(caps: Any) -> bool:  # type: ignore[explicit-any]  # RuntimeCaps-shaped
     """Whether this deployment can route at all, from ANY source.
 
-    The single "is routing configured" gate. It is exactly "some source can
-    answer", so it can never disagree with :func:`routing_sources` — the drift
-    that let a deployment configuring only ``routing_backends`` report routing
-    off while the server routed anyway.
+    The single "is routing configured" gate. For a process that owns backends
+    it is exactly "some source can answer", so it can never disagree with
+    :func:`routing_sources` — the drift that let a deployment configuring only
+    ``routing_backends`` report routing off while the server routed anyway.
+
+    A runner holds no backends of its own (they live in the server process), so
+    it reads its server's answer off ``remote_routing_available`` instead. That
+    flag is ignored by a process that owns backends, so a stale remote answer
+    cannot mask a router that has stopped answering.
 
     :param caps: A ``RuntimeCaps`` (or structural equivalent), or ``None``.
     :returns: ``True`` when at least one router can answer.
     """
-    return any(routing_sources(caps).values())
+    if any(routing_sources(caps).values()):
+        return True
+    return backends_from_caps(caps) == RoutingBackends() and bool(
+        getattr(caps, "remote_routing_available", False)
+    )

@@ -32,6 +32,12 @@ def test_unclosed_token_is_ignored() -> None:
     assert parse_mentions("<@user:anna@bloopark.de") == []
 
 
+def test_unclosed_token_does_not_consume_the_next_mention() -> None:
+    assert parse_mentions("<@user:unfinished and <@omnigent_agent:coder>") == [
+        MentionToken(kind="omnigent_agent", target_id="coder")
+    ]
+
+
 def test_repeated_targets_are_all_returned() -> None:
     body = "<@user:anna@bloopark.de> und <@user:anna@bloopark.de>"
     assert parse_mentions(body) == [

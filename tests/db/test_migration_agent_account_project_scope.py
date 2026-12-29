@@ -1,4 +1,4 @@
-"""The agent-account project allow-list migration is reversible (NFR-035)."""
+"""The agent-account limit columns can be migrated up and down (NFR-035)."""
 
 from __future__ import annotations
 
@@ -75,6 +75,37 @@ def test_ac_035a_up_down_up_keeps_existing_accounts_unscoped(tmp_path: Path) -> 
 
     _migrate(uri, engine, command.upgrade, _REVISION)
     assert _scopes(engine) == [("pm-ft-max", None)]
+
+    engine.dispose()
+    clear_engine_cache()
+
+
+def test_mcp_preset_up_down_up_keeps_existing_accounts_on_the_full_catalog(
+    tmp_path: Path,
+) -> None:
+    uri = f"sqlite:///{tmp_path / 'agent_mcp_preset.db'}"
+    engine = sa.create_engine(uri)
+    _migrate(uri, engine, command.upgrade, "us5e6f7a8b9c")
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                f"INSERT INTO {_TABLE} (workspace_id, id, principal_id, owner_id, display_name, "
+                "handle, token_hash, token_prefix, secret_version, webhook_url, created_at) "
+                "VALUES (0, :id, 'agent:one', 'owner', 'Bot', 'bot', 'hash', 'ogc_abcd', 1, '', 1)"
+            ),
+            {"id": uuid.uuid4().bytes},
+        )
+    before = _schema(engine)
+
+    _migrate(uri, engine, command.upgrade, "mp1a2b3c4d5e")
+    with engine.connect() as conn:
+        assert conn.execute(sa.text(f"SELECT mcp_preset FROM {_TABLE}")).scalars().all() == [None]
+
+    _migrate(uri, engine, command.downgrade, "us5e6f7a8b9c")
+    assert _schema(engine) == before
+    _migrate(uri, engine, command.upgrade, "mp1a2b3c4d5e")
+    with engine.connect() as conn:
+        assert conn.execute(sa.text(f"SELECT handle FROM {_TABLE}")).scalars().all() == ["bot"]
 
     engine.dispose()
     clear_engine_cache()

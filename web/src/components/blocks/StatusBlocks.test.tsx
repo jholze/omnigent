@@ -1,14 +1,28 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
-import { ErrorBanner, RoutingDecisionCard } from "./StatusBlocks";
+import { BlockStream } from "@/lib/blockStream";
+import { buildBubbles, type Bubble } from "@/lib/renderItems";
+import { parseSseStream } from "@/lib/sse";
+import type { StreamEvent } from "@/lib/events";
+import { BlockRenderer } from "./BlockRenderer";
+import {
+  ErrorBanner,
+  RetryIndicator,
+  RoutingDecisionCard,
+  SAFETY_CHECK_UNAVAILABLE_CODE,
+} from "./StatusBlocks";
 
 vi.mock("@/lib/clipboard", () => ({ copyText: vi.fn(() => Promise.resolve()) }));
-vi.mock("@/lib/sessionsApi", () => ({ getSessionSignInLink: vi.fn() }));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApiModule>()),
+  getSessionSignInLink: vi.fn(),
+}));
 
 afterEach(cleanup);
 
@@ -108,6 +122,31 @@ describe("ErrorBanner", () => {
     fireEvent.click(messageToggle);
     expect(screen.getByTestId("error-disclosure-icon")).not.toHaveClass("rotate-90");
     expect(screen.queryByText("Expand for details")).toBeNull();
+  });
+
+  it("offers Retry for a send refused while the sandbox started, but not on the chat's hold notice", () => {
+    const { unmount } = render(
+      <ErrorBanner
+        message="The session's sandbox is still starting; try again shortly."
+        source=""
+        code="sandbox_starting"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+    unmount();
+
+    render(
+      <ErrorBanner
+        message="The session's sandbox is still starting. Your message will be sent when it is ready."
+        source=""
+        code="sandbox_starting"
+        level="info"
+        title="Waiting for sandbox"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
   });
 
   it("replaces the full banner during recovery and restores it after failure", async () => {
@@ -282,6 +321,18 @@ describe("ErrorBanner", () => {
     [
       "client_update_required",
       "The agent CLI on the host is too old for the selected model. Update it on the host, then start a new session.",
+    ],
+    [
+      "codex_provider_auth_failed",
+      "Codex couldn't get a token from the model provider's sign-in command on the host.",
+    ],
+    [
+      "content_policy_refusal",
+      "The model's safeguards refused this message. Start a new session and rephrase it without the flagged content.",
+    ],
+    [
+      "harness_not_configured",
+      "The harness isn't set up on the host, so this session can't start.",
     ],
   ])("describes a %s failure in plain English", (code, sentence) => {
     render(<ErrorBanner message="raw diagnostics" source="execution" code={code} />);
@@ -614,16 +665,13 @@ describe("ErrorBanner", () => {
     expect(screen.getByRole("button", { name: "View diagnostics" })).toBeInTheDocument();
   });
 
-  it("does not invent retry for non-retryable variants", () => {
-    render(
-      <ErrorBanner
-        message="The conversation is too long."
-        source="llm"
-        code="context_length_exceeded"
-        onRetry={vi.fn()}
-      />,
-    );
+  it.each([
+    { code: "context_length_exceeded", message: "The conversation is too long." },
+    { code: "content_policy_refusal", message: "The model's safeguards blocked this message." },
+  ])("does not invent retry for the $code variant", ({ code, message }) => {
+    render(<ErrorBanner message={message} source="llm" code={code} onRetry={vi.fn()} />);
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
   });
 
   it("keeps causally related error messages in order inside one expanded banner", () => {
@@ -679,6 +727,16 @@ describe("ErrorBanner", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Resume session" }));
     await waitFor(() => expect(onRetry).toHaveBeenCalledWith(relatedDisconnect));
+  });
+
+  it("shows the final automatic resume guidance without a manual resume action", () => {
+    const message = "Automatic resume failed. Please send a new message to continue.";
+    render(
+      <ErrorBanner message={message} source="" code="session_recovery_failed" onRetry={vi.fn()} />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(message);
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
   it("retries classified rate-limit errors and preserves the provider's details", async () => {
@@ -752,6 +810,22 @@ describe("ErrorBanner", () => {
       expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     },
   );
+
+  it("headlines an output-limit failure as the model's cap, without retry", () => {
+    render(
+      <ErrorBanner
+        message="Output limit reached — the response exceeded the model’s maximum output length and was cut off."
+        source="execution"
+        code="output_limit_exceeded"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(
+      "The model's response hit its maximum output length and was cut off.",
+    );
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
+  });
 
   it.each(["executor_error", "connection_error", "runner_error", "wrong_replica"])(
     "does not offer reconnect for live-runner code %s",
@@ -1078,6 +1152,40 @@ describe("RoutingDecisionCard — session-level auto-routing", () => {
     expect(card.getAttribute("data-applied")).toBe("false");
   });
 
+  // FR-018
+  it("fallback cards name a skipped target and an exhausted chain without 'advisory'", () => {
+    render(
+      <>
+        <RoutingDecisionCard
+          model="compact"
+          applied
+          rationale="economy · credit · primary/small → reserve/compact"
+          routing={{
+            routerSource: "fallback",
+            reason: "credit",
+            wouldSwitchTo: "reserve/compact",
+            skippedBeforeRequest: true,
+          }}
+        />
+        <RoutingDecisionCard
+          model="compact"
+          applied={false}
+          rationale="economy · credit · reserve/compact → no provider left"
+          routing={{ routerSource: "fallback", reason: "credit", endState: "ask" }}
+        />
+      </>,
+    );
+    const [skipped, exhausted] = screen.getAllByTestId("routing-decision-card");
+    expect(skipped).toHaveTextContent("Provider switched");
+    expect(skipped).toHaveTextContent("· skipped before request · credit");
+    expect(skipped).toHaveTextContent("· applied");
+    expect(exhausted).toHaveTextContent("No provider left · credit");
+    expect(exhausted).not.toHaveTextContent("advisory");
+    // AC-14
+    expect(exhausted).toHaveTextContent("Choose another model");
+    expect(skipped).not.toHaveTextContent("Choose another model");
+  });
+
   it("shows agent name as row label when mirrored into parent session", () => {
     render(
       <RoutingDecisionCard
@@ -1330,6 +1438,66 @@ describe("routing decision — harness / scope / raw pick", () => {
     fireEvent.click(screen.getByTestId("routing-decision-raw-toggle"));
     expect(screen.queryByText(/"router_source"/)).toBeNull();
   });
+
+  // B1: learned-router source badge
+  const LEARNED_MARK = "routing-decision-source-learned";
+
+  it("card: shows learned badge when router_source is learned", () => {
+    render(
+      <RoutingDecisionCard
+        model="claude-haiku-3-5"
+        applied
+        rationale="learned router selected"
+        routing={{ routerSource: "learned" }}
+      />,
+    );
+    expect(screen.getByTestId(LEARNED_MARK)).toBeTruthy();
+    expect(screen.getByTestId(LEARNED_MARK)).toHaveAttribute(
+      "title",
+      "Routed by the learned model router",
+    );
+    expect(screen.queryByTestId(AIGW_MARK)).toBeNull();
+  });
+
+  it.each([
+    ["oss-llm", { routerSource: "oss-llm" }],
+    ["databricks-aigw", { routerSource: "databricks-aigw" }],
+    ["absent", {}],
+  ] as const)("card: does not show learned badge when router_source is %s", (_case, routing) => {
+    render(
+      <RoutingDecisionCard model="claude-haiku-3-5" applied rationale="x" routing={routing} />,
+    );
+    expect(screen.queryByTestId(LEARNED_MARK)).toBeNull();
+  });
+
+  // N-c: judge source badge for oss-llm decisions (FR-9)
+  const JUDGE_MARK = "routing-decision-source-judge";
+
+  it("card: shows judge badge when router_source is oss-llm", () => {
+    render(
+      <RoutingDecisionCard
+        model="claude-haiku-3-5"
+        applied
+        rationale="judge selected"
+        routing={{ routerSource: "oss-llm" }}
+      />,
+    );
+    expect(screen.getByTestId(JUDGE_MARK)).toBeTruthy();
+    expect(screen.getByTestId(JUDGE_MARK)).toHaveAttribute("title", "Routed by the built-in judge");
+    expect(screen.queryByTestId(LEARNED_MARK)).toBeNull();
+    expect(screen.queryByTestId(AIGW_MARK)).toBeNull();
+  });
+
+  it.each([
+    ["learned", { routerSource: "learned" }],
+    ["databricks-aigw", { routerSource: "databricks-aigw" }],
+    ["absent", {}],
+  ] as const)("card: does not show judge badge when router_source is %s", (_case, routing) => {
+    render(
+      <RoutingDecisionCard model="claude-haiku-3-5" applied rationale="x" routing={routing} />,
+    );
+    expect(screen.queryByTestId(JUDGE_MARK)).toBeNull();
+  });
 });
 
 describe("ErrorBanner — budget tone", () => {
@@ -1394,5 +1562,130 @@ describe("ErrorBanner — info level", () => {
     render(<ErrorBanner message="boom" source="execution" code="runner_error" />);
     expect(screen.getByTestId("error-pill")).toHaveAttribute("data-level", "error");
     expect(screen.getByTestId("error-headline")).toHaveClass("text-destructive");
+  });
+});
+
+describe("ErrorBanner sign-in notice", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("reloads the page from its Reload page action", () => {
+    const reload = vi.fn();
+    vi.stubGlobal("location", { reload });
+    render(
+      <ErrorBanner
+        message="Reload the page to sign in again."
+        source=""
+        code="sign_in_expired"
+        title="Your sign-in expired"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Reload page" }));
+
+    expect(reload).toHaveBeenCalledOnce();
+  });
+});
+
+const SAFETY_CHECK_MESSAGE =
+  "Waiting for Claude Code's auto-mode safety check to approve mcp__omnigent__sys_os_read; " +
+  "the check is temporarily unavailable (for example, rate limited).";
+
+describe("RetryIndicator", () => {
+  it("shows a waiting state naming the tool when the safety check is unavailable", () => {
+    const { container } = render(
+      <RetryIndicator
+        source="tool"
+        toolName="mcp__omnigent__sys_os_read"
+        attempt={2}
+        maxAttempts={4}
+        delaySeconds={2}
+        errorCode={SAFETY_CHECK_UNAVAILABLE_CODE}
+        errorMessage={SAFETY_CHECK_MESSAGE}
+      />,
+    );
+    const line = container.firstElementChild as HTMLElement;
+    expect(line.textContent).toBe(
+      "Waiting for the safety check · attempt 2/4 · retrying in 2.0s · mcp__omnigent__sys_os_read",
+    );
+    expect(line.title).toBe(SAFETY_CHECK_MESSAGE);
+    expect(line.querySelector(".lucide-shield-ellipsis")).not.toBeNull();
+  });
+
+  it("omits the tool and delay from the safety-check state when they are absent", () => {
+    const { container } = render(
+      <RetryIndicator
+        source="tool"
+        attempt={3}
+        maxAttempts={4}
+        delaySeconds={0}
+        errorCode={SAFETY_CHECK_UNAVAILABLE_CODE}
+      />,
+    );
+    const line = container.firstElementChild as HTMLElement;
+    expect(line.textContent).toBe("Waiting for the safety check · attempt 3/4");
+    expect(line.hasAttribute("title")).toBe(false);
+  });
+
+  it("keeps the generic retry line for another code, with its message on hover", () => {
+    const { container } = render(
+      <RetryIndicator
+        source="tool"
+        toolName="web_search"
+        attempt={2}
+        maxAttempts={5}
+        delaySeconds={1.5}
+        errorCode="rate_limit"
+        errorMessage="Too many requests"
+      />,
+    );
+    const line = container.firstElementChild as HTMLElement;
+    expect(line.textContent).toBe("Retrying tool · attempt 2/5 · waiting 1.5s");
+    expect(line.querySelector(".lucide-shield-ellipsis")).toBeNull();
+    expect(line.title).toBe("Too many requests");
+  });
+
+  it("keeps the generic retry line when the retry carries no error", () => {
+    const { container } = render(
+      <RetryIndicator source="llm" attempt={2} maxAttempts={3} delaySeconds={0} />,
+    );
+    const line = container.firstElementChild as HTMLElement;
+    expect(line.textContent).toBe("Retrying llm · attempt 2/3");
+    expect(line.querySelector(".lucide-shield-ellipsis")).toBeNull();
+    expect(line.hasAttribute("title")).toBe(false);
+  });
+
+  it("renders claude-sdk's safety-check retry frame from the wire", async () => {
+    // The exact frame claude-sdk's safety-check backoff emits through the executor adapter.
+    const frame =
+      "event: response.retry\n" +
+      `data: ${JSON.stringify({
+        type: "response.retry",
+        source: "tool",
+        tool_name: "mcp__omnigent__sys_os_read",
+        attempt: 2,
+        max_attempts: 4,
+        delay_seconds: 2.0,
+        error: { code: "safety_check_unavailable", message: SAFETY_CHECK_MESSAGE },
+      })}\n\n`;
+    const bytes = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(frame));
+        controller.close();
+      },
+    });
+    const events: StreamEvent[] = [];
+    for await (const event of parseSseStream(bytes)) events.push(event);
+
+    const blocks = new BlockStream().reduceSync(events);
+    const [bubble] = buildBubbles(blocks, null) as Extract<Bubble, { kind: "assistant" }>[];
+    const { container } = render(<BlockRenderer items={bubble!.items} sessionStatus="running" />);
+
+    const line = container.querySelector(".lucide-shield-ellipsis")?.parentElement;
+    expect(line?.textContent).toBe(
+      "Waiting for the safety check · attempt 2/4 · retrying in 2.0s · mcp__omnigent__sys_os_read",
+    );
+    expect(line?.title).toBe(SAFETY_CHECK_MESSAGE);
   });
 });

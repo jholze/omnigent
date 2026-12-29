@@ -10,12 +10,16 @@ frame.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping
 
+from omnigent.errors import OmnigentError
 from omnigent.runtime import user_session_stream
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.helpers import _discovery_key
 from omnigent.stores.chat_store import ChatChannel, ChatMessage, ChatStore
+
+_logger = logging.getLogger("omnigent.chat")
 
 
 def publish_chat(principals: Iterable[str], frame: Mapping[str, object]) -> None:
@@ -80,3 +84,41 @@ def publish_message_created(store: ChatStore, channel: ChatChannel, message: Cha
             "author_id": message.author_id,
         },
     )
+    _publish_mentions(store, channel, message)
+
+
+def _publish_mentions(store: ChatStore, channel: ChatChannel, message: ChatMessage) -> None:
+    """Offer each mentioned person or bot that can read the channel a ``chat.mention``."""
+    from omnigent.server import bot_push, mcp_events
+    from omnigent.server.chat_access import require_read
+    from omnigent.server.chat_mentions import parse_mentions
+
+    if not mcp_events.enabled():
+        return
+    mentioned = {
+        token.target_id
+        for token in parse_mentions(message.body)
+        if token.kind != "omnigent_agent" and token.target_id != message.author_id
+    }
+    for principal_id in sorted(mentioned):
+        try:
+            require_read(store, channel, principal_id)
+            bot_push.publish(
+                event_type=bot_push.CHAT_MENTION,
+                project_id=None,
+                session_id=None,
+                data={
+                    "message_id": message.id,
+                    "channel_id": channel.id,
+                    "thread_root_id": message.thread_root_id,
+                    "author_kind": message.author_kind,
+                },
+                dedupe_key=f"mention:{message.id}",
+                message=message.id,
+                location=getattr(store, "storage_location", None),
+                principal_id=principal_id,
+            )
+        except OmnigentError:
+            continue  # not a member
+        except Exception:  # the message is stored; the event is extra
+            _logger.exception("Mention event for message %s failed", message.id)

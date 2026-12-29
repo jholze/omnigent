@@ -6,9 +6,11 @@ the test asks for one. Rate-limit windows are cleared for each client.
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -30,6 +32,7 @@ from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store import ProjectStore
 
 ANNA = "anna@bloopark.de"
 JENS = "jens@bloopark.de"
@@ -49,7 +52,18 @@ def headers_for(user: str | None = None, token: str | None = None) -> dict[str, 
     return headers
 
 
-def build_chat_app(db_uri: str, tmp_path: Path) -> FastAPI:
+def enable_provisioning(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Turn ``project_provision`` on in a config of this test; return its credentials directory."""
+    directory = tmp_path / "bot-credentials"
+    config = tmp_path / "provisioning-config.yaml"
+    config.write_text(f"provisioning:\n  enabled: true\n  credentials_dir: {directory}\n")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+    return directory
+
+
+def build_chat_app(
+    db_uri: str, tmp_path: Path, *, project_store: ProjectStore | None = None
+) -> FastAPI:
     """App with header auth. Feature flags come from ``OMNIGENT_FEATURES``."""
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -59,6 +73,7 @@ def build_chat_app(db_uri: str, tmp_path: Path) -> FastAPI:
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         permission_store=SqlAlchemyPermissionStore(db_uri),
+        project_store=project_store,
         auth_provider=UnifiedAuthProvider(source="header"),
     )
 
@@ -243,19 +258,21 @@ def tool_result(response: httpx.Response) -> dict:
     return payload["result"]
 
 
+def result_json(result: dict) -> Any:
+    """Decode a tool result's text block, unwrapping its untrusted fence if it has one."""
+    text = result["content"][0]["text"]
+    for tag in ("untrusted_chat_content", "untrusted_content"):
+        start, end = f"<{tag}>", f"</{tag}>"
+        if text.endswith(end):
+            return json.loads(text[text.index(start) + len(start) : -len(end)])
+    return json.loads(text)
+
+
 def tool_payload(response: httpx.Response) -> dict:
     """Return the tool's structured object, unwrapping the untrusted text."""
-    import json
-
     result = tool_result(response)
     assert result.get("isError") is not True, result
     structured = result.get("structuredContent")
     if isinstance(structured, dict):
         return structured
-    text = result["content"][0]["text"]
-    marker = "<untrusted_chat_content>"
-    if marker in text:
-        start = text.index(marker) + len(marker)
-        end = text.rindex("</untrusted_chat_content>")
-        return json.loads(text[start:end])
-    return json.loads(text)
+    return result_json(result)
