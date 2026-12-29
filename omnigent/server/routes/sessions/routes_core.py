@@ -2957,8 +2957,14 @@ def register_core_routes(
             user_id=user_id,
             project_store=project_store,
             launchable_sandbox_providers=server_sandbox_providers(request),
+            # With agent scope on, children stay unfiled and follow their parent's filing.
+            conversation_store=None if agent_scope_enabled(request) else conversation_store,
         )
-        parsed_metadata = project_resolution.body
+        # An inherited project is known only now; check it before any row exists.
+        require_project_in_scope(project_resolution.project_id)
+        parsed_metadata = project_resolution.body.model_copy(
+            update={"project_id": project_resolution.project_id}
+        )
         await _check_initial_input(request, parsed_metadata.initial_input)
         if parsed_metadata.requested_host_id is not None:
             await _check_requested_host_id(request, parsed_metadata.requested_host_id, user_id)

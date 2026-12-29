@@ -493,8 +493,8 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "project_id": {
                         "type": "string",
                         "description": (
-                            "Project id from list_projects to file the session in. "
-                            "A project-scoped agent account must name an allowed project."
+                            "Project id from list_projects. A child defaults to its parent's; "
+                            '"" is none. Scoped accounts must name an allowed one.'
                         ),
                     },
                     "parent_session_id": {
@@ -2561,6 +2561,12 @@ async def _call_tool(
             # so an ogc_ bot is authorized as its owner. Nothing is written here.
             await _require_parent_edit(api, parent_session_id)
         if args.get("confirm") is not True:
+            if isinstance(parent_session_id, str) and "project_id" not in body:
+                # The route files the child itself. Naming the project in the POST
+                # would also apply that project's workspace and worktree defaults.
+                inherited = await _parent_project_id(api, parent_session_id)
+                if inherited is not None:
+                    body["project_id"] = inherited
             return _preview("POST", "/v1/sessions", body)
         created = await api.call("POST", "/v1/sessions", body)
         return {"session": _present_session(created)}
@@ -2758,9 +2764,12 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
     host_id = _optional_str(args.get("host_id"), "host_id")
     workspace = _optional_str(args.get("workspace"), "workspace")
     title = _optional_str(args.get("title"), "title")
-    project_id = _blank_to_none(_optional_str(args.get("project_id"), "project_id"))
-    if project_id is not None:
-        project_id = _require_id(project_id, "project_id")
+    project_id = _optional_str(args.get("project_id"), "project_id")
+    # "" files the session in no project and skips inheriting the parent's.
+    if project_id is not None and not project_id.strip():
+        project_id = ""
+    elif project_id is not None:
+        project_id = _require_id(project_id.strip(), "project_id")
     parent_session_id = _blank_to_none(
         _optional_str(args.get("parent_session_id"), "parent_session_id")
     )
@@ -2840,7 +2849,7 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
         body["workspace"] = workspace
     if title:
         body["title"] = title
-    if project_id:
+    if project_id is not None:
         body["project_id"] = project_id
     if parent_session_id:
         body["parent_session_id"] = parent_session_id
@@ -2861,6 +2870,22 @@ async def _build_create_body(api: _Api, args: Mapping[str, Any]) -> dict[str, An
     if reasoning_effort:
         body["reasoning_effort"] = reasoning_effort
     return body
+
+
+async def _parent_project_id(api: _Api, parent_session_id: str) -> str | None:
+    """The parent's project id, or ``None``. Access errors surface in ``_require_parent_edit``."""
+    try:
+        parent = await api.call(
+            "GET",
+            _with_query(
+                _session_path(parent_session_id),
+                {"include_items": False, "include_usage": False, "include_liveness": False},
+            ),
+        )
+    except ToolFailure:
+        return None
+    project_id = parent.get("project_id") if isinstance(parent, dict) else None
+    return project_id if isinstance(project_id, str) and project_id else None
 
 
 async def _require_parent_edit(api: _Api, parent_session_id: str) -> None:

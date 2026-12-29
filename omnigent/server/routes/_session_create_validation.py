@@ -88,6 +88,7 @@ async def resolve_project_session_create(
     factory: FactoryRuntime | None = None,
     source_session_id: str | None = None,
     from_agent: bool = False,
+    conversation_store: ConversationStore | None = None,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -103,13 +104,29 @@ async def resolve_project_session_create(
     *source_session_id* (the verified agent session a server route starts an
     identity's session for) and *from_agent* (whether a runner sent the request)
     decide which identities it may start.
+
+    With *conversation_store*, a child create without ``project_id`` (omitted or
+    ``null``) is filed in its parent's project. ``""`` files it in no project.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
-    if project_id is None:
-        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
-            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
-        return ProjectCreateResolution(body=body)
+    if not project_id:
+        _require_agent_id(body)
+        inherited = (
+            await _inherited_project(
+                body=body,
+                user_id=user_id,
+                project_store=project_store,
+                conversation_store=conversation_store,
+            )
+            if project_id is None
+            else None
+        )
+        return ProjectCreateResolution(
+            body=body,
+            project_id=inherited.id if inherited is not None else None,
+            project=inherited,
+        )
     if project_store is None:
         raise OmnigentError(
             "Project not found",
@@ -121,8 +138,7 @@ async def resolve_project_session_create(
 
     if "project_id" not in fields_set:
         # Scope-derived filing must not opt into saved launch defaults.
-        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
-            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+        _require_agent_id(body)
         return ProjectCreateResolution(body=body, project_id=project_id, project=project)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
@@ -218,6 +234,32 @@ async def resolve_project_session_create(
         factory_active=factory_active,
         launch_labels=launch_labels,
     )
+
+
+def _require_agent_id(body: Any) -> None:
+    if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+        raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+
+
+async def _inherited_project(
+    *,
+    body: Any,
+    user_id: str | None,
+    project_store: ProjectStore | None,
+    conversation_store: ConversationStore | None,
+) -> Project | None:
+    """The parent's project for a child create, or ``None`` when there is none.
+
+    Only the filing is inherited, not the project's launch defaults. A parent
+    project the caller cannot see (a shared parent's) leaves the child unfiled.
+    """
+    parent_session_id = getattr(body, "parent_session_id", None)
+    if not parent_session_id or conversation_store is None or project_store is None:
+        return None
+    parent = await asyncio.to_thread(conversation_store.get_conversation, parent_session_id)
+    if parent is None or not parent.project_id:
+        return None
+    return await asyncio.to_thread(project_store.get, parent.project_id, user_id=user_id)
 
 
 async def authorize_role_continuation(
