@@ -46,7 +46,9 @@ class _ConversationStore:
         """
         self._conversations = conversations
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """
         Return a conversation by id.
 
@@ -60,7 +62,9 @@ class _ConversationStore:
 class _FailOnReadConversationStore:
     """Conversation store that rejects persistence reads."""
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         """Fail because the caller should use its preloaded conversation."""
         raise AssertionError(f"unexpected conversation read for {conversation_id}")
 

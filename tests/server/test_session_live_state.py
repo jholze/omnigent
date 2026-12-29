@@ -80,7 +80,9 @@ class _RecordingStore:
         self.after_activity_read: Callable[[], None] | None = None
         self.fail_next_activity_read = False
 
-    def get_conversation(self, conversation_id: str) -> SimpleNamespace:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> SimpleNamespace:
         return SimpleNamespace(labels=self.labels.get(conversation_id, {}))
 
     def list_child_conversation_ids_page(

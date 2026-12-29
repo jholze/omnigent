@@ -58,7 +58,9 @@ class _FakeConversationStore:
     agent_id: str | None = "ag_test"
     appended: list[Any] = field(default_factory=list)
 
-    def get_conversation(self, conversation_id: str) -> Conversation:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation:
         return Conversation(
             id=conversation_id,
             created_at=1,

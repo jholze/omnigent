@@ -32,7 +32,7 @@ class _Conversations:
                 labels={},
             )
 
-    def get_conversation(self, session_id: str):
+    def get_conversation(self, session_id: str, *, label_keys: tuple[str, ...] | None = None):
         return self.rows.get(session_id)
 
 

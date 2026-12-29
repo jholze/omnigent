@@ -6,7 +6,6 @@
 import { writeRetentionDays } from "@/lib/retentionPreferences";
 import { EmbeddedProvider } from "@/lib/embedded";
 import { writeThemePalette } from "@/lib/themePalette";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -105,7 +104,8 @@ const ARCHIVED_PAGE = {
 /** The archived session, filed in a project. */
 const ARCHIVED_IN_PROJECT = {
   ...ARCHIVED_PAGE.data[0],
-  labels: { [PROJECT_LABEL_KEY]: "Docs site" },
+  project_id: "p_docs",
+  labels: {},
 };
 const page = (data: unknown[]) => ({ data, has_more: false, last_id: null });
 const STARTUP = { resolved_path: "/usr/local/bin/agent", command_source: "default", arg_count: 0 };
@@ -1188,6 +1188,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     // Kept 7 days, so the old session is expired; filed in a project; and a page follows.
     setup: () => writeRetentionDays(7),
     routes: [
+      { url: "/v1/projects", body: { data: [{ id: "p_docs", name: "Docs site" }] } },
       {
         url: "/v1/sessions?order=desc&sort_by=updated_at&limit=100&visibility=archived&include_archived=true",
         body: { ...ARCHIVED_PAGE, data: [ARCHIVED_IN_PROJECT] },
@@ -1627,14 +1628,8 @@ async function auditScenario(
   }
 }
 
-// Harnesses is audited on its own, for its many dialog journeys; the findings and coverage are
-// still checked over every section together, once both have run.
-const ALL_AUDITS: ScenarioAudits = {
-  audits: [],
-  problems: [],
-  observedRows: new Set(),
-  observedParts: new Set(),
-};
+// Keep each section within its own timeout and publish only complete runs to the coverage check.
+const sectionAudits = new Map<SettingsSectionId, ScenarioAudits>();
 
 /**
  * What this audit leaves out, and why. A section or entry here is neither audited nor checked
@@ -1699,28 +1694,30 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
 };
 
 describe("every Settings section, rendered by the real page", () => {
-  it("answers to the catalog in every audited section but Harnesses", async () => {
-    const own = { ...ALL_AUDITS, problems: [] as string[] };
-    await auditScenarios(
-      SCENARIOS.filter((scenario) => scenario.section !== "harnesses"),
-      own,
-    );
-    ALL_AUDITS.problems.push(...own.problems);
-    expect(own.problems).toEqual([]);
-  }, 120_000);
-
-  it("answers to the catalog on the Harnesses grid and on the pages without tabs", async () => {
-    const own = { ...ALL_AUDITS, problems: [] as string[] };
-    await auditScenarios(
-      SCENARIOS.filter((scenario) => scenario.section === "harnesses"),
-      own,
-    );
-    ALL_AUDITS.problems.push(...own.problems);
-    expect(own.problems).toEqual([]);
-  }, 120_000);
+  it.each([...new Set(SCENARIOS.map(({ section }) => section))])(
+    "answers to the catalog in %s",
+    async (section) => {
+      const result: ScenarioAudits = {
+        audits: [],
+        problems: [],
+        observedRows: new Set(),
+        observedParts: new Set(),
+      };
+      await auditScenarios(
+        SCENARIOS.filter((scenario) => scenario.section === section),
+        result,
+      );
+      expect(result.problems).toEqual([]);
+      sectionAudits.set(section, result);
+    },
+    120_000,
+  );
 
   it("finds an owner for every control it renders, and shows every row and part somewhere", () => {
-    const { audits, observedRows, observedParts } = ALL_AUDITS;
+    const results = [...sectionAudits.values()];
+    const audits = results.flatMap((result) => result.audits);
+    const observedRows = new Set(results.flatMap((result) => [...result.observedRows]));
+    const observedParts = new Set(results.flatMap((result) => [...result.observedParts]));
     const audited = SETTINGS_ENTRIES.filter(
       (entry) => !(entry.section in LEFT_OUT_SECTIONS) && !(entry.id in LEFT_OUT_ENTRIES),
     ).map(auditedParts);

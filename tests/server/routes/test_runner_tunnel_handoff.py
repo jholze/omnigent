@@ -33,7 +33,9 @@ class _UnavailableStore:
     def get_runner_liveness(self, conversation_id: str) -> None:
         raise ConnectionError("live-state backend unavailable")
 
-    def get_conversation(self, conversation_id: str) -> None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> None:
         raise ConnectionError("live-state backend unavailable")
 
 

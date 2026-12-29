@@ -1293,26 +1293,27 @@ def test_independent_record_creates_in_one_collection_all_land(
     # other's whole record write.
     from omnigent.spaces.documents import ImmutableDocumentStore
 
-    class SlowFiles(FakeDatabricksFiles):
-        delay_s = 0.0
-
-        def _gated(self, path: str) -> None:
-            time.sleep(self.delay_s)
-            super()._gated(path)
-
-    # Each operation's own locks last a few delayed calls, well inside the
-    # wait; a lock held for a whole record write lasts many times longer.
-    monkeypatch.setattr(volume_module, "_LOCK_WAIT_S", 1.0)
-    files_api = SlowFiles()
-    store, _ = _store_on(coordination, files=files_api)
-    documents = ImmutableDocumentStore(store.space_files(store.create(ALICE, "Board").id), "data")
+    store, _ = _store_on(coordination)
+    files = store.space_files(store.create(ALICE, "Board").id)
+    documents = ImmutableDocumentStore(files, "data")
     documents.create("cards", "seed", {"title": "Seed"}, "o-seed", ALICE)
-    files_api.delay_s = 0.04  # From here each call takes a while, as it does remotely.
-    start = threading.Barrier(3)
+
+    # All writers must get past order allocation and directory creation before
+    # any commits its revision. A shared exclusive lock would block the others.
+    revisions = threading.Barrier(3, timeout=20)
+    create_json = files.create_json
+    arrived = threading.Event()
+
+    def write_together(path: str, value: dict) -> None:
+        if value.get("revision") == 1 and value.get("collection") == "cards":
+            revisions.wait()
+            arrived.set()
+        create_json(path, value)
+
+    monkeypatch.setattr(files, "create_json", write_together)
     failures: list[BaseException] = []
 
     def create(number: int) -> None:
-        start.wait(10)
         try:
             value = {"title": f"Card {number}"}
             documents.create("cards", f"c{number}", value, f"o{number}", ALICE)
@@ -1323,7 +1324,7 @@ def test_independent_record_creates_in_one_collection_all_land(
     for thread in threads:
         thread.join(60)
     assert failures == []
-    files_api.delay_s = 0.0
+    assert arrived.is_set()
     listed = documents.list("cards", limit=100).items
     assert sorted(item.id for item in listed) == ["c0", "c1", "c2", "seed"]
 

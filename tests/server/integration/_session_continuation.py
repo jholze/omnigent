@@ -32,6 +32,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import HostStore
 from tests.server.helpers import FakeSandboxLauncher, create_test_agent, register_test_runner
 
+PLACED_SESSION_MODEL = "claude-opus-4-7"
 _RUNNER_ID = "runner_live"
 _REVIEW_SKILL = {"name": "review", "description": "Review the change.", "content": "Review it."}
 # Turn inputs another tab sends while a command is being refused or run.
@@ -192,7 +193,7 @@ async def create_placed_session(
             "agent_id": agent["id"],
             "title": "Parser work",
             "labels": {"team": "core"},
-            "model_override": "claude-opus-4-7",
+            "model_override": PLACED_SESSION_MODEL,
             "reasoning_effort": "high",
             "terminal_launch_args": ["--permission-mode", "acceptEdits"],
         },

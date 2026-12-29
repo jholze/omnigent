@@ -66,6 +66,7 @@ class _TerminalLaunchOptions(TypedDict, total=False):
     program_status_app: str
     hide_claude_token: bool
     prepare_terminal: Callable[[TerminalInstance], Awaitable[None]]
+    agent_accessible: bool
 
 
 _logger = logging.getLogger(__name__)
@@ -1696,6 +1697,7 @@ class SessionResourceRegistry:
         sandbox_override: str | None = None,
         parent_os_env: OSEnvSpec | None = None,
         resource_role: str | None = None,
+        agent_accessible: bool = False,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
     ) -> SessionResourceView:
         """Launch a terminal resource attached to the owning session.
@@ -1717,6 +1719,7 @@ class SessionResourceRegistry:
             sandbox_override=sandbox_override,
             parent_os_env=parent_os_env,
             resource_role=resource_role,
+            agent_accessible=agent_accessible,
             prepare_terminal=prepare_terminal,
         )
 
@@ -1732,9 +1735,14 @@ class SessionResourceRegistry:
         sandbox_override: str | None = None,
         parent_os_env: OSEnvSpec | None = None,
         resource_role: str | None = None,
+        agent_accessible: bool = False,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
     ) -> SessionResourceView:
-        """Launch a terminal, then observe it with the requested lifecycle."""
+        """Launch a terminal, then observe it with the requested lifecycle.
+
+        *agent_accessible* applies only to an instance this call creates; an
+        existing live instance for the key keeps its own origin.
+        """
         if self._terminal_registry is None:
             raise RuntimeError("Terminal registry not configured")
 
@@ -1748,6 +1756,9 @@ class SessionResourceRegistry:
                 launch_options["program_status_app"] = "claude-code"
         if prepare_terminal is not None:
             launch_options["prepare_terminal"] = prepare_terminal
+        # Passed only when set, so a registry double without the keyword still launches.
+        if agent_accessible:
+            launch_options["agent_accessible"] = True
         try:
             instance = await self._terminal_registry.launch(
                 conversation_id=session_id,

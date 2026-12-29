@@ -932,6 +932,7 @@ def test_daemon_host_online_true_when_server_reports_online(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The probe returns ``True`` only on a 200 with ``status == "online"``."""
+    monkeypatch.setattr(cli, "local_url_has_foreign_listener", lambda url: False)
     monkeypatch.setattr(
         cli,
         "_host_http_json",
@@ -944,6 +945,7 @@ def test_daemon_host_online_false_when_offline(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A host the server reports as offline is not online."""
+    monkeypatch.setattr(cli, "local_url_has_foreign_listener", lambda url: False)
     monkeypatch.setattr(
         cli,
         "_host_http_json",
@@ -956,6 +958,7 @@ def test_daemon_host_online_false_when_server_unreachable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A failed request (status 0) means the host is not reachable/online."""
+    monkeypatch.setattr(cli, "local_url_has_foreign_listener", lambda url: False)
     monkeypatch.setattr(
         cli,
         "_host_http_json",

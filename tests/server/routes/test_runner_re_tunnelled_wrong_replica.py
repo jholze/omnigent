@@ -20,7 +20,7 @@ class _Store:
     def __init__(self, conv):
         self._conv = conv
 
-    def get_conversation(self, session_id):
+    def get_conversation(self, session_id, *, label_keys: tuple[str, ...] | None = None):
         return self._conv if self._conv is not None and session_id == self._conv.id else None
 
 
