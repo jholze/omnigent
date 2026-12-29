@@ -32,7 +32,12 @@ open for a human.
    `epoch`, `occurred_at`, `session_id`, `target_session_id`,
    `elicitation_id`, `policy_name`, `decision`, `command` (redacted),
    `reason` (redacted). `epoch - occurred_at` is the delivery-to-decision lag.
-   Count `decision` values over a night to measure auto-approval coverage.
+   Count `approved` and `reported` lines over a night to measure
+   auto-approval coverage.
+   - An extra `approving` line is written before each resolve call. If it
+     cannot be written, nothing is approved and the reply is `500`, so the
+     server retries. An `approving` line without a later line for the same
+     `event_id` means the outcome could not be logged.
 
 ## Allow-list
 
@@ -40,7 +45,13 @@ All rules are in `policy.py`. Tests can call `evaluate_command` and
 `evaluate_card` directly, without HTTP. This is an allow-list: a program
 that is not named below is reported. The watcher approves only when the
 card has a command it can read and every segment of it
-(`&&`, `||`, `;`, `|`, `&`, subshells) passes.
+(`&&`, `||`, `;`, `|`, `&`, newlines, subshells) passes.
+
+Each segment must also pass the server's own approval policy
+(`omnigent/policies/approval_policy.py`, packaged defaults, with the
+workspace roots and `/tmp` as roots). Only its "unknown command" and
+"unknown git subcommand" verdicts, and its network and protected-port
+verdicts for `curl`, are left to the rules below.
 
 - **Readable command.** Today that is a Codex command-approval card
   (`Codex wants to run **<command>**`), or an explicit `command` field. A
@@ -68,17 +79,26 @@ card has a command it can read and every segment of it
   reported.
 - **Allowed programs.**
   - Read-only and basic tools: `ls`, `cat`, `head`, `tail`, `wc`, `grep`,
-    `rg` (not `--pre`), `find` (not `-delete`, `-exec*`, `-ok*`,
+    `rg` (not `--pre` or `--hostname-bin`), `find` (not `-delete`, `-exec*`, `-ok*`,
     `-fprint*`, `-fls`), `echo`, `pwd`, `test`, `[`, `diff`, `true`,
     `false`, `basename`, `dirname`, `realpath`.
   - `cd` with exactly one local directory. A bare `cd` or `cd -` is
     reported, because it jumps to `$HOME`/`OLDPWD` and later relative
     paths would no longer be local.
-  - `curl` and `wget`, only when every target is loopback.
-  - Project tools: `pytest`, `ruff`, `just` (only `-l`, `--list`, `-n`,
-    `--dry-run`, `--summary`), `uv run <allowed command>`, and
-    `npm`/`pnpm` with `test`, `run`, `run-script`, `ls`, `list`, or `why`.
-    `npm test` and `just <recipe>` run the project's own scripts.
+  - `curl`, only for `GET`/`HEAD` to loopback URLs, with these options:
+    `-s -S -f -i -I -v -4 -6` and their long forms, `--fail-with-body`,
+    `-m`/`--max-time`, `--connect-timeout`, `-X GET|HEAD`, `-w` (no `@file`
+    or `%output`), and `-o` to `/dev/null` or `/tmp`. Redirects (`-L`),
+    proxies, request data, and config files are reported. `wget` is always
+    reported, because it writes files and follows redirects by default.
+  - Project tools:
+    - `pytest` and `uv run <allowed command>`.
+    - `ruff check` and `ruff format --check`/`--diff`, without options that
+      write files, such as `--fix` and `--output-file`.
+    - `just` with only `-l`, `--list`, or `--summary`. Every recipe is
+      reported.
+    - `npm`/`pnpm` with `test`, `ls`, `list`, `why`, or `run` followed by
+      `test`, `lint`, `typecheck`, `type-check`, `check`, or `format:check`.
   - Project-directory options must stay inside a workspace root; `/tmp`
     does not count here.
     - The options are `npm --prefix`, `pnpm -C`/`--dir`,
@@ -87,7 +107,7 @@ card has a command it can read and every segment of it
     - Relative values are not assumed to be local.
       - They are joined to the current directory and resolved with
         `realpath`. The current directory is the card `cwd`, otherwise every
-        workspace root, and it follows each `cd`.
+        workspace root. Each `cd` adds a candidate, and all must pass.
       - So a workspace symlink such as `evil -> /tmp/evil` counts as
         outside (`git -C evil`, `npm --prefix evil`).
       - With no workspace roots configured, a relative project directory is
@@ -105,7 +125,8 @@ card has a command it can read and every segment of it
       and here `/tmp` counts as outside.
     - That covers a card `cwd` such as `/tmp/x`, an earlier
       `cd /tmp/x && …`, a `cd` through a symlink that leaves the workspace,
-      and a `cd` inside a nested `sh -c` script.
+      and a `cd` inside a nested `sh -c` script. A later `cd` back does not
+      undo it, since it may sit in a subshell or behind `||`.
     - `ls` or `cat` in `/tmp` stays approved.
   - pytest:
     - Test paths, `-c`/`--config-file`, `--rootdir`, and `--confcutdir`
@@ -138,8 +159,9 @@ card has a command it can read and every segment of it
       `cherry-pick`, `revert`, `mv`, `init`, `push`, `merge`, `rebase`,
       `reset`, and `clean`.
     - Also reported: global options other than `-C`/`--no-pager`/
-      `--git-dir=`/`--work-tree=` (all workspace-only), `--output=`,
-      `grep --open-files-in-pager`, and `--ext-diff`/`--textconv`.
+      `--git-dir=`/`--work-tree=` (all workspace-only), and `--output`,
+      `--open-files-in-pager` (`grep -O`), `--ext-diff`, `--textconv`, and
+      `--filters`, abbreviated forms included.
 - **Wrappers.** `env`, `nohup`, `timeout`, and `nice` are unwrapped, and
   the inner command is checked.
   - An unknown wrapper option is reported.
@@ -154,6 +176,9 @@ card has a command it can read and every segment of it
     `sed`, editors, `tar`, `cp`, `mv`, `rm`, `sudo`, `ssh`, `ping`,
     `openssl`, `printenv`, `docker`, and package installs.
   - `$(...)`, backticks, and `<(...)`.
+  - Comments (`#`), here-documents, line continuations, and brace expansion
+    (`{a,b}`). A glob is reported when it starts a word (`*.py`), because it
+    could expand to an option, or when it could match a secret file.
   - Any shell expansion, inside URLs and quotes too: `${VAR}`, `$NAME`,
     `$1`, `$?`, and `$'...'`. A `$` is allowed only before whitespace,
     `|`, `)`, or the end of the command, so `grep 'x$' f` is reported too.
@@ -163,8 +188,8 @@ card has a command it can read and every segment of it
     `credentials`, `.netrc`, `.aws`, `.omnigent/`, `secret`/`token`/
     `password`, key files, and credential-shaped values.
   - Absolute paths must be under `OMNIGENT_APPROVAL_WATCHER_WORKSPACES` or
-    `/tmp`. Relative paths must not escape with `..`, and paths containing
-    `$VAR` are reported.
+    `/tmp`. Relative paths must not escape with `..` or through a symlink,
+    and paths containing `$VAR` are reported.
   - URLs and `user@host:` targets must be loopback.
   - Output redirection (`>`, `>>`, `&>`) may target only `/dev/null`,
     `/dev/std*`, `/tmp`, or another fd. `echo x > README.md` is reported.
@@ -185,6 +210,15 @@ carries only the card message, not the full Codex request:
 - **No extra grants.** Codex can attach `additionalPermissions`,
   `networkApprovalContext`, or `environmentId` to a command. The watcher cannot
   see them, so it may approve a harmless-looking command that also grants more.
+- **Argument lists arrive joined.** A Codex command sent as a list is joined
+  with spaces, so its original quoting is lost.
+
+These hold even with a complete payload:
+
+- **Project code runs as it is.** `pytest`, `npm test`, and similar run
+  whatever the agent wrote in the workspace.
+- **No second gate on the server.** Its approval policy does not check Codex
+  command cards, so the watcher is the only guard for them.
 
 ## Environment
 

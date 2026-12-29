@@ -3,7 +3,8 @@
 Flow per POST: verify ``X-Omnigent-Signature`` → ignore non
 ``session.awaiting_decision`` events → run :mod:`policy` → resolve the
 elicitation on the local server (approved) or leave it for the owner
-(reported). Every decision is appended to a JSONL audit file.
+(reported). Every decision is appended to a JSONL audit file; an approval is
+logged as ``approving`` first, so none can happen unrecorded.
 """
 
 from __future__ import annotations
@@ -125,7 +126,7 @@ Resolver = Callable[[str, dict[str, Any]], ResolveResult]
 
 
 class AuditLog:
-    """Append-only JSONL file; one line per approved or reported card."""
+    """Append-only JSONL file; one line per decision, plus one before each approval."""
 
     def __init__(self, path: str) -> None:
         self.path = path
@@ -201,23 +202,35 @@ class Watcher:
                 return Outcome(200, "duplicate event")
             self._seen.add(event_id)
         data = envelope.get("data")
-        return self._decide(envelope, data if isinstance(data, dict) else {})
+        try:
+            return self._decide(envelope, data if isinstance(data, dict) else {})
+        except OSError:
+            # Nothing was approved yet; let the server's retry try again.
+            _logger.exception("audit log is not writable")
+            with self._seen_lock:
+                self._seen.discard(event_id)
+            return Outcome(500, "audit log is not writable")
 
     def _decide(self, envelope: dict[str, Any], data: dict[str, Any]) -> Outcome:
         decision = evaluate_card(data, workspace_roots=self.workspace_roots)
         reason = decision.reason
-        approved = False
         if decision.approve:
             target = _resolve_target(data)
             if isinstance(target, str):
                 reason = f"allow-list passed but {target}"
             else:
+                self._record(envelope, data, decision, "approving", reason)
                 result = self.resolver(*target)
-                approved = result.ok
                 reason = decision.reason if result.ok else f"allow-list passed but {result.detail}"
-        verdict = "approved" if approved else "reported"
-        self._record(envelope, data, decision, verdict, reason)
-        return Outcome(200, reason, verdict)
+                verdict = "approved" if result.ok else "reported"
+                try:
+                    self._record(envelope, data, decision, verdict, reason)
+                except OSError:
+                    # The "approving" line already names this card; a retry would resolve twice.
+                    _logger.exception("audit log lost the outcome of %s", envelope["event_id"])
+                return Outcome(200, reason, verdict)
+        self._record(envelope, data, decision, "reported", reason)
+        return Outcome(200, reason, "reported")
 
     def _record(
         self,

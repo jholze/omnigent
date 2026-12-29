@@ -1,20 +1,31 @@
 """Fail-closed allow-list for ``session.awaiting_decision`` cards.
 
-Pure functions, no I/O beyond path normalisation, so tests can feed
+No I/O beyond path checks and the packaged approval policy, so tests can feed
 command strings directly. A card is approved only when a command can be
-extracted, every program in it is on the allow-list, and every argument
-passes the path, secret, and network checks. Anything else is reported.
+extracted, every program in it is on the allow-list, every argument passes
+the path, secret, and network checks, and the server's own approval policy
+does not object either. Anything else is reported.
 """
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shlex
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
+
+from omnigent.policies.approval_policy import (
+    ApprovalPolicy,
+    ShellWord,
+    decide,
+    load_global_policy,
+    shell_words,
+)
+from omnigent.policies.builtins._shell import UnsupportedShellSyntax, split_command_segments
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -31,10 +42,6 @@ _CODEX_COMMAND_PHASE = "codex_command_approval"
 _CODEX_COMMAND_POLICY = "codex_native_command_approval"
 _CODEX_MESSAGE_RE = re.compile(r"\A\s*Codex wants to run \*\*(?P<command>.+)\*\*\s*\Z", re.DOTALL)
 
-_SEGMENT_SEPARATORS = frozenset({"&&", "||", ";", "|", "&", "|&", ";;", "(", ")", "{", "}"})
-_REDIRECT_RE = re.compile(r"^[<>&|]*>[<>&|]*$")
-_INPUT_REDIRECTS = frozenset({"<", "<<", "<<<"})
-_PUNCTUATION_CHARS = frozenset("();<>|&")
 _MAX_SHELL_DEPTH = 3
 
 # Programs whose arguments only need the generic path/secret/network checks.
@@ -58,7 +65,6 @@ _PLAIN_TOOLS = frozenset(
         "basename",
         "dirname",
         "realpath",
-        "ruff",
     }
 )
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
@@ -69,7 +75,35 @@ _INTERPRETERS = frozenset({"python", "python3", "node", "deno", "bun", "ruby", "
 _INLINE_CODE_LETTERS = frozenset("ceEpr")
 _INLINE_CODE_LONG_FLAGS = frozenset({"--eval", "--print", "--command"})
 _VERSIONED_PROGRAM_RE = re.compile(r"^(python|node|ruby|perl|php)[\d.]+$")
-_NETWORK_TOOLS = frozenset({"curl", "wget"})
+# curl options that neither send data, follow redirects, nor read a config file.
+_CURL_SHORT_FLAGS = frozenset("sSfiIv46")
+_CURL_LONG_FLAGS = frozenset(
+    {
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--fail-with-body",
+        "--include",
+        "--head",
+        "--verbose",
+        "--ipv4",
+        "--ipv6",
+    }
+)
+_CURL_OPTIONS_WITH_VALUE = {
+    "-m": "--max-time",
+    "-o": "--output",
+    "-w": "--write-out",
+    "-X": "--request",
+    "--connect-timeout": "--connect-timeout",
+}
+_LOOPBACK_URL_RE = re.compile(
+    r"^(?:https?://)?(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:[/?#][^\s\\{}\[\]]*)?$"
+)
+# The server policy knows fewer programs than this file; these verdicts mean
+# "not on my list", and the guards below decide such a command instead.
+_SERVER_POLICY_UNKNOWN = frozenset({"r2.unknown_command", "r2.git_other"})
+_SERVER_POLICY_NETWORK = frozenset({"r2.network_command", "r3.protected_port"})
 
 _FIND_ACTIONS_DENIED = frozenset(
     {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
@@ -193,7 +227,38 @@ _PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Shell parameter expansion: ${...}, $NAME, $1, $?, $'...', $"...", $[...].
 _EXPANSION_RE = re.compile(r"\$(?![\s|)]|$)")
 _NODE_PM_SUBCOMMANDS = frozenset({"test", "t", "run", "run-script", "ls", "list", "why"})
-_JUST_FLAGS = frozenset({"-l", "--list", "-n", "--dry-run", "--summary"})
+_NODE_PM_SCRIPTS = frozenset({"test", "lint", "typecheck", "type-check", "check", "format:check"})
+_JUST_LISTING_FLAGS = frozenset({"-l", "--list", "--summary"})
+_RUFF_FLAGS = frozenset(
+    {
+        "-q",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-e",
+        "--exit-zero",
+        "--check",
+        "--diff",
+        "--force-exclude",
+        "--no-cache",
+        "--no-fix",
+        "--preview",
+        "--show-files",
+        "--statistics",
+    }
+)
+_RUFF_OPTIONS_WITH_VALUE = frozenset(
+    {"--select", "--extend-select", "--ignore", "--output-format", "--target-version"}
+)
+# git accepts any unambiguous prefix of these (--open=x, --outp=x, --ext).
+_GIT_RISKY_LONG_OPTIONS = (
+    "--output",
+    "--open-files-in-pager",
+    "--ext-diff",
+    "--textconv",
+    "--filters",
+)
+_MAX_BASE_DIRS = 32
 
 _TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
 
@@ -303,14 +368,15 @@ def evaluate_card(data: dict[str, Any], *, workspace_roots: Sequence[str]) -> De
 class _WalkState:
     """State shared by every segment of one command, nested ``-c`` scripts included.
 
-    :param cwd_outside_workspace: True once a ``cd`` left the workspace roots
-        (``/tmp`` counts as outside here), so later project tools would run
-        a foreign project's scripts or config.
+    :param cwd_outside_workspace: True once any ``cd`` left the workspace roots
+        (``/tmp`` counts as outside here), so later project tools could run
+        a foreign project's scripts or config. Never reset: a later ``cd``
+        back may sit in a subshell or behind ``||`` and not take effect.
     """
 
     cwd_outside_workspace: bool = False
     # Resolved candidates for the current directory: the card cwd, else every
-    # workspace root (the agent's cwd is not in the payload), updated by cd.
+    # workspace root (the agent's cwd is not in the payload); each cd adds more.
     base_dirs: list[str] = field(default_factory=list)
 
 
@@ -364,11 +430,13 @@ def _command_violation(
         return "shell variable expansion is not inspectable"
     if _DESTRUCTIVE_SQL_RE.search(command):
         return "destructive SQL"
+    if any((char.isspace() and char not in " \t\n") or char < "\t" for char in command):
+        return "control character in command"
     try:
-        tokens = _tokenize(command)
-    except ValueError:
-        return "command does not parse"
-    segments = _segments(tokens)
+        # Comments, here-documents and line continuations raise here.
+        segments = split_command_segments(command)
+    except UnsupportedShellSyntax:
+        return "shell syntax is not inspectable"
     if not segments:
         return "empty command"
     for segment in segments:
@@ -378,52 +446,73 @@ def _command_violation(
     return None
 
 
-def _tokenize(command: str) -> list[str]:
-    lexer = shlex.shlex(command.replace("\n", " ; "), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    return list(lexer)
+@dataclass(frozen=True)
+class _Segment:
+    """One simple command as written, and whether the shell expands a glob in it."""
 
-
-def _is_separator(token: str) -> bool:
-    """Control operators, including merged runs such as ``);`` or ``|&``."""
-    if token in _SEGMENT_SEPARATORS:
-        return True
-    if not token or not set(token) <= _PUNCTUATION_CHARS:
-        return False
-    return not _REDIRECT_RE.match(token) and token not in _INPUT_REDIRECTS
-
-
-def _segments(tokens: Iterable[str]) -> list[list[str]]:
-    segments: list[list[str]] = [[]]
-    for token in tokens:
-        if _is_separator(token):
-            segments.append([])
-        else:
-            segments[-1].append(token)
-    return [segment for segment in segments if segment]
+    text: str
+    has_glob: bool
 
 
 def _segment_violation(
-    segment: list[str], workspace_roots: Sequence[str], depth: int, state: _WalkState
+    segment: str, workspace_roots: Sequence[str], depth: int, state: _WalkState
 ) -> str | None:
-    words: list[str] = []
+    try:
+        words = shell_words(segment)
+    except ValueError:
+        return "command does not parse"
+    argv: list[str] = []
     index = 0
-    while index < len(segment):
-        token = segment[index]
-        if _REDIRECT_RE.match(token):
-            target = segment[index + 1] if index + 1 < len(segment) else ""
-            if not (target.isdigit() or target == "-" or _is_output_target_safe(target)):
-                return "output redirection outside /tmp"
-            index += 2
-            continue
-        if token.isdigit() and index + 1 < len(segment) and _REDIRECT_RE.match(segment[index + 1]):
+    while index < len(words):
+        word = words[index]
+        if word.brace or word.expands:
+            return "shell expansion is not inspectable"
+        if word.glob and word.text != "[" and word.text[0] in "*?[-":
+            return "glob may expand to an option"
+        if word.redirect:
             index += 1
-            continue
-        words.append(token)
+            target = words[index] if index < len(words) else None
+            reason = _redirect_violation(word.text, target)
+            if reason is not None:
+                return reason
+            if target is not None and ">" not in word.text and not word.text.endswith("&"):
+                argv.append(target.text)
+        else:
+            argv.append(word.text)
         index += 1
-    if not words:
+    if not argv:
         return None
-    return _argv_violation(words, workspace_roots, depth, state)
+    has_glob = any(word.glob and word.text != "[" for word in words)
+    return _argv_violation(argv, workspace_roots, depth, state, _Segment(segment, has_glob))
+
+
+def _redirect_violation(operator: str, target: ShellWord | None) -> str | None:
+    """Check one redirect; an input file is checked later as an ordinary argument."""
+    if target is None or target.redirect or target.brace or target.expands or target.glob:
+        return "redirection target is not inspectable"
+    if operator.endswith("&") and (target.text.isdigit() or target.text == "-"):
+        return None
+    if ">" in operator and not _is_output_target_safe(target.text):
+        return "output redirection outside /tmp"
+    return None
+
+
+@functools.cache
+def _server_policy() -> ApprovalPolicy:
+    return load_global_policy(None)
+
+
+def _server_policy_violation(
+    name: str, segment: _Segment, workspace_roots: Sequence[str]
+) -> str | None:
+    """Second opinion from the approval policy the server applies to Claude cards."""
+    roots = [*workspace_roots, *_FIXED_LOCAL_ROOTS]
+    verdict = decide(_server_policy(), "Bash", {"command": segment.text}, roots)
+    if verdict.outcome == "allow" or verdict.rule_id in _SERVER_POLICY_UNKNOWN:
+        return None
+    if name == "curl" and verdict.rule_id in _SERVER_POLICY_NETWORK:
+        return None
+    return f"approval policy {verdict.rule_id}"
 
 
 def _is_output_target_safe(target: str) -> bool:
@@ -433,7 +522,11 @@ def _is_output_target_safe(target: str) -> bool:
 
 
 def _argv_violation(
-    words: list[str], workspace_roots: Sequence[str], depth: int, state: _WalkState
+    words: list[str],
+    workspace_roots: Sequence[str],
+    depth: int,
+    state: _WalkState,
+    segment: _Segment,
 ) -> str | None:
     """Check one simple command: program on the allow-list, arguments local."""
     while words and _ENV_ASSIGNMENT_RE.match(words[0]):
@@ -452,7 +545,7 @@ def _argv_violation(
         inner = _WRAPPERS[name](args)
         if isinstance(inner, str):
             return inner
-        return _argv_violation(inner, workspace_roots, depth, state)
+        return _argv_violation(inner, workspace_roots, depth, state, segment)
     if name in _SHELLS:
         script = _shell_script(args)
         if script is None:
@@ -470,10 +563,17 @@ def _argv_violation(
     workspace_guard = _WORKSPACE_TOOL_GUARDS.get(name)
     if guard is None and workspace_guard is None and name not in _PLAIN_TOOLS:
         return f"{name} is not on the allow-list"
+    if name == "curl" and segment.has_glob:
+        return "curl with an unquoted glob"
     for token in args:
-        reason = _token_violation(token, workspace_roots)
+        reason = _token_violation(token, workspace_roots) or _symlink_violation(
+            token, workspace_roots, state.base_dirs
+        )
         if reason is not None:
             return reason
+    reason = _server_policy_violation(name, segment, workspace_roots)
+    if reason is not None:
+        return reason
     if workspace_guard is not None:
         result = workspace_guard(args, _Scope(workspace_roots, tuple(state.base_dirs)))
     elif guard is not None:
@@ -481,32 +581,33 @@ def _argv_violation(
     else:
         return None
     if name == "cd" and result is None:
-        _apply_cd(args[0], workspace_roots, state)
+        return _apply_cd(args[0], workspace_roots, state)
     if isinstance(result, list):
-        return _argv_violation(result, workspace_roots, depth, state)
+        return _argv_violation(result, workspace_roots, depth, state, segment)
     return result
 
 
-def _apply_cd(target: str, workspace_roots: Sequence[str], state: _WalkState) -> None:
-    """Move the base dirs through ``cd target``, following symlinks.
+def _apply_cd(target: str, workspace_roots: Sequence[str], state: _WalkState) -> str | None:
+    """Add where ``cd target`` may lead to the base dirs, following symlinks.
 
-    The cwd counts as outside the workspace when any candidate resolves
-    outside the roots, so ``cd link`` to ``/tmp/x`` is caught.
+    The old directories stay candidates, because the ``cd`` may fail, be
+    skipped by ``||``, or end with its subshell. The cwd counts as outside
+    the workspace when any candidate resolves outside the roots.
     """
     if target.startswith("~"):
         target = os.path.expanduser(target)
     if os.path.isabs(target):
-        state.base_dirs = [os.path.realpath(target)]
-    elif state.base_dirs:
-        state.base_dirs = [
-            os.path.realpath(os.path.join(base, target)) for base in state.base_dirs
-        ]
+        added = [os.path.realpath(target)]
     else:
-        return
-    state.cwd_outside_workspace = any(
+        added = [os.path.realpath(os.path.join(base, target)) for base in state.base_dirs]
+    state.base_dirs = list(dict.fromkeys([*state.base_dirs, *added]))
+    if len(state.base_dirs) > _MAX_BASE_DIRS:
+        return "too many cd commands to track"
+    state.cwd_outside_workspace = state.cwd_outside_workspace or any(
         not _is_under_roots(base, workspace_roots, include_fixed_roots=False)
         for base in state.base_dirs
     )
+    return None
 
 
 def _program_name(program: str) -> str | None:
@@ -672,14 +773,15 @@ def _guard_git(args: list[str], scope: _Scope) -> GuardResult:
     subcommand, sub_args = args[index], args[index + 1 :]
     if subcommand not in _GIT_ALLOWED_SUBCOMMANDS:
         return f"git {subcommand} is not on the allow-list"
-    if any(arg.startswith("--output") for arg in sub_args):
-        return "git --output writes a file"
-    if subcommand == "grep" and any(
-        arg == "-O" or arg.startswith(("-O", "--open-files-in-pager")) for arg in sub_args
-    ):
+    for arg in sub_args:
+        name = arg.split("=", 1)[0]
+        if len(name) > 2 and name.startswith("--") and name != "--text":
+            risky = [option for option in _GIT_RISKY_LONG_OPTIONS if option.startswith(name)]
+            if risky or name.startswith("--output"):
+                return f"git {name} writes a file or runs a program"
+    # grep -O may sit anywhere in a cluster (-nO./x); order files (-Ofile) are diff-only.
+    if subcommand == "grep" and any(re.match(r"-[A-Za-z0-9]*O", arg) for arg in sub_args):
         return "git grep --open-files-in-pager runs a program"
-    if any(arg in {"--ext-diff", "--textconv"} for arg in sub_args):
-        return "git external diff/textconv runs a program"
     return None
 
 
@@ -699,24 +801,54 @@ def _guard_find(args: list[str]) -> GuardResult:
 
 
 def _guard_rg(args: list[str]) -> GuardResult:
-    if any(arg.startswith("--pre") for arg in args):
-        return "rg --pre runs a program"
+    if any(arg.startswith(("--pre", "--hostname-bin")) for arg in args):
+        return "rg --pre/--hostname-bin runs a program"
     return None
 
 
-def _guard_network(args: list[str]) -> GuardResult:
-    targets = [arg for arg in args if not arg.startswith("-")]
-    if not targets:
-        return "network tool without an inspectable target"
-    for target in targets:
-        candidate = target if "://" in target else f"//{target}"
-        try:
-            host = (urlsplit(candidate).hostname or "").lower()
-        except ValueError:
-            return "network target does not parse"
-        if host not in LOOPBACK_HOSTS:
-            return "network target outside localhost"
-    return None
+def _guard_curl(args: list[str]) -> GuardResult:
+    """Plain GET/HEAD requests to loopback; every option must be known."""
+    has_target = False
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if not arg.startswith("-"):
+            if not _LOOPBACK_URL_RE.match(arg):
+                return "network target outside localhost"
+            has_target = True
+            continue
+        if arg in _CURL_LONG_FLAGS:
+            continue
+        name, value = arg, None
+        if not arg.startswith("--"):
+            # -so/dev/null: flags may precede one option that takes the rest as its value.
+            rest = arg[1:].lstrip("".join(_CURL_SHORT_FLAGS))
+            if not rest and len(arg) > 1:
+                continue
+            name, value = f"-{rest[:1]}", rest[1:] or None
+        option = _CURL_OPTIONS_WITH_VALUE.get(name) or (
+            name if name in _CURL_OPTIONS_WITH_VALUE.values() else None
+        )
+        if option is None:
+            return f"curl option {name} is not on the allow-list"
+        if value is None:
+            value = args[index] if index < len(args) else ""
+            index += 1
+        if not _is_curl_value_safe(option, value):
+            return f"curl {option} value is not on the allow-list"
+    return None if has_target else "network tool without an inspectable target"
+
+
+def _is_curl_value_safe(option: str, value: str) -> bool:
+    if option == "--output":
+        return _is_output_target_safe(value)
+    if option == "--request":
+        return value in {"GET", "HEAD"}
+    if option == "--write-out":
+        # @file reads the format from a file; %output{file} writes one.
+        return bool(value) and not value.startswith("@") and "%output" not in value
+    return re.fullmatch(r"\d+(?:\.\d+)?", value) is not None
 
 
 def _option_value(args: list[str], index: int) -> tuple[str, str | None, int]:
@@ -792,7 +924,7 @@ def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
     subcommand: str | None = None
     while index < len(args):
         arg = args[index]
-        if arg == "--" and subcommand is not None:
+        if arg == "--" and subcommand not in {None, "run", "run-script"}:
             return None
         name = arg.split("=", 1)[0] if arg.startswith("--") else arg
         if arg in _NODE_PM_FLAGS:
@@ -814,8 +946,15 @@ def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
                 return f"package manager {arg} is not on the allow-list"
             subcommand = arg
             index += 1
+        elif subcommand in {"run", "run-script"}:
+            if arg not in _NODE_PM_SCRIPTS:
+                return f"package script {arg} is not on the allow-list"
+            subcommand = "test"
+            index += 1
         else:
             index += 1
+    if subcommand in {"run", "run-script"}:
+        return "package manager run without a script"
     return None if subcommand is not None else "package manager without a subcommand"
 
 
@@ -882,9 +1021,33 @@ def _pytest_option_violation(name: str, value: str | None, scope: _Scope) -> str
 
 
 def _guard_just(args: list[str]) -> GuardResult:
-    for arg in args:
-        if arg.startswith("-") and arg not in _JUST_FLAGS:
-            return f"just option {arg} is not on the allow-list"
+    # Recipes run arbitrary project commands, and "path/recipe" picks another justfile.
+    if not args or not set(args) <= _JUST_LISTING_FLAGS:
+        return "just may only list recipes"
+    return None
+
+
+def _guard_ruff(args: list[str], scope: _Scope) -> GuardResult:
+    """``ruff check`` and ``ruff format --check|--diff`` on workspace paths, never writing."""
+    subcommand = args[0] if args else ""
+    if subcommand not in {"check", "format"}:
+        return f"ruff {subcommand} is not on the allow-list"
+    if subcommand == "format" and not {"--check", "--diff"} & set(args):
+        return "ruff format rewrites files"
+    index = 1
+    while index < len(args):
+        arg = args[index]
+        if arg in _RUFF_FLAGS:
+            index += 1
+        elif arg.split("=", 1)[0] in _RUFF_OPTIONS_WITH_VALUE:
+            _name, _value, index = _option_value(args, index)
+        elif arg.startswith("-"):
+            return f"ruff option {arg} is not on the allow-list"
+        else:
+            reason = _workspace_dir_violation(arg, scope)
+            if reason is not None:
+                return reason
+            index += 1
     return None
 
 
@@ -892,8 +1055,7 @@ _TOOL_GUARDS: dict[str, Callable[[list[str]], GuardResult]] = {
     "cd": _guard_cd,
     "find": _guard_find,
     "rg": _guard_rg,
-    "curl": _guard_network,
-    "wget": _guard_network,
+    "curl": _guard_curl,
     "just": _guard_just,
 }
 
@@ -903,6 +1065,7 @@ _WORKSPACE_TOOL_GUARDS: dict[str, Callable[[list[str], _Scope], GuardResult]] = 
     "npm": _guard_node_package_manager,
     "pnpm": _guard_node_package_manager,
     "pytest": _guard_pytest,
+    "ruff": _guard_ruff,
     "git": _guard_git,
 }
 
@@ -922,6 +1085,19 @@ def _token_violation(token: str, workspace_roots: Sequence[str]) -> str | None:
         if "$" in candidate:
             return "unexpanded variable in path"
         if not _path_is_local(candidate, workspace_roots):
+            return "path outside workspace and /tmp"
+    return None
+
+
+def _symlink_violation(
+    token: str, workspace_roots: Sequence[str], base_dirs: Sequence[str]
+) -> str | None:
+    """Report a relative argument that names an existing link out of the local roots."""
+    if token.startswith("-") or os.path.isabs(token):
+        return None
+    for base in base_dirs:
+        path = os.path.join(base, token)
+        if os.path.lexists(path) and not _is_under_roots(path, workspace_roots):
             return "path outside workspace and /tmp"
     return None
 

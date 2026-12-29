@@ -410,11 +410,12 @@ def test_ac_ap2_04_audit_records_decisions_and_redacts_credentials(tmp_path: Pat
         (record["event_id"], record["session_id"], record["elicitation_id"], record["decision"])
         for record in records
     ] == [
+        ("evt_audit_ok", SESSION_ID, "elic_ok", "approving"),
         ("evt_audit_ok", SESSION_ID, "elic_ok", "approved"),
         ("evt_audit_push", SESSION_ID, "elic_push", "reported"),
     ]
     assert records[0]["command"] == "ls /tmp"
-    assert "[redacted]" in records[1]["command"]
+    assert "[redacted]" in records[-1]["command"]
     assert "ghp_" not in (tmp_path / "audit.jsonl").read_text()
 
 
@@ -942,3 +943,200 @@ def test_ac_ap2_02_card_absolute_workspace_cwds_resolved_once(
 
     assert outcome.decision == "approved", outcome.message
     assert resolver.calls == [(data["resolve"]["path"], {"action": "accept", "content": {}})]
+
+
+# AC-AP2-03: text the shell reads differently from a naive word split
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo a#b; whoami",
+        "ls /tmp # list\nwhoami",
+        "/bin/zsh -lc 'ls /tmp # list\nwhoami'",
+        "ls # don't\nwhoami # don't",
+        "cat <<E\n'\nE\nwhoami\n'",
+        "cat {~/.config/app/hosts.yml,/dev/null}",
+        "cat .e{nv,x}",
+        "cat .en?",
+        "rg foo *",
+        "rg foo ';' ls --pre=./evil",
+        "rg foo \\; ls --pre=./evil",
+        "ls\rwhoami",
+        "echo x > 5",
+        "echo x &> README.md",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_shell_syntax_that_hides_text(
+    tmp_path: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is False, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -xproxy.example.com:80 http://127.0.0.1/",
+        "curl -XDELETE http://127.0.0.1:7878/v1/sessions/abc",
+        "curl -Kcurl.cfg http://127.0.0.1/",
+        "curl -sL http://127.0.0.1/",
+        "curl -oREADME.md http://127.0.0.1/x",
+        "curl -w '%output{README.md}x' http://127.0.0.1/",
+        "curl 'http://127.0.0.1:80@example.com/'",
+        "wget --input-file=urls.txt http://127.0.0.1/",
+        "just crdb-reset",
+        "just /tmp/evil/build",
+        "just",
+        "npm run deploy-everything",
+        "npm run",
+        "git grep -nO./evil.sh foo",
+        "git grep --open=./evil.sh foo",
+        "git cat-file --filters HEAD:x",
+        "git diff --ext",
+        "ruff check --output-file=README.md .",
+        "ruff check --fix .",
+        "ruff format .",
+        "rg --hostname-bin ./evil.sh x",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_allowed_tool_with_risky_option(
+    tmp_path: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is False, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        "cd /tmp/x && (cd {workspace}); npm test",
+        "cd /tmp/x || cd {workspace}; npm test",
+        "cd /tmp/x; echo ';' cd {workspace}; npm test",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_project_tool_after_ineffective_cd_back(
+    tmp_path: Path, command_template: str
+) -> None:
+    command = command_template.format(workspace=tmp_path)
+
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is False, decision.reason
+
+
+@pytest.mark.parametrize("command", ["cat hosts", "cat < hosts", "cd src && cat ../hosts"])
+def test_ac_ap2_03_evaluate_command_reports_read_through_symlink_out_of_workspace(
+    tmp_path: Path, command: str
+) -> None:
+    (tmp_path / "src").mkdir()
+    os.symlink("/etc/hosts", tmp_path / "hosts")
+
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is False, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -so /dev/null -w '%{http_code}' http://localhost:8787/",
+        "curl -fsS --max-time 5 http://127.0.0.1:8787/health",
+        "just --list",
+        "npm run lint",
+        "ruff check --select E501 src",
+        "ruff format --check .",
+        "rg '# TODO' src",
+        "cat src/*.md | head -5",
+        "ls /tmp 2>&1",
+        "test -f README.md && echo ok",
+    ],
+)
+def test_ac_ap2_02_evaluate_command_approves_read_only_tool_options(
+    tmp_path: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is True, decision.reason
+
+
+# AC-AP2-04: no approval without an audit line, and failures are logged as such
+
+
+class FailingAudit(AuditLog):
+    """Raises ``OSError`` for records with one of the *failing* decisions, while enabled."""
+
+    def __init__(self, path: str, failing: set[str]) -> None:
+        super().__init__(path)
+        self.failing = failing
+
+    def append(self, record: dict[str, Any]) -> None:
+        if record["decision"] in self.failing:
+            raise OSError("disk full")
+        super().append(record)
+
+
+@pytest.mark.parametrize(
+    ("command", "failing", "retried"),
+    [("ls /tmp", "approving", "approved"), ("git push", "reported", "reported")],
+)
+def test_ac_ap2_04_unwritable_audit_blocks_decision_until_retry(
+    tmp_path: Path, command: str, failing: str, retried: str
+) -> None:
+    resolver = FakeResolver()
+    watcher = make_watcher(tmp_path, resolver)
+    audit = FailingAudit(watcher.audit.path, {failing})
+    watcher.audit = audit
+    body = envelope_body("evt_full", card_data(codex_command_request(command)))
+    headers = signed_headers(body, event_id="evt_full")
+
+    first = watcher.handle(headers, body)
+    calls_while_failing = list(resolver.calls)
+    audit.failing = set()
+    second = watcher.handle(headers, body)
+
+    assert (first.status, first.decision, calls_while_failing) == (500, None, [])
+    assert (second.status, second.decision) == (200, retried)
+    assert read_audit(tmp_path)[-1]["decision"] == retried
+
+
+def test_ac_ap2_04_lost_outcome_line_keeps_approving_line_and_resolves_once(
+    tmp_path: Path,
+) -> None:
+    resolver = FakeResolver()
+    watcher = make_watcher(tmp_path, resolver)
+    watcher.audit = FailingAudit(watcher.audit.path, {"approved"})
+    body = envelope_body("evt_lost", card_data(codex_command_request("ls /tmp")))
+    headers = signed_headers(body, event_id="evt_lost")
+
+    outcomes = [watcher.handle(headers, body) for _ in range(2)]
+
+    assert [outcome.decision for outcome in outcomes] == ["approved", None]
+    assert len(resolver.calls) == 1
+    assert [record["decision"] for record in read_audit(tmp_path)] == ["approving"]
+
+
+def test_ac_ap2_04_failed_resolve_logged_as_reported(tmp_path: Path) -> None:
+    watcher = make_watcher(tmp_path, FakeResolver())
+    watcher.resolver = lambda _path, _body: ResolveResult(False, "resolve HTTP 401")
+    body = envelope_body("evt_401", card_data(codex_command_request("ls /tmp")))
+
+    outcome = watcher.handle(signed_headers(body, event_id="evt_401"), body)
+
+    assert outcome.decision == "reported"
+    assert [record["decision"] for record in read_audit(tmp_path)] == ["approving", "reported"]
+
+
+def test_ac_ap2_02_resolve_path_of_another_card_is_never_posted(tmp_path: Path) -> None:
+    resolver = FakeResolver()
+    watcher = make_watcher(tmp_path, resolver)
+    data = card_data(codex_command_request("ls /tmp"))
+    data["resolve"]["path"] = f"/v1/sessions/{SESSION_ID}/elicitations/elic_other/resolve"
+    body = envelope_body("evt_other", data)
+
+    outcome = watcher.handle(signed_headers(body, event_id="evt_other"), body)
+
+    assert outcome.decision == "reported"
+    assert resolver.calls == []
