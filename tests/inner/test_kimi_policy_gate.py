@@ -506,6 +506,27 @@ class GovernedKimiAcpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(choice.await_count, 1)
         self.assertEqual(choice.await_args.args[1]["paths"], [os.path.realpath("/etc")])
 
+    async def test_globs_follow_links_relative_to_the_resolved_workspace(self):
+        alias = self.tmp / "alias"
+        alias.symlink_to(self.work, target_is_directory=True)
+        (self.work / "outside").symlink_to(self.out, target_is_directory=True)
+        self.work = alias
+        self.scenario(
+            [
+                {"id": "0:c1", "title": "Glob", "kind": "read", "args": {"pattern": "src/*.py"}},
+                {
+                    "id": "0:c2",
+                    "title": "Glob",
+                    "kind": "read",
+                    "args": {"pattern": "outside/*.py"},
+                },
+            ]
+        )
+        choice = AsyncMock(return_value=None)
+        await self.turn(self.executor(_Policy(), choice))
+        self.assertEqual(self.ran(), ["0:c1"])
+        self.assertEqual(choice.await_count, 1)
+
     async def test_a_glob_root_under_directory_is_checked_as_its_path(self):
         self.scenario(
             [

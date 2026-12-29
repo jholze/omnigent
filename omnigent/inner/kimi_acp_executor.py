@@ -939,9 +939,8 @@ class KimiAcpExecutor(AcpExecutor):
                 if any(char in part for char in "*?["):
                     break
                 literal.append(part)
-            paths.append(
-                os.path.relpath(os.path.realpath(os.path.join(self._cwd, *literal)), self._cwd)
-            )
+            root = os.path.realpath(self._cwd)
+            paths.append(os.path.relpath(os.path.realpath(os.path.join(root, *literal)), root))
         return all(not os.path.isabs(path) and not path.startswith("..") for path in paths)
 
     async def _respond_to_agent_request(self, request: dict[str, Any]) -> None:
