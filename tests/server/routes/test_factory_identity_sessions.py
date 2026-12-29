@@ -609,9 +609,20 @@ async def test_launch_window_is_none_only_for_a_closed_gate(
     assert FactoryInstructionsProvider(factory).launch_window(session) == expected
 
 
+def _set_creation_catalog(monkeypatch: pytest.MonkeyPatch, *models: str) -> None:
+    """Keep session creation independent of model listings cached by other tests."""
+    from omnigent.server.routes._sessions import orchestration
+
+    async def catalog(_spec: Any, _harness: str) -> set[str]:
+        return set(models)
+
+    monkeypatch.setattr(orchestration, "_spec_catalog_models", catalog)
+
+
 async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_binding(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _set_creation_catalog(monkeypatch, "example-model")
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
 
@@ -2568,6 +2579,7 @@ async def test_internal_role_create_owns_sessions_and_never_binds_a_role(
         # A retained unbound create joins unchanged settings, but never a changed model or bundle.
         from omnigent.db.query_context import current_query_name
 
+        _set_creation_catalog(monkeypatch, "project-model", "identity-model")
         projects = SqlAlchemyProjectStore(db_uri)
         project = projects.get(project_id, user_id=ALICE)
         projects.update(

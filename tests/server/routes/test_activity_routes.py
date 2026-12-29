@@ -50,6 +50,7 @@ from tests.server.helpers import (
     register_test_runner,
 )
 from tests.server.integration._session_continuation import (
+    PLACED_SESSION_MODEL,
     LiveRunner,
     continue_session,
     create_placed_session,
@@ -61,6 +62,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     PROJECT_AGENT_ID,
     _project_with_identity,
+    _set_creation_catalog,
     _start,
 )
 from tests.server.routes.test_factory_identity_sessions import (
@@ -567,11 +569,14 @@ async def test_an_operation_logs_once_it_ends(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
     run: _AnsweredRun,
     name: str,
     status: int | None,
     attributes: dict[str, Any],
 ) -> None:
+    if run is _fork:
+        _set_creation_catalog(monkeypatch, PLACED_SESSION_MODEL)
     observer, session_id, response = await run(app, client, db_uri)
 
     activity = _logged(observer, name, session_id, status, attributes)
@@ -957,8 +962,13 @@ async def test_a_role_start_undone_by_a_later_step_logs_its_failure_with_no_sess
 
 
 async def test_a_rewind_logs_its_one_new_session(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str, live_runner: LiveRunner
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    live_runner: LiveRunner,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _set_creation_catalog(monkeypatch, PLACED_SESSION_MODEL)
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store, executor=_CLAUDE_SDK)
     observer = observe_activity()
