@@ -76,8 +76,8 @@ verdicts for `curl`, are left to the rules below.
   with extra arguments after the script, is reported.
 - **Program paths.** A program given by path must live in `/bin`,
   `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin`, `/sbin`, or
-  `/usr/sbin`, and is then judged by its name. `./tool` or `/tmp/zsh` is
-  reported.
+  `/usr/sbin`, and is then judged by its name. `./tool`, `/tmp/zsh`, or a
+  path with `..` is reported.
 - **Allowed programs.**
   - Basic tools: `echo`, `pwd`, `test`, `[`, `true`, `false`, `basename`,
     `dirname`, `realpath`.
@@ -87,11 +87,13 @@ verdicts for `curl`, are left to the rules below.
     - Recursive `grep` and `diff`, and `rg --hidden`/`-u`/`-L`, because they
       would read `.env` or follow links. Plain `rg` skips hidden files.
     - `rg -g` and `-t`, unless they name plain source files, such as
-      `-g '*.py'` or `-t py`.
+      `-g '*.py'` or `-t py`. YAML and TOML globs are reported.
+    - `diff` with a directory, because it compares every file they share.
     - Pattern files (`-f`), and `find` actions such as `-exec` and `-delete`.
-  - `cd` with exactly one local directory. A bare `cd` or `cd -` is
-    reported, because it jumps to `$HOME`/`OLDPWD` and later relative
-    paths would no longer be local.
+  - `cd` with exactly one local directory. A bare `cd`, `cd -`, or `cd +1`
+    is reported, because it jumps to another directory and later relative
+    paths would no longer be local. A target with `..` is reported too: the
+    shell and `realpath` disagree on it when it crosses a symlink.
   - `curl`, only for `GET`/`HEAD` to loopback URLs, with these options:
     `-s -S -f -i -I -v -4 -6` and their long forms, `--fail-with-body`,
     `-m`/`--max-time`, `--connect-timeout`, `-X GET|HEAD`, `-w` (no `@file`
@@ -101,7 +103,8 @@ verdicts for `curl`, are left to the rules below.
   - Project tools:
     - `pytest` and `uv run <allowed command>`.
     - `ruff check` and `ruff format --check`/`--diff`, without options that
-      write files, such as `--fix` and `--output-file`.
+      write files, such as `--fix` and `--output-file`. An `@argfile` is
+      reported, because it can hide such options.
     - `just` with only `-l`, `--list`, or `--summary`. Every recipe is
       reported.
     - `npm`/`pnpm` with `test`, `ls`, `list`, `why`, or `run` followed by
@@ -124,8 +127,12 @@ verdicts for `curl`, are left to the rules below.
     - npm and pnpm read options on both sides of the subcommand, so
       `npm test --prefix /tmp/x` is checked too, up to a literal `--`.
       What follows `--` goes to the script. Only workspace paths are
-      allowed there, because options such as `--fix` could write files. Any
+      allowed there, because options such as `--fix` could write files.
+      Words before `--` must be workspace paths or package names. Any
       other npm/pnpm option is reported, `--script-shell` included.
+    - The inner command of `uv --directory` and the script of `npm --prefix`
+      are checked from that directory as well.
+    - `git -C` is reported together with a second directory option.
   - Project tools run project code or config from the current directory:
     `npm`, `pnpm`, `uv`, `just`, `pytest`, `ruff`, and `git` (a foreign
     repo's `.git/config` can run programs).
@@ -166,8 +173,8 @@ verdicts for `curl`, are left to the rules below.
       `reset`, and `clean`.
     - Global options are limited to `--no-pager`, `-P`, and the
       workspace-only `-C`, `--git-dir=`, and `--work-tree=`.
-    - Pathspecs with a glob or `:(magic)` are reported, because git expands
-      them itself and they could name a secret file.
+    - Pathspecs with a glob, a backslash, or `:(magic)` are reported, because
+      git expands them itself and they could name a secret file.
 - **Wrappers.** `env`, `nohup`, `timeout`, and `nice` are unwrapped, and
   the inner command is checked.
   - An unknown wrapper option is reported.
@@ -186,19 +193,24 @@ verdicts for `curl`, are left to the rules below.
   - Any `*`, `?`, `[`, brace, or parenthesis outside quotes, so subshells and
     globs such as `src/*.py` too. A glob could match a secret file, a link,
     or a file named like an option, and zsh can run code from a trailing
-    `(...)`. The test program `[ … ]` is the exception.
+    `(...)`. The test program `[ … ]` is the exception. zsh number ranges
+    such as `<1-9>` are reported as globs.
   - Any shell expansion, inside URLs and quotes too: `${VAR}`, `$NAME`,
     `$1`, `$?`, and `$'...'`. A `$` is allowed only before whitespace,
     `|`, `)`, or the end of the command, so `grep 'x$' f` is reported too.
   - `DROP`/`TRUNCATE TABLE`/`DELETE FROM`.
 - **Arguments.** Every argument is checked.
-  - Secret-looking words or paths are reported: `.ssh`, `id_rsa`, `.env`,
-    `credentials`, `.netrc`, `.aws`, `.omnigent/`, `secret`/`token`/
-    `password`, key files, and credential-shaped values.
+  - Secret-looking words or paths are reported: `.ssh`, `id_rsa`, `.env` and
+    names such as `.env-prod`, `credentials`, `.netrc`, `.pgpass`, `.aws`,
+    `.codex`, `.config/gh`, `auth.json`, `.omnigent/`, `secret`/`token`/
+    `password`, key files, and credential-shaped values. Other names pass.
   - Absolute paths must be under `OMNIGENT_APPROVAL_WATCHER_WORKSPACES` or
     `/tmp`. Relative paths must not escape with `..` or through a symlink,
-    and paths containing `$VAR` are reported.
+    and paths containing `$VAR` are reported. A path with `..` must stay
+    inside whether links are followed before or after `..` is removed.
   - URLs and `user@host:` targets must be loopback.
+  - An input file (`< file`) is checked like an argument of `cat`. It is
+    never taken for the program: `< /bin/echo whoami` runs `whoami`.
   - Output redirection (`>`, `>>`, `&>`) may target only `/dev/null`,
     `/dev/std*`, `/tmp`, or another fd. `echo x > README.md` is reported.
 
@@ -226,7 +238,8 @@ These hold even with a complete payload:
   whatever the agent wrote in the workspace.
 - **Broad reads can show secrets.** `git show`, `git diff`, `git log -p`, and
   `git grep` print tracked files, and `rg` reads every file that is neither
-  hidden nor ignored. A secret stored in such a file can be printed although
+  hidden nor ignored. With `-g` or `-t` it also reads hidden and ignored
+  source files. A secret stored in such a file can be printed although
   the command does not name it.
 - **No second gate on the server.** Its approval policy does not check Codex
   command cards, so the watcher is the only guard for them.

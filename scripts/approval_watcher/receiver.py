@@ -228,7 +228,8 @@ class Watcher:
     def _decide(self, envelope: dict[str, Any], data: dict[str, Any]) -> Outcome:
         try:
             decision = evaluate_card(data, workspace_roots=self.workspace_roots)
-        except (ValueError, OSError):
+        except Exception:
+            # Any failure, a RecursionError included, must still end in a report.
             _logger.exception("card could not be evaluated")
             decision = Decision(False, "card could not be evaluated")
         reason = decision.reason

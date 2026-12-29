@@ -116,7 +116,7 @@ _RG_TYPES = frozenset(
     {"py", "ts", "js", "css", "html", "md", "markdown", "rust", "go", "swift", "kotlin"}
 )
 _RG_GLOB_RE = re.compile(
-    r"^(?:\*\*/)?\*\.(?:py|pyi|ts|tsx|js|jsx|mjs|css|html|md|rst|rs|go|swift|kt|toml|yaml|yml)$"
+    r"^(?:\*\*/)?\*\.(?:py|pyi|ts|tsx|js|jsx|mjs|css|html|md|rst|rs|go|swift|kt)$"
 )
 _FIND_TESTS_WITH_VALUE = frozenset(
     {"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth"}
@@ -364,6 +364,8 @@ _PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # zsh runs code from a trailing "(...)" qualifier, so no parenthesis passes.
 _QUOTED_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", re.DOTALL)
 _SHELL_PATTERN_RE = re.compile(r"[(){}*?]|\[(?!\s)|(?<=[^\s;|&])\[")
+# zsh reads "echo<1-2>/tmp/x" as one glob word, not as two redirects.
+_ZSH_NUMERIC_GLOB_RE = re.compile(r"<[0-9]*-[0-9]*>")
 # Shell parameter expansion: ${...}, $NAME, $1, $?, $'...', $"...", $[...].
 _EXPANSION_RE = re.compile(r"\$(?![\s|)]|$)")
 _NODE_PM_SUBCOMMANDS = frozenset({"test", "t", "run", "run-script", "ls", "list", "why"})
@@ -398,11 +400,11 @@ _SECRET_TOKEN_RE = re.compile(
     r"(?i)"
     r"(?:^|[/\\])\.ssh(?:$|[/\\])"
     r"|id_(?:rsa|dsa|ecdsa|ed25519)"
-    r"|(?:^|[/\\=:])\.env(?:rc)?(?:\.[\w.-]+)?$"
-    r"|(?:^|[/\\=:])\.env(?:rc)?[/\\]"
+    r"|(?:^|[/\\=:])\.env(?:rc)?(?![A-Za-z0-9])"
     r"|credential"
-    r"|\.netrc|\.npmrc|\.pypirc|\.git-credentials"
-    r"|(?:^|[/\\])\.(?:aws|gnupg|kube|docker)(?:$|[/\\])"
+    r"|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|(?:^|[/\\=:])auth\.json$"
+    r"|(?:^|[/\\])\.(?:aws|gnupg|kube|docker|codex)(?:$|[/\\])"
+    r"|(?:^|[/\\])\.config[/\\](?:gh|gcloud)(?:$|[/\\])"
     r"|(?:^|[/\\])\.omnigent(?:$|[/\\])"
     r"|secret|token|passw(?:or)?d|keychain"
     r"|\.(?:pem|p12|pfx|key|keystore|jks)$"
@@ -567,7 +569,8 @@ def _command_violation(
         for char in command
     ):
         return "control character in command"
-    if _SHELL_PATTERN_RE.search(_QUOTED_RE.sub("_", command)):
+    unquoted = _QUOTED_RE.sub("_", command)
+    if _SHELL_PATTERN_RE.search(unquoted) or _ZSH_NUMERIC_GLOB_RE.search(unquoted):
         return "unquoted glob, brace or parenthesis is not inspectable"
     try:
         # Comments, here-documents and line continuations raise here.
@@ -599,11 +602,10 @@ def _segment_violation(
         if word.redirect:
             index += 1
             target = words[index] if index < len(words) else None
-            reason = _redirect_violation(word.text, target)
+            # Never part of argv: "< /bin/echo whoami" runs whoami.
+            reason = _redirect_violation(word.text, target, workspace_roots, state.base_dirs)
             if reason is not None:
                 return reason
-            if target is not None and ">" not in word.text and not word.text.endswith("&"):
-                argv.append(target.text)
         else:
             argv.append(word.text)
         index += 1
@@ -612,15 +614,28 @@ def _segment_violation(
     return _argv_violation(argv, workspace_roots, depth, state)
 
 
-def _redirect_violation(operator: str, target: ShellWord | None) -> str | None:
-    """Check one redirect; an input file is checked later as an ordinary argument."""
+def _redirect_violation(
+    operator: str,
+    target: ShellWord | None,
+    workspace_roots: Sequence[str],
+    base_dirs: Sequence[str],
+) -> str | None:
+    """Check one redirect; an input file gets the same checks as ``cat <file>``."""
     if target is None or target.redirect or target.brace or target.expands:
         return "redirection target is not inspectable"
-    if operator.endswith("&") and (target.text.isdigit() or target.text == "-"):
+    if operator.endswith("&") and re.fullmatch(r"[0-9]+|-", target.text):
         return None
-    if ">" in operator and not is_approvable_output_path(target.text):
+    if ">" in operator:
+        if is_approvable_output_path(target.text):
+            return None
         return "output redirection outside /tmp"
-    return None
+    if operator.endswith("&"):
+        return "redirection target is not inspectable"
+    return (
+        _token_violation(target.text, workspace_roots)
+        or _symlink_violation(target.text, workspace_roots, base_dirs)
+        or _server_policy_violation("cat", [target.text], workspace_roots)
+    )
 
 
 @functools.cache
@@ -715,6 +730,11 @@ def _argv_violation(
     if name == "cd" and result is None:
         return _apply_cd(args[0], workspace_roots, state)
     if isinstance(result, list):
+        if name == "uv":
+            for directory in _uv_directories(args[: len(args) - len(result)]):
+                reason = _apply_cd(directory, workspace_roots, state)
+                if reason is not None:
+                    return reason
         return _argv_violation(result, workspace_roots, depth, state)
     return result
 
@@ -726,12 +746,7 @@ def _apply_cd(target: str, workspace_roots: Sequence[str], state: _WalkState) ->
     skipped by ``||``, or end with its subshell. The cwd counts as outside
     the workspace when any candidate resolves outside the roots.
     """
-    if target.startswith("~"):
-        target = os.path.expanduser(target)
-    if os.path.isabs(target):
-        added = [os.path.realpath(target)]
-    else:
-        added = [os.path.realpath(os.path.join(base, target)) for base in state.base_dirs]
+    added = _joined_dirs(state.base_dirs, target)
     state.base_dirs = list(dict.fromkeys([*state.base_dirs, *added]))
     if len(state.base_dirs) > _MAX_BASE_DIRS:
         return "too many cd commands to track"
@@ -742,11 +757,23 @@ def _apply_cd(target: str, workspace_roots: Sequence[str], state: _WalkState) ->
     return None
 
 
+def _joined_dirs(base_dirs: Sequence[str], target: str) -> list[str]:
+    """Resolved directories *target* may name, seen from each base dir."""
+    if target.startswith("~"):
+        target = os.path.expanduser(target)
+    if os.path.isabs(target):
+        return [os.path.realpath(target)]
+    return [os.path.realpath(os.path.join(base, target)) for base in base_dirs]
+
+
 def _program_name(program: str) -> str | None:
     """Basename for a bare or trusted-path program, else ``None``."""
     if "$" in program or "~" in program:
         return None
     if "/" in program:
+        # ".." may cross a link, so the file started is not the one named here.
+        if ".." in program.split("/"):
+            return None
         directory = os.path.dirname(os.path.normpath(program))
         if directory not in _TRUSTED_BIN_DIRS:
             return None
@@ -903,6 +930,14 @@ GuardResult = list[str] | str | None
 
 def _guard_git(args: list[str], scope: _Scope) -> GuardResult:
     # -C / --git-dir / --work-tree pick whose .git/config runs (fsmonitor, diff.external).
+    # Options after -C are relative to it, so -C may not be combined with another one.
+    directories = [
+        arg
+        for arg in args
+        if arg in _GIT_GLOBAL_OPTIONS_WITH_VALUE or arg.startswith(_GIT_GLOBAL_PATH_PREFIXES)
+    ]
+    if "-C" in directories[1:] or (len(directories) > 1 and directories[0] == "-C"):
+        return "git -C with another directory option is not inspectable"
     index = 0
     while index < len(args):
         arg = args[index]
@@ -933,17 +968,21 @@ def _guard_git(args: list[str], scope: _Scope) -> GuardResult:
     words = _plain_words(f"git {subcommand}", sub_args, options)
     if isinstance(words, str):
         return words
-    # git expands pathspec globs and ":(magic)" itself, which could name a secret file.
+    # git expands globs, escapes and ":(magic)" itself, which could name a secret file.
     pathspecs = words[1:] if subcommand == "grep" else words
-    if any(word.startswith(":") or set(word) & set("*?[") for word in pathspecs):
+    if any(word.startswith(":") or set(word) & set("*?[\\") for word in pathspecs):
         return "git pathspec pattern is not inspectable"
     return None
 
 
 def _guard_cd(args: list[str]) -> GuardResult:
     # Bare cd and cd - jump to $HOME / OLDPWD, which later relative paths would hide.
-    if len(args) != 1 or args[0] in {"", "-"} or args[0].startswith("-"):
+    # A leading + or - picks an entry of the shell's directory stack.
+    if len(args) != 1 or not args[0] or args[0][0] in "+-":
         return "cd needs exactly one local directory"
+    # The shell drops ".." from the text before it follows links; realpath does not.
+    if ".." in args[0].split("/"):
+        return "cd target with .. is not inspectable"
     if not _path_is_local(args[0], ()) and not os.path.isabs(args[0]):
         return "cd target outside workspace and /tmp"
     return None
@@ -1095,22 +1134,33 @@ def _guard_uv(args: list[str], scope: _Scope) -> GuardResult:
     return "uv without run <command>"
 
 
+def _uv_directories(args: list[str]) -> list[str]:
+    """Values of ``--directory``, where uv starts the inner command."""
+    directories: list[str] = []
+    for index, arg in enumerate(args):
+        if arg.startswith("--directory="):
+            directories.append(arg.split("=", 1)[1])
+        elif arg == "--directory" and index + 1 < len(args):
+            directories.append(args[index + 1])
+    return directories
+
+
 def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
     # npm/pnpm read config options on either side of the subcommand, so scan
     # every argument up to a literal "--" (after which they go to the script).
     index = 0
     subcommand: str | None = None
+    # Words that reach the script, which runs in the directory an option names.
+    script_args: list[str] = []
+    base_dirs = list(scope.base_dirs)
     while index < len(args):
         arg = args[index]
         if arg == "--" and subcommand not in {None, "run", "run-script"}:
-            # These reach the script, whose options (--fix, --config) are unknown here.
-            for script_arg in args[index + 1 :]:
-                if script_arg.startswith("-"):
-                    return "package script option is not inspectable"
-                reason = _workspace_dir_violation(script_arg, scope)
-                if reason is not None:
-                    return reason
-            return None
+            # The script's own options (--fix, --config) are unknown here.
+            if any(script_arg.startswith("-") for script_arg in args[index + 1 :]):
+                return "package script option is not inspectable"
+            script_args.extend(args[index + 1 :])
+            break
         name = arg.split("=", 1)[0] if arg.startswith("--") else arg
         if arg in _NODE_PM_FLAGS:
             index += 1
@@ -1118,6 +1168,8 @@ def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
             name, value, index = _option_value(args, index)
             if name in _NODE_PM_DIRECTORY_OPTIONS:
                 reason = _workspace_dir_violation(value, scope)
+                if reason is None and value is not None:
+                    base_dirs.extend(_joined_dirs(scope.base_dirs, value))
             elif value is None or value.startswith(("/", "~")) or ".." in value:
                 reason = "package filter must name a workspace package"
             else:
@@ -1137,9 +1189,15 @@ def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
             subcommand = "test"
             index += 1
         else:
+            script_args.append(arg)
             index += 1
     if subcommand in {"run", "run-script"}:
         return "package manager run without a script"
+    script_scope = _Scope(scope.workspace_roots, tuple(dict.fromkeys(base_dirs)))
+    for script_arg in script_args:
+        reason = _workspace_dir_violation(script_arg, script_scope)
+        if reason is not None:
+            return reason
     return None if subcommand is not None else "package manager without a subcommand"
 
 
@@ -1219,6 +1277,9 @@ def _guard_ruff(args: list[str], scope: _Scope) -> GuardResult:
         return f"ruff {subcommand} is not on the allow-list"
     if subcommand == "format" and not {"--check", "--diff"} & set(args):
         return "ruff format rewrites files"
+    # ruff expands @file into more arguments, such as --fix; unreadable here.
+    if any(arg.startswith("@") for arg in args):
+        return "ruff @argfile reads arguments from a file"
     index = 1
     while index < len(args):
         arg = args[index]
@@ -1233,6 +1294,14 @@ def _guard_ruff(args: list[str], scope: _Scope) -> GuardResult:
             if reason is not None:
                 return reason
             index += 1
+    return None
+
+
+def _guard_diff(args: list[str], scope: _Scope) -> GuardResult:
+    """Two directories make diff print every file they share, ``.env`` included."""
+    for arg in args:
+        if any(os.path.isdir(directory) for directory in _joined_dirs(scope.base_dirs, arg)):
+            return "diff of a directory reads files the command does not name"
     return None
 
 
@@ -1252,6 +1321,7 @@ _WORKSPACE_TOOL_GUARDS: dict[str, Callable[[list[str], _Scope], GuardResult]] = 
     "pytest": _guard_pytest,
     "ruff": _guard_ruff,
     "git": _guard_git,
+    "diff": _guard_diff,
 }
 
 
@@ -1278,7 +1348,7 @@ def _symlink_violation(
     token: str, workspace_roots: Sequence[str], base_dirs: Sequence[str]
 ) -> str | None:
     """Report a relative argument that names an existing link out of the local roots."""
-    if token.startswith("-") or os.path.isabs(token):
+    if os.path.isabs(token):
         return None
     for base in base_dirs:
         path = os.path.join(base, token)
@@ -1334,12 +1404,17 @@ def _is_under_roots(
     # Never resolve against the watcher's own cwd: relative paths and roots fail.
     if not path or not os.path.isabs(path):
         return False
-    resolved = os.path.realpath(path)
     fixed_roots = _FIXED_LOCAL_ROOTS if include_fixed_roots else ()
-    for root in (*workspace_roots, *fixed_roots):
-        if not root or not os.path.isabs(root):
-            continue
-        real_root = os.path.realpath(root)
-        if resolved == real_root or resolved.startswith(real_root.rstrip(os.sep) + os.sep):
-            return True
-    return False
+    real_roots = [
+        os.path.realpath(root)
+        for root in (*workspace_roots, *fixed_roots)
+        if root and os.path.isabs(root)
+    ]
+    # Some tools drop ".." from the text, others follow links first; both must stay inside.
+    return all(
+        any(
+            resolved == root or resolved.startswith(root.rstrip(os.sep) + os.sep)
+            for root in real_roots
+        )
+        for resolved in {os.path.realpath(path), os.path.realpath(os.path.normpath(path))}
+    )

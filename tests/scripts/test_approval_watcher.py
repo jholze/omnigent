@@ -1142,6 +1142,111 @@ def test_ac_ap2_03_evaluate_command_reports_tool_reaching_secret_or_outside_file
     assert decision.approve is False, decision.reason
 
 
+@pytest.fixture
+def linked_workspace(tmp_path: Path) -> Path:
+    """Workspace with links that leave it and one link to a deep inner directory."""
+    workspace = tmp_path / "workspace"
+    (workspace / "src" / "deep" / "inner").mkdir(parents=True)
+    (workspace / "web").mkdir()
+    os.symlink(workspace / "src" / "deep" / "inner", workspace / "shortcut")
+    for link in ("evil", "-evil", "src/outside"):
+        os.symlink("/etc", workspace / link)
+    return workspace
+
+
+@pytest.mark.parametrize(
+    "command_template",
+    [
+        # The shell runs the word after the redirect target.
+        "< /bin/echo whoami",
+        "/bin/zsh -lc '</bin/echo whoami'",
+        "timeout 5 < /bin/echo whoami",
+        "< /usr/bin/true python3 evil.py",
+        "rg -g < '*.py' '.en*' ''",
+        "cat < .env",
+        "cat < -evil/hosts",
+        "cat <& README.md",
+        "echo x >&\u00b2",
+        # zsh reads the number range and the path as one glob word.
+        "echo<1-2>/tmp/x",
+        # ruff expands @file into options such as --fix.
+        "ruff check @args.txt",
+        "uv run ruff check @/tmp/args src",
+        "echo --fix > /tmp/args && ruff check @/tmp/args",
+        # Removing ".." before following links leads out of the workspace.
+        "cd {workspace}/shortcut/../.. && cat other/notes.txt",
+        "cd shortcut/../src && ls",
+        "npm --prefix {workspace}/shortcut/../.. test",
+        "pytest {workspace}/shortcut/../../other",
+        "cd +1",
+        # git drops the backslash, so these name .env.
+        "git show HEAD -- '.e\\nv'",
+        "git grep '' -- '.\\env'",
+        "uv run git diff -- 'web/.e\\nv.local'",
+        "cat -- -evil/hosts",
+        "git -C src -C outside status",
+        "uv run --directory src cat outside/hosts",
+        "npm --prefix src test -- outside",
+        "npm test outside --prefix src",
+        "npm test /tmp/evil.test.ts",
+        "{workspace}/shortcut/../../../../../../../../../../bin/ls",
+        "diff . web",
+        "rg '' -g '*.yml'",
+        "cat .env-prod",
+        "cat .env_prod",
+        "cat .env~",
+        "cat .pgpass",
+        "cat .codex/auth.json",
+        "cat .config/gh/hosts.yml",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_text_the_tool_reads_differently(
+    linked_workspace: Path, command_template: str
+) -> None:
+    command = command_template.format(workspace=linked_workspace)
+
+    decision = evaluate_command(command, workspace_roots=[str(linked_workspace)])
+
+    assert decision.approve is False, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat < README.md",
+        "wc -l < src/a.py",
+        "ls 2>/dev/null | head -n 5",
+        "git -C src status",
+        "uv run --directory src pytest a_test.py",
+        "npm --prefix web test -- src/a.test.ts",
+        "npm test src/a.test.ts",
+        "pnpm why @scope/package",
+        "diff a.py b.py",
+        "cat .gitignore",
+    ],
+)
+def test_ac_ap2_02_evaluate_command_approves_local_redirect_and_directory_option(
+    linked_workspace: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(linked_workspace)])
+
+    assert decision.approve is True, decision.reason
+
+
+def test_ac_ap2_03_card_that_exhausts_the_evaluator_is_reported_and_audited(
+    tmp_path: Path,
+) -> None:
+    resolver = FakeResolver()
+    watcher = make_watcher(tmp_path, resolver)
+    body = envelope_body("evt_deep", card_data(codex_command_request("env " * 3000 + "ls")))
+
+    outcome = watcher.handle(signed_headers(body, event_id="evt_deep"), body)
+
+    assert outcome.decision == "reported"
+    assert resolver.calls == []
+    assert [record["decision"] for record in read_audit(tmp_path)] == ["reported"]
+
+
 def test_ac_ap2_03_card_that_cannot_be_evaluated_is_reported_and_audited(tmp_path: Path) -> None:
     resolver = FakeResolver()
     watcher = make_watcher(tmp_path, resolver)
