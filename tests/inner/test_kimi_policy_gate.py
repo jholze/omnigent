@@ -504,7 +504,7 @@ class GovernedKimiAcpTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ran(), ["0:c4", "0:c5"])
         # Only the search inside the working directory is approved without a card.
         self.assertEqual(choice.await_count, 1)
-        self.assertEqual(choice.await_args.args[1]["paths"], ["/etc"])
+        self.assertEqual(choice.await_args.args[1]["paths"], [os.path.realpath("/etc")])
 
     async def test_a_glob_root_under_directory_is_checked_as_its_path(self):
         self.scenario(
@@ -520,7 +520,7 @@ class GovernedKimiAcpTest(unittest.IsolatedAsyncioTestCase):
         policy = _Policy()
         choice = AsyncMock(return_value="Approve once")
         await self.turn(self.executor(policy, choice))
-        self.assertEqual(policy.calls[0][1]["paths"], ["/home/u/.ssh"])
+        self.assertEqual(policy.calls[0][1]["paths"], [os.path.realpath("/home/u/.ssh")])
         # Outside the working directory, so the search gets a card.
         self.assertEqual(choice.await_count, 1)
 
@@ -713,12 +713,16 @@ class GovernedKimiAcpTest(unittest.IsolatedAsyncioTestCase):
         cache = self.pinned_home()
         installed = self.user_home / "bin" / "kimi"
         installed.parent.mkdir()
-        shutil.copy(shutil.which("sh"), installed)
-        kimi_executor._kimi_version_cache[str(installed)] = (2, 8, 1)  # sh cannot answer --version
-        # ``sh acp`` runs this script from the working directory.
+        # Run the acp script with a native binary that can report its path without /proc.
+        shutil.copy(sys.executable, installed)
+        cache.mkdir(parents=True, exist_ok=True)
+        (cache / "pyvenv.cfg").write_text(f"home = {Path(sys.executable).resolve().parent}\n")
+        kimi_executor._kimi_version_cache[str(installed)] = (2, 8, 1)
         (self.work / "acp").write_text(
-            f"readlink /proc/$$/exe > {shlex.quote(str(self.out / 'exe'))}\n"
-            f"exec {shlex.quote(str(self.binary))}\n"
+            "import os, sys\n"
+            f"with open({str(self.out / 'exe')!r}, 'w') as output:\n"
+            "    output.write(sys.executable)\n"
+            f"os.execl({str(self.binary)!r}, 'kimi')\n"
         )
         self.scenario([])
         executor = KimiExecutor(binary_path=str(installed), cwd=str(self.work))

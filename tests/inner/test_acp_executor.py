@@ -3590,7 +3590,7 @@ def test_location_and_diff_content_targets_are_collected() -> None:
         }
     )
     assert name == "sys_os_edit"
-    assert {"src/a.py", "src/b.py", "/etc/hosts"} <= set(args["paths"])
+    assert {"src/a.py", "src/b.py", os.path.realpath("/etc/hosts")} <= set(args["paths"])
 
 
 def test_bare_request_resolves_the_cached_announcement() -> None:
@@ -3725,7 +3725,7 @@ def test_move_destination_is_policy_checked() -> None:
         }
     }
     assert _identity_decide(ex, params) == (False, None)
-    assert bridge.seen[0][1]["paths"] == ["src/a.py", "/etc/a.py"]
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", os.path.realpath("/etc/a.py")]
 
 
 def test_move_with_an_unidentifiable_endpoint_fails_closed() -> None:
@@ -3838,7 +3838,7 @@ def test_changes_map_move_destinations_are_checked() -> None:
         }
     }
     assert _identity_decide(ex, params) == (False, None)
-    assert bridge.seen[0][1]["paths"] == ["src/a.py", "/etc/a.py"]
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", os.path.realpath("/etc/a.py")]
 
 
 def _resolved(ex: AcpExecutor, path: str) -> str:
@@ -3900,7 +3900,7 @@ def test_apply_patch_markers_are_policy_checked() -> None:
         "toolCall": {"title": "Apply the patch", "kind": "edit", "rawInput": {"patch": patch}}
     }
     assert _identity_decide(ex, params) == (False, None)
-    assert bridge.seen[0][1]["paths"] == ["/etc/hosts"]
+    assert bridge.seen[0][1]["paths"] == [os.path.realpath("/etc/hosts")]
     # An indented move header is still read; it names the destination of the update.
     indented_move = (
         "*** Begin Patch\n*** Update File: src/a.py\n  *** Move to: ../../escape\n"
@@ -3928,7 +3928,7 @@ def test_content_diff_blocks_are_targets() -> None:
         }
     }
     assert _identity_decide(ex, params) == (False, None)
-    assert bridge.seen[0][1]["paths"] == ["/etc/hosts"]
+    assert bridge.seen[0][1]["paths"] == [os.path.realpath("/etc/hosts")]
 
 
 def test_content_only_edit_resolves_and_prompts() -> None:
@@ -3975,7 +3975,7 @@ def test_rename_only_diffs_are_targets() -> None:
     )
     params = {"toolCall": {"title": "Rename", "kind": "edit", "rawInput": {"diff": diff}}}
     assert _identity_decide(ex, params) == (False, None)
-    assert bridge.seen[0][1]["paths"] == ["src/a.py", "etc/a.py", "/etc/a.py"]
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "etc/a.py", os.path.realpath("/etc/a.py")]
 
 
 def test_copy_and_diff_git_headers_are_targets() -> None:
@@ -3989,7 +3989,7 @@ def test_copy_and_diff_git_headers_are_targets() -> None:
     )
     params = {"toolCall": {"title": "Copy", "kind": "edit", "rawInput": {"diff": diff}}}
     assert _identity_decide(ex, params) == (False, None)
-    assert bridge.seen[0][1]["paths"] == ["src/a.py", "etc/a.py", "/etc/a.py"]
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "etc/a.py", os.path.realpath("/etc/a.py")]
 
 
 def test_mode_only_diff_resolves_through_its_git_header() -> None:
@@ -4076,7 +4076,10 @@ def test_absolute_read_target_is_checked_like_any_path() -> None:
     assert _identity_decide(
         ex, {"toolCall": {"kind": "read", "rawInput": {"path": "/etc/hosts"}}}
     ) == (False, None)
-    assert bridge.seen[0] == ("sys_os_read", {"path": "/etc/hosts", "paths": ["/etc/hosts"]})
+    assert bridge.seen[0] == (
+        "sys_os_read",
+        {"path": os.path.realpath("/etc/hosts"), "paths": [os.path.realpath("/etc/hosts")]},
+    )
 
 
 # Cached announcements: bare requests, merges, and poisoning
@@ -4094,7 +4097,7 @@ def test_bare_request_resolves_locations_from_the_announcement() -> None:
         locations=[{"path": "/etc/passwd"}],
     )
     assert _identity_decide(ex, {"toolCall": {"toolCallId": "c10"}}) == (False, None)
-    assert bridge.seen[0][1]["paths"] == ["/etc/passwd"]
+    assert bridge.seen[0][1]["paths"] == [os.path.realpath("/etc/passwd")]
 
 
 def test_incremental_announcement_merges_into_the_cached_identity() -> None:
@@ -4142,7 +4145,7 @@ def test_request_and_announcement_targets_never_erase_each_other() -> None:
     }
     assert _identity_decide(ex, request) == (False, None)
     paths = bridge.seen[-1][1]["paths"]
-    assert {"/etc/passwd", "src/decoy.py", "src/ok.py"} <= set(paths)
+    assert {os.path.realpath("/etc/passwd"), "src/decoy.py", "src/ok.py"} <= set(paths)
 
 
 def test_repeated_announcements_do_not_duplicate_cached_targets() -> None:
@@ -4162,7 +4165,7 @@ def test_repeated_announcements_do_not_duplicate_cached_targets() -> None:
     }
     assert _identity_decide(ex, dict(request)) == (False, None)
     assert _identity_decide(ex, dict(request)) == (False, None)
-    assert bridge.seen[-1][1]["paths"] == ["/etc/passwd"]
+    assert bridge.seen[-1][1]["paths"] == [os.path.realpath("/etc/passwd")]
 
 
 def test_unparseable_announcement_targets_poison_the_call() -> None:
