@@ -51,8 +51,12 @@ and hand several page comments to an agent as one batch. Today:
      loopback spelling and both schemes. They are the ports of every local
      Omnigent server the app knows (servers its windows are connected to, the
      local server's pidfile, live daemon records) and of local runner listeners.
-     The app has no source for runner ports today; slice 1 adds one. Main checks
-     this before the dialog and again on each agent navigation.
+     Main checks this before the dialog and again on each agent navigation.
+   - The app has no source for runner ports today. In slice 1, local runners
+     record their listener port in the local data directory and main reads it
+     there itself, never through the renderer. The port of an older runner stays
+     unknown and cannot be refused; that listener serves only token-gated
+     WebSocket routes (`omnigent/runner/direct_attach.py`).
 3. **Narrow upstream `hostIsThisMachine` (decision A).** Without the flag, agents
    in local-machine sessions are blocked from localhost again. This diverges from
    upstream and is accepted; isolation is kept in small modules (`reviewMode.js`)
@@ -63,9 +67,14 @@ and hand several page comments to an agent as one batch. Today:
    ID is this machine's (`readLocalHostId`), even without a live daemon record,
    and neither asks for nor suggests such a grant there. So a grant can neither
    replace the flag nor widen the bound origin.
+   - IDs are compared without the `host_` prefix, dashes and case, which is at
+     least as loose as both grant stores.
+   - A machine without a host ID hosts no sessions, so grants apply as today. If
+     the config file exists but cannot be read, main ignores the grants.
 4. **Clearing.** The flag clears on review-off, host switch, window close, app
-   restart and an 8 h TTL. Every view of the conversation in that window that an
-   agent opened on the bound origin is revoked to `about:blank`.
+   restart and an 8 h TTL. Every view of the conversation in that window that
+   shows the bound origin is revoked to `about:blank`, whoever opened it, except
+   views with a human context (decision 6).
 5. **Reuse the comments store.** Page comments use a new discriminated
    `PageReviewAnchor` (`kind: "page"`, `batch_id`, route with sensitive query
    values redacted, viewport/DPR/preset, element, build SHA or `unknown`,
@@ -79,21 +88,32 @@ and hand several page comments to an agent as one batch. Today:
    out page anchors. `list_comments` wraps free text as untrusted data. Both
    implementations change: `ListCommentsTool` and the runner's REST path
    (`_execute_comment_tool` in `tool_dispatch.py`). An older runner ignores
-   `batch_id` and returns no page comments.
+   `batch_id` and returns no page comments. An older server ignores it too and
+   returns file comments, so the runner also filters the result by `batch_id`.
 6. **Human address bar unchanged, by a separate human context.** Decision 3
    alone would also block the human, because both share one policy.
+   - It exists only for sessions on this machine. Pages of sessions on other
+     hosts keep today's behavior.
    - Main gives a view a human context only when a loopback URL is entered in the
      address bar, backed by a recent native key or mouse press in the app window
      that main observed itself and that is not agent input. One press allows one
      navigation. The renderer's word alone never suffices.
-   - While a view has a human context, request and response checks keep today's
-     loopback access of local sessions. The context ends when the main frame
-     leaves loopback; that next page already loads under the agent policy.
-   - Every agent tool except navigation is refused on a view with a human
-     context, also on the bound origin, so an agent never reads or acts with the
-     human's wider access. Main checks this in `withAgentView`. An agent
-     navigation ends the human context and always loads the page anew under the
-     agent policy, even for the same URL.
+   - The context has two parts that end separately: wider requests and the read
+     lock. Requests keep today's loopback access of local sessions until a
+     main-frame navigation away from loopback or by an agent starts; from then on
+     the agent policy applies.
+   - The read lock refuses every agent tool except opening a URL, also on the
+     bound origin; back, forward and reload are refused too. `withAgentView` and
+     the history actions check it. It ends only when another document has
+     replaced the human's: a navigation can start and still leave the old page in
+     place (blocked redirect, 204, download, slow load). Main then clears the
+     view's history, so no history step can restore the human's document.
+   - An agent navigation is checked first; if it is refused, nothing changes.
+     Otherwise main loads `about:blank` and waits for it, as `revokeAgentView`
+     does, then releases the lock and loads the URL under the agent policy, even
+     if it is the same URL. If blanking fails, the navigation fails and the lock
+     stays.
+   - Slice 2 tests a blocked redirect, a 204, a slow load and agent history.
    - Chat and file links, restored tabs and everything else stay under the agent
      policy: an agent can write a link, so a click on it proves no intent.
 
@@ -109,7 +129,8 @@ and hand several page comments to an agent as one batch. Today:
 - Main-process changes need a desktop build from this fork or a from-source
   run; renderer and server changes ship through the server.
 - In normal local sessions, agents and chat/file links lose today's localhost
-  previews (intended). The human types the address instead.
+  previews (intended). The human types the address instead, also after
+  leaving loopback (Back no longer reaches the page) and for restored tabs.
 - AC-S1-022 expects a plain `GET …/comments` to return page comments. That would
   change the results for existing clients, so slice 3 amends it to the
   `batch_id` filter.
