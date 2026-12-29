@@ -20,7 +20,8 @@ open for a human.
    `OMNIGENT_MANAGER_WEBHOOK_SECRET_PREVIOUS`. A bad or stale signature gets
    `401`, and nothing is resolved.
 2. Replies `204` to every other event type without acting.
-3. Dedupes on `event_id`, so a retried delivery is not acted on twice.
+3. Dedupes on `event_id`, so a retried delivery is not acted on twice. A
+   duplicate that arrives while the first is still handled gets `503`.
 4. Runs `policy.evaluate_card` on `data`.
    - **approved**: POSTs `{"action":"accept","content":{...}}` to
      `data.resolve.path` on `OMNIGENT_APPROVAL_WATCHER_SERVER_URL`. The path
@@ -45,11 +46,11 @@ All rules are in `policy.py`. Tests can call `evaluate_command` and
 `evaluate_card` directly, without HTTP. This is an allow-list: a program
 that is not named below is reported. The watcher approves only when the
 card has a command it can read and every segment of it
-(`&&`, `||`, `;`, `|`, `&`, newlines, subshells) passes.
+(`&&`, `||`, `;`, `|`, `&`, newlines) passes.
 
-Each segment must also pass the server's own approval policy
-(`omnigent/policies/approval_policy.py`, packaged defaults, with the
-workspace roots and `/tmp` as roots). Only its "unknown command" and
+Each program that passes, with wrappers and `uv run` removed, must also pass
+the server's own approval policy (`omnigent/policies/approval_policy.py`,
+packaged defaults, with the workspace roots and `/tmp` as roots). Only its "unknown command" and
 "unknown git subcommand" verdicts, and its network and protected-port
 verdicts for `curl`, are left to the rules below.
 
@@ -78,10 +79,16 @@ verdicts for `curl`, are left to the rules below.
   `/usr/sbin`, and is then judged by its name. `./tool` or `/tmp/zsh` is
   reported.
 - **Allowed programs.**
-  - Read-only and basic tools: `ls`, `cat`, `head`, `tail`, `wc`, `grep`,
-    `rg` (not `--pre` or `--hostname-bin`), `find` (not `-delete`, `-exec*`, `-ok*`,
-    `-fprint*`, `-fls`), `echo`, `pwd`, `test`, `[`, `diff`, `true`,
-    `false`, `basename`, `dirname`, `realpath`.
+  - Basic tools: `echo`, `pwd`, `test`, `[`, `true`, `false`, `basename`,
+    `dirname`, `realpath`.
+  - Read-only tools: `ls`, `cat`, `head`, `tail`, `wc`, `diff`, `grep`,
+    `egrep`, `fgrep`, `rg`, and `find`. Each has a fixed list of options in
+    `policy.py`; any other option is reported. Notably reported:
+    - Recursive `grep` and `diff`, and `rg --hidden`/`-u`/`-L`, because they
+      would read `.env` or follow links. Plain `rg` skips hidden files.
+    - `rg -g` and `-t`, unless they name plain source files, such as
+      `-g '*.py'` or `-t py`.
+    - Pattern files (`-f`), and `find` actions such as `-exec` and `-delete`.
   - `cd` with exactly one local directory. A bare `cd` or `cd -` is
     reported, because it jumps to `$HOME`/`OLDPWD` and later relative
     paths would no longer be local.
@@ -116,8 +123,9 @@ verdicts for `curl`, are left to the rules below.
     - `--filter` must not be an absolute path or contain `..`.
     - npm and pnpm read options on both sides of the subcommand, so
       `npm test --prefix /tmp/x` is checked too, up to a literal `--`.
-      Anything after `--` goes to the script, not npm. Any other npm/pnpm
-      option is reported, `--script-shell` included.
+      What follows `--` goes to the script. Only workspace paths are
+      allowed there, because options such as `--fix` could write files. Any
+      other npm/pnpm option is reported, `--script-shell` included.
   - Project tools run project code or config from the current directory:
     `npm`, `pnpm`, `uv`, `just`, `pytest`, `ruff`, and `git` (a foreign
     repo's `.git/config` can run programs).
@@ -126,7 +134,7 @@ verdicts for `curl`, are left to the rules below.
     - That covers a card `cwd` such as `/tmp/x`, an earlier
       `cd /tmp/x && …`, a `cd` through a symlink that leaves the workspace,
       and a `cd` inside a nested `sh -c` script. A later `cd` back does not
-      undo it, since it may sit in a subshell or behind `||`.
+      undo it, since it may sit behind `||` and never run.
     - `ls` or `cat` in `/tmp` stays approved.
   - pytest:
     - Test paths, `-c`/`--config-file`, `--rootdir`, and `--confcutdir`
@@ -149,19 +157,17 @@ verdicts for `curl`, are left to the rules below.
       `--sw`, `--co`, `--tb=`, `--maxfail=`, and `--no-header` are allowed.
       Others, such as `--cov-report` or `--debug`, are reported.
   - Git: read-only inspection only. Allowed: `status`, `diff`, `log`,
-    `show`, `rev-parse`, `rev-list`, `ls-files`, `ls-tree`, `cat-file`,
-    `blame`, `grep`, `describe`, `shortlog`, `merge-base`, `name-rev`,
-    `version`, `show-ref`, `for-each-ref`, `check-ignore`, `diff-tree`,
-    `diff-files`, `diff-index`, `range-diff`, `whatchanged`, and
-    `count-objects`.
+    `show`, `rev-parse`, `rev-list`, `ls-files`, `ls-tree`, `blame`, `grep`,
+    `describe`, `shortlog`, and `merge-base`, each with a fixed list of
+    options. Long options take a value only as `--name=value`.
     - Every git write is reported, for example `add`, `commit`, `checkout`,
       `switch`, `stash`, `tag`, `branch`, `worktree`, `apply`,
       `cherry-pick`, `revert`, `mv`, `init`, `push`, `merge`, `rebase`,
       `reset`, and `clean`.
-    - Also reported: global options other than `-C`/`--no-pager`/
-      `--git-dir=`/`--work-tree=` (all workspace-only), and `--output`,
-      `--open-files-in-pager` (`grep -O`), `--ext-diff`, `--textconv`, and
-      `--filters`, abbreviated forms included.
+    - Global options are limited to `--no-pager`, `-P`, and the
+      workspace-only `-C`, `--git-dir=`, and `--work-tree=`.
+    - Pathspecs with a glob or `:(magic)` are reported, because git expands
+      them itself and they could name a secret file.
 - **Wrappers.** `env`, `nohup`, `timeout`, and `nice` are unwrapped, and
   the inner command is checked.
   - An unknown wrapper option is reported.
@@ -176,9 +182,11 @@ verdicts for `curl`, are left to the rules below.
     `sed`, editors, `tar`, `cp`, `mv`, `rm`, `sudo`, `ssh`, `ping`,
     `openssl`, `printenv`, `docker`, and package installs.
   - `$(...)`, backticks, and `<(...)`.
-  - Comments (`#`), here-documents, line continuations, and brace expansion
-    (`{a,b}`). A glob is reported when it starts a word (`*.py`), because it
-    could expand to an option, or when it could match a secret file.
+  - Comments (`#`), here-documents, and line continuations.
+  - Any `*`, `?`, `[`, brace, or parenthesis outside quotes, so subshells and
+    globs such as `src/*.py` too. A glob could match a secret file, a link,
+    or a file named like an option, and zsh can run code from a trailing
+    `(...)`. The test program `[ … ]` is the exception.
   - Any shell expansion, inside URLs and quotes too: `${VAR}`, `$NAME`,
     `$1`, `$?`, and `$'...'`. A `$` is allowed only before whitespace,
     `|`, `)`, or the end of the command, so `grep 'x$' f` is reported too.
@@ -194,9 +202,8 @@ verdicts for `curl`, are left to the rules below.
   - Output redirection (`>`, `>>`, `&>`) may target only `/dev/null`,
     `/dev/std*`, `/tmp`, or another fd. `echo x > README.md` is reported.
 
-When the rules are unsure, they report. Unknown programs, unknown
-options on wrappers and project tools, and shell forms they cannot parse
-are all reported.
+When the rules are unsure, they report. Unknown programs, unknown options,
+and shell forms they cannot parse are all reported.
 
 ## Known limits
 
@@ -217,6 +224,10 @@ These hold even with a complete payload:
 
 - **Project code runs as it is.** `pytest`, `npm test`, and similar run
   whatever the agent wrote in the workspace.
+- **Broad reads can show secrets.** `git show`, `git diff`, `git log -p`, and
+  `git grep` print tracked files, and `rg` reads every file that is neither
+  hidden nor ignored. A secret stored in such a file can be printed although
+  the command does not name it.
 - **No second gate on the server.** Its approval policy does not check Codex
   command cards, so the watcher is the only guard for them.
 
@@ -231,7 +242,7 @@ These hold even with a complete payload:
 | `OMNIGENT_APPROVAL_WATCHER_TOKEN` | one of | Sent as `Authorization: Bearer <token>` on the resolve POST. |
 | `OMNIGENT_APPROVAL_WATCHER_COOKIE` | one of | Sent as `Cookie:` when no token is set. |
 | `OMNIGENT_APPROVAL_WATCHER_WORKSPACES` | no | Absolute workspace roots, `:`-separated. Relative entries are ignored. |
-| `OMNIGENT_APPROVAL_WATCHER_AUDIT` | no | JSONL path. Default `/tmp/omnigent-approval-watcher.jsonl`. |
+| `OMNIGENT_APPROVAL_WATCHER_AUDIT` | no | JSONL path. Default `~/.local/state/omnigent-approval-watcher/audit.jsonl`. A path under `/tmp` is refused, because approved commands may write there. |
 | `OMNIGENT_APPROVAL_WATCHER_PORT` | no | Listen port on `127.0.0.1`. Default `8787`. |
 
 If the resolve POST fails (401, transport error, or redirect), the card is
@@ -266,7 +277,7 @@ SANDBOX="$(mktemp -d)"
 OMNIGENT_APPROVAL_WATCHER_SERVER_URL=http://127.0.0.1:7878 \
 OMNIGENT_APPROVAL_WATCHER_TOKEN="<token for the throwaway server>" \
 OMNIGENT_APPROVAL_WATCHER_WORKSPACES="$PWD" \
-OMNIGENT_APPROVAL_WATCHER_AUDIT="$SANDBOX/approval-watcher.jsonl" \
+OMNIGENT_APPROVAL_WATCHER_AUDIT="$HOME/approval-watcher-test.jsonl" \
   python -m scripts.approval_watcher
 ```
 
@@ -275,4 +286,4 @@ should get `204`, because the test event is not `session.awaiting_decision`.
 Next, start a Codex session there that asks to run `ls /tmp`; that card
 should be approved. Then ask it to run `git push`; that card should be
 reported and stay open in the web UI. Read the results with
-`tail "$SANDBOX/approval-watcher.jsonl"`.
+`tail "$HOME/approval-watcher-test.jsonl"`.

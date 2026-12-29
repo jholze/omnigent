@@ -44,28 +44,86 @@ _CODEX_MESSAGE_RE = re.compile(r"\A\s*Codex wants to run \*\*(?P<command>.+)\*\*
 
 _MAX_SHELL_DEPTH = 3
 
-# Programs whose arguments only need the generic path/secret/network checks.
+# Programs without an option that reads, writes, or runs anything by itself.
 _PLAIN_TOOLS = frozenset(
-    {
-        "ls",
-        "cat",
-        "head",
-        "tail",
-        "wc",
-        "grep",
-        "egrep",
-        "fgrep",
-        "echo",
-        "pwd",
-        "test",
-        "[",
-        "diff",
-        "true",
-        "false",
-        "basename",
-        "dirname",
-        "realpath",
-    }
+    {"echo", "pwd", "test", "[", "true", "false", "basename", "dirname", "realpath"}
+)
+
+
+@dataclass(frozen=True)
+class _Options:
+    """The options one read-only tool may use; any other option is reported.
+
+    :param flags: Short letters without a value.
+    :param values: Short letters that always take a value, attached or as the next word.
+    :param long_flags: Long options without a value.
+    :param long_values: Long options accepted only as ``--name=value``.
+    :param count: Accept ``-20`` as a line or commit count.
+    """
+
+    flags: str = ""
+    values: str = ""
+    long_flags: frozenset[str] = frozenset()
+    long_values: frozenset[str] = frozenset()
+    count: bool = False
+
+
+# No recursion (it would read .env), no -f (reads a pattern file), no --include.
+_GREP_OPTIONS = _Options(
+    flags="EFGPivwxcnlLqsoHhab",
+    values="eABCm",
+    long_flags=frozenset({"--ignore-case", "--line-number", "--count", "--only-matching"}),
+    long_values=frozenset({"--color", "--context", "--max-count"}),
+)
+_READ_TOOL_OPTIONS = {
+    "ls": _Options(
+        flags="aAlhtrRSF1dGisnpc",
+        long_flags=frozenset({"--all"}),
+        long_values=frozenset({"--color"}),
+    ),
+    "cat": _Options(flags="nbsevtAET"),
+    "head": _Options(flags="qv", values="nc", long_values=frozenset({"--lines"}), count=True),
+    "tail": _Options(flags="qvf", values="nc", long_values=frozenset({"--lines"}), count=True),
+    "wc": _Options(flags="lwcmL"),
+    "diff": _Options(flags="uqwbBi", values="U", long_flags=frozenset({"--brief", "--unified"})),
+    "grep": _GREP_OPTIONS,
+    "egrep": _GREP_OPTIONS,
+    "fgrep": _GREP_OPTIONS,
+}
+# No --hidden/-u/-L (secret or linked files), --pre, or --hostname-bin.
+_RG_OPTIONS = _Options(
+    flags="inNlcowFSsvxPUqHIp",
+    values="eABCmtTg",
+    long_flags=frozenset(
+        {
+            "--files",
+            "--ignore-case",
+            "--line-number",
+            "--files-with-matches",
+            "--count",
+            "--fixed-strings",
+            "--no-heading",
+            "--heading",
+            "--stats",
+            "--json",
+            "--multiline",
+        }
+    ),
+    long_values=frozenset({"--color", "--context", "--max-count", "--type", "--glob", "--sort"}),
+)
+# A glob or type makes rg search hidden files too, so only plain source files pass.
+_RG_TYPES = frozenset(
+    {"py", "ts", "js", "css", "html", "md", "markdown", "rust", "go", "swift", "kotlin"}
+)
+_RG_GLOB_RE = re.compile(
+    r"^(?:\*\*/)?\*\.(?:py|pyi|ts|tsx|js|jsx|mjs|css|html|md|rst|rs|go|swift|kt|toml|yaml|yml)$"
+)
+_FIND_TESTS_WITH_VALUE = frozenset(
+    {"-name", "-iname", "-path", "-ipath", "-type", "-maxdepth", "-mindepth"}
+    | {"-size", "-mtime", "-mmin"}
+)
+_FIND_WORDS = frozenset(
+    {"-not", "!", "-o", "-or", "-a", "-and", "(", ")", "-empty", "-prune", "-print", "-print0"}
 )
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 _SHELL_FLAG_LETTERS = frozenset("lcexu")
@@ -105,45 +163,123 @@ _LOOPBACK_URL_RE = re.compile(
 _SERVER_POLICY_UNKNOWN = frozenset({"r2.unknown_command", "r2.git_other"})
 _SERVER_POLICY_NETWORK = frozenset({"r2.network_command", "r3.protected_port"})
 
-_FIND_ACTIONS_DENIED = frozenset(
-    {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls"}
-)
 _SAFE_ENV_NAME_RE = re.compile(
     r"^(?:CI|TERM|NO_COLOR|FORCE_COLOR|COLUMNS|LINES|LANG|LC_[A-Z]+|TZ)$"
 )
 
-# Read-only git inspection. Every git write (add, commit, checkout, ...) reports.
-_GIT_ALLOWED_SUBCOMMANDS = frozenset(
-    {
-        "status",
-        "diff",
-        "log",
-        "show",
-        "rev-parse",
-        "rev-list",
-        "ls-files",
-        "ls-tree",
-        "cat-file",
-        "blame",
-        "grep",
-        "describe",
-        "shortlog",
-        "merge-base",
-        "name-rev",
-        "version",
-        "show-ref",
-        "for-each-ref",
-        "check-ignore",
-        "diff-tree",
-        "diff-files",
-        "diff-index",
-        "range-diff",
-        "whatchanged",
-        "count-objects",
-    }
+# Read-only git inspection. Every other subcommand and option reports. Values
+# are accepted only where git itself always consumes the next word.
+_GIT_HISTORY_OPTIONS = _Options(
+    flags="pswbuzicmMCU0123456789",
+    values="nSG",
+    long_flags=frozenset(
+        {
+            "--abbrev-commit",
+            "--all",
+            "--cached",
+            "--check",
+            "--cherry-pick",
+            "--count",
+            "--decorate",
+            "--exit-code",
+            "--first-parent",
+            "--follow",
+            "--graph",
+            "--left-right",
+            "--merges",
+            "--name-only",
+            "--name-status",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-merges",
+            "--no-patch",
+            "--no-renames",
+            "--numstat",
+            "--oneline",
+            "--patch",
+            "--quiet",
+            "--reverse",
+            "--shortstat",
+            "--staged",
+            "--stat",
+            "--summary",
+            "--text",
+        }
+    ),
+    long_values=frozenset(
+        {
+            "--abbrev",
+            "--after",
+            "--author",
+            "--before",
+            "--color",
+            "--date",
+            "--decorate",
+            "--diff-filter",
+            "--format",
+            "--grep",
+            "--max-count",
+            "--pretty",
+            "--since",
+            "--skip",
+            "--stat",
+            "--unified",
+            "--until",
+        }
+    ),
 )
+_GIT_SUBCOMMAND_OPTIONS = {
+    "diff": _GIT_HISTORY_OPTIONS,
+    "log": _GIT_HISTORY_OPTIONS,
+    "show": _GIT_HISTORY_OPTIONS,
+    "rev-list": _GIT_HISTORY_OPTIONS,
+    "status": _Options(
+        flags="sb",
+        long_flags=frozenset({"--short", "--branch", "--porcelain", "--ignored"}),
+        long_values=frozenset({"--porcelain", "--untracked-files"}),
+    ),
+    "rev-parse": _Options(
+        long_flags=frozenset(
+            {
+                "--abbrev-ref",
+                "--git-common-dir",
+                "--git-dir",
+                "--is-inside-work-tree",
+                "--short",
+                "--show-prefix",
+                "--show-toplevel",
+                "--verify",
+            }
+        ),
+        long_values=frozenset({"--short"}),
+    ),
+    "ls-files": _Options(
+        flags="comdstu",
+        long_flags=frozenset(
+            {"--cached", "--deleted", "--exclude-standard", "--modified", "--others", "--stage"}
+        ),
+    ),
+    "ls-tree": _Options(
+        flags="rdtl", long_flags=frozenset({"--name-only", "--full-tree", "--long"})
+    ),
+    "blame": _Options(flags="wlesc", values="L"),
+    "describe": _Options(
+        long_flags=frozenset(
+            {"--all", "--always", "--dirty", "--exact-match", "--long", "--tags"}
+        ),
+        long_values=frozenset({"--abbrev"}),
+    ),
+    "merge-base": _Options(long_flags=frozenset({"--all", "--fork-point", "--is-ancestor"})),
+    "shortlog": _Options(flags="sne"),
+    # No -e: the first plain word must be the pattern, every later one a path.
+    "grep": _Options(
+        flags="niwlLcEFGPhHIoqv",
+        values="ABCm",
+        long_flags=frozenset({"--cached", "--count", "--ignore-case", "--line-number"}),
+    ),
+}
 _GIT_GLOBAL_OPTIONS_WITH_VALUE = frozenset({"-C"})
-_GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P", "--bare", "--literal-pathspecs"})
+_GIT_GLOBAL_FLAGS = frozenset({"--no-pager", "-P"})
 _GIT_GLOBAL_PATH_PREFIXES = ("--git-dir=", "--work-tree=")
 
 _UV_FLAGS = frozenset({"-q", "--quiet", "--frozen", "--locked", "--offline", "--no-sync"})
@@ -224,6 +360,10 @@ _PYTEST_RISKY_INI_KEYS = frozenset(
 # workspace reports them. git counts: a foreign repo's config runs programs.
 _PROJECT_TOOLS = frozenset({"npm", "pnpm", "uv", "just", "pytest", "ruff", "git"})
 _PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# Grouping, globs and braces outside quotes; a lone "[" is the test program.
+# zsh runs code from a trailing "(...)" qualifier, so no parenthesis passes.
+_QUOTED_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*\"""", re.DOTALL)
+_SHELL_PATTERN_RE = re.compile(r"[(){}*?]|\[(?!\s)|(?<=[^\s;|&])\[")
 # Shell parameter expansion: ${...}, $NAME, $1, $?, $'...', $"...", $[...].
 _EXPANSION_RE = re.compile(r"\$(?![\s|)]|$)")
 _NODE_PM_SUBCOMMANDS = frozenset({"test", "t", "run", "run-script", "ls", "list", "why"})
@@ -250,14 +390,6 @@ _RUFF_FLAGS = frozenset(
 _RUFF_OPTIONS_WITH_VALUE = frozenset(
     {"--select", "--extend-select", "--ignore", "--output-format", "--target-version"}
 )
-# git accepts any unambiguous prefix of these (--open=x, --outp=x, --ext).
-_GIT_RISKY_LONG_OPTIONS = (
-    "--output",
-    "--open-files-in-pager",
-    "--ext-diff",
-    "--textconv",
-    "--filters",
-)
 _MAX_BASE_DIRS = 32
 
 _TIMEOUT_DURATION_RE = re.compile(r"^\d+(?:\.\d+)?[smhd]?$")
@@ -266,8 +398,8 @@ _SECRET_TOKEN_RE = re.compile(
     r"(?i)"
     r"(?:^|[/\\])\.ssh(?:$|[/\\])"
     r"|id_(?:rsa|dsa|ecdsa|ed25519)"
-    r"|(?:^|[/\\=])\.env(?:rc)?(?:\.[\w.-]+)?$"
-    r"|(?:^|[/\\=])\.env(?:rc)?[/\\]"
+    r"|(?:^|[/\\=:])\.env(?:rc)?(?:\.[\w.-]+)?$"
+    r"|(?:^|[/\\=:])\.env(?:rc)?[/\\]"
     r"|credential"
     r"|\.netrc|\.npmrc|\.pypirc|\.git-credentials"
     r"|(?:^|[/\\])\.(?:aws|gnupg|kube|docker)(?:$|[/\\])"
@@ -430,8 +562,13 @@ def _command_violation(
         return "shell variable expansion is not inspectable"
     if _DESTRUCTIVE_SQL_RE.search(command):
         return "destructive SQL"
-    if any((char.isspace() and char not in " \t\n") or char < "\t" for char in command):
+    if any(
+        (char.isspace() and char not in " \t\n") or char < "\t" or "\ud800" <= char <= "\udfff"
+        for char in command
+    ):
         return "control character in command"
+    if _SHELL_PATTERN_RE.search(_QUOTED_RE.sub("_", command)):
+        return "unquoted glob, brace or parenthesis is not inspectable"
     try:
         # Comments, here-documents and line continuations raise here.
         segments = split_command_segments(command)
@@ -444,14 +581,6 @@ def _command_violation(
         if reason is not None:
             return reason
     return None
-
-
-@dataclass(frozen=True)
-class _Segment:
-    """One simple command as written, and whether the shell expands a glob in it."""
-
-    text: str
-    has_glob: bool
 
 
 def _segment_violation(
@@ -467,8 +596,6 @@ def _segment_violation(
         word = words[index]
         if word.brace or word.expands:
             return "shell expansion is not inspectable"
-        if word.glob and word.text != "[" and word.text[0] in "*?[-":
-            return "glob may expand to an option"
         if word.redirect:
             index += 1
             target = words[index] if index < len(words) else None
@@ -482,17 +609,16 @@ def _segment_violation(
         index += 1
     if not argv:
         return None
-    has_glob = any(word.glob and word.text != "[" for word in words)
-    return _argv_violation(argv, workspace_roots, depth, state, _Segment(segment, has_glob))
+    return _argv_violation(argv, workspace_roots, depth, state)
 
 
 def _redirect_violation(operator: str, target: ShellWord | None) -> str | None:
     """Check one redirect; an input file is checked later as an ordinary argument."""
-    if target is None or target.redirect or target.brace or target.expands or target.glob:
+    if target is None or target.redirect or target.brace or target.expands:
         return "redirection target is not inspectable"
     if operator.endswith("&") and (target.text.isdigit() or target.text == "-"):
         return None
-    if ">" in operator and not _is_output_target_safe(target.text):
+    if ">" in operator and not is_approvable_output_path(target.text):
         return "output redirection outside /tmp"
     return None
 
@@ -503,11 +629,14 @@ def _server_policy() -> ApprovalPolicy:
 
 
 def _server_policy_violation(
-    name: str, segment: _Segment, workspace_roots: Sequence[str]
+    name: str, args: list[str], workspace_roots: Sequence[str]
 ) -> str | None:
-    """Second opinion from the approval policy the server applies to Claude cards."""
+    """Second opinion from the approval policy the server applies to Claude cards.
+
+    It sees the unwrapped program, so ``uv run git ...`` is judged as ``git ...``.
+    """
     roots = [*workspace_roots, *_FIXED_LOCAL_ROOTS]
-    verdict = decide(_server_policy(), "Bash", {"command": segment.text}, roots)
+    verdict = decide(_server_policy(), "Bash", {"command": shlex.join([name, *args])}, roots)
     if verdict.outcome == "allow" or verdict.rule_id in _SERVER_POLICY_UNKNOWN:
         return None
     if name == "curl" and verdict.rule_id in _SERVER_POLICY_NETWORK:
@@ -515,7 +644,8 @@ def _server_policy_violation(
     return f"approval policy {verdict.rule_id}"
 
 
-def _is_output_target_safe(target: str) -> bool:
+def is_approvable_output_path(target: str) -> bool:
+    """True when an approved command may write to *target* (``/tmp`` or a null device)."""
     if target in _FIXED_LOCAL_FILES:
         return True
     return os.path.isabs(target) and _is_under_roots(target, ())
@@ -526,7 +656,6 @@ def _argv_violation(
     workspace_roots: Sequence[str],
     depth: int,
     state: _WalkState,
-    segment: _Segment,
 ) -> str | None:
     """Check one simple command: program on the allow-list, arguments local."""
     while words and _ENV_ASSIGNMENT_RE.match(words[0]):
@@ -545,7 +674,7 @@ def _argv_violation(
         inner = _WRAPPERS[name](args)
         if isinstance(inner, str):
             return inner
-        return _argv_violation(inner, workspace_roots, depth, state, segment)
+        return _argv_violation(inner, workspace_roots, depth, state)
     if name in _SHELLS:
         script = _shell_script(args)
         if script is None:
@@ -559,19 +688,22 @@ def _argv_violation(
         return f"{name} is not on the allow-list"
     if name in _PROJECT_TOOLS and state.cwd_outside_workspace:
         return f"{name} with cwd outside the workspace"
+    options = _READ_TOOL_OPTIONS.get(name)
+    if options is not None:
+        plain_words = _plain_words(name, args, options)
+        if isinstance(plain_words, str):
+            return plain_words
     guard = _TOOL_GUARDS.get(name)
     workspace_guard = _WORKSPACE_TOOL_GUARDS.get(name)
-    if guard is None and workspace_guard is None and name not in _PLAIN_TOOLS:
+    if not (guard or workspace_guard or options or name in _PLAIN_TOOLS):
         return f"{name} is not on the allow-list"
-    if name == "curl" and segment.has_glob:
-        return "curl with an unquoted glob"
     for token in args:
         reason = _token_violation(token, workspace_roots) or _symlink_violation(
             token, workspace_roots, state.base_dirs
         )
         if reason is not None:
             return reason
-    reason = _server_policy_violation(name, segment, workspace_roots)
+    reason = _server_policy_violation(name, args, workspace_roots)
     if reason is not None:
         return reason
     if workspace_guard is not None:
@@ -583,7 +715,7 @@ def _argv_violation(
     if name == "cd" and result is None:
         return _apply_cd(args[0], workspace_roots, state)
     if isinstance(result, list):
-        return _argv_violation(result, workspace_roots, depth, state, segment)
+        return _argv_violation(result, workspace_roots, depth, state)
     return result
 
 
@@ -741,6 +873,30 @@ _WRAPPERS: dict[str, Callable[[list[str]], WrapperResult]] = {
 }
 
 
+def _plain_words(name: str, args: list[str], options: _Options) -> list[str] | str:
+    """Return the words that are not options, or a reason when an option is unknown."""
+    words: list[str] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        index += 1
+        if arg == "--":
+            return [*words, *args[index:]]
+        if arg == "-" or not arg.startswith("-"):
+            words.append(arg)
+        elif arg.startswith("--"):
+            long_name, has_value, _value = arg.partition("=")
+            if long_name not in (options.long_values if has_value else options.long_flags):
+                return f"{name} option {long_name} is not on the allow-list"
+        elif not (options.count and arg[1:].isdigit()):
+            rest = arg[1:].lstrip(options.flags) if options.flags else arg[1:]
+            if rest and rest[0] not in options.values:
+                return f"{name} option -{rest[0]} is not on the allow-list"
+            if len(rest) == 1:
+                index += 1
+    return words
+
+
 # Tool guards return ``None`` (allowed), a reason, or an inner argv to evaluate.
 GuardResult = list[str] | str | None
 
@@ -771,17 +927,16 @@ def _guard_git(args: list[str], scope: _Scope) -> GuardResult:
     if index >= len(args):
         return None
     subcommand, sub_args = args[index], args[index + 1 :]
-    if subcommand not in _GIT_ALLOWED_SUBCOMMANDS:
+    options = _GIT_SUBCOMMAND_OPTIONS.get(subcommand)
+    if options is None:
         return f"git {subcommand} is not on the allow-list"
-    for arg in sub_args:
-        name = arg.split("=", 1)[0]
-        if len(name) > 2 and name.startswith("--") and name != "--text":
-            risky = [option for option in _GIT_RISKY_LONG_OPTIONS if option.startswith(name)]
-            if risky or name.startswith("--output"):
-                return f"git {name} writes a file or runs a program"
-    # grep -O may sit anywhere in a cluster (-nO./x); order files (-Ofile) are diff-only.
-    if subcommand == "grep" and any(re.match(r"-[A-Za-z0-9]*O", arg) for arg in sub_args):
-        return "git grep --open-files-in-pager runs a program"
+    words = _plain_words(f"git {subcommand}", sub_args, options)
+    if isinstance(words, str):
+        return words
+    # git expands pathspec globs and ":(magic)" itself, which could name a secret file.
+    pathspecs = words[1:] if subcommand == "grep" else words
+    if any(word.startswith(":") or set(word) & set("*?[") for word in pathspecs):
+        return "git pathspec pattern is not inspectable"
     return None
 
 
@@ -795,15 +950,38 @@ def _guard_cd(args: list[str]) -> GuardResult:
 
 
 def _guard_find(args: list[str]) -> GuardResult:
-    if any(arg in _FIND_ACTIONS_DENIED for arg in args):
-        return "find with -delete/-exec/-fprint"
+    index = 0
+    while index < len(args):
+        if args[index] in _FIND_TESTS_WITH_VALUE:
+            index += 2
+        elif args[index].startswith("-") and args[index] not in _FIND_WORDS:
+            return f"find {args[index]} is not on the allow-list"
+        else:
+            index += 1
     return None
 
 
 def _guard_rg(args: list[str]) -> GuardResult:
-    if any(arg.startswith(("--pre", "--hostname-bin")) for arg in args):
-        return "rg --pre/--hostname-bin runs a program"
+    words = _plain_words("rg", args, _RG_OPTIONS)
+    if isinstance(words, str):
+        return words
+    if not all(_RG_GLOB_RE.match(glob) for glob in _rg_values(args, "g", "--glob")):
+        return "rg glob is not a plain source suffix"
+    if not _RG_TYPES.issuperset(_rg_values(args, "t", "--type")):
+        return "rg type is not a plain source type"
     return None
+
+
+def _rg_values(args: list[str], letter: str, long_name: str) -> list[str]:
+    """Every value given to one rg option, attached or as the next word."""
+    values: list[str] = []
+    for index, arg in enumerate(args):
+        if arg.startswith(f"{long_name}="):
+            values.append(arg.split("=", 1)[1])
+        elif re.match(rf"-[{_RG_OPTIONS.flags}]*{letter}", arg):
+            following = args[index + 1] if index + 1 < len(args) else ""
+            values.append(arg.split(letter, 1)[1] or following)
+    return values
 
 
 def _guard_curl(args: list[str]) -> GuardResult:
@@ -842,7 +1020,7 @@ def _guard_curl(args: list[str]) -> GuardResult:
 
 def _is_curl_value_safe(option: str, value: str) -> bool:
     if option == "--output":
-        return _is_output_target_safe(value)
+        return is_approvable_output_path(value)
     if option == "--request":
         return value in {"GET", "HEAD"}
     if option == "--write-out":
@@ -925,6 +1103,13 @@ def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
     while index < len(args):
         arg = args[index]
         if arg == "--" and subcommand not in {None, "run", "run-script"}:
+            # These reach the script, whose options (--fix, --config) are unknown here.
+            for script_arg in args[index + 1 :]:
+                if script_arg.startswith("-"):
+                    return "package script option is not inspectable"
+                reason = _workspace_dir_violation(script_arg, scope)
+                if reason is not None:
+                    return reason
             return None
         name = arg.split("=", 1)[0] if arg.startswith("--") else arg
         if arg in _NODE_PM_FLAGS:
@@ -1009,7 +1194,7 @@ def _pytest_option_violation(name: str, value: str | None, scope: _Scope) -> str
         return "pytest @argfile reads arguments from a file"
     if name in _PYTEST_PATH_OPTIONS:
         return _workspace_dir_violation(value, scope)
-    if name in _PYTEST_OUTPUT_FILE_OPTIONS and not _is_output_target_safe(value):
+    if name in _PYTEST_OUTPUT_FILE_OPTIONS and not is_approvable_output_path(value):
         return f"pytest {name} writes outside /tmp"
     if name in {"-o", "--override-ini"}:
         key = value.split("=", 1)[0].strip().lower()

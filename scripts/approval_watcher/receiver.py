@@ -9,6 +9,7 @@ logged as ``approving`` first, so none can happen unrecorded.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
@@ -27,7 +28,12 @@ from urllib.parse import urlsplit
 
 from omnigent.server import manager_webhook_signing
 from omnigent.server.session_outbox import redact_summary
-from scripts.approval_watcher.policy import LOOPBACK_HOSTS, Decision, evaluate_card
+from scripts.approval_watcher.policy import (
+    LOOPBACK_HOSTS,
+    Decision,
+    evaluate_card,
+    is_approvable_output_path,
+)
 
 _logger = logging.getLogger("approval_watcher")
 
@@ -41,7 +47,7 @@ WORKSPACES_ENV_VAR = "OMNIGENT_APPROVAL_WATCHER_WORKSPACES"
 AUDIT_PATH_ENV_VAR = "OMNIGENT_APPROVAL_WATCHER_AUDIT"
 PORT_ENV_VAR = "OMNIGENT_APPROVAL_WATCHER_PORT"
 
-DEFAULT_AUDIT_PATH = "/tmp/omnigent-approval-watcher.jsonl"
+DEFAULT_AUDIT_PATH = "~/.local/state/omnigent-approval-watcher/audit.jsonl"
 DEFAULT_PORT = 8787
 _MAX_BODY_BYTES = 1_000_000
 _AUDIT_COMMAND_MAX_CHARS = 2000
@@ -115,7 +121,7 @@ class HttpResolver:
                 status = response.status
         except urllib.error.HTTPError as error:
             return ResolveResult(False, f"resolve HTTP {error.code}")
-        except (urllib.error.URLError, OSError) as error:
+        except (OSError, http.client.HTTPException) as error:
             return ResolveResult(False, f"resolve transport error: {type(error).__name__}")
         if 200 <= status < 300:
             return ResolveResult(True, f"resolve HTTP {status}")
@@ -162,6 +168,7 @@ class Watcher:
     clock: Callable[[], float] = time.time
     report: Callable[[str], None] = field(default=lambda line: print(line, flush=True))
     _seen: set[str] = field(default_factory=set)
+    _in_progress: set[str] = field(default_factory=set)
     _seen_lock: threading.Lock = field(default_factory=threading.Lock)
 
     def handle(self, headers: dict[str, str], raw_body: bytes) -> Outcome:
@@ -200,19 +207,30 @@ class Watcher:
         with self._seen_lock:
             if event_id in self._seen:
                 return Outcome(200, "duplicate event")
-            self._seen.add(event_id)
+            if event_id in self._in_progress:
+                # The first delivery may still fail, so ask for another retry.
+                return Outcome(503, "event is still being handled")
+            self._in_progress.add(event_id)
         data = envelope.get("data")
         try:
-            return self._decide(envelope, data if isinstance(data, dict) else {})
+            outcome = self._decide(envelope, data if isinstance(data, dict) else {})
+            with self._seen_lock:
+                self._seen.add(event_id)
+            return outcome
         except OSError:
             # Nothing was approved yet; let the server's retry try again.
             _logger.exception("audit log is not writable")
-            with self._seen_lock:
-                self._seen.discard(event_id)
             return Outcome(500, "audit log is not writable")
+        finally:
+            with self._seen_lock:
+                self._in_progress.discard(event_id)
 
     def _decide(self, envelope: dict[str, Any], data: dict[str, Any]) -> Outcome:
-        decision = evaluate_card(data, workspace_roots=self.workspace_roots)
+        try:
+            decision = evaluate_card(data, workspace_roots=self.workspace_roots)
+        except (ValueError, OSError):
+            _logger.exception("card could not be evaluated")
+            decision = Decision(False, "card could not be evaluated")
         reason = decision.reason
         if decision.approve:
             target = _resolve_target(data)
@@ -298,11 +316,16 @@ def watcher_from_env(environ: dict[str, str] | None = None) -> Watcher:
     )
     token = env.get(TOKEN_ENV_VAR) or None
     cookie = env.get(COOKIE_ENV_VAR) or None
+    audit_path = os.path.expanduser(env.get(AUDIT_PATH_ENV_VAR) or DEFAULT_AUDIT_PATH)
+    if is_approvable_output_path(audit_path):
+        raise ConfigError(
+            f"{AUDIT_PATH_ENV_VAR} must not be under /tmp: approved commands write there"
+        )
     roots = [root for root in env.get(WORKSPACES_ENV_VAR, "").split(os.pathsep) if root]
     return Watcher(
         secrets=_load_secrets(),
         resolver=HttpResolver(origin, token=token, cookie=cookie),
-        audit=AuditLog(env.get(AUDIT_PATH_ENV_VAR) or DEFAULT_AUDIT_PATH),
+        audit=AuditLog(audit_path),
         workspace_roots=roots,
     )
 

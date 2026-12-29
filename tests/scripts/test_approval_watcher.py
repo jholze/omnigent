@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import socket
 import threading
 from pathlib import Path
 from typing import Any
@@ -15,11 +16,16 @@ from omnigent.server import manager_webhook_signing
 from omnigent.server.session_outbox import SessionPushContext, build_awaiting_decision_data
 from scripts.approval_watcher.policy import evaluate_command
 from scripts.approval_watcher.receiver import (
+    AUDIT_PATH_ENV_VAR,
     AWAITING_DECISION,
+    SERVER_URL_ENV_VAR,
     AuditLog,
+    ConfigError,
+    HttpResolver,
     ResolveResult,
     Watcher,
     serve,
+    watcher_from_env,
 )
 
 CURRENT_SECRET = "current-test-signing-key"
@@ -638,12 +644,27 @@ def test_ac_ap2_03_codex_zsh_wrapper_cd_outside_workspace_reported_without_resol
     assert resolver.calls == []
 
 
-def test_ac_ap2_02_evaluate_command_approves_prefix_passed_to_script_after_double_dash(
-    tmp_path: Path,
-) -> None:
-    decision = evaluate_command("npm test -- --prefix /tmp/evil", workspace_roots=[str(tmp_path)])
+def test_ac_ap2_02_evaluate_command_approves_test_file_after_double_dash(tmp_path: Path) -> None:
+    decision = evaluate_command("npm test -- src/a.test.ts", workspace_roots=[str(tmp_path)])
 
     assert decision.approve is True, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npm test -- --prefix /tmp/evil",
+        "npm test -- --config=/tmp/evil/vitest.config.ts",
+        "npm run lint -- --fix",
+        "npm test -- /tmp/evil/a.test.ts",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_script_option_after_double_dash(
+    tmp_path: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is False, decision.reason
 
 
 # AC-AP2-02 / AC-AP2-03: card cwd, git and pytest pointed outside the workspace
@@ -1049,7 +1070,16 @@ def test_ac_ap2_03_evaluate_command_reports_read_through_symlink_out_of_workspac
         "ruff check --select E501 src",
         "ruff format --check .",
         "rg '# TODO' src",
-        "cat src/*.md | head -5",
+        "cat README.md | head -5",
+        "rg -n 'def x' -g '*.py' src",
+        "rg -tpy foo",
+        "grep -in 'a.*b' README.md",
+        "find src -maxdepth 2 -name '*.py' -type f",
+        "git log -n 3 --stat",
+        "git show HEAD:README.md",
+        "git grep -n 'foo.*' -- src",
+        "uv run git status --short",
+        "[ -f README.md ] && echo '(ok)'",
         "ls /tmp 2>&1",
         "test -f README.md && echo ok",
     ],
@@ -1060,6 +1090,70 @@ def test_ac_ap2_02_evaluate_command_approves_read_only_tool_options(
     decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
 
     assert decision.approve is True, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # zsh runs the string of an (e'...') glob qualifier as code.
+        """/bin/zsh -lc "ls README.md(echo ';whoami;'c)\"""",
+        "ls (echo x)",
+        "cat src/*.md",
+        "cat evi*/hosts",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_unquoted_glob_or_parenthesis(
+    tmp_path: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is False, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "rg --hidden -g '.en*' ''",
+        "rg -ig.env ''",
+        "rg -tall ''",
+        "rg -uuu '' .",
+        "rg -L '' .",
+        "grep -r '' .",
+        "grep --include='.en*' '' .",
+        "git grep --no-index '' -- '.en*'",
+        "git grep '' ':(top)config'",
+        "git grep '' HEAD:.env",
+        "git show HEAD -- '.en*'",
+        "uv run git show HEAD:.env",
+        "uv run git -C .git status",
+        "egrep -f/etc/hosts README.md",
+        "git grep -f/etc/hosts",
+        "uv run rg -f/etc/hosts README.md",
+        "find -f/etc -name hosts",
+        "git log --color --ext-diff",
+        "git shortlog -n --output=README.md",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_tool_reaching_secret_or_outside_file(
+    tmp_path: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(tmp_path)])
+
+    assert decision.approve is False, decision.reason
+
+
+def test_ac_ap2_03_card_that_cannot_be_evaluated_is_reported_and_audited(tmp_path: Path) -> None:
+    resolver = FakeResolver()
+    watcher = make_watcher(tmp_path, resolver)
+    data = card_data(codex_command_request("ls"))
+    data["cwd"] = "/tmp/\0"
+    body = envelope_body("evt_broken", data)
+
+    outcome = watcher.handle(signed_headers(body, event_id="evt_broken"), body)
+
+    assert outcome.decision == "reported"
+    assert resolver.calls == []
+    assert [record["decision"] for record in read_audit(tmp_path)] == ["reported"]
 
 
 # AC-AP2-04: no approval without an audit line, and failures are logged as such
@@ -1140,3 +1234,52 @@ def test_ac_ap2_02_resolve_path_of_another_card_is_never_posted(tmp_path: Path) 
 
     assert outcome.decision == "reported"
     assert resolver.calls == []
+
+
+def test_ac_ap2_04_duplicate_during_first_delivery_is_told_to_retry(tmp_path: Path) -> None:
+    watcher = make_watcher(tmp_path, FakeResolver())
+    body = envelope_body("evt_busy", card_data(codex_command_request("ls /tmp")))
+    headers = signed_headers(body, event_id="evt_busy")
+    nested: list[int] = []
+
+    def resolve_while_duplicate_arrives(_path: str, _body: dict[str, Any]) -> ResolveResult:
+        nested.append(watcher.handle(headers, body).status)
+        return ResolveResult(True, "resolve HTTP 202")
+
+    watcher.resolver = resolve_while_duplicate_arrives
+
+    assert watcher.handle(headers, body).decision == "approved"
+    assert nested == [503]
+    assert watcher.handle(headers, body).message == "duplicate event"
+
+
+def test_ac_ap2_04_malformed_resolve_reply_counts_as_failed() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+
+        def reply_with_garbage() -> None:
+            connection, _address = listener.accept()
+            with connection:
+                connection.recv(65536)
+                connection.sendall(b"garbage\r\n\r\n")
+
+        server_thread = threading.Thread(target=reply_with_garbage, daemon=True)
+        server_thread.start()
+        resolver = HttpResolver(f"http://127.0.0.1:{listener.getsockname()[1]}")
+        result = resolver("/v1/sessions/s/elicitations/e/resolve", {"action": "accept"})
+        server_thread.join(timeout=10)
+
+    assert result.ok is False
+    assert "BadStatusLine" in result.detail
+
+
+def test_ac_ap2_04_audit_path_writable_by_approved_commands_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(manager_webhook_signing.SECRET_ENV_VAR, CURRENT_SECRET)
+    environ = {
+        SERVER_URL_ENV_VAR: "http://127.0.0.1:7878",
+        AUDIT_PATH_ENV_VAR: "/tmp/audit.jsonl",
+    }
+
+    with pytest.raises(ConfigError, match="must not be under /tmp"):
+        watcher_from_env(environ)
