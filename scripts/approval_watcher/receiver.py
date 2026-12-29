@@ -239,7 +239,12 @@ class Watcher:
                 reason = f"allow-list passed but {target}"
             else:
                 self._record(envelope, data, decision, "approving", reason)
-                result = self.resolver(*target)
+                try:
+                    result = self.resolver(*target)
+                except Exception as error:
+                    # The POST may have arrived, so a retry must not resolve again.
+                    _logger.exception("resolve failed for %s", envelope["event_id"])
+                    result = ResolveResult(False, f"resolve raised {type(error).__name__}")
                 reason = decision.reason if result.ok else f"allow-list passed but {result.detail}"
                 verdict = "approved" if result.ok else "reported"
                 try:

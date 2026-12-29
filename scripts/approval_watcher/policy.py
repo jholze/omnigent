@@ -284,8 +284,16 @@ _GIT_GLOBAL_PATH_PREFIXES = ("--git-dir=", "--work-tree=")
 
 _UV_FLAGS = frozenset({"-q", "--quiet", "--frozen", "--locked", "--offline", "--no-sync"})
 _UV_OPTIONS_WITH_VALUE = frozenset({"--project", "--directory", "--package"})
-_NODE_PM_FLAGS = frozenset({"-r", "--recursive", "-s", "--silent", "--if-present"})
-_NODE_PM_OPTIONS_WITH_VALUE = frozenset({"--filter", "-F", "-C", "--dir", "--prefix"})
+# npm ignores an option it does not know and takes the next word as its
+# subcommand, so each program accepts only its own options.
+_NODE_PM_FLAGS = {
+    "npm": frozenset({"-s", "--silent", "--if-present"}),
+    "pnpm": frozenset({"-r", "--recursive", "-s", "--silent", "--if-present"}),
+}
+_NODE_PM_OPTIONS_WITH_VALUE = {
+    "npm": frozenset({"-C", "--prefix"}),
+    "pnpm": frozenset({"--filter", "-F", "-C", "--dir", "--prefix"}),
+}
 _NODE_PM_DIRECTORY_OPTIONS = frozenset({"-C", "--dir", "--prefix"})
 _PYTEST_PATH_OPTIONS = frozenset({"-c", "--config-file", "--rootdir", "--confcutdir"})
 _PYTEST_LONG_OPTIONS_WITH_VALUE = frozenset(
@@ -609,6 +617,12 @@ def _segment_violation(
         else:
             argv.append(word.text)
         index += 1
+    # Quoted, "CI=x/run.sh" is a program path, so a slash is not accepted. After a
+    # wrapper or "uv run" the word is always a program; env handles its own.
+    while argv and _ENV_ASSIGNMENT_RE.match(argv[0]):
+        if not _SAFE_ENV_NAME_RE.match(argv[0].split("=", 1)[0]) or "/" in argv[0]:
+            return "environment override"
+        argv = argv[1:]
     if not argv:
         return None
     return _argv_violation(argv, workspace_roots, depth, state)
@@ -673,12 +687,6 @@ def _argv_violation(
     state: _WalkState,
 ) -> str | None:
     """Check one simple command: program on the allow-list, arguments local."""
-    while words and _ENV_ASSIGNMENT_RE.match(words[0]):
-        if not _SAFE_ENV_NAME_RE.match(words[0].split("=", 1)[0]):
-            return "environment override"
-        words = words[1:]
-    if not words:
-        return None
     program, args = words[0], words[1:]
     if _SECRET_TOKEN_RE.search(program):
         return "secret-looking path or word"
@@ -920,6 +928,8 @@ def _plain_words(name: str, args: list[str], options: _Options) -> list[str] | s
             if rest and rest[0] not in options.values:
                 return f"{name} option -{rest[0]} is not on the allow-list"
             if len(rest) == 1:
+                if index < len(args) and args[index].startswith("-"):
+                    return f"{name} option -{rest} is followed by another option"
                 index += 1
     return words
 
@@ -939,13 +949,15 @@ def _guard_git(args: list[str], scope: _Scope) -> GuardResult:
     if "-C" in directories[1:] or (len(directories) > 1 and directories[0] == "-C"):
         return "git -C with another directory option is not inspectable"
     index = 0
+    base_dirs = scope.base_dirs
     while index < len(args):
         arg = args[index]
         if arg in _GIT_GLOBAL_OPTIONS_WITH_VALUE:
             value = args[index + 1] if index + 1 < len(args) else None
             reason = _workspace_dir_violation(value, scope)
-            if reason is not None:
+            if value is None or reason is not None:
                 return f"git {arg}: {reason}"
+            base_dirs = _joined_dirs(scope.base_dirs, value)
             index += 2
         elif arg.startswith(_GIT_GLOBAL_PATH_PREFIXES):
             name, value = arg.split("=", 1)
@@ -972,7 +984,39 @@ def _guard_git(args: list[str], scope: _Scope) -> GuardResult:
     pathspecs = words[1:] if subcommand == "grep" else words
     if any(word.startswith(":") or set(word) & set("*?[\\") for word in pathspecs):
         return "git pathspec pattern is not inspectable"
+    for word in words:
+        reason = _symlink_violation(word, scope.workspace_roots, base_dirs)
+        if reason is not None:
+            return reason
+    if subcommand == "diff":
+        return _git_diff_violation(words, base_dirs, bool(set(directories) - {"-C"}))
     return None
+
+
+def _git_diff_violation(
+    words: list[str], base_dirs: Sequence[str], has_repository_option: bool
+) -> str | None:
+    """Report a ``git diff`` that may compare plain files, untracked ``.env`` included.
+
+    git does that by itself when a path is outside the work tree or when it
+    does not run in a repository.
+    """
+    if any(word.startswith(("/", "~")) for word in words):
+        return "git diff of an absolute path may leave the repository"
+    if len(words) < 2:
+        return None
+    if has_repository_option or not all(_is_in_repository(base) for base in base_dirs):
+        return "git diff of two paths outside a repository"
+    return None
+
+
+def _is_in_repository(directory: str) -> bool:
+    while not os.path.lexists(os.path.join(directory, ".git")):
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return False
+        directory = parent
+    return True
 
 
 def _guard_cd(args: list[str]) -> GuardResult:
@@ -1085,7 +1129,8 @@ def _workspace_dir_violation(value: str | None, scope: _Scope) -> str | None:
     so a workspace symlink to ``/tmp/x`` is outside. realpath also resolves
     every existing parent of a path that does not exist yet.
     """
-    if not value or "$" in value:
+    # A value like "-C" is read as the next option by some tools.
+    if not value or "$" in value or value.startswith("-"):
         return "project directory is not inspectable"
     if value.startswith("~"):
         value = os.path.expanduser(value)
@@ -1108,6 +1153,11 @@ def _workspace_dir_violation(value: str | None, scope: _Scope) -> str | None:
 def _guard_uv(args: list[str], scope: _Scope) -> GuardResult:
     index = 0
     seen_run = False
+    # uv resolves the other directory options from --directory.
+    base_dirs = list(scope.base_dirs)
+    for directory in _uv_directories(args):
+        base_dirs.extend(_joined_dirs(scope.base_dirs, directory))
+    scope = _Scope(scope.workspace_roots, tuple(dict.fromkeys(base_dirs)))
     while index < len(args):
         arg = args[index]
         name = arg.split("=", 1)[0] if arg.startswith("--") else arg
@@ -1145,7 +1195,7 @@ def _uv_directories(args: list[str]) -> list[str]:
     return directories
 
 
-def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
+def _guard_node_package_manager(program: str, args: list[str], scope: _Scope) -> GuardResult:
     # npm/pnpm read config options on either side of the subcommand, so scan
     # every argument up to a literal "--" (after which they go to the script).
     index = 0
@@ -1162,15 +1212,15 @@ def _guard_node_package_manager(args: list[str], scope: _Scope) -> GuardResult:
             script_args.extend(args[index + 1 :])
             break
         name = arg.split("=", 1)[0] if arg.startswith("--") else arg
-        if arg in _NODE_PM_FLAGS:
+        if arg in _NODE_PM_FLAGS[program]:
             index += 1
-        elif name in _NODE_PM_OPTIONS_WITH_VALUE:
+        elif name in _NODE_PM_OPTIONS_WITH_VALUE[program]:
             name, value, index = _option_value(args, index)
             if name in _NODE_PM_DIRECTORY_OPTIONS:
                 reason = _workspace_dir_violation(value, scope)
                 if reason is None and value is not None:
                     base_dirs.extend(_joined_dirs(scope.base_dirs, value))
-            elif value is None or value.startswith(("/", "~")) or ".." in value:
+            elif value is None or value.startswith(("/", "~", "-")) or ".." in value:
                 reason = "package filter must name a workspace package"
             else:
                 reason = None
@@ -1316,8 +1366,8 @@ _TOOL_GUARDS: dict[str, Callable[[list[str]], GuardResult]] = {
 # Guards that also need the workspace roots (project-directory options).
 _WORKSPACE_TOOL_GUARDS: dict[str, Callable[[list[str], _Scope], GuardResult]] = {
     "uv": _guard_uv,
-    "npm": _guard_node_package_manager,
-    "pnpm": _guard_node_package_manager,
+    "npm": functools.partial(_guard_node_package_manager, "npm"),
+    "pnpm": functools.partial(_guard_node_package_manager, "pnpm"),
     "pytest": _guard_pytest,
     "ruff": _guard_ruff,
     "git": _guard_git,

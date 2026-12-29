@@ -111,7 +111,7 @@ verdicts for `curl`, are left to the rules below.
       `test`, `lint`, `typecheck`, `type-check`, `check`, or `format:check`.
   - Project-directory options must stay inside a workspace root; `/tmp`
     does not count here.
-    - The options are `npm --prefix`, `pnpm -C`/`--dir`,
+    - The options are `npm --prefix`/`-C`, `pnpm -C`/`--dir`/`--prefix`,
       `uv --project`/`--directory`, and `git -C`/`--git-dir=`/
       `--work-tree=`, in both the `--opt value` and `--opt=value` forms.
     - Relative values are not assumed to be local.
@@ -123,7 +123,10 @@ verdicts for `curl`, are left to the rules below.
       - With no workspace roots configured, a relative project directory is
         reported.
     - `uv --package` must be a plain package name.
-    - `--filter` must not be an absolute path or contain `..`.
+    - `pnpm --filter`/`-F` must not be an absolute path or contain `..`.
+    - npm and pnpm have separate option lists. npm ignores an option it does
+      not know and runs the next word, so `npm --filter install test` would
+      install packages. It is reported.
     - npm and pnpm read options on both sides of the subcommand, so
       `npm test --prefix /tmp/x` is checked too, up to a literal `--`.
       What follows `--` goes to the script. Only workspace paths are
@@ -173,6 +176,10 @@ verdicts for `curl`, are left to the rules below.
       `reset`, and `clean`.
     - Global options are limited to `--no-pager`, `-P`, and the
       workspace-only `-C`, `--git-dir=`, and `--work-tree=`.
+    - `git diff` with an absolute path is reported. So is `git diff` of two
+      paths when the directory is not inside a repository, or together with
+      `--git-dir=` or `--work-tree=`. In these cases git may compare plain
+      files, untracked ones included.
     - Pathspecs with a glob, a backslash, or `:(magic)` are reported, because
       git expands them itself and they could name a secret file.
 - **Wrappers.** `env`, `nohup`, `timeout`, and `nice` are unwrapped, and
@@ -180,7 +187,8 @@ verdicts for `curl`, are left to the rules below.
   - An unknown wrapper option is reported.
   - `env` with no command is reported, and so is an env assignment other
     than `CI`, `TERM`, `NO_COLOR`, `FORCE_COLOR`, `COLUMNS`, `LINES`,
-    `LANG`, `LC_*`, or `TZ`.
+    `LANG`, `LC_*`, or `TZ`. Before a program without `env`, the value must
+    not contain a slash, because a quoted `"CI=x/run.sh"` is a program path.
 - **Always reported.** These are examples, not a full list, since
   anything not named above is reported:
   - `xargs`, always: it adds arguments from stdin that cannot be checked.

@@ -1233,6 +1233,80 @@ def test_ac_ap2_02_evaluate_command_approves_local_redirect_and_directory_option
     assert decision.approve is True, decision.reason
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        # npm skips unknown options, so the next word becomes the subcommand.
+        "npm --filter install test left-pad",
+        "/bin/zsh -lc 'npm --filter install test left-pad'",
+        "npm -F install t",
+        "npm --dir install test",
+        "npm --recursive install test",
+        "npm --prefix -C test install",
+        "pnpm --filter -C test install",
+        # git compares plain files once a path is outside the repository.
+        "git diff /tmp .",
+        "uv run git diff /tmp .",
+        "git -C web diff /tmp .",
+        "git -C src diff /dev/null outside/hosts",
+        "git diff src web",
+        "git --git-dir=.git --work-tree=web diff src web",
+        "git -C src log -- outside/hosts",
+        "'CI=src/evil.sh' ls",
+        "timeout 5 CI=src/evil.sh ls",
+        "uv run CI=evil.py",
+        "uv run --directory src --project outside pytest",
+        "grep -C -r '' .",
+    ],
+)
+def test_ac_ap2_03_evaluate_command_reports_word_the_tool_reads_in_another_role(
+    linked_workspace: Path, command: str
+) -> None:
+    decision = evaluate_command(command, workspace_roots=[str(linked_workspace)])
+
+    assert decision.approve is False, decision.reason
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git diff main -- src",
+        "git diff src web",
+        "git -C src diff HEAD~1 HEAD",
+        "npm -C web test",
+        "pnpm --filter web test",
+        "CI=1 npm test",
+        "env TZ=Europe/Berlin git log -n 3",
+    ],
+)
+def test_ac_ap2_02_evaluate_command_approves_repository_and_package_reads(
+    linked_workspace: Path, command: str
+) -> None:
+    (linked_workspace / ".git").mkdir()
+
+    decision = evaluate_command(command, workspace_roots=[str(linked_workspace)])
+
+    assert decision.approve is True, decision.reason
+
+
+def test_ac_ap2_04_unexpected_resolver_error_is_reported_and_not_retried(tmp_path: Path) -> None:
+    watcher = make_watcher(tmp_path, FakeResolver())
+    calls: list[str] = []
+
+    def failing_resolver(path: str, _body: dict[str, Any]) -> ResolveResult:
+        calls.append(path)
+        raise RuntimeError("unexpected")
+
+    watcher.resolver = failing_resolver
+    body = envelope_body("evt_raise", card_data(codex_command_request("ls /tmp")))
+    headers = signed_headers(body, event_id="evt_raise")
+
+    outcomes = [watcher.handle(headers, body).decision for _ in range(2)]
+
+    assert outcomes == ["reported", None]
+    assert len(calls) == 1
+
+
 def test_ac_ap2_03_card_that_exhausts_the_evaluator_is_reported_and_audited(
     tmp_path: Path,
 ) -> None:
