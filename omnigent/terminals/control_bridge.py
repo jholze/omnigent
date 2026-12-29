@@ -48,7 +48,6 @@ import contextlib
 import enum
 import json
 import logging
-import os
 import re
 import shutil
 from collections.abc import Callable
@@ -69,6 +68,7 @@ from omnigent.terminals.ws_common import (
     _monotonic,
     _tmux_session_alive,
 )
+from omnigent.util.tmux_compat import tmux_client_env
 
 _logger = logging.getLogger(__name__)
 
@@ -298,6 +298,7 @@ async def _read_tmux_buffer(
             "-",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=tmux_client_env(),
         )
     except (OSError, ValueError):
         return None
@@ -433,6 +434,7 @@ async def _run_tmux_capture(socket_path: str, tmux_target: str) -> bytes | None:
             *capture_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=tmux_client_env(),
         )
         stdout, _ = await proc.communicate()
     except (OSError, ValueError):
@@ -576,6 +578,7 @@ async def _capture_pane_metadata(
             "#{bracket_paste_flag}",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=tmux_client_env(),
         )
         stdout, _ = await proc.communicate()
     except (OSError, ValueError):
@@ -704,7 +707,7 @@ async def bridge_tmux_control_to_websocket(
             # Pin the client's TERM so a leaked ``dumb`` from the runner env
             # can't reach a pane TUI via ``#{client_termname}`` (see
             # _WEB_TERMINAL_TERM).
-            env={**os.environ, "TERM": _WEB_TERMINAL_TERM},
+            env={**tmux_client_env(), "TERM": _WEB_TERMINAL_TERM},
             # Raise the stdout StreamReader buffer above the 64 KiB default so a
             # single ``read`` can pull a whole output burst (see
             # _CONTROL_STDOUT_BUFFER_LIMIT).

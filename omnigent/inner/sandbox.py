@@ -31,6 +31,7 @@ from typing import ClassVar, Protocol, cast
 from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS, strip_runner_auth_secrets
 from omnigent.util.json_types import JsonValue
 
+from ._claude_token_exec import TOKEN_DESCRIPTOR_ENV
 from .agent_env import DESKTOP_SESSION_ENV_VARS
 from .datamodel import (
     CredentialProxySpec,
@@ -2128,7 +2129,7 @@ def run_launcher(
         activate_sandbox(sandbox)
         logger.info("[omnigent-sandbox] activated; spawning target=%s", target_path)
         if target_environment_path is None:
-            completed = subprocess.run(target_argv, cwd=cwd)
+            completed = subprocess.run(target_argv, cwd=cwd, pass_fds=_claude_token_pipe())
         else:
             target_environment = _launcher_target_environment(target_environment_path)
             target_environment.pop(SHARED_ENVIRONMENT_VAR, None)
@@ -2136,11 +2137,25 @@ def run_launcher(
                 target_environment.pop(secret_name, None)
             if sandbox.active:
                 target_environment.pop(HOST_SANDBOX_BACKEND_ENV, None)
-            completed = subprocess.run(target_argv, cwd=cwd, env=target_environment)
+            completed = subprocess.run(
+                target_argv, cwd=cwd, env=target_environment, pass_fds=_claude_token_pipe()
+            )
         logger.info("[omnigent-sandbox] target exited rc=%s", completed.returncode)
         return int(completed.returncode)
     finally:
         cleanup_private_tmpdir(tmpdir)
+
+
+def _claude_token_pipe() -> tuple[int, ...]:
+    """Return the inherited pipe holding Claude's login, for ``pass_fds``."""
+    value = os.environ.get(TOKEN_DESCRIPTOR_ENV, "")
+    if os.name == "nt" or not value.isdecimal() or int(value) < 3:
+        return ()
+    try:
+        is_pipe = stat.S_ISFIFO(os.fstat(int(value)).st_mode)
+    except (OSError, OverflowError):
+        return ()
+    return (int(value),) if is_pipe else ()
 
 
 def _read_launcher_env_overrides(path: str) -> dict[str, str]:

@@ -38,6 +38,7 @@ from omnigent.inner.sandbox import (
     with_spawn_env_allowlist,
 )
 from omnigent.inner.terminal import terminal_pane_environment
+from omnigent.util.tmux_compat import CLAUDE_OAUTH_TOKEN_ENV
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
@@ -283,6 +284,8 @@ async def validate_caller_settings(
         env_unset=instance.env_unset,
         sandbox_policy=instance.sandbox_policy,
     )
+    # The startup check makes no model request, so it runs without the login.
+    bootstrap_env.pop(CLAUDE_OAUTH_TOKEN_ENV, None)
     sandbox = instance.sandbox_policy
     if sandbox is not None and sandbox.active and sandbox.spawn_env_allowlist is not None:
         bootstrap_env = {
@@ -305,6 +308,7 @@ async def validate_caller_settings(
         selected_env = dict(bootstrap_env) if wrapper.environment.inherit else {}
         for name in wrapper.environment.unset:
             selected_env.pop(name, None)
+        wrapper.environment.variables.pop(CLAUDE_OAUTH_TOKEN_ENV, None)
         selected_env.update(wrapper.environment.variables)
         if wrapper.chdir is not None:
             cwd = cwd / wrapper.chdir

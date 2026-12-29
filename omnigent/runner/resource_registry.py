@@ -64,6 +64,7 @@ if TYPE_CHECKING:
 
 class _TerminalLaunchOptions(TypedDict, total=False):
     program_status_app: str
+    hide_claude_token: bool
     prepare_terminal: Callable[[TerminalInstance], Awaitable[None]]
 
 
@@ -1741,10 +1742,10 @@ class SessionResourceRegistry:
 
         spec = replace(spec, env={**spec.env, **self.client_surface_env(session_id)})
         launch_options: _TerminalLaunchOptions = {}
-        if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE and self._feature_flags.enabled(
-            Feature.CLAUDE_OSC_STATUS
-        ):
-            launch_options["program_status_app"] = "claude-code"
+        if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE:
+            launch_options["hide_claude_token"] = True
+            if self._feature_flags.enabled(Feature.CLAUDE_OSC_STATUS):
+                launch_options["program_status_app"] = "claude-code"
         if prepare_terminal is not None:
             launch_options["prepare_terminal"] = prepare_terminal
         try:

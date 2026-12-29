@@ -106,6 +106,7 @@ from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.tmux_compat import tmux_client_env
 
 if TYPE_CHECKING:
     import httpx
@@ -7200,6 +7201,7 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except subprocess.TimeoutExpired as exc:
         delivery_diagnostics.record_tmux_failure(operation, timeout_s=_TMUX_SEND_TIMEOUT_S)
@@ -7323,6 +7325,7 @@ def _capture_pane(socket_path: str, tmux_target: str, *, join_wrapped: bool = Fa
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except (subprocess.SubprocessError, OSError):
         return ""
@@ -7453,6 +7456,7 @@ def _request_claude_repaint(
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except (subprocess.SubprocessError, OSError):
         return 0

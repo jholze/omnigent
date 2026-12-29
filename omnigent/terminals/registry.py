@@ -267,6 +267,7 @@ class TerminalRegistry:
         cwd_override: str | None = None,
         sandbox_override: str | None = None,
         program_status_app: str | None = None,
+        hide_claude_token: bool = False,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
         model_access_factory: Callable[[], ClaudeModelAccess | None] | None = None,
     ) -> TerminalInstance:
@@ -281,6 +282,8 @@ class TerminalRegistry:
         was created.
 
         :param program_status_app: Opt-in runtime PTY relay application identity.
+        :param hide_claude_token: Deliver Claude's subscription token outside the
+            terminal environment, for a terminal whose command is Claude.
         :param prepare_terminal: Framework preparation after filesystem creation,
             once per new instance, before its process starts.
         :param conversation_id: The owning conversation id, e.g.
@@ -394,6 +397,7 @@ class TerminalRegistry:
         stage = "terminal_model_access"
         try:
             created.instance.program_status_app = program_status_app
+            created.instance.hide_claude_token = hide_claude_token
             created.instance.lifecycle_trace.transfer_session(conversation_id)
             policy = created.instance.sandbox_policy
             if policy is not None and policy.active:
