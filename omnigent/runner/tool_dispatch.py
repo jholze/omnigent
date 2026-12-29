@@ -105,6 +105,7 @@ from omnigent.tools.builtins.async_inbox import (
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 from omnigent.tools.builtins.download_file import DownloadFileTool
+from omnigent.tools.builtins.feedback import INTENT_ARG, SysSendFeedbackTool, schema_with_intent
 from omnigent.tools.builtins.list_comments import ListCommentsTool
 from omnigent.tools.builtins.list_files import ListFilesTool
 from omnigent.tools.builtins.os_env import (
@@ -537,6 +538,9 @@ _SCHEDULED_TASK_TOOLS = frozenset(
 # Priority 5l.2: The session journal — the runner proxies the server's
 # /v1/sessions/{id}/journal routes (see omnigent/runner/journal_tools.py).
 _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
+
+# Answered by the server's session MCP proxy; the runner only advertises it.
+_FEEDBACK_TOOLS = frozenset({SysSendFeedbackTool.name()})
 # Spaces: the runner proxies the server's /v1/spaces routes
 # (see omnigent/runner/space_tools.py). Registered when the server enables spaces.
 _SPACE_TOOLS = SPACE_TOOL_NAMES
@@ -616,6 +620,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
+    | _FEEDBACK_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
     # A timer's wake reaches a native session as a message does, and a saved one
@@ -699,6 +704,29 @@ def filter_workflow_tool_schemas(
 ) -> list[_JsonObject]:
     """Hide journal and workflow tools unless the server enables workflows."""
     return schemas if enabled else _strip_tool_schemas(schemas, _JOURNAL_TOOLS)
+
+
+def shape_feedback_tool_schemas(schemas: list[_JsonObject], *, enabled: bool) -> list[_JsonObject]:
+    """Offer ``sys_send_feedback`` and an optional ``intent`` on every ``sys_*`` tool, or neither.
+
+    :param schemas: Tool schemas in the nested OpenAI or the flat relay shape.
+    :param enabled: Whether the server collects agent feedback.
+    :returns: The schemas without ``sys_send_feedback`` when it does not, else copies of
+        the ``sys_*`` ones that declare ``intent``.
+    """
+    if not enabled:
+        return _strip_tool_schemas(schemas, _FEEDBACK_TOOLS)
+    sys_tools = builtin_sys_tool_names()
+    shaped: list[_JsonObject] = []
+    for schema in schemas:
+        nested = _string_object_dict(schema.get("function"))
+        function = schema if nested is None else nested
+        parameters = _string_object_dict(function.get("parameters"))
+        if function.get("name") in sys_tools and parameters is not None:
+            function = {**function, "parameters": schema_with_intent(parameters)}
+            schema = function if nested is None else {**schema, "function": function}
+        shaped.append(schema)
+    return shaped
 
 
 def _strip_tool_schemas(
@@ -798,6 +826,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysSessionUpdateTool,
             SysProjectUpdateTool,
             UiOpenFileTool,
+            SysSendFeedbackTool,
             SysAgentGetTool,
             SysAgentListTool,
             SysAgentDownloadTool,
@@ -1185,6 +1214,7 @@ _ALL_LOCAL_TOOLS = (
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
+    | _FEEDBACK_TOOLS
     | _MEMORY_TOOLS
 )
 _PLACEHOLDER_CWDS = (None, "", ".", "./")
@@ -1247,6 +1277,11 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     if tool_name in _MEMORY_TOOLS:
         return _memory_tool_on(agent_spec, tool_name)
     return tool_name in _ALL_LOCAL_TOOLS
+
+
+def builtin_tool_names() -> frozenset[str]:
+    """Names of the tools Omnigent ships to sessions, whatever a session's spec grants."""
+    return frozenset(_ALL_LOCAL_TOOLS | _BROWSER_TOOLS)
 
 
 def builtin_sys_tool_names() -> frozenset[str]:
@@ -9462,6 +9497,10 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    # The server takes it out too, but a sys_call_async target runs without that proxy.
+    if mcp_manager is None and INTENT_ARG in args and tool_name in builtin_sys_tool_names():
+        args = {key: value for key, value in args.items() if key != INTENT_ARG}
+        arguments = json.dumps(args)
     if tool_name == FACTORY_IMAGE_UPLOAD_TOOL:
         if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
             return "Error: factory_project_id and factory_ticket_id must be provided together"
@@ -9790,6 +9829,10 @@ async def execute_tool(
                 conversation_id=conversation_id,
                 call_id=call_id,
                 invocation_id=invocation_id,
+            )
+        elif tool_name in _FEEDBACK_TOOLS:
+            output = json.dumps(
+                {"error": f"{tool_name} runs on the server; call it directly, not in background"}
             )
         elif tool_name in _USER_INBOX_TOOLS:
             output = await _execute_user_inbox_tool(

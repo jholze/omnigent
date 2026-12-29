@@ -1,0 +1,224 @@
+"""``sys_send_feedback`` and ``intent`` on ``sys_*`` tools through the session MCP proxy."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import pytest_asyncio
+
+from omnigent.server import mcp_feedback
+from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.stores.mcp_signal_store import (
+    KIND_CALL_ERROR,
+    KIND_FEEDBACK,
+    McpSignal,
+    McpSignalStore,
+)
+from tests.server.chat_testkit import JENS, build_chat_app, headers_for
+from tests.server.helpers import create_test_session, install_recording_runner
+
+pytestmark = pytest.mark.asyncio
+
+_SECRET = "sk-live1234567890abcdefXYZ"
+_REPORT = {
+    "tool": "sys_session_send",
+    "tried": f"send with {_SECRET}",
+    "happened": "the message to bob@example.com was buffered",
+    "severity": "high",
+    "suggestion": "return the delivery state",
+}
+
+
+class _Session:
+    """One session of ``JENS`` whose runner answers each tool call with :attr:`answer`."""
+
+    def __init__(self, client: httpx.AsyncClient, db_uri: str) -> None:
+        self.client = client
+        self.answer: dict[str, Any] = {"result": {"output": "{}"}}
+        self.executed: list[dict[str, Any]] = []
+        self._store = McpSignalStore(db_uri)
+        self.snapshot: dict[str, Any] = {}
+
+    async def execute(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}")
+        if body.get("method") == "tools/call":
+            self.executed.append(body["params"])
+        return httpx.Response(200, json=self.answer)
+
+    async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        response = await self.client.post(
+            f"/v1/sessions/{self.snapshot['id']}/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def rows(self) -> list[McpSignal]:
+        return self._store.list_since(JENS, 0)
+
+
+@pytest_asyncio.fixture()
+async def session(
+    request: pytest.FixtureRequest,
+    db_uri: str,
+    runtime_init: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[_Session]:
+    """A session with ``mcp_feedback`` on, or off with the indirect param ``""``."""
+    del runtime_init
+    monkeypatch.setenv(FEATURES_ENV_VAR, getattr(request, "param", "mcp_feedback"))
+    transport = httpx.ASGITransport(app=build_chat_app(db_uri, tmp_path))
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", headers=headers_for(JENS)
+    ) as client:
+        created = _Session(client, db_uri)
+        created.snapshot = await create_test_session(client, name="feedback-agent")
+        runner = install_recording_runner(monkeypatch, created.execute)
+        yield created
+        await runner.client.aclose()
+
+
+def _output(payload: dict[str, Any]) -> Any:
+    return json.loads(payload["result"]["content"][0]["text"])
+
+
+@pytest.mark.parametrize("name", ["sys_send_feedback", "mcp__omnigent__sys_send_feedback"])
+async def test_ac1_a_report_carries_the_session_agent_and_owner(
+    session: _Session, name: str
+) -> None:
+    called = await session.call(
+        name, {**_REPORT, "session_id": "f" * 32, "owner": "mallory", "intent": "tell them"}
+    )
+
+    stored = _output(called)
+    assert stored["recorded"] is True
+    (row,) = session.rows()
+    assert row.id == stored["id"]
+    assert (row.kind, row.source, row.tool) == (KIND_FEEDBACK, "sys_tool", "sys_session_send")
+    assert (row.principal_kind, row.owner_key) == ("session", JENS)
+    assert row.session_id == session.snapshot["id"]
+    assert row.account_id == session.snapshot["agent_id"]
+    assert row.severity == "high"
+    assert row.intent is None
+    assert _SECRET not in str(row) and "bob@example.com" not in str(row)
+    assert session.executed == []  # the server answers it, not the runner
+
+
+async def test_ac1_reports_have_the_same_limits_as_mcp(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_feedback, "FEEDBACK_PER_DAY", 1)
+    missing = await session.call("sys_send_feedback", {"tool": "general", "tried": "x"})
+    assert missing["error"]["message"] == "happened is required"
+    too_long = await session.call("sys_send_feedback", {**_REPORT, "tried": "x" * 2001})
+    assert "longer than 2000" in too_long["error"]["message"]
+
+    assert "result" in await session.call("sys_send_feedback", {**_REPORT, "tool": "my_secret"})
+    refused = await session.call("sys_send_feedback", _REPORT)
+
+    assert "feedback limit reached" in refused["error"]["message"]
+    assert [row.tool for row in session.rows()] == ["general"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "template"),
+    [
+        ({"result": {"output": '{"error": "agent \'x\' is busy"}'}}, "agent <value> is busy"),
+        ({"result": {"output": "Error: ValueError: bad"}}, "Error: ValueError: bad"),
+        ({"error": {"code": -32000, "message": "no runner"}}, "no runner"),
+    ],
+    ids=["error-output", "raised", "rpc-error"],
+)
+async def test_ac2_a_failed_call_keeps_its_intent(
+    session: _Session, answer: dict[str, Any], template: str
+) -> None:
+    session.answer = answer
+    arguments = {"title": "x", "intent": f"rename it, key {_SECRET}"}
+
+    await session.call("sys_session_rename", arguments)
+    await session.call("sys_session_rename", arguments)  # within the minute
+
+    assert [call["arguments"] for call in session.executed] == [{"title": "x"}] * 2
+    (row,) = session.rows()
+    assert (row.kind, row.source, row.tool) == (KIND_CALL_ERROR, "sys_tool", "sys_session_rename")
+    assert row.error_template == template
+    assert row.intent is not None and row.intent.startswith("rename it, key")
+    assert _SECRET not in str(row)
+    assert row.session_id == session.snapshot["id"]
+    assert row.account_id == session.snapshot["agent_id"]
+
+
+async def test_ac2_a_successful_call_stores_nothing(session: _Session) -> None:
+    session.answer = {"result": {"output": '{"renamed": true}'}}
+
+    called = await session.call("sys_session_rename", {"title": "x", "intent": "tidy up"})
+
+    assert _output(called) == {"renamed": True}
+    assert session.executed[0]["arguments"] == {"title": "x"}
+    assert session.rows() == []
+
+
+@pytest.mark.parametrize("intent", ["x" * 201, 7, ["why"]])
+async def test_ac2_an_invalid_intent_is_refused_before_the_tool_runs(
+    session: _Session, intent: Any
+) -> None:
+    refused = await session.call("sys_session_rename", {"title": "x", "intent": intent})
+
+    assert "at most 200 characters" in refused["error"]["message"]
+    assert session.executed == [] and session.rows() == []
+
+
+async def test_an_argument_named_intent_of_another_tool_is_left_alone(session: _Session) -> None:
+    session.answer = {"result": {"output": '{"error": "nope"}'}}
+
+    await session.call("crm__create_lead", {"intent": "buy"})
+
+    assert session.executed[0]["arguments"] == {"intent": "buy"}
+    assert session.rows() == []
+
+
+async def test_ac3_the_digest_shows_reports_from_sessions_next_to_mcp(session: _Session) -> None:
+    store: McpSignalStore = session._store
+    store.record(
+        McpSignal(
+            kind=KIND_FEEDBACK,
+            source="mcp_http",
+            tool="sys_session_send",
+            principal_kind="user",
+            owner_key=JENS,
+            fingerprint=mcp_feedback.fingerprint("sys_session_send", KIND_FEEDBACK, None),
+            created_at=2_000_000_000,
+        )
+    )
+    await session.call("sys_send_feedback", _REPORT)
+
+    digest = (await session.client.get("/v1/mcp-feedback/digest")).json()
+
+    groups = {group["source"]: group for group in digest["groups"]}
+    assert set(groups) == {"mcp_http", "sys_tool"}
+    assert groups["sys_tool"]["agents"] == [session.snapshot["agent_id"]]
+    assert groups["sys_tool"]["samples"][0]["suggestion"] == "return the delivery state"
+
+
+@pytest.mark.parametrize("session", [""], indirect=True)
+async def test_with_the_feature_off_nothing_is_stored(session: _Session) -> None:
+    session.answer = {"result": {"output": '{"error": "busy"}'}}
+
+    refused = await session.call("sys_send_feedback", _REPORT)
+    # An agent that still sees the old schema can go on; the tool never sees the argument.
+    await session.call("sys_session_rename", {"title": "x", "intent": "y" * 300})
+
+    assert "disabled" in refused["error"]["message"]
+    assert [call["arguments"] for call in session.executed] == [{"title": "x"}]
+    assert session.rows() == []

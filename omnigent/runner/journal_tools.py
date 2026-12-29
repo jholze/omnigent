@@ -255,6 +255,21 @@ async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> b
     return await server_feature_enabled(server_client, "workflows")
 
 
+# How long an "on" is trusted before the next turn asks again, so turning it off is heard,
+# and how long a failed read is not repeated.
+_AGENT_FEEDBACK_RECHECK_S = 60.0
+
+
+async def server_agent_feedback_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server collects agent feedback; see :func:`server_features_all_on`."""
+    return await server_features_all_on(
+        server_client,
+        ("mcp_feedback",),
+        retry_failed_after_s=_AGENT_FEEDBACK_RECHECK_S,
+        recheck_on_after_s=_AGENT_FEEDBACK_RECHECK_S,
+    )
+
+
 # How long a session-triggers answer is kept before the next check reads it again.
 _SESSION_TRIGGERS_RECHECK_S = 60.0
 # When each client last read /v1/info for this answer. Kept apart from the shared

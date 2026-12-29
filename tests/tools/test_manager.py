@@ -69,6 +69,8 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_info",
         "sys_session_compact",
         "sys_session_rename",
+        # The runner drops it unless the server collects agent feedback.
+        "sys_send_feedback",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
         "sys_session_message",

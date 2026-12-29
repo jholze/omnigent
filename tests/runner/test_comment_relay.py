@@ -1434,6 +1434,7 @@ class _SwitchableServerClient:
         self.agent_id = agent_id
         self.bridge_id = bridge_id
         self.workflows_enabled = False
+        self.feedback_enabled = False
         self.chrome_browser_enabled = False
 
     class _Response:
@@ -1470,6 +1471,7 @@ class _SwitchableServerClient:
                 {
                     "features": {
                         "workflows": self.workflows_enabled,
+                        "mcp_feedback": self.feedback_enabled,
                         "chrome_browser": self.chrome_browser_enabled,
                         "chrome_browser_agent_tools": self.chrome_browser_enabled,
                     }
@@ -2072,7 +2074,7 @@ async def test_native_revision_refreshes_relay_before_turn_without_reset(
 
 
 @pytest.mark.asyncio
-async def test_native_relay_updates_workflow_tools_after_server_reconnect(
+async def test_native_relay_updates_flagged_tools_after_server_reconnect(
     tmp_path: Path,
 ) -> None:
     from omnigent.runner.journal_tools import JOURNAL_TOOL_NAMES
@@ -2091,10 +2093,13 @@ async def test_native_relay_updates_workflow_tools_after_server_reconnect(
             try:
                 for enabled in (False, True, False):
                     server_client.workflows_enabled = enabled
+                    server_client.feedback_enabled = not enabled
                     await app.state.catch_up_scan()
                     await _launch_bridged(client, session_id)
                     names = _relay_tool_names(relay_file)
                     assert names & JOURNAL_TOOL_NAMES == (JOURNAL_TOOL_NAMES if enabled else set())
+                    assert ("sys_send_feedback" in names) is not enabled
+                    assert ('"intent"' in relay_file.read_text()) is not enabled
                     assert "list_comments" in names
             finally:
                 await client.delete(f"/v1/sessions/{session_id}")

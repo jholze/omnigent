@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -33,7 +34,11 @@ from omnigent.server.mcp_feedback_digest import (
     DeliveryTargets,
     build_digest,
     deliver_due_digests,
+    digest_html,
+    digest_markdown,
     mine_sys_tool_errors,
+    owner_digest,
+    sys_error_signal,
 )
 from omnigent.server.mcp_feedback_scrub import scrub_text
 from omnigent.stores.mcp_signal_store import (
@@ -405,6 +410,49 @@ def test_mine_sys_tool_errors_reads_error_outputs_of_owned_sessions() -> None:
     assert build_digest(mined, now=5_000, days=7)["groups"][0]["rule"] == "buffered_send"
 
 
+def test_a_failure_recorded_with_its_intent_is_counted_once(db_uri: str) -> None:
+    """A stored failure replaces its mined twin; the others of that kind still count."""
+    now = int(time.time())
+    arguments = {"title": "x", "intent": "rename 'x' now"}
+    names = ("c1", "c2")
+    conversations = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=now, agent_id="a-1")],
+        items={
+            ("s-1", "function_call"): [
+                _item(
+                    now, call_id=call, name="sys_session_rename", arguments=json.dumps(arguments)
+                )
+                for call in names
+            ],
+            ("s-1", "function_call_output"): [
+                _item(now, call_id=call, output=json.dumps({"error": "title x is taken"}))
+                for call in names
+            ],
+        },
+    )
+    store = McpSignalStore(db_uri)
+    store.record(
+        sys_error_signal(
+            tool="sys_session_rename",
+            error="title x is taken",
+            argument_values=["x"],
+            owner_key=_OWNER,
+            session_id="s-1",
+            agent_id="a-1",
+            created_at=now + 1,
+            intent="name it after the ticket",
+        )
+    )
+
+    digest = owner_digest(store, conversations, _OWNER, days=7, now=now + 1)
+
+    (group,) = digest["groups"]
+    assert (group["count"], group["source"], group["agents"]) == (2, "sys_tool", ["a-1"])
+    assert group["samples"][0]["intent"] == "name it after the ticket"
+    assert "call_error · in session" in digest_markdown(digest)
+    assert "call_error · in session" in digest_html(digest)
+
+
 _BUFFERED = {"error": "session is busy, message buffered"}
 
 
@@ -477,14 +525,14 @@ def test_a_failed_opencode_tool_call_is_mined() -> None:
     text = [{"type": "text", "text": json.dumps(_BUFFERED)}]
     for error in (None, {"type": "unknown", "message": ""}):
         output = opencode_tool_content_text(text, error=error)
-        assert digest_module._error_text(output) == _BUFFERED["error"], output
+        assert digest_module.tool_error_text(output) == _BUFFERED["error"], output
 
 
 @pytest.mark.parametrize(
     "output", ["", "not json", "[]", '{"result": "ok"}', '{"error": null}', "[" * 50_000, "7"]
 )
 def test_other_tool_outputs_are_no_errors(output: str) -> None:
-    assert digest_module._error_text(output) is None
+    assert digest_module.tool_error_text(output) is None
 
 
 def test_only_sys_tools_omnigent_ships_count() -> None:

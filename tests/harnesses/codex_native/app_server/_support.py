@@ -66,6 +66,7 @@ _PLAIN_TOOL_APPROVALS = {
         "sys_cancel_task",
         "sys_cancel_async",
         "sys_user_inbox_post",
+        "sys_send_feedback",
         "update_comment",
         "ui_open_file",
     )

@@ -921,11 +921,27 @@ def register_agent_routes(
             return response
 
         if method == "tools/call":
+            from omnigent.server.mcp_feedback import feedback_enabled
             from omnigent.server.mcp_identity import mcp_policy_actor
+            from omnigent.server.session_tool_feedback import (
+                SessionFeedback,
+                intent_problem,
+                is_feedback_tool,
+                take_intent,
+            )
             from omnigent.tools.builtins.journal import JOURNAL_TOOLS
             from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 
+            params, intent = take_intent(params)
             tool_name = params.get("name")
+            feedback_on = feedback_enabled(request.app.state)
+            if feedback_on and (problem := intent_problem(intent)) is not None:
+                return _mcp_error_response(rpc_id, -32000, problem)
+            sends_feedback = is_feedback_tool(tool_name)
+            if sends_feedback and not feedback_on:
+                return _mcp_error_response(
+                    rpc_id, -32000, "Agent feedback is disabled on this server"
+                )
             if (
                 isinstance(tool_name, str)
                 and tool_name in {tool.name() for tool in JOURNAL_TOOLS}
@@ -943,7 +959,12 @@ def register_agent_routes(
 
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
-            return await _handle_mcp_tools_call(
+            feedback = (
+                SessionFeedback(request.app.state, conv, conversation_store, permission_store)
+                if feedback_on and conv is not None
+                else None
+            )
+            response = await _handle_mcp_tools_call(
                 rpc_id,
                 session_id,
                 params,
@@ -953,8 +974,12 @@ def register_agent_routes(
                 actor=actor,
                 credential_user=user_id,
                 request=request,
+                execute_tool=feedback.send if feedback is not None and sends_feedback else None,
                 ancestry=ancestry,
                 authorized_caller=user_id,
             )
+            if feedback is not None and intent is not None:
+                await feedback.record_failure(params, intent, response)
+            return response
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

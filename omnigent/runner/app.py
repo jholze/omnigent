@@ -133,6 +133,7 @@ from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
     invalidate_server_features,
+    server_agent_feedback_enabled,
     server_orchestrator_skills_enabled,
     server_workflows_enabled,
 )
@@ -6760,6 +6761,7 @@ def create_runner_app(
         )
 
         workflows_enabled = await server_workflows_enabled(server_client)
+        agent_feedback = await server_agent_feedback_enabled(server_client)
 
         try:
             spec_entry = (
@@ -6778,6 +6780,7 @@ def create_runner_app(
             if (
                 binding is not None
                 and binding.workflows_enabled == workflows_enabled
+                and binding.feedback_enabled == agent_feedback
                 and (memory_suppressed is None or binding.memory_suppressed == memory_suppressed)
             ):
                 return
@@ -6823,6 +6826,7 @@ def create_runner_app(
             current is not None
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
+            and current.feedback_enabled == agent_feedback
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
             and current.memory_suppressed == memory_suppressed
@@ -6848,6 +6852,7 @@ def create_runner_app(
             current is not None
             and current.spec_entry is spec_entry
             and current.workflows_enabled == workflows_enabled
+            and current.feedback_enabled == agent_feedback
             and current.routing_available == routing_stamp()
             and current.host_chrome == host_chrome
             and current.memory_suppressed == memory_suppressed
@@ -6858,6 +6863,7 @@ def create_runner_app(
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
             filter_workflow_tool_schemas,
+            shape_feedback_tool_schemas,
         )
         from omnigent.spec.types import MEMORY_TOOL_NAMES
 
@@ -6877,6 +6883,7 @@ def create_runner_app(
             build_native_relay_tool_schemas(relay_spec),
             enabled=workflows_enabled,
         )
+        relay_schemas = shape_feedback_tool_schemas(relay_schemas, enabled=agent_feedback)
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
         relay_schemas = await filter_native_relay_browser_tools(
@@ -6905,6 +6912,7 @@ def create_runner_app(
                 current is not None
                 and current.spec_entry is spec_entry
                 and current.workflows_enabled == workflows_enabled
+                and current.feedback_enabled == agent_feedback
                 and current.routing_available == routing_stamp()
                 and current.host_chrome == host_chrome
                 and current.memory_suppressed == memory_suppressed
@@ -7058,6 +7066,7 @@ def create_runner_app(
             spec_entry=spec_entry,
             bridge_dir=bridge_dir,
             workflows_enabled=workflows_enabled,
+            feedback_enabled=agent_feedback,
             memory_suppressed=memory_suppressed,
             routing_available=relay_routing,
             host_chrome=host_chrome,
@@ -7609,11 +7618,17 @@ def create_runner_app(
                         extra={"session_id": conv},
                     )
 
-        from omnigent.runner.tool_dispatch import filter_workflow_tool_schemas
+        from omnigent.runner.tool_dispatch import (
+            filter_workflow_tool_schemas,
+            shape_feedback_tool_schemas,
+        )
 
         _spec_tools = filter_workflow_tool_schemas(
             _session_tool_schemas.get(conv) or [],
             enabled=await server_workflows_enabled(server_client),
+        )
+        _spec_tools = shape_feedback_tool_schemas(
+            _spec_tools, enabled=await server_agent_feedback_enabled(server_client)
         )
         from omnigent.runner.tool_dispatch import shape_turn_browser_tools
 

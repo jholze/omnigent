@@ -36,6 +36,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysCancelAsyncTool,
     SysReadInboxTool,
 )
+from omnigent.tools.builtins.feedback import SysSendFeedbackTool
 from omnigent.tools.builtins.journal import (
     SysJournalReadTool,
     SysJournalWriteNoteTool,
@@ -137,6 +138,7 @@ __all__ = [
     "SysScheduledTaskDeleteTool",
     "SysScheduledTaskListTool",
     "SysScheduledTaskUpdateTool",
+    "SysSendFeedbackTool",
     "SysSessionAnswerChildTool",
     "SysSessionArchiveTool",
     "SysSessionCloseTool",

@@ -16572,6 +16572,57 @@ async def test_failed_mcp_listing_is_retried_on_later_turns_within_a_limit(
 
 
 @pytest.mark.asyncio
+async def test_a_turn_offers_feedback_only_while_the_server_collects_it(monkeypatch):
+    """A flag turned on or off while the runner runs reaches the next turn's tools."""
+    from omnigent.runner import journal_tools
+
+    monkeypatch.setattr(journal_tools, "_AGENT_FEEDBACK_RECHECK_S", 0.0)
+    features = {"mcp_feedback": False}
+
+    class InfoClient(NullServerClient):
+        async def get(self, url: str, **kwargs):
+            response = await super().get(url, **kwargs)
+            if url == "/v1/info":
+                response.json = lambda: {"features": dict(features)}
+            return response
+
+    async def resolver(agent_id, session_id=None):
+        return AgentSpec(spec_version=1, name="feedback")
+
+    recording = _RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)
+    server_client = InfoClient()
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, _FakeProcessManager(recording)),
+        spec_resolver=resolver,
+        server_client=server_client,
+    )
+    message = {
+        "type": "message",
+        "role": "user",
+        "agent_id": "ag_feedback",
+        "harness": "hermes",
+        "content": [],
+    }
+    offered = []
+    async with _runner_test_client(app) as http:
+        for enabled in (False, True, False):
+            features["mcp_feedback"] = enabled
+            if enabled:  # an "off" is kept until the runner reconnects
+                journal_tools.invalidate_server_features(server_client)
+            sent = await http.post(
+                "/v1/sessions/conv_feedback_turn/events?stream=false", json=message
+            )
+            assert sent.status_code == 202, sent.text
+            await _await_bg_turn_task("conv_feedback_turn")
+            tools = {
+                tool["function"]["name"]: tool["function"]["parameters"]["properties"]
+                for tool in recording.posted_bodies[-1]["tools"]
+            }
+            offered.append(("sys_send_feedback" in tools, "intent" in tools["sys_session_list"]))
+    assert offered == [(False, False), (True, True), (False, False)]
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monkeypatch):
     """A routing change reaches the advertised tools and keeps the MCP tools.
 

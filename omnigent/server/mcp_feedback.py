@@ -5,13 +5,13 @@ rate-limited calls, write-tool dry runs never confirmed within
 :data:`DRY_RUN_CONFIRM_WINDOW_S`, and ``send_feedback`` reports in
 ``mcp_tool_signals``; every tool accepts an optional ``intent``; and
 ``feedback_digest`` summarizes the owner's signals. Rows keep declared argument
-names only, and text is redacted and capped before it is stored.
+names only, and text is redacted and capped before it is stored. In-session agents
+report through :mod:`omnigent.server.session_tool_feedback`.
 """
 
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import logging
 import re
@@ -33,28 +33,27 @@ from omnigent.stores.mcp_signal_store import (
     McpSignal,
     McpSignalStore,
 )
+from omnigent.tools.builtins.feedback import (
+    FEEDBACK_PER_DAY,
+    FEEDBACK_TEXT_MAX_CHARS,
+    INTENT_ARG,
+    INTENT_MAX_CHARS,
+    SEVERITIES,
+    feedback_schema,
+    schema_with_intent,
+)
 
 _logger = logging.getLogger(__name__)
 
-INTENT_ARG = "intent"
-INTENT_MAX_CHARS = 200
 TEMPLATE_MAX_CHARS = 300
 ARG_KEYS_MAX_CHARS = 300
-FEEDBACK_TEXT_MAX_CHARS = 2000
-FEEDBACK_PER_DAY = 20
 DRY_RUN_CONFIRM_WINDOW_S = 600
 MAX_PENDING_DRY_RUNS = 1000
 ERROR_ROW_INTERVAL_S = 60
+PRINCIPAL_SESSION = "session"
 MAX_THROTTLE_KEYS = 5000
-SEVERITIES = ("low", "medium", "high", "blocker")
 SEND_FEEDBACK = "send_feedback"
 FEEDBACK_DIGEST = "feedback_digest"
-
-_INTENT_PROPERTY = {
-    "type": "string",
-    "maxLength": INTENT_MAX_CHARS,
-    "description": "Optional: why you call this, in one line.",
-}
 
 _SESSION_ID = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$")
 UNKNOWN_TOOL = "<unknown_tool>"
@@ -139,18 +138,17 @@ def with_intent(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not isinstance(schema, dict):
             result.append(tool)
             continue
-        updated = dict(tool)
-        updated_schema = copy.deepcopy(schema)
-        properties = updated_schema.setdefault("properties", {})
-        properties.setdefault(INTENT_ARG, dict(_INTENT_PROPERTY))
-        updated["inputSchema"] = updated_schema
-        result.append(updated)
+        result.append({**tool, "inputSchema": schema_with_intent(schema)})
     return result
 
 
 def feedback_tool_definitions() -> list[dict[str, Any]]:
     """``send_feedback`` and ``feedback_digest``, advertised while the feature is on."""
-    text = {"type": "string", "maxLength": FEEDBACK_TEXT_MAX_CHARS}
+    report = feedback_schema()
+    report["properties"]["session_id"] = {
+        "type": "string",
+        "description": "Session it is about; dropped if you cannot read it.",
+    }
     tools: list[dict[str, Any]] = [
         {
             "name": SEND_FEEDBACK,
@@ -159,26 +157,7 @@ def feedback_tool_definitions() -> list[dict[str, Any]]:
                 "surprising defaults, errors. Writes at once, without confirm. Leave out "
                 f"secrets and personal data. At most {FEEDBACK_PER_DAY} a day."
             ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "tool": {
-                        "type": "string",
-                        "maxLength": 64,
-                        "description": "Tool name, or general.",
-                    },
-                    "tried": {**text, "description": "What you were trying to do."},
-                    "happened": {**text, "description": "What actually happened."},
-                    "severity": {"type": "string", "enum": list(SEVERITIES)},
-                    "suggestion": {**text, "description": "What would fix it."},
-                    "session_id": {
-                        "type": "string",
-                        "description": "Session it is about; dropped if you cannot read it.",
-                    },
-                },
-                "required": ["tool", "tried", "happened"],
-                "additionalProperties": False,
-            },
+            "inputSchema": report,
         },
         {
             "name": FEEDBACK_DIGEST,
@@ -200,11 +179,14 @@ def feedback_tool_definitions() -> list[dict[str, Any]]:
 
 @dataclass(frozen=True)
 class SignalCaller:
-    """Who made an ``/mcp`` call, filled in server-side.
+    """Who made a call, filled in server-side.
 
-    :param principal_kind: ``"agent_account"`` or ``"user"``.
-    :param owner_key: The human the signal belongs to: the bot's owner, or the user.
-    :param account_id: Agent account id for a bot, else ``None``.
+    :param principal_kind: ``"agent_account"``, ``"user"``, or ``"session"`` for an
+        in-session agent.
+    :param owner_key: The human the signal belongs to: the owner of the bot or the
+        session, or the user.
+    :param account_id: Agent account id for a bot, the agent's id for a session, else
+        ``None``.
     """
 
     principal_kind: str
@@ -451,16 +433,21 @@ async def send_feedback(
     args: Mapping[str, Any],
     *,
     intent: Any = None,
-    session_readable: bool,
+    session_readable: bool = False,
     known_tools: frozenset[str],
     now: int | None = None,
+    source: str = SOURCE_MCP_HTTP,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Store one ``feedback`` row and return ``{id, recorded}``.
 
     :param intent: The call's optional ``intent``, already validated.
     :param session_readable: Whether the caller may read ``args["session_id"]``;
         an unreadable session id is dropped, not refused.
-    :param known_tools: ``/mcp`` tool names; ``tool`` is stored only if it is one of
+    :param source: Where the report came from; the digest groups each source apart.
+    :param session_id: The session the server knows the report came from; it replaces
+        ``args["session_id"]``.
+    :param known_tools: Tool names the caller has; ``tool`` is stored only if it is one of
         them or a ``sys_*`` tool that sessions have, else as ``general``.
     :raises ToolFailure: ``invalid_arguments`` on missing or oversized fields,
         ``rate_limited`` past :data:`FEEDBACK_PER_DAY`.
@@ -500,19 +487,21 @@ async def send_feedback(
         )
     signal = McpSignal(
         kind=KIND_FEEDBACK,
-        source=SOURCE_MCP_HTTP,
+        source=source,
         tool=tool,
         principal_kind=caller.principal_kind,
         owner_key=caller.owner_key,
         account_id=caller.account_id,
-        fingerprint=fingerprint(tool, KIND_FEEDBACK, None),
+        fingerprint=fingerprint(
+            tool, KIND_FEEDBACK, None if source == SOURCE_MCP_HTTP else source
+        ),
         created_at=stamp,
         intent=scrub_text(intent, INTENT_MAX_CHARS),
         severity=severity,
         tried=scrub_text(tried, FEEDBACK_TEXT_MAX_CHARS),
         happened=scrub_text(happened, FEEDBACK_TEXT_MAX_CHARS),
         suggestion=scrub_text(suggestion, FEEDBACK_TEXT_MAX_CHARS),
-        session_id=_session_arg(args) if session_readable else None,
+        session_id=session_id or (_session_arg(args) if session_readable else None),
     )
     signal_id = await asyncio.to_thread(store.record, signal)
     return {"id": signal_id, "recorded": True}

@@ -1,0 +1,138 @@
+"""What the runner offers in-session agents while the server collects feedback."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+from typing import Any
+
+import httpx
+import jsonschema
+import pytest
+
+from omnigent.runner import tool_dispatch
+from omnigent.runner.journal_tools import (
+    invalidate_server_features,
+    server_agent_feedback_enabled,
+)
+from omnigent.runner.tool_dispatch import (
+    build_native_relay_tool_schemas,
+    builtin_sys_tool_names,
+    execute_tool,
+    shape_feedback_tool_schemas,
+)
+from omnigent.spec.types import AgentSpec
+from omnigent.tools import ToolManager
+
+_SPEC = AgentSpec(spec_version=1, spawn=True)
+
+
+def _nested() -> list[dict[str, Any]]:
+    return ToolManager(_SPEC).get_tool_schemas()
+
+
+def _flat() -> list[dict[str, Any]]:
+    return build_native_relay_tool_schemas(_SPEC)
+
+
+def _functions(schemas: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {function["name"]: function for s in schemas for function in [s.get("function", s)]}
+
+
+@pytest.mark.parametrize("build", [_nested, _flat], ids=["request-tools", "native-relay"])
+def test_only_sys_tools_get_an_optional_intent(build: Any) -> None:
+    schemas = build()
+    before = copy.deepcopy(schemas)
+
+    shaped = _functions(shape_feedback_tool_schemas(schemas, enabled=True))
+
+    assert schemas == before  # the session's cached schemas stay as they are
+    assert "sys_send_feedback" in shaped
+    for name, function in _functions(before).items():
+        parameters = copy.deepcopy(shaped[name]["parameters"])
+        jsonschema.Draft202012Validator.check_schema(parameters)
+        if name in builtin_sys_tool_names():
+            intent = parameters["properties"].pop("intent")
+            assert (intent["type"], intent["maxLength"]) == ("string", 200)
+            assert "intent" not in parameters.get("required", [])
+            expected = {"properties": {}, **function["parameters"]}
+        else:
+            expected = function["parameters"]
+        assert parameters == expected, name
+
+
+@pytest.mark.parametrize("build", [_nested, _flat], ids=["request-tools", "native-relay"])
+def test_with_the_feature_off_the_tools_are_as_before(build: Any) -> None:
+    schemas = build()
+
+    shaped = shape_feedback_tool_schemas(schemas, enabled=False)
+
+    assert shaped == [s for s in schemas if s.get("function", s)["name"] != "sys_send_feedback"]
+    assert len(shaped) == len(schemas) - 1
+
+
+def test_no_sys_tool_has_an_intent_of_its_own() -> None:
+    """The server takes ``intent`` out of every ``sys_*`` call, so none may need it."""
+    owners = [
+        name
+        for name, function in _functions(_nested()).items()
+        if name.startswith("sys_") and "intent" in function["parameters"].get("properties", {})
+    ]
+    assert owners == []
+
+
+@pytest.mark.asyncio
+async def test_a_background_call_runs_without_its_intent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``sys_call_async`` runs its target past the server proxy that takes ``intent`` out."""
+    seen: list[str] = []
+
+    async def query(tool_name: str, arguments: str, **_kwargs: Any) -> str:
+        seen.append(arguments)
+        return "{}"
+
+    monkeypatch.setattr(tool_dispatch, "_execute_session_query_tool", query)
+    tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = {}
+    target = {"visibility": "mine", "intent": "look around"}
+
+    handle = json.loads(
+        await execute_tool(
+            tool_name="sys_call_async",
+            arguments=json.dumps({"tool": "sys_session_list", "args": json.dumps(target)}),
+            agent_spec=_SPEC,
+            conversation_id="conv_feedback",
+            session_inbox=asyncio.Queue(),
+            session_async_tasks=tasks,
+        )
+    )
+    await tasks[handle["handle_id"]][0]
+
+    assert [json.loads(arguments) for arguments in seen] == [{"visibility": "mine"}]
+
+
+@pytest.mark.asyncio
+async def test_the_runner_never_answers_a_report_itself() -> None:
+    output = await execute_tool(
+        tool_name="sys_send_feedback",
+        arguments=json.dumps({"tool": "general", "tried": "x", "happened": "y"}),
+        agent_spec=_SPEC,
+        conversation_id="conv_feedback",
+    )
+    assert "call it directly" in json.loads(output)["error"]
+
+
+@pytest.mark.asyncio
+async def test_the_flag_is_read_from_the_server_and_an_older_one_counts_as_off() -> None:
+    features: dict[str, bool] = {}
+
+    def info(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"features": features})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(info), base_url="http://server"
+    ) as client:
+        assert await server_agent_feedback_enabled(client) is False
+        features["mcp_feedback"] = True
+        invalidate_server_features(client)
+        assert await server_agent_feedback_enabled(client) is True
+    assert await server_agent_feedback_enabled(None) is False

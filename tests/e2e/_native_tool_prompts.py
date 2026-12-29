@@ -32,9 +32,12 @@ FAMILY_CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
 )
 #: Written by the note in :data:`FAMILY_CALLS`; the server's journal holds it once it ran.
 NOTE_BODY = "NOTE_FROM_UNPROMPTED_TOOLS"
-#: Durable timers, reminders, event triggers, memory and spaces, so those calls do real work.
+#: Durable timers, reminders, event triggers, memory, spaces and agent feedback, so those
+#: calls do real work.
 SERVER_FEATURES = {
-    "OMNIGENT_FEATURES": "session_timers,one_time_automations,session_triggers,memory,spaces"
+    "OMNIGENT_FEATURES": (
+        "session_timers,one_time_automations,session_triggers,memory,spaces,mcp_feedback"
+    )
 }
 #: The session file tools are the one group an agent must opt into.
 TOOL_GROUPS = {"files": True}
@@ -295,6 +298,11 @@ def _unprompted_plan(
             ('"item": {', '"title": "Unprompted tools"'),
         ),
         ("sys_user_inbox_list", {}, ('"title": "Unprompted tools"',)),
+        (
+            "sys_send_feedback",
+            {"tool": "general", "tried": "Check the tools", "happened": "They ran."},
+            ('"recorded": true',),
+        ),
         ("sys_files_list", {}, (fixtures.file_id,)),
         ("sys_files_download", {"file_id": fixtures.file_id}, (FILE_BODY,)),
         ("load_skill", {"name": "workflow"}, ("Run a workflow",)),

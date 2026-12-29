@@ -159,11 +159,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.MCP_FEEDBACK,
         description=(
             "Record failed and unconfirmed /mcp tool calls and agent feedback locally, "
-            "and deliver a weekly digest of the top issues"
+            "let in-session agents report friction with sys_send_feedback, and deliver a "
+            "weekly digest of the top issues"
         ),
         owner="server",
         review_by_release="0.34.0",
-        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
