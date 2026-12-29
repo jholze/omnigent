@@ -26,11 +26,14 @@ defaults:
 jobs:
   gate:
     if: >-
-      github.event_name == 'push'
-      || (
-        github.event_name == 'pull_request'
-        && contains(github.event.pull_request.labels.*.name, 'ui-preview')
-        && github.event.pull_request.draft == false
+      github.repository == 'omnigent-ai/omnigent'
+      && (
+        github.event_name == 'push'
+        || (
+          github.event_name == 'pull_request'
+          && contains(github.event.pull_request.labels.*.name, 'ui-preview')
+          && github.event.pull_request.draft == false
+        )
       )
     permissions:
       contents: read
@@ -38,6 +41,7 @@ jobs:
     uses: ./.github/workflows/security-gate.yml
 
   build:
+    if: github.repository == 'omnigent-ai/omnigent'
     needs: gate
     runs-on: ubuntu-24.04
     permissions:
