@@ -53,10 +53,11 @@ and hand several page comments to an agent as one batch. Today:
      local server's pidfile, live daemon records) and of local runner listeners.
      Main checks this before the dialog and again on each agent navigation.
    - The app has no source for runner ports today. In slice 1, local runners
-     record their listener port in the local data directory and main reads it
-     there itself, never through the renderer. The port of an older runner stays
-     unknown and cannot be refused; that listener serves only token-gated
-     WebSocket routes (`omnigent/runner/direct_attach.py`).
+     record their listener port and process ID in the local data directory. Main
+     reads the records itself, never through the renderer, and ignores those of
+     dead processes. The port of an older runner, or of one with another data
+     directory, stays unknown and cannot be refused; that listener serves only
+     token-gated WebSocket routes (`omnigent/runner/direct_attach.py`).
 3. **Narrow upstream `hostIsThisMachine` (decision A).** Without the flag, agents
    in local-machine sessions are blocked from localhost again. This diverges from
    upstream and is accepted; isolation is kept in small modules (`reviewMode.js`)
@@ -69,12 +70,14 @@ and hand several page comments to an agent as one batch. Today:
    replace the flag nor widen the bound origin.
    - IDs are compared without the `host_` prefix, dashes and case, which is at
      least as loose as both grant stores.
-   - A machine without a host ID hosts no sessions, so grants apply as today. If
-     the config file exists but cannot be read, main ignores the grants.
+   - The host IDs in live daemon records count as this machine's too, because
+     `OMNIGENT_HOST_ID` can override the config file.
+   - If neither source has an ID, grants apply as today. If the config file
+     exists but cannot be read, main ignores the grants.
 4. **Clearing.** The flag clears on review-off, host switch, window close, app
    restart and an 8 h TTL. Every view of the conversation in that window that
-   shows the bound origin is revoked to `about:blank`, whoever opened it, except
-   views with a human context (decision 6).
+   shows the bound origin, also in a subframe, is revoked to `about:blank`,
+   whoever opened it, except views with a human context (decision 6).
 5. **Reuse the comments store.** Page comments use a new discriminated
    `PageReviewAnchor` (`kind: "page"`, `batch_id`, route with sensitive query
    values redacted, viewport/DPR/preset, element, build SHA or `unknown`,
@@ -98,22 +101,27 @@ and hand several page comments to an agent as one batch. Today:
      address bar, backed by a recent native key or mouse press in the app window
      that main observed itself and that is not agent input. One press allows one
      navigation. The renderer's word alone never suffices.
-   - The context has two parts that end separately: wider requests and the read
-     lock. Requests keep today's loopback access of local sessions until a
-     main-frame navigation away from loopback or by an agent starts; from then on
-     the agent policy applies.
-   - The read lock refuses every agent tool except opening a URL, also on the
-     bound origin; back, forward and reload are refused too. `withAgentView` and
-     the history actions check it. It ends only when another document has
-     replaced the human's: a navigation can start and still leave the old page in
-     place (blocked redirect, 204, download, slow load). Main then clears the
+   - The context has two parts: wider requests (today's loopback access of local
+     sessions) and a read lock against agents. The lock never ends before the
+     wider requests do.
+   - Navigations from loopback to loopback and reloads, by the human or the page,
+     keep both parts and the history. When a main-frame navigation away from
+     loopback or by an agent starts, the wider requests end and the agent policy
+     applies.
+   - The lock ends only when a new main-frame document that was loaded under the
+     agent policy, or the awaited `about:blank` below, has committed. Starting a
+     navigation is not enough, because it can leave the old page in place (blocked
+     redirect, 204, download, slow load). When the lock ends, main clears the
      view's history, so no history step can restore the human's document.
+   - The lock refuses every agent tool except opening a URL and closing the tab,
+     also on the bound origin; back, forward and reload are refused too.
+     `withAgentView` and the history actions check it.
    - An agent navigation is checked first; if it is refused, nothing changes.
      Otherwise main loads `about:blank` and waits for it, as `revokeAgentView`
-     does, then releases the lock and loads the URL under the agent policy, even
-     if it is the same URL. If blanking fails, the navigation fails and the lock
-     stays.
-   - Slice 2 tests a blocked redirect, a 204, a slow load and agent history.
+     does, and then loads the URL under the agent policy, even if it is the same
+     URL. If blanking fails, the navigation fails and the lock stays.
+   - Slice 2 tests an internal link, a page reload, a blocked redirect, a 204, a
+     slow load and agent history.
    - Chat and file links, restored tabs and everything else stay under the agent
      policy: an agent can write a link, so a click on it proves no intent.
 
