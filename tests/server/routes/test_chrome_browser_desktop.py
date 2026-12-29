@@ -718,6 +718,7 @@ async def test_with_chrome_browser_off_a_stamp_is_ignored_with_no_extra_sql(
 # ── owner-private sessions only ──────────────────────────────────
 
 
+@pytest.mark.usefixtures("_keep_action_claimable")
 @pytest.mark.parametrize(
     ("grants", "eligible"),
     [

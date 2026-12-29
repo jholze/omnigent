@@ -11,7 +11,7 @@ from typing import Any
 from unittest import mock
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.host.frames import HostHelloFrame
+from omnigent.host.frames import HostHelloFrame, HostImportLocalSessionFrame, decode_host_frame
 from omnigent.server.host_registry import HostRegistry, WebSocketLike
 from omnigent.server.routes import _host_launch
 from omnigent.server.routes import imports as imports_module
@@ -185,17 +185,29 @@ class HostLivenessTest(ImportPatchTestCase):
             app = imports_app(
                 store, host_registry=pair.registry, host=host_record(name="studio-mac")
             )
+            loop = asyncio.get_running_loop()
             imported_one = asyncio.Event()
             disconnected_at: list[float] = []
 
             def on_append(_conversation_id: str, _items: list[Any]) -> None:
-                if not imported_one.is_set():
-                    imported_one.set()
+                if not disconnected_at:
                     disconnected_at.append(time.monotonic())
                     pair.registry.deregister(HOST_ID, workspace_id=0, conn=pair.conn)
+                    loop.call_soon_threadsafe(imported_one.set)
 
             store.on_append = on_append
-            with patch_local_sessions(sessions, load_delay_s=0.05):
+            send = pair.host_ws.send
+
+            async def send_until_disconnect(text: str) -> None:
+                await send(text)
+                if isinstance(decode_host_frame(text), HostImportLocalSessionFrame):
+                    # Do not let the host finish the batch before the first append disconnects it.
+                    await imported_one.wait()
+
+            with (
+                mock.patch.object(pair.host_ws, "send", send_until_disconnect),
+                patch_local_sessions(sessions),
+            ):
                 async with pair:
                     events = await _stream(app)
             # Ends right away, not after the 60 s per-frame timeout.
