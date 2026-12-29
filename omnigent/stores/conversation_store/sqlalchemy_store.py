@@ -266,6 +266,19 @@ _BUSY_LIVE_STATUS = (
 )
 
 
+def _orphaned_turn_conditions(stale_before: int) -> tuple[ColumnElement[bool], ...]:
+    """Match a stored in-flight turn whose bound runner was last seen before *stale_before*."""
+    return (
+        SqlConversationMetadata.workspace_id == current_workspace_id(),
+        SqlConversationMetadata.runner_id.is_not(None),
+        SqlConversationMetadata.live_status.in_(_BUSY_LIVE_STATUS),
+        or_(
+            SqlConversationMetadata.runner_last_seen.is_(None),
+            SqlConversationMetadata.runner_last_seen < stale_before,
+        ),
+    )
+
+
 def _apply_bind_labels(
     session: Session,
     conversation_id: str,
@@ -7852,19 +7865,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 session.execute(
                     update(SqlConversationMetadata)
                     .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
                         SqlConversationMetadata.id == conversation_id,
-                        SqlConversationMetadata.runner_id.is_not(None),
-                        SqlConversationMetadata.live_status.in_(
-                            [
-                                encode_session_live_status("running"),
-                                encode_session_live_status("waiting"),
-                            ]
-                        ),
-                        or_(
-                            SqlConversationMetadata.runner_last_seen.is_(None),
-                            SqlConversationMetadata.runner_last_seen < stale_before,
-                        ),
+                        *_orphaned_turn_conditions(stale_before),
                     )
                     .values(live_status=encode_session_live_status("idle"))
                 ),
@@ -7877,6 +7879,20 @@ class SqlAlchemyConversationStore(ConversationStore):
         if settled:
             self._clear_stuck_tool_call_labels(conversation_id)
         return settled
+
+    def list_orphaned_session_ids(self, stale_before: int, *, limit: int = 1000) -> list[str]:
+        """List the top-level sessions whose stored turn outlived its runner, in id order."""
+        statement = (
+            select(SqlConversationMetadata.id)
+            .where(
+                SqlConversationMetadata.kind == encode_conversation_kind("default"),
+                *_orphaned_turn_conditions(stale_before),
+            )
+            .order_by(SqlConversationMetadata.id)
+            .limit(limit)
+        )
+        with self._session("list_orphaned_session_ids") as session:
+            return list(session.scalars(statement))
 
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:
         """

@@ -433,6 +433,12 @@ session is already failed (the runner-offline sweep does this) does not
 emit a second event. After the session is `running` again, the next
 `failed` is a new episode and is delivered.
 
+A turn can also lose its runner while the server is down, for example when the
+machine restarts. The server reports such a turn as `runner_disconnected` about
+95 seconds after it starts, once runners had time to reconnect. If the session's
+host is still offline, the report waits until the host is back, up to 72 hours.
+The session itself then reads `idle`, and the Inbox offers to resume it.
+
 ```json
 {
   "event_id": "dddddddddddddddddddddddddddddddd",

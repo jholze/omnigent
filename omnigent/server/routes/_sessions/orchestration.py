@@ -432,6 +432,7 @@ from omnigent.server.routes._sessions.helpers import (
     _query_host_runner_status,
     _read_state_entry,
     _record_daily_cost,
+    _record_manager_webhook_status,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
     _relay_persist,
@@ -553,6 +554,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
@@ -11901,6 +11903,21 @@ async def _host_row_offline(
     )
 
 
+# Open leases for runners to reconnect to a server that just started.
+_startup_reconnect_leases = 0
+
+
+@contextlib.contextmanager
+def hold_orphan_settlement() -> Iterator[None]:
+    """Keep reads from settling a turn whose runner may still reconnect after a start."""
+    global _startup_reconnect_leases
+    _startup_reconnect_leases += 1
+    try:
+        yield
+    finally:
+        _startup_reconnect_leases -= 1
+
+
 async def _settle_orphaned_running_rows(
     convs: Sequence[Conversation],
     *,
@@ -11910,7 +11927,7 @@ async def _settle_orphaned_running_rows(
     may_settle: Callable[[Conversation], bool],
     host_session_recoverer: HostSessionRecoverer | None = None,
     request: Request | None = None,
-) -> None:
+) -> list[str]:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
 
@@ -11924,9 +11941,10 @@ async def _settle_orphaned_running_rows(
     :param liveness_lookup: Bulk runner/host liveness lookup; ``None`` skips.
     :param host_store: Host registrations, for the sleeping-host hold.
     :param may_settle: Whether the caller may settle a row, e.g. owners only.
+    :returns: Ids left running because their offline host may still resume them.
     """
-    if liveness_lookup is None:
-        return
+    if liveness_lookup is None or _startup_reconnect_leases:
+        return []
     suspects = [
         conv
         for conv in convs
@@ -11949,7 +11967,8 @@ async def _settle_orphaned_running_rows(
                 changeable.append(conv)
         suspects = changeable
     if not suspects:
-        return
+        return []
+    held: list[str] = []
     liveness = await asyncio.to_thread(liveness_lookup, [conv.id for conv in suspects])
     offline_hosts: dict[str, bool | None] = {}
     now = int(time.time())
@@ -11973,13 +11992,66 @@ async def _settle_orphaned_running_rows(
                     host_store, host_id, updated_since=hold_stale_before
                 )
             if offline_hosts[host_id] is not False:
+                held.append(conv.id)
                 continue
-        await asyncio.to_thread(
+        settled = await asyncio.to_thread(
             reconcile_orphaned_running_status,
             conv.id,
             conversation_store,
             now - RUNNER_LIVENESS_TTL_S,
             host_session_recoverer=host_session_recoverer,
+        )
+        if settled:
+            await _report_orphaned_turn(conv, conversation_store, host_session_recoverer)
+    return held
+
+
+async def _report_orphaned_turn(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    host_session_recoverer: HostSessionRecoverer | None,
+) -> None:
+    """
+    Report a turn that ended with its runner while no server was watching.
+
+    Settling only moves the row to ``idle``, which reads like a finished turn. The
+    caller won the store's conditional transition, so each lost turn is reported once.
+    A turn that host recovery resumes, or that a native parent drives, isn't lost.
+
+    :param conv: The session as it read before it was settled.
+    """
+    if _owned_by_parent_runtime(conv):
+        return
+    if host_session_recoverer is not None and await asyncio.to_thread(
+        host_session_recoverer.enabled, conv.host_id
+    ):
+        recovery = await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
+        if _host_recovery_owns_turn(recovery, conv):
+            return
+    _logger.warning(
+        "Session %s lost its turn with runner %s while no server was watching",
+        conv.id,
+        conv.runner_id,
+        extra=debug_event("orphaned_turn_lost", session_id=conv.id, runner_id=conv.runner_id),
+    )
+    _record_manager_webhook_status(
+        conv.id,
+        "failed",
+        response_id=None,
+        error=_RUNNER_DISCONNECT_ERROR,
+        background_task_count=None,
+        previous_status=conv.live_status,
+    )
+    session_triggers.notify("turn.failed", conv.id)
+    try:
+        await asyncio.to_thread(
+            conversation_store.set_labels,
+            conv.id,
+            {RUN_INTERRUPTED_AT_LABEL_KEY: str(int(time.time()))},
+        )
+    except Exception:  # noqa: BLE001 — the marker must not fail the read that settled the row
+        _logger.exception(
+            "Failed to mark the lost turn of %s", conv.id, extra={"session_id": conv.id}
         )
 
 

@@ -3427,6 +3427,18 @@ def create_app(
 
         install_label_writer(_write_stall_label)
         start_stall_watchdog()
+        from omnigent.server.orphaned_turn_sweep import sweep_orphaned_turns
+
+        orphaned_turn_sweep = asyncio.create_task(
+            sweep_orphaned_turns(
+                conversation_store=conversation_store,
+                liveness_lookup=_bulk_session_liveness,
+                host_store=host_store,
+                host_registry=host_registry,
+                host_session_recoverer=host_session_recoverer,
+            ),
+            name="orphaned-turn-sweep",
+        )
         webhook_dispatcher_task: asyncio.Task[None] | None = None
         if lifecycle_store is not None:
             from omnigent.server.manager_webhook_dispatcher import start_dispatcher
@@ -3788,6 +3800,9 @@ def create_app(
             from omnigent.server.stall_watchdog import stop_stall_watchdog
 
             await stop_stall_watchdog()
+            orphaned_turn_sweep.cancel()
+            with suppress(asyncio.CancelledError):
+                await orphaned_turn_sweep
             if webhook_dispatcher_task is not None:
                 from omnigent.server.manager_webhook_dispatcher import cancel_dispatcher
 

@@ -2617,6 +2617,24 @@ class ConversationStore(ABC):
         """
         ...
 
+    def list_orphaned_session_ids(
+        self,
+        stale_before: int,  # noqa: ARG002
+        *,
+        limit: int = 1000,  # noqa: ARG002
+    ) -> list[str]:
+        """
+        List top-level sessions :meth:`settle_orphaned_live_status` would settle, in id order.
+
+        Sub-agents are left out: relaunching their parent restores the ones still
+        stored as running.
+
+        :param stale_before: Runner stamps at or after this epoch are fresh.
+        :param limit: Maximum ids to return.
+        :returns: Matching ids; empty for a store without this lookup.
+        """
+        return []
+
     @abstractmethod
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:
         """
