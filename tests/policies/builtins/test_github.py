@@ -1322,6 +1322,7 @@ def test_ac_ap1_03_unparseable_allow_removes_card_for_hidden_writes(command: str
         "git -C $(git rev-parse --show-toplevel) status",
         "git -C `git rev-parse --show-toplevel` log --merges",
         "git --git-dir=$(git rev-parse --git-dir) diff --stat",
+        "git -C $(cd $(dirname $(git rev-parse --git-common-dir)) && pwd) log -1",
     ],
 )
 def test_ac_ap1_01_ux_agents_run_benign_unparseable_commands(
@@ -1346,7 +1347,10 @@ def test_ac_ap1_03_ux_agents_deny_hidden_writes(agent: str, guard: str, form: st
         "git -C `git rev-parse --show-toplevel` merge feature",
         "git --git-dir=$(git rev-parse --git-dir) merge feature",
         "git -C $(dirname $(git rev-parse --git-dir)) merge feature",
+        "git -C $(cd $(dirname $(git rev-parse --git-common-dir)) && pwd) merge feature",
+        "git -C $(git worktree list | sed 's/ (.*//' | head -1) merge feature",
         "$(which git) merge feature",
+        "`which git` merge feature",
         "gh -R octo/hello pr merge 1",
         "gh pr -R octo/hello merge 1",
         "gh api repos/octo/hello/pulls -X POST",

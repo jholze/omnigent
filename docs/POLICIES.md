@@ -393,7 +393,7 @@ determine their boundaries, including commands surrounding a comment. Unsupporte
 syntax adds an ASK decision by default; the action is configurable via
 `unparseable_action` (default `ask`). DENY takes precedence over ASK, which
 takes precedence over ALLOW. Substitutions inside double quotes
-also require approval, as do ANSI-C (`$'...'`) and locale-specific (`$"..."`)
+are handled the same way, as are ANSI-C (`$'...'`) and locale-specific (`$"..."`)
 quoting. Ordinary single-quoted or escaped literal delimiters remain arguments.
 
 | Parameter | Type | Default | Description |
