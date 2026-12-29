@@ -88,7 +88,6 @@ async def resolve_project_session_create(
     factory: FactoryRuntime | None = None,
     source_session_id: str | None = None,
     from_agent: bool = False,
-    conversation_store: ConversationStore | None = None,
 ) -> ProjectCreateResolution:
     """Apply opt-in project defaults before any create-side validation.
 
@@ -105,28 +104,14 @@ async def resolve_project_session_create(
     identity's session for) and *from_agent* (whether a runner sent the request)
     decide which identities it may start.
 
-    With *conversation_store*, a child create without ``project_id`` (omitted or
-    ``null``) is filed in its parent's project. ``""`` files it in no project.
+    ``""`` names no project. A child create without one is filed later, by
+    :func:`project_id_from_parent`, once its parent is authorized.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
     if not project_id:
         _require_agent_id(body)
-        inherited = (
-            await _inherited_project(
-                body=body,
-                user_id=user_id,
-                project_store=project_store,
-                conversation_store=conversation_store,
-            )
-            if project_id is None
-            else None
-        )
-        return ProjectCreateResolution(
-            body=body,
-            project_id=inherited.id if inherited is not None else None,
-            project=inherited,
-        )
+        return ProjectCreateResolution(body=body)
     if project_store is None:
         raise OmnigentError(
             "Project not found",
@@ -241,25 +226,32 @@ def _require_agent_id(body: Any) -> None:
         raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
 
 
-async def _inherited_project(
+async def project_id_from_parent(
+    request: Any,
     *,
-    body: Any,
+    requested: str | None,
+    parent: Conversation,
     user_id: str | None,
     project_store: ProjectStore | None,
-    conversation_store: ConversationStore | None,
-) -> Project | None:
-    """The parent's project for a child create, or ``None`` when there is none.
+) -> str | None:
+    """Where to file a child create that names no project, for an authorized *parent*.
 
-    Only the filing is inherited, not the project's launch defaults. A parent
-    project the caller cannot see (a shared parent's) leaves the child unfiled.
+    Only the filing carries over, not the project's launch defaults. With agent
+    scope on, the child stays unfiled and follows its parent's filing. A parent
+    project the caller cannot see also leaves it unfiled.
+
+    :param requested: ``None`` to inherit, or ``""`` for no project.
+    :raises OmnigentError: When a scoped agent account may not create there.
     """
-    parent_session_id = getattr(body, "parent_session_id", None)
-    if not parent_session_id or conversation_store is None or project_store is None:
+    from omnigent.server.agent_project_scope import require_project_in_scope
+    from omnigent.server.agent_session_scope import agent_scope_enabled
+
+    parent_project_id = parent.project_id if requested is None else None
+    require_project_in_scope(parent_project_id)
+    if parent_project_id is None or project_store is None or agent_scope_enabled(request):
         return None
-    parent = await asyncio.to_thread(conversation_store.get_conversation, parent_session_id)
-    if parent is None or not parent.project_id:
-        return None
-    return await asyncio.to_thread(project_store.get, parent.project_id, user_id=user_id)
+    project = await asyncio.to_thread(project_store.get, parent_project_id, user_id=user_id)
+    return project.id if project is not None else None
 
 
 async def authorize_role_continuation(

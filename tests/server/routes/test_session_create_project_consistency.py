@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from pydantic.version import version_short
+from starlette.requests import Request
 
 from omnigent.db.utils import builtin_agent_id
 from omnigent.errors import OmnigentError
@@ -20,6 +21,7 @@ from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._session_create_validation import (
+    project_id_from_parent,
     resolve_project_session_create,
 )
 from omnigent.server.routes.sessions import routes_core
@@ -899,18 +901,26 @@ def _parent_project_store(db_uri: str) -> tuple[SqlAlchemyProjectStore, str, str
     return project_store, parent_project.id, other_project.id
 
 
-async def test_ac_114a_resolver_inherits_the_parent_project_when_omitted(db_uri: str) -> None:
+@pytest.mark.parametrize("caller", [ALICE, BOB], ids=["owner", "shared-parent"])
+async def test_ac_114a_resolver_inherits_the_parent_project_when_omitted(
+    project_create_app: FastAPI, db_uri: str, caller: str
+) -> None:
+    """A caller who cannot see the parent's project gets an unfiled child."""
     project_store, parent_project, _ = _parent_project_store(db_uri)
-    parent_id = _filed_parent(db_uri, parent_project)
+    parent = SqlAlchemyConversationStore(db_uri).get_conversation(
+        _filed_parent(db_uri, parent_project)
+    )
+    assert parent is not None
 
-    resolved = await resolve_project_session_create(
-        body=ProjectSessionCreateRequest(agent_id=CUSTOM_AGENT_ID, parent_session_id=parent_id),
-        user_id=ALICE,
+    resolved = await project_id_from_parent(
+        Request({"type": "http", "app": project_create_app, "headers": []}),
+        requested=None,
+        parent=parent,
+        user_id=caller,
         project_store=project_store,
-        conversation_store=SqlAlchemyConversationStore(db_uri),
     )
 
-    assert resolved.project_id == parent_project
+    assert resolved == (parent_project if caller == ALICE else None)
 
 
 async def test_ac_114b_resolver_explicit_project_wins_over_the_parent(db_uri: str) -> None:
@@ -923,7 +933,6 @@ async def test_ac_114b_resolver_explicit_project_wins_over_the_parent(db_uri: st
         ),
         user_id=ALICE,
         project_store=project_store,
-        conversation_store=SqlAlchemyConversationStore(db_uri),
     )
 
     assert resolved.project_id == other_project
@@ -941,7 +950,6 @@ async def test_ac_114c_resolver_empty_project_means_none_and_skips_inheritance(
         ),
         user_id=ALICE,
         project_store=project_store,
-        conversation_store=SqlAlchemyConversationStore(db_uri),
     )
 
     assert resolved.project_id is None

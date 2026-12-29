@@ -179,8 +179,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_project_scope import require_project_in_scope
-from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
+from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -16454,6 +16453,7 @@ async def _create_session_from_existing_agent(
     from omnigent.server.routes._session_create_validation import (
         IdentitySessionTaken,
         authorize_role_continuation,
+        project_id_from_parent,
         resolve_project_session_create,
         server_sandbox_providers,
     )
@@ -16533,8 +16533,6 @@ async def _create_session_from_existing_agent(
             # Only the start route's caller: an agent creating sessions itself is refused.
             source_session_id=identity_source_session_id,
             from_agent=request_from_agent(request),
-            # With agent scope on, children stay unfiled and follow their parent's filing.
-            conversation_store=None if agent_scope_enabled(request) else conversation_store,
         )
     else:
         from omnigent.server.routes._session_create_validation import ProjectCreateResolution
@@ -16590,8 +16588,6 @@ async def _create_session_from_existing_agent(
         if source_project is not None:
             project_id = created_by_project_id
             launch_project = source_project
-    # An inherited project is known only now; check it before any row exists.
-    require_project_in_scope(project_id)
     creation_metadata(
         parent_session_id=body.parent_session_id,
         host_type=body.host_type,
@@ -16747,6 +16743,14 @@ async def _create_session_from_existing_agent(
         if body.parent_session_id is not None
         else None
     )
+    if _parent_for_routing is not None and not body.project_id:
+        project_id = await project_id_from_parent(
+            request,
+            requested=body.project_id,
+            parent=_parent_for_routing,
+            user_id=user_id,
+            project_store=project_store,
+        )
     parent_runner_id = (
         await _inheritable_parent_runner_id(
             _parent_for_routing,
