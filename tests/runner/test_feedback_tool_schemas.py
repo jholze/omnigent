@@ -84,8 +84,15 @@ def test_no_sys_tool_has_an_intent_of_its_own() -> None:
 
 @pytest.mark.asyncio
 async def test_a_background_call_runs_without_its_intent(monkeypatch: pytest.MonkeyPatch) -> None:
-    """``sys_call_async`` runs its target past the server proxy that takes ``intent`` out."""
+    """Neither the policy check nor the target of ``sys_call_async`` sees an ``intent``."""
     seen: list[str] = []
+    checked: list[dict[str, Any]] = []
+
+    def server(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/policies/evaluate"):
+            checked.append(json.loads(request.content)["event"]["data"]["arguments"])
+            return httpx.Response(200, json={"result": "POLICY_ACTION_ALLOW"})
+        return httpx.Response(404, json={})
 
     async def query(tool_name: str, arguments: str, **_kwargs: Any) -> str:
         seen.append(arguments)
@@ -95,18 +102,22 @@ async def test_a_background_call_runs_without_its_intent(monkeypatch: pytest.Mon
     tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = {}
     target = {"visibility": "mine", "intent": "look around"}
 
-    handle = json.loads(
-        await execute_tool(
-            tool_name="sys_call_async",
-            arguments=json.dumps({"tool": "sys_session_list", "args": json.dumps(target)}),
-            agent_spec=_SPEC,
-            conversation_id="conv_feedback",
-            session_inbox=asyncio.Queue(),
-            session_async_tasks=tasks,
+    transport = httpx.MockTransport(server)
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        handle = json.loads(
+            await execute_tool(
+                tool_name="sys_call_async",
+                arguments=json.dumps({"tool": "sys_session_list", "args": json.dumps(target)}),
+                server_client=client,
+                agent_spec=_SPEC,
+                conversation_id="conv_feedback",
+                session_inbox=asyncio.Queue(),
+                session_async_tasks=tasks,
+            )
         )
-    )
-    await tasks[handle["handle_id"]][0]
+        await tasks[handle["handle_id"]][0]
 
+    assert checked == [{"visibility": "mine"}]
     assert [json.loads(arguments) for arguments in seen] == [{"visibility": "mine"}]
 
 

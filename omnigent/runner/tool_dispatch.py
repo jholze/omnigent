@@ -1290,6 +1290,11 @@ def builtin_sys_tool_names() -> frozenset[str]:
     return frozenset(name for name in _ALL_LOCAL_TOOLS if name.startswith("sys_"))
 
 
+def _has_feedback_intent(tool_name: str, args: _JsonObject) -> bool:
+    """Whether *args* carry the feedback ``intent``, which no ``sys_*`` tool or policy sees."""
+    return INTENT_ARG in args and tool_name in builtin_sys_tool_names()
+
+
 # Granted tool names per live AgentSpec, effective harness, and routing answer,
 # keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
 # guards against id reuse after the spec is garbage-collected. The routing answer
@@ -9498,8 +9503,8 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
-    # The server takes it out too, but a sys_call_async target runs without that proxy.
-    if mcp_manager is None and INTENT_ARG in args and tool_name in builtin_sys_tool_names():
+    # The server takes it out too, but one that was rolled back does not.
+    if mcp_manager is None and _has_feedback_intent(tool_name, args):
         args = {key: value for key, value in args.items() if key != INTENT_ARG}
         arguments = json.dumps(args)
     if tool_name == FACTORY_IMAGE_UPLOAD_TOOL:
@@ -11783,6 +11788,10 @@ def _spawn_async_tool(
         refusal = _ungranted_tool_reason(target_tool, agent_spec, effective_harness)
         if refusal is not None:
             return f"Error: sys_call_async refused: {refusal}"
+        # The server's proxy saw only this call, not its target's arguments.
+        parsed, _error = parse_json_object_arguments(target_args)
+        if parsed is not None and _has_feedback_intent(target_tool, parsed):
+            target_args = json.dumps({k: v for k, v in parsed.items() if k != INTENT_ARG})
 
     handle_id = f"handle_{uuid.uuid4().hex[:12]}"
     cancel_event = asyncio.Event()
