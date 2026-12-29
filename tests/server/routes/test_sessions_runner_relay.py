@@ -402,6 +402,47 @@ async def test_runner_relay_framing_search_is_linear(
     assert searched_characters <= 2 * len(wire)
 
 
+@pytest.mark.asyncio
+async def test_relay_forwards_deltas_without_status_or_item_work(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A burst of transient deltas needs neither status reads nor item conversion."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions import orchestration
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    # Count the work directly so the budget doesn't depend on machine speed.
+    status_reads = Mock(wraps=orchestration._session_status_cache.get)
+    identity_reads = Mock(wraps=orchestration.input_attributes)
+    conversions = Mock(wraps=orchestration._extract_persistent_item_from_sse)
+    monkeypatch.setattr(orchestration._session_status_cache, "get", status_reads)
+    monkeypatch.setattr(orchestration, "input_attributes", identity_reads)
+    monkeypatch.setattr(orchestration, "_extract_persistent_item_from_sse", conversions)
+    expected = [
+        {"type": "response.reasoning_text.delta", "delta": "start"},
+        {"type": "response.reasoning_summary_text.delta", "delta": "summary"},
+        {"type": "response.function_call_output.delta", "call_id": "tool", "delta": "result"},
+        {"type": "response.output_text.delta", "delta": "answer"},
+        {"type": "response.output_text.delta", "message_id": "msg", "index": 0, "delta": "end"},
+    ]
+    release = asyncio.Event()
+    release.set()
+    # A replayed native chunk must still pass through the stream's deduplication.
+    runner = _ScriptedRunnerClient(release, [*expected, expected[-1]])
+    async with contextlib.aclosing(session_stream.subscribe(session_id, ready_event={})) as live:
+        await anext(live)
+        await orchestration._relay_runner_stream_once(
+            session_id, cast(httpx.AsyncClient, runner), store
+        )
+        session_stream.close(session_id)
+        assert [event async for event in live] == expected
+    assert not store.list_items(session_id).data
+    status_reads.assert_not_called()
+    identity_reads.assert_not_called()
+    conversions.assert_not_called()
+
+
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
 @pytest.mark.asyncio
 async def test_subagent_activity_waits_for_final_idle_after_buffered_turns(
@@ -1146,7 +1187,9 @@ class _RecordingLabelStore:
     def get_runner_liveness(self, conversation_id: str) -> tuple[str | None, int | None] | None:
         return self._runner_liveness.get(conversation_id)
 
-    def get_conversation(self, conversation_id: str) -> Conversation:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation:
         """Return a conversation-shaped object exposing the read fields.
 
         ``.labels`` is read by the recovery guard, ``.live_status`` by the
@@ -2399,7 +2442,7 @@ async def test_relay_survives_a_failed_recovery_read_and_keeps_delivering(
     monkeypatch.setattr(
         store,
         "get_conversation",
-        lambda conversation_id: (_ for _ in ()).throw(RuntimeError("db blip")),
+        lambda conversation_id, *, label_keys=None: (_ for _ in ()).throw(RuntimeError("db blip")),
     )
 
     collector = None
@@ -2656,7 +2699,9 @@ async def test_relay_disconnect_status_after_adoption(
     get_conversation = store.get_conversation
     lookup_attempted = False
 
-    def disconnect_lookup(conversation_id: str) -> Conversation | None:
+    def disconnect_lookup(
+        conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         nonlocal lookup_attempted
         if conversation_id == child.id and not lookup_attempted:
             # Fail only the disconnect read so genuine failures can still fan out.
@@ -2755,7 +2800,9 @@ async def test_relay_adoption_snapshot_lifetime(
     get_conversation = store.get_conversation
     lookup_attempted = False
 
-    def missing_disconnect_lookup(conversation_id: str) -> Conversation | None:
+    def missing_disconnect_lookup(
+        conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         nonlocal lookup_attempted
         if conversation_id == conv.id and not lookup_attempted:
             lookup_attempted = True
@@ -2850,7 +2897,9 @@ async def test_disconnect_uses_status_arriving_during_lookup(
     loop = asyncio.get_running_loop()
     get_conversation = store.get_conversation
 
-    def delayed_get(conversation_id: str) -> Conversation | None:
+    def delayed_get(
+        conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         conv = get_conversation(conversation_id)
         if conversation_id == child.id and not release_read.is_set():
             # Hold the real DB snapshot while a newer lifecycle edge arrives.
@@ -2954,7 +3003,9 @@ async def test_relay_preserves_existing_error_when_live_status_is_unknown(
     fake_runner = _ScriptedThenDropRunnerClient([], gate)
     store = _RecordingLabelStore()
 
-    def unavailable_conversation(conversation_id: str) -> None:
+    def unavailable_conversation(
+        conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> None:
         if not missing_row:
             raise RuntimeError("db blip")
 
@@ -3883,7 +3934,9 @@ async def test_offline_sweep_rereads_cause_on_cold_cache_labels_lag(db_uri: str)
             self._inner = inner
             self._reads = 0
 
-        def get_conversation(self, conversation_id: str) -> Conversation | None:
+        def get_conversation(
+            self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        ) -> Conversation | None:
             self._reads += 1
             real = self._inner.get_conversation(conversation_id)
             if self._reads == 1 and real is not None:
@@ -3947,7 +4000,9 @@ async def test_offline_sweep_preserves_cause_when_reread_is_unavailable(db_uri: 
         def __init__(self, inner: SqlAlchemyConversationStore) -> None:
             self._inner = inner
 
-        def get_conversation(self, conversation_id: str) -> object:
+        def get_conversation(
+            self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+        ) -> object:
             raise RuntimeError("simulated transient read failure")
 
         def __getattr__(self, name: str) -> object:
@@ -4428,7 +4483,7 @@ async def test_relay_relinquishes_a_turn_this_replica_handed_off(
     session_id = "fedcba9876543210fedcba9876543210"
     store = _RecordingLabelStore(live_status="running")
 
-    def unavailable(conversation_id: str) -> Any:
+    def unavailable(conversation_id: str, *, label_keys: tuple[str, ...] | None = None) -> Any:
         raise ConnectionError("live-state backend unavailable")
 
     monkeypatch.setattr(store, "get_runner_liveness", unavailable)
@@ -4550,7 +4605,7 @@ async def test_relay_stays_quiet_when_runner_is_live_on_another_replica(
     store = _RecordingLabelStore(runner_liveness={session_id: (runner_id, now)})
     if conversation_backend_unavailable:
 
-        def unavailable(conversation_id: str) -> Any:
+        def unavailable(conversation_id: str, *, label_keys: tuple[str, ...] | None = None) -> Any:
             raise ConnectionError("conversation backend unavailable")
 
         monkeypatch.setattr(store, "get_conversation", unavailable)

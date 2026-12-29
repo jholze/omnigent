@@ -15,7 +15,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.exc import StatementError
 from starlette.requests import HTTPConnection
@@ -24,6 +24,9 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.util.uuid import InvalidUuidError
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -92,7 +95,7 @@ def out_of_scope(reason: str) -> OmnigentError:
     return OmnigentError("Not allowed for this agent account", code=ErrorCode.OUT_OF_SCOPE)
 
 
-def _store_for(scope: ProjectScope, conversation_store: Any | None) -> Any | None:
+def _store_for(scope: ProjectScope, conversation_store: Any | None) -> ConversationStore | None:
     if conversation_store is not None:
         return conversation_store
     if scope.conversation_store is not None:
@@ -105,18 +108,18 @@ def _store_for(scope: ProjectScope, conversation_store: Any | None) -> Any | Non
         return None
 
 
-def _root_conversation(store: Any, conversation: Any) -> Any | None:
+def _root_conversation(store: ConversationStore, conversation: Any) -> Any | None:
     """Return the top-level session of *conversation*, or ``None`` when missing."""
     if conversation.parent_conversation_id is None:
         return conversation
     root_id = getattr(conversation, "root_conversation_id", None)
     if root_id and root_id != conversation.id:
-        return store.get_conversation(root_id)
+        return store.get_conversation(root_id, label_keys=())
     current = conversation
     for _ in range(_MAX_PARENT_DEPTH):
         if current.parent_conversation_id is None:
             return current
-        current = store.get_conversation(current.parent_conversation_id)
+        current = store.get_conversation(current.parent_conversation_id, label_keys=())
         if current is None:
             return None
     return None

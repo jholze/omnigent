@@ -42,7 +42,7 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.server import mcp_events
 from omnigent.server.agent_account_tokens import consume_mcp_request
-from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider, level_satisfies
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.chat_rate_limit import (
     MCP_TOOL_LIMITS,
@@ -2916,7 +2916,7 @@ async def _require_parent_edit(api: _Api, parent_session_id: str) -> None:
             current = ancestor
             continue
         level = parent.get("permission_level")
-        if isinstance(level, int) and level < LEVEL_EDIT:
+        if isinstance(level, int) and not level_satisfies(level, LEVEL_EDIT):
             raise ToolFailure(
                 f"edit permission is required on parent session {parent_session_id}",
                 code="forbidden",

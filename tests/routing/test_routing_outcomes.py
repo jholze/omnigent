@@ -1315,7 +1315,7 @@ async def test_applied_decision_cost_survives_preview(session_maker, monkeypatch
     session_id = _make_conv_id()
     store = MagicMock()
     store.get_conversation.return_value.session_usage = {"total_cost_usd": 1.25}
-    monkeypatch.setattr(helpers.session_stream, "publish", MagicMock())
+    monkeypatch.setattr("omnigent.runtime.session_stream.publish", MagicMock())
     with workspace_scope(0):
         decision_id = await helpers._emit_server_routing_decision(
             session_id, store, "small", {}, harness="claude-native"

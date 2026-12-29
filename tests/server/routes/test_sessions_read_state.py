@@ -33,7 +33,9 @@ from omnigent.server.routes.sessions import create_sessions_router
 class _ConversationStore:
     """Conversation store stub — unused by the PUT when auth is off."""
 
-    def get_conversation(self, conversation_id: str) -> None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> None:
         """Return ``None`` (no conversation lookups happen without auth)."""
         return
 

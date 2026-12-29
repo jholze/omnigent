@@ -750,12 +750,22 @@ async def test_a_watcher_that_fails_to_start_closes_its_descriptor(
     """With no watcher left, Git is unavailable, and its group is still killed and reaped."""
     _force_watcher(monkeypatch, watcher)
     pids = tmp_path / "pids"
+    # Close the pipes but keep Git alive so kqueue cannot report ESRCH before add_reader.
     root = _fake_git(
         tmp_path,
         monkeypatch,
-        f"sleep 60 </dev/null >/dev/null 2>&1 & echo $! >> {pids}\necho $$ >> {pids}\n",
+        f"exec >/dev/null 2>&1\nsleep 60 & echo $! >> {pids}\necho $$ >> {pids}\nwait\n",
     )
     repository = await _discover(root)
+
+    async def watch_started_git(pid: int) -> None:
+        # A failed watcher gets Git killed at once, so let it record its pids first.
+        async with asyncio.timeout(5):
+            while not pids.exists() or str(pid) not in pids.read_text().split():
+                await asyncio.sleep(0.01)
+        await _WATCHERS[watcher](pid)
+
+    monkeypatch.setattr(runner, "_EXIT_WATCHERS", [watch_started_git])
     if failure == "register":
 
         def refuse(descriptor: int, callback: object) -> None:
@@ -785,6 +795,7 @@ async def test_a_watcher_that_fails_to_start_closes_its_descriptor(
         assert refused.value.problem == GitProblem.UNAVAILABLE
 
     assert _open_descriptors() - before < 5
+    assert len(pids.read_text().split()) == 40
     assert all(queue.closed for queue in queues)
     assert not any(_alive(int(pid), within_s=0.5) for pid in pids.read_text().split())
 

@@ -672,20 +672,21 @@ def _stores(request: Any, chat_store: ChatStore) -> tuple[Any, Any, Any, Any, An
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
+    chat_store_location = chat_store.storage_location
     try:
         conversation_store = get_conversation_store()
     except RuntimeError:
         from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
-        conversation_store = SqlAlchemyConversationStore(chat_store.storage_location)
+        conversation_store = SqlAlchemyConversationStore(chat_store_location)
     agent_store = getattr(request.app.state, "agent_store", None)
     if agent_store is None:
         agent_store = get_agent_store()
     host_store = getattr(request.app.state, "host_store", None)
     if host_store is None:
-        host_store = HostStore(chat_store.storage_location)
-    project_store = SqlAlchemyProjectStore(chat_store.storage_location)
-    permission_store = SqlAlchemyPermissionStore(chat_store.storage_location)
+        host_store = HostStore(chat_store_location)
+    project_store = SqlAlchemyProjectStore(chat_store_location)
+    permission_store = SqlAlchemyPermissionStore(chat_store_location)
     return conversation_store, agent_store, host_store, project_store, permission_store
 
 
@@ -1034,15 +1035,16 @@ async def _maybe_forward_bot_reply(
     ):
         await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
         return
-    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.auth import LEVEL_EDIT, level_satisfies
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
+    chat_store_location = chat_store.storage_location
     level = await asyncio.to_thread(
-        SqlAlchemyPermissionStore(chat_store.storage_location).get_permission_level,
+        SqlAlchemyPermissionStore(chat_store_location).get_permission_level,
         account.owner_id,
         session_id,
     )
-    if not isinstance(level, int) or level < LEVEL_EDIT:
+    if not isinstance(level, int) or not level_satisfies(level, LEVEL_EDIT):
         await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
         return
     owner_name = await asyncio.to_thread(
@@ -1125,8 +1127,9 @@ async def _session_level(chat_store: ChatStore, principal_id: str, session_id: s
     """Effective level of *principal_id* on *session_id*; 0 when none."""
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
+    chat_store_location = chat_store.storage_location
     level = await asyncio.to_thread(
-        SqlAlchemyPermissionStore(chat_store.storage_location).get_permission_level,
+        SqlAlchemyPermissionStore(chat_store_location).get_permission_level,
         principal_id,
         session_id,
     )
@@ -1146,7 +1149,7 @@ async def _forward_reply(
     ``[Bot (Owner)] text`` with the owner's rights. Below EDIT the reply is
     ``not_forwarded``; a failed delivery is ``failed`` so it can be retried.
     """
-    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.auth import LEVEL_EDIT, level_satisfies
 
     account = None
     principal = message.author_id
@@ -1163,7 +1166,7 @@ async def _forward_reply(
         ):
             await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
             return "not_forwarded"
-    if await _session_level(chat_store, principal, session_id) < LEVEL_EDIT:
+    if not level_satisfies(await _session_level(chat_store, principal, session_id), LEVEL_EDIT):
         await asyncio.to_thread(_set_forward_state, chat_store, message.id, "not_forwarded")
         return "not_forwarded"
     name = await asyncio.to_thread(
@@ -1411,7 +1414,8 @@ def _assistant_text(session_id: str) -> str | None:
     except RuntimeError:
         if store is None:
             return None
-        conversation_store = SqlAlchemyConversationStore(store.storage_location)
+        store_location = store.storage_location
+        conversation_store = SqlAlchemyConversationStore(store_location)
     summary_lookup = build_lookups(conversation_store=conversation_store)[1]
     text = summary_lookup(session_id)
     return text if isinstance(text, str) and text else None

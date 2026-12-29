@@ -137,7 +137,9 @@ class _LabelStore:
     def get_runner_liveness(self, conversation_id: str) -> None:
         return None
 
-    def get_conversation(self, conversation_id: str) -> None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> None:
         return None
 
 

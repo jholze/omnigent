@@ -740,7 +740,8 @@ class ProvisioningService(OnboardingService):
         return self._view(caller, account, record, self._guide(project_id))
 
     def _pushes(self) -> bot_push.BotPushStore:
-        store = bot_push.store_for(self._store.storage_location)
+        location_uri = self._store.storage_location
+        store = bot_push.store_for(location_uri)
         if store is None:
             raise OnboardingError("unavailable")
         return store

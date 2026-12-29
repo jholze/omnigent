@@ -61,6 +61,7 @@ def bound_runner(monkeypatch: pytest.MonkeyPatch) -> _StubRunner:
         *,
         conversation: Any = None,
         for_control: bool = False,
+        raise_wrong_replica: bool = False,
     ) -> _StubRunner:
         assert conversation is None or conversation.id == session_id
         return runner

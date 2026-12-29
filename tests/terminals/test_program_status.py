@@ -331,13 +331,18 @@ def test_backed_up_input_reaches_the_child_intact(tmp_path: Path) -> None:
             assert written < len(payload), "input never backed up"
             # The child queries while the relay still holds unsent input, then reads it all.
             resume.touch()
+            # Bound stalls, not the throughput of the PTY under load.
             deadline = time.monotonic() + 10
             while written < len(payload):
                 assert time.monotonic() < deadline, "relay stopped forwarding input"
                 try:
-                    written += os.write(master, payload[written:])
+                    count = os.write(master, payload[written : written + 4096])
                 except BlockingIOError:
                     time.sleep(0.01)
+                    continue
+                if count:
+                    written += count
+                    deadline = time.monotonic() + 10
             output, _ = process.communicate(timeout=10)
             assert process.returncode == 0, output
         data = received.read_bytes()

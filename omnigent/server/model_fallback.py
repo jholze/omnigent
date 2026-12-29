@@ -33,6 +33,8 @@ from omnigent.stores.conversation_store import (
 if TYPE_CHECKING:
     from omnigent.entities.conversation import Conversation
     from omnigent.server.model_availability import ProviderMonitor, Target
+    from omnigent.stores.conversation_store import ConversationStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -563,7 +565,7 @@ class ResumeScheduler:
 
     def __init__(
         self,
-        store: Any,
+        store: ScheduledTaskStore,
         on_created: Callable[[Any], None],
         on_cancelled: Callable[[str], None],
     ) -> None:
@@ -617,7 +619,7 @@ def give_up(conv: Conversation) -> dict[str, str]:
 
 def settle(
     monitor: ProviderMonitor,
-    store: Any,
+    store: ConversationStore,
     conv: Conversation,
     owner: str | None,
     tenant: str,
@@ -668,7 +670,12 @@ def settle(
 
 
 def drop_pending_resume(
-    monitor: ProviderMonitor, store: Any, conv: Conversation, now: float, *, done: bool = False
+    monitor: ProviderMonitor,
+    store: ConversationStore,
+    conv: Conversation,
+    now: float,
+    *,
+    done: bool = False,
 ) -> None:
     """Forget a wait that a new message overtook, or that ended with a finished turn."""
     pending = PendingResume.read(conv.labels)

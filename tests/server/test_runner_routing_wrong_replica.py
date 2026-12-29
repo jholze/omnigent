@@ -47,7 +47,7 @@ class MockConversationStore:
     def __init__(self, *conversations):
         self.rows = {conv.id: conv for conv in conversations}
 
-    def get_conversation(self, session_id):
+    def get_conversation(self, session_id, *, label_keys: tuple[str, ...] | None = None):
         return self.rows.get(session_id)
 
     def get_conversations(self, session_ids):

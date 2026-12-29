@@ -199,7 +199,7 @@ class _Sessions:
     def __init__(self, *sessions) -> None:
         self._sessions = {session.id: session for session in sessions}
 
-    def get_conversation(self, session_id):
+    def get_conversation(self, session_id, *, label_keys: tuple[str, ...] | None = None):
         return self._sessions.get(session_id)
 
 
