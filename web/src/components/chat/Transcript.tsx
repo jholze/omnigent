@@ -554,7 +554,7 @@ function TranscriptImpl({
           className={
             display.hasTasks && !tasksToolbarHost
               ? "mt-2"
-              : "mt-14 md:mt-12 in-data-chat-pane-body-host:mt-2"
+              : "ci-strip-below-header mt-16 md:mt-12 in-data-chat-pane-body-host:mt-2"
           }
         />
       )}

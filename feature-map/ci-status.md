@@ -31,7 +31,7 @@ workflow runs. The tests below fake GitHub and need none of this.
 - Required checks, states, overview and cache: `tests/server/test_ci_status.py`.
 - Flag, access and older hosts: `tests/server/routes/test_ci_status_routes.py`.
 - Views: `web/src/components/ci/CiStatusViews.test.tsx`.
-- Layout in a browser: `tests/e2e_ui/github/test_ci_status.py`.
+- Layout and contrast in a browser: `tests/e2e_ui/github/test_ci_status.py`.
 
 ## Gotchas
 
