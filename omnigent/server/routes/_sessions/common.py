@@ -817,11 +817,6 @@ def _lift_interrupt_fence(session_id: str) -> None:
     _interrupt_fence_runners.pop(session_id, None)
 
 
-# Session -> runner a Stop or interrupt couldn't reach. The user already ended that
-# turn, so losing it isn't reported; the next input clears the entry.
-_undelivered_stop_sessions: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
-
-
 # Markers belong to one runner and expire after teardown plus disconnect grace.
 # Do not evict live markers under load: each one suppresses an expected drop.
 _intentional_stop_sessions: WorkspaceScopedCache[str, str] = WorkspaceScopedCache(
@@ -1499,7 +1494,6 @@ __all__ = [
     "_session_turn_end_notifications",
     "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
-    "_undelivered_stop_sessions",
     "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",

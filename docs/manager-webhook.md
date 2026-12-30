@@ -434,8 +434,9 @@ emit a second event. After the session is `running` again, the next
 `failed` is a new episode and is delivered.
 
 A turn can also lose its runner while the server is down, for example when the
-machine restarts. The server reports such a turn as `runner_disconnected` about
-95 seconds after it starts, once runners had time to reconnect. If the session's
+machine restarts. By default, the next session read reconciles the turn. With
+`OMNIGENT_FEATURES=orphaned_turn_sweep`, the server also checks automatically
+about 95 seconds after startup or enablement and reports `runner_disconnected`. If the session's
 host is still offline, the report waits up to 72 hours for the host, and then
 gives the runner the same time to reconnect. A turn the user stopped is not reported.
 The session itself then reads `idle`, and the Inbox offers to resume it.

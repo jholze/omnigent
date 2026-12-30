@@ -3,7 +3,7 @@
 A running server watches each runner tunnel and fails the turns a lost runner
 interrupted. A server that starts after the runner died never saw that tunnel, so
 the stored ``running`` would stay until somebody opened the session. This sweep runs
-once per start. It repeats only for sessions whose host is offline or just returned,
+once per enablement. It repeats only for sessions whose host is offline or just returned,
 and reads the database again only once such a host is connected.
 """
 
@@ -30,20 +30,39 @@ _logger = logging.getLogger(__name__)
 SWEEP_GRACE_S: float = RUNNER_LIVENESS_TTL_S + 5.0
 
 
+async def _wait_for_stop(stop: asyncio.Event, delay: float) -> bool:
+    """Wake retry and grace waits immediately when the watchdog observes a disable."""
+    try:
+        async with asyncio.timeout(delay):
+            await stop.wait()
+    except TimeoutError:
+        return False
+    return True
+
+
 async def _wait_for_held_host(
-    host_registry: HostRegistry, held_hosts: set[str], deadline: float
+    host_registry: HostRegistry,
+    held_hosts: set[str],
+    deadline: float,
+    stop: asyncio.Event,
+    is_enabled: Callable[[], bool],
 ) -> None:
     """Wait in memory until one of *held_hosts* is connected here, or *deadline*."""
     from omnigent.server.routes._sessions.orchestration import HOST_OFFLINE_RECHECK_S
 
     while (remaining := deadline - time.monotonic()) > 0:
-        await asyncio.sleep(min(HOST_OFFLINE_RECHECK_S, remaining))
-        if any(host_registry.get(host_id) is not None for host_id in held_hosts):
+        if await _wait_for_stop(stop, min(HOST_OFFLINE_RECHECK_S, remaining)):
+            return
+        if not is_enabled() or any(
+            host_registry.get(host_id) is not None for host_id in held_hosts
+        ):
             return
 
 
 async def sweep_orphaned_turns(
     *,
+    is_enabled: Callable[[], bool],
+    stop: asyncio.Event,
     conversation_store: ConversationStore,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]],
     host_store: HostStore | None,
@@ -69,37 +88,60 @@ async def sweep_orphaned_turns(
         hold_orphan_settlement,
     )
 
+    def active() -> bool:
+        return not stop.is_set() and is_enabled()
+
+    if not active():
+        return
     with hold_orphan_settlement():
-        await asyncio.sleep(SWEEP_GRACE_S)
+        if await _wait_for_stop(stop, SWEEP_GRACE_S):
+            return
     # The hold is measured from the host's last update, which precedes this start.
     deadline = time.monotonic() + HOST_OFFLINE_HOLD_S + 2 * SWEEP_GRACE_S
-    while True:
+    while active():
         final_pass = time.monotonic() >= deadline
         try:
-            session_ids = await asyncio.to_thread(
-                conversation_store.list_orphaned_session_ids,
-                int(time.time()) - RUNNER_LIVENESS_TTL_S,
-            )
-            conversations = await asyncio.to_thread(
-                conversation_store.get_conversations, session_ids
-            )
-            held_hosts = await _settle_orphaned_running_rows(
-                list(conversations.values()),
-                conversation_store=conversation_store,
-                liveness_lookup=liveness_lookup,
-                host_store=host_store,
-                host_registry=host_registry,
-                host_session_recoverer=host_session_recoverer,
-                may_settle=lambda _conv: True,
-            )
+            held_hosts: set[str] = set()
+            stale_before = int(time.time()) - RUNNER_LIVENESS_TTL_S
+            after_id = None
+            page_size = 1000
+            while active():
+                session_ids = await asyncio.to_thread(
+                    conversation_store.list_orphaned_session_ids,
+                    stale_before,
+                    after_id=after_id,
+                    limit=page_size,
+                )
+                if not session_ids or not active():
+                    break
+                conversations = await asyncio.to_thread(
+                    conversation_store.get_conversations, session_ids
+                )
+                if not active():
+                    return
+                held_hosts.update(
+                    await _settle_orphaned_running_rows(
+                        list(conversations.values()),
+                        conversation_store=conversation_store,
+                        liveness_lookup=liveness_lookup,
+                        host_store=host_store,
+                        host_registry=host_registry,
+                        host_session_recoverer=host_session_recoverer,
+                        may_settle=lambda _conv: True,
+                        is_enabled=active,
+                    )
+                )
+                if len(session_ids) < page_size:
+                    break
+                after_id = session_ids[-1]
         except Exception:
             # A machine under load can time out a read; the turns are still lost.
             _logger.exception("Orphaned turn sweep failed; trying again")
-            if final_pass:
+            if final_pass or not active():
                 return
-            await asyncio.sleep(HOST_OFFLINE_RECHECK_S)
+            await _wait_for_stop(stop, HOST_OFFLINE_RECHECK_S)
             continue
-        if not held_hosts or final_pass:
+        if not held_hosts or final_pass or not active():
             return
         _logger.info("Orphaned turns wait for %d host(s)", len(held_hosts))
-        await _wait_for_held_host(host_registry, held_hosts, deadline)
+        await _wait_for_held_host(host_registry, held_hosts, deadline, stop, active)

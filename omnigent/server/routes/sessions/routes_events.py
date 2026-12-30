@@ -227,7 +227,6 @@ from omnigent.server.routes._sessions.common import (
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
-    _undelivered_stop_sessions,
     get_server_runner_router,
     set_server_runner_router,
 )
@@ -403,6 +402,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
@@ -3216,7 +3216,12 @@ def register_events_routes(
                 # finalize that turn's display.
                 if not superseded:
                     if conv.runner_id is not None:
-                        _undelivered_stop_sessions[session_id] = conv.runner_id
+                        await asyncio.to_thread(
+                            conversation_store.set_labels,
+                            session_id,
+                            {UNDELIVERED_STOP_RUNNER_LABEL_KEY: conv.runner_id},
+                            require_conversation=True,
+                        )
                     _publish_interrupted(session_id, response_id=stopped_turn_id)
             elif not codex_child and not superseded:
                 # Fence left as is: it was set for this Stop and nothing has lifted it.
@@ -3408,7 +3413,12 @@ def register_events_routes(
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
                 if conv.runner_id is not None:
-                    _undelivered_stop_sessions[session_id] = conv.runner_id
+                    await asyncio.to_thread(
+                        conversation_store.set_labels,
+                        session_id,
+                        {UNDELIVERED_STOP_RUNNER_LABEL_KEY: conv.runner_id},
+                        require_conversation=True,
+                    )
                 if (
                     stop_conn is not None
                     and stop_conn.runner_id is not None
@@ -4713,7 +4723,14 @@ def register_events_routes(
                 # The source's runner has never initialized this side chat.
                 _runner_needs_session_init = True
         # New work after a Stop is no longer covered by it.
-        _undelivered_stop_sessions.pop(session_id, None)
+        if stopped_runner := conv.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY):
+            await asyncio.to_thread(
+                conversation_store.replace_label_if,
+                session_id,
+                UNDELIVERED_STOP_RUNNER_LABEL_KEY,
+                expected=stopped_runner,
+                value=None,
+            )
         from omnigent.server.stall_watchdog import annotate_message_ack
 
         # Raw relay status, read before a relaunch. The list status
@@ -6017,7 +6034,6 @@ def register_events_routes(
             )
         _lift_interrupt_fence(session_id)
         _intentional_stop_sessions.pop(session_id, None)
-        _undelivered_stop_sessions.pop(session_id, None)
         # Persist routing outcome before the conversation row is gone.
         _current_cost = (conv.session_usage or {}).get("total_cost_usd")
         try:

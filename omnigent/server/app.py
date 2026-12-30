@@ -3694,19 +3694,40 @@ def create_app(
                 conversation_store.set_labels(session_id, {STALL_LABEL_KEY: value})
 
         install_label_writer(_write_stall_label)
-        start_stall_watchdog()
         from omnigent.server.orphaned_turn_sweep import sweep_orphaned_turns
 
-        orphaned_turn_sweep = asyncio.create_task(
-            sweep_orphaned_turns(
-                conversation_store=conversation_store,
-                liveness_lookup=_bulk_session_liveness,
-                host_store=host_store,
-                host_registry=host_registry,
-                host_session_recoverer=host_session_recoverer,
-            ),
-            name="orphaned-turn-sweep",
-        )
+        orphaned_turn_sweep: asyncio.Task[None] | None = None
+
+        sweep_stop = asyncio.Event()
+
+        def sweep_enabled() -> bool:
+            return bool(app_inst.state.feature_flags.enabled(Feature.ORPHANED_TURN_SWEEP))
+
+        def sync_orphaned_turn_sweep() -> None:
+            nonlocal orphaned_turn_sweep
+            if not sweep_enabled():
+                if orphaned_turn_sweep is not None:
+                    # Wake sleepers without cancelling between settlement and notification.
+                    sweep_stop.set()
+                return
+            if orphaned_turn_sweep is None or (sweep_stop.is_set() and orphaned_turn_sweep.done()):
+                sweep_stop.clear()
+                # Keep the completed task until disabled: one sweep per enablement.
+                orphaned_turn_sweep = asyncio.create_task(
+                    sweep_orphaned_turns(
+                        is_enabled=sweep_enabled,
+                        stop=sweep_stop,
+                        conversation_store=conversation_store,
+                        liveness_lookup=_bulk_session_liveness,
+                        host_store=host_store,
+                        host_registry=host_registry,
+                        host_session_recoverer=host_session_recoverer,
+                    ),
+                    name="orphaned-turn-sweep",
+                )
+
+        sync_orphaned_turn_sweep()
+        start_stall_watchdog(on_tick=sync_orphaned_turn_sweep)
         webhook_dispatcher_task: asyncio.Task[None] | None = None
         if lifecycle_store is not None:
             from omnigent.server.manager_webhook_dispatcher import start_dispatcher
@@ -4038,9 +4059,10 @@ def create_app(
             from omnigent.server.stall_watchdog import stop_stall_watchdog
 
             await stop_stall_watchdog()
-            orphaned_turn_sweep.cancel()
-            with suppress(asyncio.CancelledError):
-                await orphaned_turn_sweep
+            if orphaned_turn_sweep is not None:
+                orphaned_turn_sweep.cancel()
+                with suppress(asyncio.CancelledError):
+                    await orphaned_turn_sweep
             if webhook_dispatcher_task is not None:
                 from omnigent.server.manager_webhook_dispatcher import cancel_dispatcher
 

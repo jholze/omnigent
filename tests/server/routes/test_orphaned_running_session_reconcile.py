@@ -22,21 +22,22 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
 from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-import pytest_asyncio
 from fastapi import FastAPI
-from sqlalchemy import update
+from sqlalchemy import insert, update
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlHost, current_workspace_id
+from omnigent.db.db_models import SqlConversationMetadata, SqlHost, current_workspace_id
+from omnigent.db.enum_codecs import encode_session_live_status
 from omnigent.db.utils import generate_agent_id, get_or_create_engine, now_epoch
-from omnigent.server import orphaned_turn_sweep, session_outbox
+from omnigent.server import orphaned_turn_sweep, session_outbox, stall_watchdog
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.host_session_recovery import HostSessionRecoverer
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes._sessions import helpers, orchestration
@@ -52,12 +53,14 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
     RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
     runner_seen_is_fresh,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.host_store import HostStore
+from tests._helpers.polling import poll_until_async
 
 
 def _seed_running_session(db_uri: str, *, runner_fresh: bool) -> str:
@@ -91,8 +94,8 @@ def _seed_running_session(db_uri: str, *, runner_fresh: bool) -> str:
     return conv.id
 
 
-@pytest_asyncio.fixture(autouse=True)
-def _isolate_status_cache() -> None:
+@pytest.fixture(autouse=True)
+def _isolate_status_cache() -> Iterator[None]:
     """Keep the module-level relay status cache from leaking across tests."""
     snapshot = dict(_session_status_cache)
     yield
@@ -530,6 +533,8 @@ def _sweep(db_uri: str, host_registry: Mock) -> Coroutine[None, None, None]:
         }
 
     return orphaned_turn_sweep.sweep_orphaned_turns(
+        is_enabled=lambda: True,
+        stop=asyncio.Event(),
         conversation_store=store,
         liveness_lookup=liveness,
         host_store=host_store,
@@ -570,7 +575,7 @@ async def test_startup_sweep_includes_a_sub_agent_with_its_own_host(
     failures = _record_failures(monkeypatch)
     _parent_id, child_id = _seed_running_child(db_uri, runner_fresh=False)
     SqlAlchemyConversationStore(db_uri).set_host_id(child_id, _HOST_ID, workspace="/work/repo")
-    long_connected = {_HOST_ID: time.time() - 2 * RUNNER_LIVENESS_TTL_S}
+    long_connected: dict[str, float] = {_HOST_ID: time.time() - 2 * RUNNER_LIVENESS_TTL_S}
 
     await asyncio.wait_for(_sweep(db_uri, _registry(long_connected)), 10)
 
@@ -661,6 +666,7 @@ async def test_turn_the_user_stopped_during_the_lease_is_not_reported(
     store = SqlAlchemyConversationStore(db_uri)
     stopped = store.get_conversation(session_id)
     assert stopped is not None and stopped.live_status == "running"
+    assert stopped.labels[UNDELIVERED_STOP_RUNNER_LABEL_KEY] == stopped.runner_id
     store.clear_runner_liveness(f"runner_{session_id}")
 
     monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
@@ -727,10 +733,12 @@ async def test_startup_sweep_retries_after_a_failed_read(
     list_orphans = SqlAlchemyConversationStore.list_orphaned_session_ids
     outcomes = iter([TimeoutError("database is locked")])
 
-    def flaky(self: SqlAlchemyConversationStore, stale_before: int, **kwargs: int) -> list[str]:
+    def flaky(
+        self: SqlAlchemyConversationStore, stale_before: int, *, after_id: str | None, limit: int
+    ) -> list[str]:
         if (error := next(outcomes, None)) is not None:
             raise error
-        return list_orphans(self, stale_before, **kwargs)
+        return list_orphans(self, stale_before, after_id=after_id, limit=limit)
 
     monkeypatch.setattr(SqlAlchemyConversationStore, "list_orphaned_session_ids", flaky)
 
@@ -763,6 +771,7 @@ async def test_server_start_runs_the_sweep(
     app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Starting the app is enough: no client reads the session."""
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
     monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
     session_id = _seed_running_session(db_uri, runner_fresh=False)
     store = SqlAlchemyConversationStore(db_uri)
@@ -774,3 +783,85 @@ async def test_server_start_runs_the_sweep(
     async with app.router.lifespan_context(app):
         await asyncio.wait_for(settled(), 20)
     assert store.get_conversation(session_id).live_status == "idle"  # type: ignore[union-attr]
+
+
+async def test_sweep_skips_a_full_page_of_unsettleable_rows(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Metadata without a conversation cannot settle and stays on the first page."""
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    failures = _record_failures(monkeypatch)
+    lost_id = _seed_running_session(db_uri, runner_fresh=False)
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            insert(SqlConversationMetadata),
+            [
+                {
+                    "id": f"{index:032x}",
+                    "runner_id": "missing",
+                    "live_status": encode_session_live_status("running"),
+                }
+                for index in range(1, 1001)
+            ],
+        )
+        session.commit()
+    await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
+    await _drain_outbox_writes()
+    assert failures == [(lost_id, "runner_disconnected")]
+
+
+async def test_sweep_follows_live_flag_and_cancels_retries(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No startup work by default, then a live enable and disable during backoff."""
+    monkeypatch.setattr(stall_watchdog, "_TICK_S", 0.01)
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    tick = AsyncMock()
+    monkeypatch.setattr(stall_watchdog, "tick", tick)
+    candidates = Mock(side_effect=TimeoutError())
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_orphaned_session_ids", candidates)
+    app.state.feature_flags = resolve_feature_flags({})
+    async with app.router.lifespan_context(app):
+        await poll_until_async(lambda: tick.await_count >= 2, timeout_s=5)
+        assert not any(task.get_name() == "orphaned-turn-sweep" for task in asyncio.all_tasks())
+        candidates.assert_not_called()
+        app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "orphaned_turn_sweep"}
+        )
+        await poll_until_async(lambda: candidates.called, timeout_s=5)
+        sweep = next(
+            task for task in asyncio.all_tasks() if task.get_name() == "orphaned-turn-sweep"
+        )
+        app.state.feature_flags = resolve_feature_flags({})
+        await asyncio.wait_for(sweep, 5)
+        candidates.assert_called_once()
+
+
+@pytest.mark.parametrize("same_runner", [True, False])
+async def test_replica_observes_stop_after_loading_candidate(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, same_runner: bool
+) -> None:
+    """A different server records a stop while this replica holds a stale snapshot."""
+    failures = _record_failures(monkeypatch)
+    session_id = _seed_running_session(db_uri, runner_fresh=False)
+    replica = SqlAlchemyConversationStore(db_uri)
+    candidate = replica.get_conversation(session_id)
+    assert candidate is not None and candidate.runner_id is not None
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        session_id,
+        {UNDELIVERED_STOP_RUNNER_LABEL_KEY: candidate.runner_id if same_runner else "old-runner"},
+    )
+    await orchestration._settle_orphaned_running_rows(
+        [candidate],
+        conversation_store=replica,
+        host_store=None,
+        may_settle=lambda _: True,
+        liveness_lookup=lambda _: {
+            session_id: SessionLiveness(runner_online=False, host_online=None)
+        },
+    )
+    await _drain_outbox_writes()
+    assert failures == ([] if same_runner else [(session_id, "runner_disconnected")])
+    settled = replica.get_conversation(session_id)
+    assert settled is not None and settled.live_status == "idle"
+    assert bool(settled.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)) != same_runner

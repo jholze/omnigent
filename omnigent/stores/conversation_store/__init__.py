@@ -371,6 +371,8 @@ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 # launched from it is given them. SCHEDULED_TASK_POLICIES_CLEARED once they are gone.
 SCHEDULED_TASK_POLICIES_LABEL_KEY = "omnigent.scheduled_task_policies"
 SCHEDULED_TASK_POLICIES_CLEARED = "none"
+# A Stop that could not reach this runner applies until the next input.
+UNDELIVERED_STOP_RUNNER_LABEL_KEY = "omnigent.undelivered_stop_runner"
 # Server-owned: epoch seconds when a host or runner disconnect interrupted this
 # session's turn, ``""`` once the run continues. It survives the runner's passive
 # reconnect so the Inbox can ask the user to resume a turn that never did.
@@ -587,6 +589,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
     # The fork's run was never interrupted.
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
 }
 
 
@@ -2787,6 +2790,7 @@ class ConversationStore(ABC):
         stale_before: int,  # noqa: ARG002
         *,
         limit: int = 1000,  # noqa: ARG002
+        after_id: str | None = None,  # noqa: ARG002
     ) -> list[str]:
         """
         List sessions :meth:`settle_orphaned_live_status` would settle, in id order.
@@ -2796,6 +2800,7 @@ class ConversationStore(ABC):
 
         :param stale_before: Runner stamps at or after this epoch are fresh.
         :param limit: Maximum ids to return.
+        :param after_id: Exclusive cursor from the previous page.
         :returns: Matching ids; empty for a store without this lookup.
         """
         return []

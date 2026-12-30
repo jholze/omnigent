@@ -345,7 +345,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
-    _undelivered_stop_sessions,
     genie_permission_turn_fields,
     get_caps,
     get_server_runner_router,
@@ -590,6 +589,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
     UNSENT_SEED_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -12718,6 +12718,7 @@ async def _settle_orphaned_running_rows(
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
     host_store: HostStore | None,
     may_settle: Callable[[Conversation], bool],
+    is_enabled: Callable[[], bool] | None = None,
     host_registry: HostRegistry | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     request: Request | None = None,
@@ -12771,6 +12772,8 @@ async def _settle_orphaned_running_rows(
     # Heartbeat expiry and reconnect grace can precede the hold.
     hold_stale_before = now - HOST_OFFLINE_HOLD_S - 2 * RUNNER_LIVENESS_TTL_S
     for conv in suspects:
+        if is_enabled is not None and not is_enabled():
+            break
         result = liveness.get(conv.id)
         # False means no replica has a tunnel and the heartbeat expired, so
         # reconnecting runners within grace survive.
@@ -12802,7 +12805,7 @@ async def _settle_orphaned_running_rows(
             now - RUNNER_LIVENESS_TTL_S,
             host_session_recoverer=host_session_recoverer,
         )
-        if settled and _undelivered_stop_sessions.pop(conv.id, None) != conv.runner_id:
+        if settled:
             await _report_orphaned_turn(conv, conversation_store, host_session_recoverer)
     return held
 
@@ -12822,6 +12825,12 @@ async def _report_orphaned_turn(
     :param conv: The session as it read before it was settled.
     """
     if _owned_by_parent_runtime(conv):
+        return
+    # The stop may have landed on another replica after the candidate page was read.
+    labels = await asyncio.to_thread(
+        conversation_store.get_labels, conv.id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,)
+    )
+    if labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) == conv.runner_id:
         return
     if host_session_recoverer is not None and await asyncio.to_thread(
         host_session_recoverer.enabled, conv.host_id

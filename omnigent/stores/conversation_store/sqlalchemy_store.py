@@ -9225,7 +9225,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._clear_stuck_tool_call_labels(conversation_id)
         return settled
 
-    def list_orphaned_session_ids(self, stale_before: int, *, limit: int = 1000) -> list[str]:
+    def list_orphaned_session_ids(
+        self, stale_before: int, *, limit: int = 1000, after_id: str | None = None
+    ) -> list[str]:
         """List sessions, except hostless sub-agents, whose stored turn outlived its runner."""
         statement = (
             select(SqlConversationMetadata.id)
@@ -9239,6 +9241,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             .order_by(SqlConversationMetadata.id)
             .limit(limit)
         )
+        if after_id is not None:
+            statement = statement.where(SqlConversationMetadata.id > after_id)
         with self._session("list_orphaned_session_ids") as session:
             return list(session.scalars(statement))
 

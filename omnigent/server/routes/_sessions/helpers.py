@@ -431,6 +431,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
     UNSENT_SEED_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -6496,7 +6497,11 @@ def reconcile_orphaned_running_status(
     )
     if not conversation_store.settle_orphaned_live_status(session_id, stale_before):
         return False
-    if interrupted is not None and host_session_recoverer is not None:
+    if (
+        interrupted is not None
+        and host_session_recoverer is not None
+        and interrupted.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) != interrupted.runner_id
+    ):
         host_session_recoverer.record_interruption(interrupted)
         if host_session_recoverer.enabled(interrupted.host_id):
             recovery = conversation_store.get_session_recovery(session_id)
@@ -12816,7 +12821,11 @@ def _reject_server_reserved_label_seed(
 
     for key in list(labels):
         normalized_key = key.casefold()
-        if normalized_key == STARTUP_LABEL or normalized_key.startswith(f"{STARTUP_LABEL}."):
+        if normalized_key == UNDELIVERED_STOP_RUNNER_LABEL_KEY:
+            if not at_creation:
+                raise OmnigentError("Stop intent is server-owned", code=ErrorCode.INVALID_INPUT)
+            del labels[key]
+        elif normalized_key == STARTUP_LABEL or normalized_key.startswith(f"{STARTUP_LABEL}."):
             if not at_creation:
                 raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
             # Native /clear copies its predecessor's snapshot labels.

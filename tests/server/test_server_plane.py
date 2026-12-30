@@ -577,7 +577,9 @@ async def test_stall_watchdog_and_webhook_dispatcher_start_on_owning_planes(
 ) -> None:
     started = []
     monkeypatch.setattr(
-        stall_watchdog, "start_stall_watchdog", lambda: started.append("watchdog") or None
+        stall_watchdog,
+        "start_stall_watchdog",
+        lambda **_kwargs: started.append("watchdog") or None,
     )
     monkeypatch.setattr(
         manager_webhook_dispatcher,
