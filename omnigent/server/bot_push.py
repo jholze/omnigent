@@ -644,7 +644,9 @@ def pin_request(
     except OSError:
         return "callback_unresolvable"
     addresses = [str(info[4][0]) for info in infos]
-    if not addresses or any(host_is_internal(address) for address in addresses):
+    if not addresses:
+        return "callback_unresolvable"
+    if any(host_is_internal(address) for address in addresses):
         return "callback_rejected"
     address = addresses[0]
     netloc = f"[{address}]" if ":" in address else address
@@ -732,8 +734,6 @@ def _build_request(
         if endpoint is None:
             return "target_unconfigured"
         url, key = endpoint
-        if callback_url_rejected(url):
-            return "callback_rejected"
         return _routine_request(row, envelope, url, key)
     account = store.get_account(row.account_id)
     if account is None or account.revoked:
@@ -744,8 +744,6 @@ def _build_request(
     project_id = envelope.get("project_id")
     if project_id and account.project_ids is not None and project_id not in account.project_ids:
         return "out_of_scope"
-    if callback_url_rejected(account.webhook_url):
-        return "callback_rejected"
     if (account.callback_type or OMNIGENT_SIGNED) == GROKBOT_ROUTINE:
         bearer = decrypt_callback_auth(
             account.account_id, account.callback_auth, callback_url=account.webhook_url
@@ -777,7 +775,6 @@ _PERMANENT_ERRORS = frozenset(
         "target_unconfigured",
     }
 )
-_PERMANENT_HTTP_STATUSES = frozenset({401, 403, 404, 410})
 
 
 async def deliver_row(
@@ -799,6 +796,7 @@ async def deliver_row(
         async with asyncio.timeout(timeout):
             built = await asyncio.to_thread(_build_request, store, row, active)
             if isinstance(built, CallbackRequest):
+                # Validate and pin in one lookup so DNS failures stay retryable.
                 built = await asyncio.to_thread(pin_request, built)
             if isinstance(built, str):
                 error_code = built
@@ -828,7 +826,7 @@ async def deliver_row(
     dead = (
         row.attempts >= limit
         or error_code in _PERMANENT_ERRORS
-        or http_code in _PERMANENT_HTTP_STATUSES
+        or (http_code is not None and 400 <= http_code < 500 and http_code not in (408, 429))
     )
     next_at = row.next_attempt_at
     if not dead:
