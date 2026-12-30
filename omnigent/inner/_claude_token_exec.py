@@ -13,27 +13,53 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
 import sys
 
+PAYLOAD_DESCRIPTOR_ENV = "OMNIGENT_CLAUDE_PAYLOAD_FD"
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 TOKEN_DESCRIPTOR_ENV = "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"
 # Smaller than every supported platform's pipe buffer, so the write cannot block.
 MAX_TOKEN_BYTES = 8 * 1024
 
 
-def _consume_payload(path: str) -> dict[str, object]:
-    """Read and delete the owner-only payload file."""
+def _open_payload(path: str) -> int:
+    """Unlink the private file before crossing the sandbox boundary."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(descriptor, encoding="utf-8") as source:
-        info = os.fstat(source.fileno())
+    try:
+        info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise OSError("payload must be an owner-only file")
         os.unlink(path)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def prepare_target(descriptor: int, command: list[str]) -> tuple[dict[str, str], tuple[int, ...]]:
+    """Restore private operands and install the login after all environment changes."""
+    info = os.fstat(descriptor)
+    if (
+        descriptor < 3
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        raise OSError("invalid private launcher descriptor")
+    with os.fdopen(descriptor, encoding="utf-8") as source:
         payload = json.load(source)
-    if not isinstance(payload, dict):
-        raise ValueError("payload must be an object")
-    return payload
+    command.extend(payload.get("args", []))
+    environment = _target_environment(payload.get("environment"))
+    environment.pop(TOKEN_ENV, None)
+    token = payload.get("token")
+    if not token:
+        return environment, ()
+    pipe = _token_descriptor(token)
+    environment[TOKEN_DESCRIPTOR_ENV] = str(pipe)
+    return environment, (pipe,)
 
 
 def _target_environment(changes: object) -> dict[str, str]:
@@ -64,15 +90,23 @@ def _token_descriptor(token: str) -> int:
 
 def main(argv: list[str]) -> int:
     """Exec the command in *argv*; return an exit status only when that fails."""
-    payload_path, *command = argv
+    sandboxed = argv[0] == "--sandboxed"
+    payload_path, *command = argv[1:] if sandboxed else argv
     try:
-        payload = _consume_payload(payload_path)
-        environment = _target_environment(payload.get("environment"))
-        token = payload.get("token")
-        if isinstance(token, str):
-            # A shell startup file can export the token again inside the pane.
+        descriptor = _open_payload(payload_path)
+        if sandboxed:
+            os.set_inheritable(descriptor, True)
+            environment = dict(os.environ)
             environment.pop(TOKEN_ENV, None)
-            environment[TOKEN_DESCRIPTOR_ENV] = str(_token_descriptor(token))
+            environment[PAYLOAD_DESCRIPTOR_ENV] = str(descriptor)
+        else:
+            # Resolve env itself before applying its PATH assignment.
+            if command[0] == "env":
+                executable = shutil.which("env")
+                if executable is None:
+                    raise FileNotFoundError("env")
+                command[0] = executable
+            environment, _ = prepare_target(descriptor, command)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         # Only the type: decoding errors can quote the payload.
         print(f"Cannot hand Claude its login: {type(exc).__name__}", file=sys.stderr)

@@ -17,6 +17,7 @@ import pytest
 from omnigent.harnesses.claude_native import caller_settings as settings
 from omnigent.harnesses.claude_native import settings_validation as validation
 from omnigent.host.harness_startup import env_wrapper_launch
+from omnigent.inner.claude_token_launch import take_claude_token
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.terminals import program_status
@@ -187,7 +188,7 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
             )
             executable.chmod(0o700)
             expansion = (
-                f"TOKEN=${{SENTINEL_SRC}} "
+                f"ANTHROPIC_API_KEY=dummy-key TOKEN=${{SENTINEL_SRC}} "
                 f"CAPTURE={shlex.quote(str(tmp_path / f'{name}-capture.json'))} "
             )
         content = json.dumps({"env": {"CALLER": name}, "permissions": {"allow": ["Read"]}})
@@ -253,6 +254,10 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
             assert instance.args == expected
         if expanded:
             capture = tmp_path / f"{name}-capture.json"
+            launch = take_claude_token("/usr/bin/env", instance.args, instance.env)
+            assert launch.command == "/usr/bin/env"
+            pane = launch.wrap([launch.command, *launch.args], instance.private_dir)
+            assert all(token not in word and argument not in word for word in pane)
             master, slave = os.openpty()
             process = subprocess.Popen(
                 [
@@ -263,8 +268,7 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
                     "--app",
                     "claude-code",
                     "--",
-                    instance.command,
-                    *instance.args,
+                    *pane,
                 ],
                 cwd=tmp_path,
                 env=instance.env,

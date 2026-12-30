@@ -27,11 +27,14 @@ class ClaudeTokenLaunch:
     args: list[str]
     payload: dict[str, object] | None = field(repr=False)
 
-    def wrap(self, inner_command: list[str], directory: Path) -> list[str]:
+    def wrap(
+        self, inner_command: list[str], directory: Path, *, sandboxed: bool = False
+    ) -> list[str]:
         """Prefix *inner_command* with the pane launcher that consumes the payload.
 
         :param inner_command: Final pane argv, sandbox launcher included.
         :param directory: Private directory the sandboxed pane cannot write.
+        :param sandboxed: Apply wrapper operations after sandbox activation.
         :returns: *inner_command* unchanged when there is nothing to hand over.
         """
         if self.payload is None:
@@ -41,7 +44,8 @@ class ClaudeTokenLaunch:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(self.payload, stream)
         launcher = str(Path(_claude_token_exec.__file__))
-        return [sys.executable, "-I", "-S", launcher, path, *inner_command]
+        mode = ["--sandboxed"] if sandboxed else []
+        return [sys.executable, "-I", "-S", launcher, *mode, path, *inner_command]
 
 
 def take_claude_token(
@@ -62,41 +66,56 @@ def take_claude_token(
     """
     from omnigent.host.harness_startup import env_wrapper_launch
 
-    wrapper = env_wrapper_launch(command, args, env)
+    assignments: list[tuple[str, str]] = []
+    wrapper = env_wrapper_launch(command, args, env, assignments=assignments)
     token = env.pop(CLAUDE_OAUTH_TOKEN_ENV, None)
-    environment: dict[str, object] | None = None
+    credentials = [
+        (name, value) for name, value in assignments if _is_claude_credential_env_name(name)
+    ]
+    logins = {value for name, value in credentials if name == CLAUDE_OAUTH_TOKEN_ENV and value}
+    if token:
+        logins.add(token)
+    payload: dict[str, object] = {}
     if wrapper is not None:
         changes = wrapper.environment
         if not changes.inherit or CLAUDE_OAUTH_TOKEN_ENV in changes.unset:
             token = None
-        if any(_is_claude_credential_env_name(name) for name in changes.variables):
+        if credentials or logins:
             variables = dict(changes.variables)
             token = variables.pop(CLAUDE_OAUTH_TOKEN_ENV, token)
-            # PATH stays with a remaining ``env``: it picks which Claude runs, and
-            # must not change how the sandbox launcher finds its own tools.
-            search_path = variables.pop("PATH", None)
-            environment = {
+            remaining = ["-C", wrapper.chdir] if wrapper.chdir is not None else []
+            # Keep even safe split-string expansions off tmux and relay argv.
+            args = [*remaining, "--", wrapper.command, *wrapper.args]
+            payload["args"] = args
+            payload["environment"] = {
                 "inherit": changes.inherit,
-                "unset": [name for name in changes.unset if name != "PATH"],
+                "unset": changes.unset,
                 "variables": variables,
             }
-            remaining = ["-C", wrapper.chdir] if wrapper.chdir is not None else []
-            if search_path is not None:
-                remaining += ["--", f"PATH={search_path}"]
-            else:
-                remaining += ["-u", "PATH", "--"] if "PATH" in changes.unset else ["--"]
-            command, args = "env", [*remaining, wrapper.command, *wrapper.args]
+            visible = [*variables, *variables.values()]
+            if any(login in text for login in logins for text in visible):
+                raise RuntimeError(
+                    "The Claude env wrapper would expose the login in the environment."
+                )
     elif Path(command).name == "env":
         assigned = {name for arg in args for name in _ASSIGNMENT.findall(arg)}
+        assigned.update(name for name, _ in credentials)
         exposed = sorted(filter(_is_claude_credential_env_name, assigned))
         if exposed:
             raise RuntimeError(
                 f"The Claude env wrapper sets {', '.join(exposed)} in a form that would expose "
                 "it on the command line. Set it in the host environment instead."
             )
-    payload: dict[str, object] = {}
+    secrets = logins | {value for _, value in credentials if value}
+    secrets.update(
+        value
+        for name, value in env.items()
+        if value and name.startswith("ANTHROPIC_") and _is_claude_credential_env_name(name)
+    )
+    if any(secret in word for secret in secrets for word in (command, *args)):
+        raise RuntimeError("The Claude command would expose a credential in its arguments.")
+    if any(login in value for login in logins for value in env.values()):
+        raise RuntimeError("The Claude environment would expose the login under another name.")
     if token:
         payload["token"] = token
-    if environment is not None:
-        payload["environment"] = environment
-    return ClaudeTokenLaunch(command, args, payload or None)
+    return ClaudeTokenLaunch(command, [] if "args" in payload else args, payload or None)

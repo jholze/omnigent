@@ -38,8 +38,10 @@ login = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
 descriptor = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")
 if login is None and descriptor is not None:
     login = pathlib.Path("/dev/fd", descriptor).read_text()
-names = {names!r}
-report = {{"login": login, "api": {{n: os.environ.get(n) for n in names}}}}
+expected = {api!r}
+report = {{"login": login == {dummy!r}, "absent": login is None,
+          "api": {{name: os.environ.get(name) == value for name, value in expected.items()}},
+          "tmpdir": os.environ.get("TMPDIR") == {tmpdir!r}, "clean": "TMUX" not in os.environ}}
 pathlib.Path({report!r} + ".tmp").write_text(json.dumps(report))
 os.replace({report!r} + ".tmp", {report!r})
 time.sleep(60)
@@ -53,10 +55,19 @@ class _Launch:
     Holds no environment values: a failing assertion would print them.
     """
 
-    login: str | None
-    api: dict[str, str | None]
+    login: bool
+    absent: bool
+    tmpdir: bool
+    clean: bool
+    api: dict[str, bool]
     exposed_in: set[str]
     leftover_files: int
+
+
+@pytest.fixture(autouse=True)
+def isolate_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (_TOKEN, f"{_TOKEN}_FILE_DESCRIPTOR", *_API_CREDENTIALS):
+        monkeypatch.delenv(name, raising=False)
 
 
 async def _launch_claude(
@@ -66,13 +77,21 @@ async def _launch_claude(
     secrets: Collection[str],
     *,
     sandbox: str = "none",
+    expected_login: str | None = _DUMMY_TOKEN,
 ) -> _Launch:
     """Launch the native Claude terminal through the runner's registry and inspect it."""
     report = tmp_path / "report.json"
     claude = tmp_path / "bin" / "claude"
     claude.parent.mkdir()
-    names = list(_API_CREDENTIALS)
-    claude.write_text(_FAKE_CLAUDE.format(python=sys.executable, names=names, report=str(report)))
+    claude.write_text(
+        _FAKE_CLAUDE.format(
+            python=sys.executable,
+            api=_API_CREDENTIALS,
+            dummy=expected_login,
+            tmpdir=str(tmp_path),
+            report=str(report),
+        )
+    )
     claude.chmod(0o700)
     spawned: list[tuple[tuple[str, ...], dict[str, str]]] = []
     create_process = asyncio.create_subprocess_exec
@@ -137,6 +156,9 @@ async def _launch_claude(
         }
         return _Launch(
             login=seen["login"],
+            absent=seen["absent"],
+            tmpdir=seen["tmpdir"],
+            clean=seen["clean"],
             api=seen["api"],
             exposed_in={
                 place
@@ -157,6 +179,11 @@ async def _launch_claude(
         pytest.param([f"{_TOKEN}=dummy-wrapper-login"], "dummy-wrapper-login", id="assigned"),
         pytest.param(["-S", f"{_TOKEN}=${{{_TOKEN}}}"], _DUMMY_TOKEN, id="split-expanded"),
         pytest.param(["-u", _TOKEN], None, id="dropped"),
+        pytest.param(
+            [f"{_TOKEN}=dummy-wrapper-login", "env", "-u", _TOKEN], None, id="nested-unset"
+        ),
+        pytest.param([f"{_TOKEN}=dummy-wrapper-login", "env", "-i"], None, id="nested-clear"),
+        pytest.param(["-u", f"{_TOKEN}_FILE_DESCRIPTOR"], _DUMMY_TOKEN, id="descriptor"),
     ],
 )
 async def test_subscription_login_reaches_claude_without_argv_or_environment(
@@ -169,10 +196,15 @@ async def test_subscription_login_reaches_claude_without_argv_or_environment(
     monkeypatch.setenv(_TOKEN, _DUMMY_TOKEN)
 
     launch = await _launch_claude(
-        tmp_path, monkeypatch, wrapper, (_DUMMY_TOKEN, "dummy-wrapper-login")
+        tmp_path,
+        monkeypatch,
+        wrapper,
+        (_DUMMY_TOKEN, "dummy-wrapper-login"),
+        expected_login=expected_login,
     )
 
-    assert launch.login == expected_login
+    assert launch.login
+    assert launch.absent == (expected_login is None)
     assert launch.exposed_in == set()
     assert launch.leftover_files == 0
 
@@ -186,14 +218,13 @@ async def test_api_credentials_never_reach_a_command_line(
     for name, value in _API_CREDENTIALS.items():
         if source == "inherited":
             monkeypatch.setenv(name, value)
-        else:
-            monkeypatch.delenv(name, raising=False)
+
     if source == "wrapper":
         wrapper = [f"{name}={value}" for name, value in _API_CREDENTIALS.items()]
 
     launch = await _launch_claude(tmp_path, monkeypatch, wrapper, _API_CREDENTIALS.values())
 
-    assert launch.api == _API_CREDENTIALS
+    assert all(launch.api.values())
     assert not launch.exposed_in & {"spawned argv", "running argv"}
 
 
@@ -214,12 +245,18 @@ async def test_sandboxed_env_wrapper_still_picks_claude_from_its_own_path(
     other.write_text("#!/bin/sh\nexit 9\n")
     other.chmod(0o700)
     monkeypatch.setenv("PATH", f"{other.parent}{os.pathsep}{os.environ['PATH']}")
-    wrapper = [f"PATH={tmp_path / 'bin'}", "ANTHROPIC_API_KEY=dummy-api-key"]
+    wrapper = [
+        "-i",
+        f"{_TOKEN}={_DUMMY_TOKEN}",
+        f"TMPDIR={tmp_path}",
+        f"PATH={tmp_path / 'bin'}",
+        "ANTHROPIC_API_KEY=dummy-api-key",
+    ]
 
     launch = await _launch_claude(tmp_path, monkeypatch, wrapper, (_DUMMY_TOKEN,), sandbox=sandbox)
 
-    assert launch.login == _DUMMY_TOKEN
-    assert launch.api["ANTHROPIC_API_KEY"] == "dummy-api-key"
+    assert launch.login and launch.tmpdir and launch.clean
+    assert launch.api["ANTHROPIC_API_KEY"]
     assert launch.exposed_in == set()
 
 
@@ -269,4 +306,21 @@ def test_unsupported_env_wrapper_cannot_put_a_credential_on_the_command_line(nam
 
     with pytest.raises(RuntimeError) as refusal:
         take_claude_token("env", ["-v", f"{name}={_DUMMY_TOKEN}", "claude"], {})
+    assert _DUMMY_TOKEN not in str(refusal.value)
+
+
+@pytest.mark.parametrize(
+    "operand",
+    [
+        "claude --model=${CLAUDE_CODE_OAUTH_TOKEN}",
+        "ANTHROPIC_AUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN} claude",
+    ],
+)
+def test_reject_token_expansion_into_visible_channels(operand: str) -> None:
+    from omnigent.inner.claude_token_launch import take_claude_token
+
+    with pytest.raises(RuntimeError) as refusal:
+        take_claude_token(
+            "/usr/bin/env", ["-S", f"{_TOKEN}=${{{_TOKEN}}} {operand}"], {_TOKEN: _DUMMY_TOKEN}
+        )
     assert _DUMMY_TOKEN not in str(refusal.value)

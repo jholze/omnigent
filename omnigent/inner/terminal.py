@@ -2129,7 +2129,11 @@ class TerminalInstance:
         else:
             inner_cmd = [command, *args]
         if token_launch is not None:
-            inner_cmd = token_launch.wrap(inner_cmd, self._launch_files_dir())
+            inner_cmd = token_launch.wrap(
+                inner_cmd,
+                self._launch_files_dir(),
+                sandboxed=bool(sandbox_for_launcher and sandbox_for_launcher.active),
+            )
         if self.program_status_app is not None:
             status_path = self.private_dir / "program-status.json"
             status_path.unlink(missing_ok=True)

@@ -150,7 +150,11 @@ def env_wrapper_chdir(
 
 
 def env_wrapper_launch(
-    command: str, args: list[str], environ: Mapping[str, str] | None = None
+    command: str,
+    args: list[str],
+    environ: Mapping[str, str] | None = None,
+    *,
+    assignments: list[tuple[str, str]] | None = None,
 ) -> EnvWrapperLaunch | None:
     """
     Parse supported ``env`` layers without resolving paths outside the terminal.
@@ -158,6 +162,7 @@ def env_wrapper_launch(
     :param command: Configured harness command, e.g. ``"env"``.
     :param args: Arguments passed to *command*.
     :param environ: Environment the wrapper starts from, or ``None``.
+    :param assignments: Optional record of every assignment, including overwritten ones.
     :returns: Combined environment and directory changes, final command and arguments;
         ``None`` for an unsupported wrapper or more than 32 nested layers.
     """
@@ -171,7 +176,7 @@ def env_wrapper_launch(
             normalized = _normalize_env_wrapper_args(args, chdirs, environ)
         except ValueError:
             return None
-        unwrapped = _unwrap_env(command, normalized, os.defpath)
+        unwrapped = _unwrap_env(command, normalized, os.defpath, assignments)
         if unwrapped is None:
             return None
         command, args, _, layer = unwrapped
@@ -356,7 +361,10 @@ def _split_env_string(value: str, environ: Mapping[str, str] | None) -> list[str
 
 
 def _unwrap_env(
-    command: str, args: list[str], path: str
+    command: str,
+    args: list[str],
+    path: str,
+    assignments: list[tuple[str, str]] | None = None,
 ) -> tuple[str, list[str], str, HarnessEnvironment] | None:
     """Separate env assignments and options from the wrapped command."""
     if Path(command).name != "env":
@@ -381,6 +389,8 @@ def _unwrap_env(
             return arg, remaining[index + 1 :], path, environment
         if not key:
             return None
+        if assignments is not None:
+            assignments.append((key, value))
         environment.variables[key] = value
         if key == "PATH":
             path = value
