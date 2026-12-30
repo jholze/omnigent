@@ -226,7 +226,7 @@ def _session_context(
     """Return ``(project_id, workspace_roots)`` for *session_id*, or ``None``."""
     from omnigent.server.agent_project_scope import _root_conversation
 
-    conversation = conversation_store.get_conversation(session_id)
+    conversation = conversation_store.get_conversation(session_id, label_keys=())
     if conversation is None:
         return None
     root = _root_conversation(conversation_store, conversation) or conversation
@@ -717,6 +717,7 @@ async def notify_members(
 
     if store is None:
         return []
+    location_uri = store.storage_location
     return await asyncio.to_thread(
         bot_push.publish,
         event_type=event_type,
@@ -725,7 +726,7 @@ async def notify_members(
         data=escalation_payload(escalation),
         dedupe_key=f"elicitation:{escalation.id}",
         message=escalation.id,
-        location=store.storage_location,
+        location=location_uri,
     )
 
 

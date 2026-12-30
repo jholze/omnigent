@@ -42,8 +42,9 @@ guardrails:
         arguments:
           expression: |-
             event.type == "tool_call" && event.data.name in ["Write","Edit","MultiEdit","NotebookEdit","sys_os_write","sys_os_edit","write","edit"] && ((has(event.data.arguments.file_path) ? event.data.arguments.file_path : (has(event.data.arguments.path) ? event.data.arguments.path : (has(event.data.arguments.notebook_path) ? event.data.arguments.notebook_path : ""))).contains("..") || !(has(event.data.arguments.file_path) ? event.data.arguments.file_path : (has(event.data.arguments.path) ? event.data.arguments.path : (has(event.data.arguments.notebook_path) ? event.data.arguments.notebook_path : ""))).matches("^((.*/)?(docs/ux/design-plans|docs/ux/reviews)/[A-Za-z0-9._-]+\\.md|/tmp/omnigent-chat-ux/[A-Za-z0-9._/-]+\\.(md|png|json|txt))$")) ? {"result": "DENY", "reason": "ux-reviewer may only write design plans (docs/ux/design-plans/*.md), review notes (docs/ux/reviews/*.md) and artefacts under /tmp/omnigent-chat-ux/. Never product code."} : {"result": "ALLOW"}
-    # No git mutations (commit, checkout, stash, reset ...), no installs,
-    # no GitHub writes from the shell.
+    # No git mutations, installs or GitHub writes from the shell. Only guard for
+    # writes hidden in here-documents or $(...), so keep it in step with
+    # SHELL_TOOLS and _GH_WRITE_ACTIONS in omnigent/policies/builtins.
     ux_reviewer_git:
       type: function
       on: [tool_call]
@@ -51,7 +52,7 @@ guardrails:
         path: omnigent.policies.builtins.cel.cel_policy
         arguments:
           expression: |-
-            event.type == "tool_call" && event.data.name in ["Bash","Shell","bash","shell","sys_os_shell","terminal","developer__shell"] && has(event.data.arguments.command) && event.data.arguments.command.matches("(^|[;&|(`\\s])(git\\s+(-C\\s+\\S+\\s+)?(commit|push|merge|rebase|reset|checkout|switch|stash|cherry-pick|revert|tag|am|apply|add|rm|mv|restore|clean|branch\\s+-|worktree\\s+(add|remove|prune))|gh\\s+(pr\\s+(create|merge|comment|review|edit|close|ready|reopen|checkout)|issue|release|repo|api|workflow\\s+run)|pnpm\\s+(add|install|i|remove|up|update)(\\s|$)|npm\\s+(install|i|uninstall)(\\s|$)|uv\\s+(add|remove|pip\\s+install))") ? {"result": "DENY", "reason": "ux-reviewer is read-only: no git mutations, installs or GitHub writes. Put the change into a design plan under docs/ux/design-plans/ instead."} : {"result": "ALLOW"}
+            event.type == "tool_call" && event.data.name in ["Bash","Shell","bash","shell","sys_os_shell","terminal","developer__shell","sys_watch_set","mcp__omnigent__sys_watch_set"] && has(event.data.arguments.command) && event.data.arguments.command.matches("(^|[;&|(`\"'\\s/\\\\]|\\\\[nrt])(git[\"'`,\\\\\\s\\[)]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"'`,\\\\\\s\\[)]+([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+|-([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+)*(commit|push|merge|rebase|reset|checkout|switch|stash|cherry-pick|revert|tag|am|apply|add|rm|mv|restore|clean|branch[\"'`,\\\\\\s\\[)]+-|worktree[\"'`,\\\\\\s\\[)]+(add|remove|prune))|gh[\"'`,\\\\\\s\\[)]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"'`,\\\\\\s\\[)]+([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+|-([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+)*(pr[\"'`,\\\\\\s\\[)]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"'`,\\\\\\s\\[)]+([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+|-([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+)*(create|merge|comment|review|edit|close|ready|reopen|lock|unlock|revert|update-branch|checkout)|issue|release|repo|api|(workflow|run|secret|variable|label|gist|cache|cs|codespace|project|ssh-key|gpg-key)[\"'`,\\\\\\s\\[)]+((-[CcR]|--(git-dir|work-tree|namespace|config-env|repo))[\"'`,\\\\\\s\\[)]+([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+|-([^\\s\"']|\"[^\"]*\"|'[^']*'|\\$\\((.|\\s)*\\)|`[^`]*`)+[\"'`,\\\\\\s\\[)]+)*(run|enable|disable|rerun|cancel|set|remove|create|delete|edit|clone|rename|stop|rebuild|add|close|copy|link|unlink|mark-template|field-create|field-delete|item-(add|archive|create|delete|edit)))|pnpm\\s+(add|install|i|remove|up|update)(\\s|$)|npm\\s+(install|i|uninstall)(\\s|$)|uv\\s+(add|remove|pip\\s+install))") ? {"result": "DENY", "reason": "ux-reviewer is read-only: no git mutations, installs or GitHub writes. Put the change into a design plan under docs/ux/design-plans/ instead."} : {"result": "ALLOW"}
     blast_radius:
       type: function
       on: [tool_call]
@@ -70,6 +71,7 @@ guardrails:
           write_repos: []
           deny_force_push: true
           deny_tag_push: true
+          unparseable_action: allow
 
 tools:
   # Process memory for the Omnigent fork (Hindsight). Recall/search only --

@@ -117,7 +117,7 @@ async def test_a_failed_provenance_lookup_launches_as_unknown(
     session = conversations.get_conversation(child.id)
     assert session is not None
 
-    def unavailable(session_id: str) -> None:
+    def unavailable(session_id: str, *, label_keys: tuple[str, ...] | None = None) -> None:
         raise RuntimeError("Metadata database unavailable")
 
     monkeypatch.setattr(conversations, "get_conversation", unavailable)

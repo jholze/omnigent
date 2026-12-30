@@ -458,9 +458,8 @@ def publish(
     elif project_id:
         from omnigent.stores.approval_store import ApprovalStore
 
-        members = ApprovalStore(store.storage_location).project_members(
-            project_id, include_unscoped=True
-        )
+        location_uri = store.storage_location
+        members = ApprovalStore(location_uri).project_members(project_id, include_unscoped=True)
     for member in members:
         if not member.webhook_url or not _names_event(member.push_events, event_type):
             continue
@@ -515,7 +514,7 @@ def session_project(session_id: str) -> tuple[str | None, bool]:
         conversations = get_conversation_store()
     except RuntimeError:
         return None, False
-    conversation = conversations.get_conversation(session_id)
+    conversation = conversations.get_conversation(session_id, label_keys=())
     if conversation is None:
         return None, False
     root = _root_conversation(conversations, conversation) or conversation
@@ -536,8 +535,15 @@ def publish_session_event(
     from omnigent.server import mcp_events
 
     events_on = mcp_events.enabled()
-    if not events_on and (not settings().enabled or event_type in OPT_IN_EVENTS):
-        return []
+    if not events_on:
+        mcp_events.note_skipped_event(event_type)
+        active = settings()
+        if not active.enabled or event_type in OPT_IN_EVENTS:
+            return []
+        if not any(target.endpoint() is not None for target in active.targets):
+            store = store_for()
+            if store is None or not _cached_has_callback_account(store):
+                return []
     project_id, top_level = session_project(session_id)
     if top_level_only and not top_level:
         return []
@@ -977,12 +983,40 @@ async def run_dispatcher(store: BotPushStore) -> None:
             _wake_loop = None
 
 
+# custom-lint: disable-next=workspace-scoped-cache -- key includes workspace id
+_callback_account_cache: dict[tuple[str, str], int] = {}
+_callback_account_cache_lock = threading.Lock()
+
+
+def _cached_has_callback_account(store: BotPushStore) -> bool:
+    """Cache only hits. Another process can register a callback without notifying us."""
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.stores.bot_push_store import callback_account_generation
+
+    key = (store.storage_location, str(current_workspace_id()))
+    generation = callback_account_generation()
+    with _callback_account_cache_lock:
+        if _callback_account_cache.get(key) == generation:
+            return True
+    if not store.has_callback_account():
+        return False
+    with _callback_account_cache_lock:
+        _callback_account_cache[key] = generation
+    return True
+
+
+def prime_callback_account_cache(store: BotPushStore) -> None:
+    """Load the callback-account flag before request handling starts."""
+    _cached_has_callback_account(store)
+
+
 def start_dispatcher(location: str) -> asyncio.Task[None] | None:
     """Configure *location* and start the process-local dispatcher task."""
     configure(location)
     store = store_for(location)
     if store is None:
         return None
+    prime_callback_account_cache(store)
     return asyncio.create_task(run_dispatcher(store), name="bot-push-dispatcher")
 
 

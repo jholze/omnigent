@@ -199,6 +199,7 @@ describe("CiStrip", () => {
     render(wrap(<PinnedStrip />));
     await userEvent.click(await screen.findByRole("button", { name: "Show CI details" }));
 
+    expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("CI");
     const [failed, e2e] = screen.getAllByTestId("ci-check");
     expect(failed).toHaveTextContent("Testsrequiredrunner-11m00sLog");
     expect(e2e).toHaveTextContent("non-blocking");
@@ -343,6 +344,12 @@ describe("CiSidebarIndicator", () => {
     );
     const queued = within(panel).getByRole("region", { name: "Queued" });
     expect(queued).toHaveTextContent("No sessionmain · no PR");
+    await userEvent.click(within(queued).getByRole("button", { expanded: false }));
+    expect(
+      within(queued)
+        .getAllByRole("heading")
+        .map(({ tagName }) => tagName),
+    ).toEqual(["H4", "H5"]);
     expect(panel).toHaveTextContent("Nothing finished lately");
     expect(screen.getByTestId("ci-overview-runners")).toHaveTextContent(
       "2 jobs queued · runner-1: busy · host load not available",

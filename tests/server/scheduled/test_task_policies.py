@@ -459,7 +459,9 @@ def test_a_launch_from_a_sub_agent_uses_the_root_its_caller_already_read(
     other = _labelled(conversations, {})
 
     class _NoRootRead:
-        def get_conversation(self, session_id: str) -> None:
+        def get_conversation(
+            self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+        ) -> None:
             raise AssertionError("the root the caller passed must not be read again")
 
     def policy_task_id(conversation_store: Any, passed: Conversation | None) -> str | None:

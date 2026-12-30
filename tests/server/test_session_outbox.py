@@ -530,8 +530,9 @@ def test_awaiting_decision_and_verdict_redact_free_text(
     assert content["tokenizer"] == "cl100k"
 
 
+@pytest.mark.parametrize("parent_answer", [False, True])
 async def test_runner_2xx_without_resolved_header_does_not_resume(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    parent_answer: bool, db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import httpx
 
@@ -548,13 +549,18 @@ async def test_runner_2xx_without_resolved_header_does_not_resume(
         request={"message": "Continue?"},
     )
 
-    async def _forward_plain(_session_id: str, _data: dict, _router: object) -> httpx.Response:
+    async def _forward_plain(
+        _session_id: str, _data: dict, _router: object, **_kwargs: object
+    ) -> httpx.Response:
         return httpx.Response(200)
 
     monkeypatch.setattr(orchestration, "_forward_approval_to_runner", _forward_plain)
     await orchestration._resolve_elicitation(
         session_id,
         {"elicitation_id": elicitation_id, "action": "accept"},
+        forward_parent_answer=(lambda: _forward_plain(session_id, {}, None))
+        if parent_answer
+        else None,
         runner_router=None,
         decided_by="owner@example.com",
     )
@@ -565,13 +571,18 @@ async def test_runner_2xx_without_resolved_header_does_not_resume(
     assert decided.status == "decided"
     assert decided.decided_by == "owner@example.com"
 
-    async def _forward_consumed(_session_id: str, _data: dict, _router: object) -> httpx.Response:
+    async def _forward_consumed(
+        _session_id: str, _data: dict, _router: object, **_kwargs: object
+    ) -> httpx.Response:
         return httpx.Response(200, headers={"X-Omnigent-Pending-Approval-Resolved": "1"})
 
     monkeypatch.setattr(orchestration, "_forward_approval_to_runner", _forward_consumed)
     await orchestration._resolve_elicitation(
         session_id,
         {"elicitation_id": elicitation_id, "action": "accept"},
+        forward_parent_answer=(lambda: _forward_consumed(session_id, {}, None))
+        if parent_answer
+        else None,
         runner_router=None,
         decided_by="owner@example.com",
     )

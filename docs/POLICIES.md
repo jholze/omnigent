@@ -390,9 +390,10 @@ Shell comments, here-documents (including here-strings), line continuations, and
 command substitutions are not classified. Completed command segments before
 and after these regions retain their policy decisions when the parser can
 determine their boundaries, including commands surrounding a comment. Unsupported
-syntax adds an ASK decision; DENY takes precedence over ASK, which takes
-precedence over ALLOW. Substitutions inside double quotes
-also require approval, as do ANSI-C (`$'...'`) and locale-specific (`$"..."`)
+syntax adds an ASK decision by default; the action is configurable via
+`unparseable_action` (default `ask`). DENY takes precedence over ASK, which
+takes precedence over ALLOW. Substitutions inside double quotes
+are handled the same way, as are ANSI-C (`$'...'`) and locale-specific (`$"..."`)
 quoting. Ordinary single-quoted or escaped literal delimiters remain arguments.
 
 | Parameter | Type | Default | Description |
@@ -403,6 +404,7 @@ quoting. Ordinary single-quoted or escaped literal delimiters remain arguments.
 | `write_branches` | string[] | `[]` | Branches writable within allowed repos (empty = any) |
 | `mcp_tool_prefixes` | string[] | `["mcp__github__", "github__"]` | Tool-name prefixes to match |
 | `shell_tools` | string[] | `["sys_os_shell"]` | Shell tools whose commands are parsed for git/gh |
+| `unparseable_action` | string | `"ask"` | Action for unparseable git/gh shell commands: `ask` (ASK), `allow` (abstain), or `deny`. With `allow`, repo and branch allowlists no longer cover writes hidden in such commands, so pair it with a policy that denies writes in the raw command text |
 
 ```yaml
 github_access:
@@ -624,7 +626,7 @@ Denies five groups of system tools, for a session whose prompt includes text its
 
 #### `block_working_dir_changes`
 
-Blocks shell commands that change the working directory (`cd`, `pushd`, `git -C`) or manage git worktrees. Parses chained and wrapped commands to prevent trivial bypasses.
+Blocks shell commands that change the working directory (`cd`, `pushd`, `git -C`, `git --work-tree`) or manage git worktrees. Parses chained and wrapped commands to prevent trivial bypasses.
 
 Shell comments, here-documents (including here-strings), line continuations, and
 command substitutions take the configured `action` because the parser cannot
@@ -635,7 +637,7 @@ arguments.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `block_cd` | boolean | `true` | Block cd/chdir/pushd/popd and git -C |
+| `block_cd` | boolean | `true` | Block cd/chdir/pushd/popd, git -C and git --work-tree |
 | `block_worktree` | boolean | `true` | Block git worktree add/move/remove |
 | `allowed_dirs` | string[] | `[]` | Directories cd may move into (including subdirectories) |
 | `action` | string | `"deny"` | Verdict for gated commands (`deny` or `ask`) |
