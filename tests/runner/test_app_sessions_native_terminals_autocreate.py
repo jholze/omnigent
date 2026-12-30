@@ -3589,6 +3589,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     )
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
     monkeypatch.delenv("API_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
 
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",
