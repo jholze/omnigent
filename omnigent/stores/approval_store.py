@@ -389,17 +389,24 @@ class ApprovalStore:
             return _to_member(row)
 
     def member_project_ids(self, account_id: str) -> list[str]:
-        """Return the projects where *account_id* is currently a member."""
-        with self._session("list_member_projects") as session:
+        """Return projects where the account can act on approvals."""
+        return self._active_project_ids(account_id, require_approval=True)
+
+    def scoped_project_ids(self, account_id: str) -> list[str]:
+        """Return active scoped projects regardless of approval rights."""
+        return self._active_project_ids(account_id, require_approval=False)
+
+    def _active_project_ids(self, account_id: str, *, require_approval: bool) -> list[str]:
+        operation = "list_member_projects" if require_approval else "list_scoped_projects"
+        with self._session(operation) as session:
             row = session.execute(
                 select(SqlChatAgentAccount).where(
                     SqlChatAgentAccount.workspace_id == current_workspace_id(),
                     SqlChatAgentAccount.id == account_id,
-                    SqlChatAgentAccount.approval_member.is_(True),
                     SqlChatAgentAccount.revoked_at.is_(None),
                 )
             ).scalar_one_or_none()
-            if row is None:
+            if row is None or (require_approval and not row.approval_member):
                 return []
             projects = decode_project_ids(row.project_ids) or ()
             inactive = {

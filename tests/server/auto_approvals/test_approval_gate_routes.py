@@ -1058,3 +1058,39 @@ async def test_header_words_hide_only_credentials(word, expected):
     nested = approval_gate.redact_command(f"ssh h {shlex.quote(f'http h {shlex.quote(word)}')}")
     assert ("hunter2" in word) == ("[redacted]" in nested)
     assert "hunter2" not in nested
+
+
+async def test_scoped_observer_reads_mcp_events_without_pending_approvals(
+    world: World, events_on: None
+) -> None:
+    from omnigent.server import mcp_events
+    from tests.server.auto_approvals.mcp_events_kit import Events, completed
+
+    member = world.make_bot("approver", callback=False)
+    observer = world.make_bot("observer", approval_member=False, callback=False)
+    events = Events(world, token=observer.token)
+    session_cursor = (await events.poll())["cursor"]
+    project_event = "onboarding.approved"
+    project_cursor = (await events.poll(name=project_event))["cursor"]
+    completed(world, "inside")
+    completed(world, "outside", session_id=world.new_session(project_id=None))
+    # Another account's onboarding exercises project access, not the self-event exception.
+    mcp_events.record(
+        event_type=project_event,
+        project_id=world.project_id,
+        session_id=None,
+        data={"account_id": member.account_id},
+        dedupe_key="approved",
+        location=world.db_uri,
+    )
+    (session_event,) = (await events.poll(session_cursor))["events"]
+    assert session_event["data"]["response_id"] == "inside"
+    (approved,) = (await events.poll(project_cursor, name=project_event))["events"]
+    assert approved["data"]["account_id"] == member.account_id
+
+    eid, task = world.post_hook("Bash", CURL)
+    try:
+        await world.wait_pending(member, eid)
+        assert await world.pending_ids(observer) == []
+    finally:
+        await _finish(task)
