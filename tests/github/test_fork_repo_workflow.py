@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -488,3 +489,138 @@ def test_reject_ambiguous_dev_base(version):
 def test_wheel_cache_uses_version_independent_lookup():
     script = (ROOT / "scripts/fork/deploy-local.sh").read_text()
     assert 'elif ! first_omnigent_wheel "${wheels}"' in script
+
+
+def _run_deploy(home: Path, layout: str, *args: str) -> subprocess.CompletedProcess[str]:
+    # Source the script so even Bash's builtin kill can be replaced. All state is test-owned.
+    script = r"""
+source "$1"
+layout=$2
+shift 2
+LAUNCH_DAEMONS="$HOME/daemons"
+SERVER_HEALTH_WAIT=0 HOST_PROCESS_WAIT=0 VERIFY_SETTLE=0 POLL_SLEEP=0
+wheels="$BACKUPS/wheels-abcdef0"
+mkdir -p "$wheels" "$LAUNCH_DAEMONS" "$LAUNCH_AGENTS" "$HOME/.local/bin"
+touch "$wheels"/{omnigent-1-py3-none-any,client,ui}.whl
+for job in server host; do
+    echo daemon-marker > "$LAUNCH_DAEMONS/ai.omnigent.$job.plist"
+    if [[ $layout != system-only && ( $layout != local || $job == host ) ]]; then
+        echo agent-marker > "$LAUNCH_AGENTS/ai.omnigent.$job.plist"
+    fi
+done
+cat > "$HOME/.local/bin/omnigent" <<'EOF'
+#!/bin/sh
+if [ "$1" = server ]; then
+    echo stop >> events
+    echo 102 > server
+fi
+echo abcdef01
+EOF
+chmod +x "$HOME/.local/bin/omnigent"
+TOOL_PY="$HOME/.local/bin/omnigent"
+git() { echo abcdef01; }
+uv() { echo install >> events; }
+sqlite3() { if [[ $* == *alembic* ]]; then echo abcdef01; else echo 1; fi; }
+id() { echo 501; }
+echo 101 > server
+echo 201 > host
+pgrep() {
+    if [[ $2 == *'cli server'* ]]; then cat server; else cat host; fi
+}
+launchctl() {
+    local job=${!#}
+    job=${job##*.}
+    if [[ $1 == print ]]; then
+        case "$layout:$2" in
+            gui:gui/501/*|local:gui/501/ai.omnigent.host|both:*) ;;
+            gui:*|local:*|*:gui/*) return 1 ;;
+        esac
+        echo private-marker
+        case "$layout:$job" in
+            invalid:host) echo 'pid = 0' ;;
+            stale:server) echo 'pid = 101' ;;
+            *) echo "pid = $(cat "$job")" ;;
+        esac
+    else
+        echo "$*" >> events
+        if [[ $job == server ]]; then echo 102 > server; else echo 202 > host; fi
+    fi
+}
+kill() {
+    if [[ $1 == -0 ]]; then grep -qx "$2" server host; return; fi
+    echo "$*" >> events
+    if [[ $2 == 101 && $layout != stuck-server ]]; then echo 102 > server; fi
+    if [[ $2 == 201 && $layout != stuck-host ]]; then echo 202 > host; fi
+}
+curl() {
+    case "${!#}" in
+        http://127.0.0.1:6767/health)
+            echo health >> events
+            if [[ $layout == unhealthy ]]; then echo 503; else echo 200; fi ;;
+        http://127.0.0.1:6767/v1/info) echo '{"single_user":false}' ;;
+        *) return 1 ;;
+    esac
+}
+main "$@"
+"""
+    result = subprocess.run(
+        ["bash", "-c", script, "fixture", ROOT / "scripts/fork/deploy-local.sh", layout, *args],
+        cwd=home,
+        env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert "marker" not in result.stdout + result.stderr
+    return result
+
+
+@pytest.mark.parametrize(
+    ("layout", "args", "expected"),
+    [
+        ("system-only", [], ["-TERM 101", "health", "-TERM 201"]),
+        ("system", ["--rollback", "abcdef01"], ["-TERM 101", "health", "-TERM 201"]),
+        (
+            "gui",
+            [],
+            [
+                "kickstart -k gui/501/ai.omnigent.server",
+                "health",
+                "kickstart -k gui/501/ai.omnigent.host",
+            ],
+        ),
+        ("local", [], ["stop", "health"]),
+    ],
+)
+def test_deploy_active_jobs(tmp_path, layout, args, expected):
+    result = _run_deploy(tmp_path, layout, *args)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "events").read_text().splitlines() == ["install", *expected, "health"]
+    backups = list((tmp_path / "omnigent-backups").glob("plist-*/*.plist"))
+    assert len(backups) == (1 if layout == "local" else 2)
+    source = "daemon" if layout.startswith("system") else "agent"
+    assert all(path.read_text().strip() == f"{source}-marker" for path in backups)
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected", "error"),
+    [
+        ("both", [], "both system and GUI"),
+        ("invalid", [], "launchd PID"),
+        ("stale", ["install", "-TERM 101"], "server: expected one new PID"),
+        ("stuck-server", ["install", "-TERM 101"], "server: expected one new PID"),
+        ("unhealthy", ["install", "-TERM 101", "health"], "server: expected one new PID"),
+        (
+            "stuck-host",
+            ["install", "-TERM 101", "health", "-TERM 201"],
+            "host: expected one new PID",
+        ),
+    ],
+)
+def test_deploy_daemon_failure_stops_without_retry(tmp_path, layout, expected, error):
+    events = tmp_path / "events"
+    events.touch()
+    result = _run_deploy(tmp_path, layout)
+    assert result.returncode != 0
+    assert error in result.stderr
+    assert events.read_text().splitlines() == expected
