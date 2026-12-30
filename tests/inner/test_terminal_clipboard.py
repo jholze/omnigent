@@ -14,7 +14,7 @@ import time
 import weakref
 from collections.abc import Iterator
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 
@@ -71,6 +71,7 @@ def test_native_helper_submits_exact_text_without_host_clipboard_access(
         stderr=subprocess.DEVNULL,
         timeout=clipboard._IO_TIMEOUT,
         check=False,
+        env=ANY,
     )
 
 

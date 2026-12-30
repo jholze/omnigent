@@ -911,8 +911,9 @@ async def test_async_idle_watcher_treats_confirmation_start_failure_as_unknown(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> _ProcessWithStdout:
-        del stdout, stderr
+        del stdout, stderr, env
         nonlocal confirmation_attempts
         if "capture-pane" in cmd:
             return _ProcessWithStdout(returncode=1)
@@ -1703,9 +1704,10 @@ async def test_is_alive_false_when_pane_dead(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> _ProcessWithStdout:
         """Capture argv and report a dead pane (``#{pane_dead}`` -> ``1``)."""
-        del stdout, stderr
+        del stdout, stderr, env
         captured.append(list(cmd))
         output = b"1 2\n" if "list-panes" in cmd else b"error: invalid startup argument\n"
         return _ProcessWithStdout(stdout=output, returncode=0)
@@ -2054,9 +2056,10 @@ async def test_is_alive_true_when_pane_live(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> _ProcessWithStdout:
         """Report a live pane (``#{pane_dead}`` -> ``0``)."""
-        del cmd, stdout, stderr
+        del cmd, stdout, stderr, env
         return _ProcessWithStdout(stdout=b"0\n", returncode=0)
 
     monkeypatch.setattr(
@@ -2108,8 +2111,9 @@ async def test_is_alive_kills_and_reaps_its_probe_when_cancelled(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> _StalledProcess:
-        del cmd, stdout, stderr
+        del cmd, stdout, stderr, env
         return probe
 
     monkeypatch.setattr(
@@ -2142,8 +2146,9 @@ async def test_is_alive_kills_and_reaps_a_dead_panes_capture_when_cancelled(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> _ProcessWithStdout | _StalledProcess:
-        del stdout, stderr
+        del stdout, stderr, env
         if "list-panes" in cmd:
             return _ProcessWithStdout(stdout=b"1 2\n", returncode=0)
         return capture
@@ -2177,8 +2182,9 @@ async def test_is_alive_preserves_running_state_when_probe_cannot_start(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> NoReturn:
-        del cmd, stdout, stderr
+        del cmd, stdout, stderr, env
         raise BlockingIOError(errno.EAGAIN, "resource temporarily unavailable")
 
     monkeypatch.setattr(
@@ -2208,8 +2214,9 @@ async def test_is_alive_false_when_probe_start_failure_is_permanent(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> NoReturn:
-        del cmd, stdout, stderr
+        del cmd, stdout, stderr, env
         raise FileNotFoundError(errno.ENOENT, "tmux not found")
 
     monkeypatch.setattr(
@@ -2306,8 +2313,9 @@ async def test_is_alive_false_when_probe_communication_fails(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> _CommunicationFailure:
-        del cmd, stdout, stderr
+        del cmd, stdout, stderr, env
         return _CommunicationFailure()
 
     monkeypatch.setattr(
@@ -3821,6 +3829,7 @@ async def test_send_chunks_long_literal_text_under_tmux_command_cap(
         *cmd: str,
         stdout: object,
         stderr: object,
+        env: dict[str, str],
     ) -> _SuccessfulProcess:
         """
         Capture the tmux argv and return a successful process.
@@ -3830,7 +3839,7 @@ async def test_send_chunks_long_literal_text_under_tmux_command_cap(
         :param stderr: Captured stderr redirection.
         :returns: A successful fake process.
         """
-        del stdout, stderr
+        del stdout, stderr, env
         captured.append(list(cmd))
         return _SuccessfulProcess()
 

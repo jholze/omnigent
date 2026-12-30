@@ -37,6 +37,7 @@ from omnigent.runtime.tool_result_replay import (
 )
 from omnigent.util.http_retry import retry_wait_seconds
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.tmux_compat import tmux_client_env
 
 # termios/tty are POSIX-only and drive the native (tmux/PTY) Claude terminal,
 # which is disabled on Windows. Guard the import so static checking keeps the
@@ -4614,7 +4615,7 @@ async def _attach_direct_tmux(
     from omnigent.terminals.ws_common import _check_pane_dead_definitive, _tmux_session_alive
 
     startup_profiler = startup_profiler or StartupProfiler(name="omnigent claude", enabled=False)
-    env = dict(os.environ)
+    env = tmux_client_env()
     env.pop("TMUX", None)
     startup_profiler.mark("starting tmux attach subprocess", detail=f"target={tmux_target}")
     process = await asyncio.create_subprocess_exec(

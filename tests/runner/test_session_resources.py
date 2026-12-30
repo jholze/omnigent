@@ -1956,6 +1956,7 @@ class _LaunchReturningRegistry(TerminalRegistry):
         cwd_override: str | None = None,
         sandbox_override: str | None = None,
         program_status_app: str | None = None,
+        hide_claude_token: bool = False,
     ) -> TerminalInstance:
         """Return the fixed instance, ignoring the launch spec.
 
@@ -1967,6 +1968,7 @@ class _LaunchReturningRegistry(TerminalRegistry):
         :param cwd_override: cwd override (unused).
         :param sandbox_override: sandbox override (unused).
         :param program_status_app: Runtime status application identity.
+        :param hide_claude_token: Token delivery choice (unused).
         :returns: The prepared terminal instance.
         """
         del (
@@ -1976,6 +1978,7 @@ class _LaunchReturningRegistry(TerminalRegistry):
             parent_os_env,
             cwd_override,
             sandbox_override,
+            hide_claude_token,
         )
         self._instance.program_status_app = program_status_app
         _seed_registry(self, conversation_id, [self._instance])
