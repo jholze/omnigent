@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -452,14 +453,24 @@ async def test_ac2_intent_must_be_a_short_string(
 
 
 async def test_ac2_a_huge_refused_intent_does_not_block_the_server(
-    feedback_client: httpx.AsyncClient, db_uri: str
+    feedback_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The refused call is still recorded, and its text may not cost quadratic time."""
     ensure_live_user(db_uri, JENS)
-    # Measure processing cost across threads without counting runner scheduling delays.
-    started = time.process_time()
+    # Count both intent and error scrubbing, excluding unrelated threads and request setup.
+    scrub = mcp_feedback.scrub_text
+    cpu_seconds: list[float] = []
+
+    def timed_scrub(*args: Any, **kwargs: Any) -> str | None:
+        started = time.thread_time()
+        try:
+            return scrub(*args, **kwargs)
+        finally:
+            cpu_seconds.append(time.thread_time() - started)
+
+    monkeypatch.setattr(mcp_feedback, "scrub_text", timed_scrub)
     called = await tools_call(feedback_client, "health", {"intent": "a." * 200_000}, user=JENS)
-    assert time.process_time() - started < 5
+    assert cpu_seconds and sum(cpu_seconds) < 5
     assert "intent must be a string" in json.dumps(tool_result(called))
     (row,) = _rows(db_uri)
     assert (row.kind, row.error_code) == (KIND_CALL_ERROR, "invalid_arguments")
