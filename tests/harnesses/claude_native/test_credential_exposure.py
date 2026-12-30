@@ -22,8 +22,6 @@ from omnigent.runner.resource_registry import (
 )
 from omnigent.terminals.registry import TerminalRegistry
 
-pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
-
 _TOKEN = "CLAUDE_CODE_OAUTH_TOKEN"
 _DUMMY_TOKEN = "dummy-subscription-login"
 _API_CREDENTIALS = {
@@ -39,8 +37,11 @@ descriptor = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")
 if login is None and descriptor is not None:
     login = pathlib.Path("/dev/fd", descriptor).read_text()
 expected = {api!r}
+scratch = os.environ.get("SCRATCH", "")
 report = {{"login": login == {dummy!r}, "absent": login is None,
           "api": {{name: os.environ.get(name) == value for name, value in expected.items()}},
+          "expanded": bool(scratch) and scratch != {tmpdir!r}
+                      and os.environ.get("CACHE_DIR") == scratch + "/cache",
           "tmpdir": os.environ.get("TMPDIR") == {tmpdir!r}, "clean": "TMUX" not in os.environ}}
 pathlib.Path({report!r} + ".tmp").write_text(json.dumps(report))
 os.replace({report!r} + ".tmp", {report!r})
@@ -57,6 +58,7 @@ class _Launch:
 
     login: bool
     absent: bool
+    expanded: bool
     tmpdir: bool
     clean: bool
     api: dict[str, bool]
@@ -80,6 +82,8 @@ async def _launch_claude(
     expected_login: str | None = _DUMMY_TOKEN,
 ) -> _Launch:
     """Launch the native Claude terminal through the runner's registry and inspect it."""
+    if shutil.which("tmux") is None:
+        pytest.skip("requires a real tmux binary")
     report = tmp_path / "report.json"
     claude = tmp_path / "bin" / "claude"
     claude.parent.mkdir()
@@ -157,6 +161,7 @@ async def _launch_claude(
         return _Launch(
             login=seen["login"],
             absent=seen["absent"],
+            expanded=seen["expanded"],
             tmpdir=seen["tmpdir"],
             clean=seen["clean"],
             api=seen["api"],
@@ -245,8 +250,10 @@ async def test_sandboxed_env_wrapper_still_picks_claude_from_its_own_path(
     other.write_text("#!/bin/sh\nexit 9\n")
     other.chmod(0o700)
     monkeypatch.setenv("PATH", f"{other.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.delenv("TMPDIR", raising=False)
     wrapper = [
-        "-i",
+        "-S",
+        "-i SCRATCH=${TMPDIR} CACHE_DIR=${TMPDIR}/cache",
         f"{_TOKEN}={_DUMMY_TOKEN}",
         f"TMPDIR={tmp_path}",
         f"PATH={tmp_path / 'bin'}",
@@ -255,7 +262,7 @@ async def test_sandboxed_env_wrapper_still_picks_claude_from_its_own_path(
 
     launch = await _launch_claude(tmp_path, monkeypatch, wrapper, (_DUMMY_TOKEN,), sandbox=sandbox)
 
-    assert launch.login and launch.tmpdir and launch.clean
+    assert launch.login and launch.tmpdir and launch.clean and launch.expanded
     assert launch.api["ANTHROPIC_API_KEY"]
     assert launch.exposed_in == set()
 
@@ -271,14 +278,20 @@ async def test_message_delivery_and_attach_clients_do_not_inherit_the_login(
     stub = tmp_path / "stub" / "tmux"
     stub.parent.mkdir()
     stub.write_text(
-        "#!/bin/sh\n"
-        'while [ "$1" = -S ] || [ "$1" = -f ]; do shift 2; done\n'
-        f'echo "$1 ${{{_TOKEN}+login}} ${{TMUX+tmux}}" >> "{log}"\n'
-        "echo 80 10 latest\n"
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "while args[0] in ('-S', '-f'): del args[:2]\n"
+        f"leaked = any({_DUMMY_TOKEN!r} in value for value in os.environ.values())\n"
+        f"with open({str(log)!r}, 'a') as stream:\n"
+        "    print(args[0], 'login' if leaked else '', "
+        "'tmux' if 'TMUX' in os.environ else '', file=stream)\n"
+        "print('80 10 latest')\n"
     )
     stub.chmod(0o700)
     monkeypatch.setenv("PATH", f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv(_TOKEN, _DUMMY_TOKEN)
+    monkeypatch.setenv("ARBITRARY_ALIAS", f"Bearer {_DUMMY_TOKEN}")
     monkeypatch.setenv("TMUX", "/fixture/outer,1,0")
     socket = tmp_path / "tmux.sock"
 
@@ -324,3 +337,33 @@ def test_reject_token_expansion_into_visible_channels(operand: str) -> None:
             "/usr/bin/env", ["-S", f"{_TOKEN}=${{{_TOKEN}}} {operand}"], {_TOKEN: _DUMMY_TOKEN}
         )
     assert _DUMMY_TOKEN not in str(refusal.value)
+
+
+def test_opaque_wrapper_cannot_restore_an_unset_login() -> None:
+    from omnigent.inner.claude_token_launch import take_claude_token
+
+    with pytest.raises(RuntimeError):
+        take_claude_token("env", ["-v", "-u", _TOKEN, "claude"], {_TOKEN: _DUMMY_TOKEN})
+
+
+def test_short_api_placeholder_does_not_block_executable_path() -> None:
+    from omnigent.inner.claude_token_launch import take_claude_token
+
+    path = "/usr/local/bin/claude"
+    assert take_claude_token(path, [], {"ANTHROPIC_API_KEY": "local"}).command == path
+
+
+async def test_custom_launcher_forwards_login_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = tmp_path / "launcher"
+    launcher.write_text(
+        f"#!{sys.executable}\n"
+        "import os, subprocess, sys\n"
+        f"descriptor = int(os.environ['{_TOKEN}_FILE_DESCRIPTOR'])\n"
+        "sys.exit(subprocess.run(sys.argv[1:], pass_fds=(descriptor,)).returncode)\n"
+    )
+    launcher.chmod(0o700)
+    monkeypatch.setenv(_TOKEN, _DUMMY_TOKEN)
+    launch = await _launch_claude(tmp_path, monkeypatch, [str(launcher)], (_DUMMY_TOKEN,))
+    assert launch.login and not launch.exposed_in

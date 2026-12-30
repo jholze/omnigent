@@ -49,7 +49,11 @@ class ClaudeTokenLaunch:
 
 
 def take_claude_token(
-    command: str, args: list[str], env: MutableMapping[str, str]
+    command: str,
+    args: list[str],
+    env: MutableMapping[str, str],
+    *,
+    defer_expansion: bool = False,
 ) -> ClaudeTokenLaunch:
     """
     Remove the subscription token from *env* and plan its private delivery.
@@ -61,8 +65,9 @@ def take_claude_token(
     :param command: Terminal command, e.g. ``"claude"`` or ``"env"``.
     :param args: Its arguments, e.g. ``["-u", "ANTHROPIC_API_KEY", "claude"]``.
     :param env: Pane environment; the token is removed in place.
+    :param defer_expansion: Re-evaluate split strings against the activated sandbox.
     :returns: The command to run and the payload for the pane launcher.
-    :raises RuntimeError: If an unsupported ``env`` wrapper assigns a credential.
+    :raises RuntimeError: If login handling is ambiguous or could expose a credential.
     """
     from omnigent.host.harness_startup import env_wrapper_launch
 
@@ -75,6 +80,12 @@ def take_claude_token(
     logins = {value for name, value in credentials if name == CLAUDE_OAUTH_TOKEN_ENV and value}
     if token:
         logins.add(token)
+    # The pane policy may drop the original name while retaining an alias.
+    inherited = os.environ.get(CLAUDE_OAUTH_TOKEN_ENV)
+    if inherited:
+        logins.add(inherited)
+    original_args = args
+    original_token = token
     payload: dict[str, object] = {}
     if wrapper is not None:
         changes = wrapper.environment
@@ -98,6 +109,10 @@ def take_claude_token(
                     "The Claude env wrapper would expose the login in the environment."
                 )
     elif Path(command).name == "env":
+        if logins:
+            raise RuntimeError(
+                "Cannot safely apply an unsupported Claude env wrapper with a login."
+            )
         assigned = {name for arg in args for name in _ASSIGNMENT.findall(arg)}
         assigned.update(name for name, _ in credentials)
         exposed = sorted(filter(_is_claude_credential_env_name, assigned))
@@ -106,16 +121,25 @@ def take_claude_token(
                 f"The Claude env wrapper sets {', '.join(exposed)} in a form that would expose "
                 "it on the command line. Set it in the host environment instead."
             )
-    secrets = logins | {value for _, value in credentials if value}
-    secrets.update(
+    api_values = {value for _, value in credentials if value}
+    api_values.update(
         value
         for name, value in env.items()
         if value and name.startswith("ANTHROPIC_") and _is_claude_credential_env_name(name)
     )
-    if any(secret in word for secret in secrets for word in (command, *args)):
+    # The configured executable is literal. Only operands can acquire API
+    # values through wrapper expansion.
+    expands = wrapper is not None and any("${" in arg for arg in original_args)
+    if any(login in word for login in logins for word in (command, *args)) or any(
+        value in word for value in api_values for word in args
+    ):
         raise RuntimeError("The Claude command would expose a credential in its arguments.")
-    if any(login in value for login in logins for value in env.values()):
+    if any(login in value for login in logins for value in (*env, *env.values())):
         raise RuntimeError("The Claude environment would expose the login under another name.")
     if token:
         payload["token"] = token
+    if defer_expansion and "args" in payload and expands:
+        return ClaudeTokenLaunch(
+            command, [], {"wrapper_args": original_args, "token": original_token}
+        )
     return ClaudeTokenLaunch(command, [] if "args" in payload else args, payload or None)

@@ -6,7 +6,11 @@ owner-only file; this pane process reads it once, deletes it, and execs the
 command with ``CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`` naming a drained-once pipe.
 
 Runs as ``python -I -S _claude_token_exec.py PAYLOAD COMMAND [ARG...]`` before any
-sandbox starts. Standard library only.
+sandbox starts. The standalone path uses only the standard library.
+
+Custom launchers must exec Claude directly or forward the descriptor named by
+CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR, e.g. subprocess.run(..., pass_fds=(fd,)).
+Do not read it in the wrapper: the pipe can only be consumed once.
 """
 
 from __future__ import annotations
@@ -51,6 +55,17 @@ def prepare_target(descriptor: int, command: list[str]) -> tuple[dict[str, str],
         raise OSError("invalid private launcher descriptor")
     with os.fdopen(descriptor, encoding="utf-8") as source:
         payload = json.load(source)
+    if "wrapper_args" in payload:
+        # Only the in-package sandbox launcher receives deferred split strings.
+        from omnigent.inner.claude_token_launch import take_claude_token
+
+        source_env = dict(os.environ)
+        if payload["token"]:
+            source_env[TOKEN_ENV] = payload["token"]
+        launch = take_claude_token("env", payload["wrapper_args"], source_env)
+        if not launch.payload or "args" not in launch.payload:
+            raise RuntimeError("Cannot safely expand the sandboxed Claude wrapper.")
+        payload = launch.payload
     command.extend(payload.get("args", []))
     environment = _target_environment(payload.get("environment"))
     environment.pop(TOKEN_ENV, None)

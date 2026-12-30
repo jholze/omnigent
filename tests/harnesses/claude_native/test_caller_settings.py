@@ -42,9 +42,13 @@ def _instance(tmp_path: Path, args: list[str], *, name: str = "terminal") -> Ter
 
 
 @pytest.fixture
-def validator(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncMock:
+def bridge_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+
+
+@pytest.fixture
+def validator(monkeypatch: pytest.MonkeyPatch, bridge_root: None) -> AsyncMock:
     validate = AsyncMock()
     monkeypatch.setattr(validation, "validate_caller_settings", validate)
     return validate
@@ -472,3 +476,32 @@ def test_known_argument_boundary_preserves_wrapper_options(
         )
         == expected
     )
+
+
+async def test_inline_settings_reject_login_alias_before_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_root: None
+) -> None:
+    bridge = tmp_path / "bridge"
+    bridge.mkdir(mode=0o700)
+    baseline = bridge / "claude-settings.json"
+    baseline.write_text("{}")
+    executable = tmp_path / "claude"
+    executable.touch(mode=0o700)
+    instance = _instance(
+        tmp_path,
+        [
+            "-S",
+            "ANTHROPIC_AUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN} "
+            f"{shlex.quote(str(executable))} --settings "
+            """'{"env":{"FLAG":"yes"}}'""",
+            "--settings",
+            str(baseline),
+        ],
+    )
+    instance.command = "env"
+    instance.env["CLAUDE_CODE_OAUTH_TOKEN"] = "dummy-subscription-login"
+    doctor = AsyncMock(return_value=("", ""))
+    monkeypatch.setattr(validation, "_run_doctor", doctor)
+    with pytest.raises(validation.CallerSettingsError):
+        await settings.prepare_claude_caller_settings(instance, bridge_dir=bridge, args_start=0)
+    assert doctor.await_count == 0

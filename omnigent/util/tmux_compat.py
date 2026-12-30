@@ -36,7 +36,12 @@ def tmux_client_env() -> dict[str, str]:
 
     :returns: A copy of ``os.environ``, e.g. ``{"PATH": "/usr/bin"}``.
     """
-    return {name: value for name, value in os.environ.items() if name != CLAUDE_OAUTH_TOKEN_ENV}
+    token = os.environ.get(CLAUDE_OAUTH_TOKEN_ENV)
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name != CLAUDE_OAUTH_TOKEN_ENV and not (token and (token in name or token in value))
+    }
 
 
 def tmux_version(tmux_path: str) -> tuple[int, int] | None:

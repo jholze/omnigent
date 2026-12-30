@@ -2075,7 +2075,12 @@ class TerminalInstance:
         token_launch: ClaudeTokenLaunch | None = None
         # Model access already replaces the token with a placeholder.
         if self.hide_claude_token and self.model_access is None:
-            token_launch = take_claude_token(command, args, env)
+            token_launch = take_claude_token(
+                command,
+                args,
+                env,
+                defer_expansion=bool(self.sandbox_policy and self.sandbox_policy.active),
+            )
             command, args = token_launch.command, token_launch.args
 
         # Build the command to run inside tmux. If a sandbox policy
