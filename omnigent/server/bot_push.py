@@ -432,6 +432,7 @@ def publish(
     :returns: The inserted event ids.
     """
     from omnigent.server import mcp_events
+    from omnigent.stores.approval_store import ApprovalStore, has_usable_callback
 
     mcp_events.record(
         event_type=event_type,
@@ -450,18 +451,21 @@ def publish(
         return []
     now_us = now_epoch_us()
     rows: list[NewOutboxRow] = []
+
     members: list[Any] = []
     if principal_id is not None:
         if principal_id.startswith("agent:"):
             account = store.get_account(principal_id.removeprefix("agent:"))
-            members = [account] if account is not None and not account.revoked else []
+            if account is not None and not account.revoked and has_usable_callback(account):
+                members = [account]
     elif project_id:
-        from omnigent.stores.approval_store import ApprovalStore
-
         location_uri = store.storage_location
-        members = ApprovalStore(location_uri).project_members(project_id, include_unscoped=True)
+        project_members = ApprovalStore(location_uri).project_members(
+            project_id, include_unscoped=True
+        )
+        members = [member for member in project_members if member.callback_usable]
     for member in members:
-        if not member.webhook_url or not _names_event(member.push_events, event_type):
+        if not _names_event(member.push_events, event_type):
             continue
         rows.append(
             NewOutboxRow(
@@ -640,7 +644,9 @@ def pin_request(
     except OSError:
         return "callback_unresolvable"
     addresses = [str(info[4][0]) for info in infos]
-    if not addresses or any(host_is_internal(address) for address in addresses):
+    if not addresses:
+        return "callback_unresolvable"
+    if any(host_is_internal(address) for address in addresses):
         return "callback_rejected"
     address = addresses[0]
     netloc = f"[{address}]" if ":" in address else address
@@ -728,8 +734,6 @@ def _build_request(
         if endpoint is None:
             return "target_unconfigured"
         url, key = endpoint
-        if callback_url_rejected(url):
-            return "callback_rejected"
         return _routine_request(row, envelope, url, key)
     account = store.get_account(row.account_id)
     if account is None or account.revoked:
@@ -740,8 +744,6 @@ def _build_request(
     project_id = envelope.get("project_id")
     if project_id and account.project_ids is not None and project_id not in account.project_ids:
         return "out_of_scope"
-    if callback_url_rejected(account.webhook_url):
-        return "callback_rejected"
     if (account.callback_type or OMNIGENT_SIGNED) == GROKBOT_ROUTINE:
         bearer = decrypt_callback_auth(
             account.account_id, account.callback_auth, callback_url=account.webhook_url
@@ -758,6 +760,21 @@ def _build_request(
     if not secrets_list:
         return "no_signing_secret"
     return _signed_request(row, envelope, account.webhook_url, secrets_list)
+
+
+_PERMANENT_ERRORS = frozenset(
+    {
+        "no_signing_secret",
+        "callback_auth_missing",
+        "missing_signing_key",
+        "account_revoked",
+        "no_callback",
+        "out_of_scope",
+        "callback_rejected",
+        "bad_payload",
+        "target_unconfigured",
+    }
+)
 
 
 async def deliver_row(
@@ -779,6 +796,7 @@ async def deliver_row(
         async with asyncio.timeout(timeout):
             built = await asyncio.to_thread(_build_request, store, row, active)
             if isinstance(built, CallbackRequest):
+                # Validate and pin in one lookup so DNS failures stay retryable.
                 built = await asyncio.to_thread(pin_request, built)
             if isinstance(built, str):
                 error_code = built
@@ -805,8 +823,14 @@ async def deliver_row(
         status = DELIVERED if updated else "lease_lost"
         _log_attempt(row, status, http_code, None)
         return status, http_code
-    dead = row.attempts >= limit
-    next_at = now_epoch_us() + int(backoff_seconds(row.attempts, active) * 1_000_000)
+    dead = (
+        row.attempts >= limit
+        or error_code in _PERMANENT_ERRORS
+        or (http_code is not None and 400 <= http_code < 500 and http_code not in (408, 429))
+    )
+    next_at = row.next_attempt_at
+    if not dead:
+        next_at = now_epoch_us() + int(backoff_seconds(row.attempts, active) * 1_000_000)
     updated = await asyncio.to_thread(
         store.mark_failed,
         row,

@@ -99,6 +99,7 @@ function OverviewEntry({
         <div className="mt-2">
           <CiWorkflowList
             summary={entry}
+            heading="h5"
             now={now}
             still={still}
             conversationId={entry.session_id}
@@ -264,9 +265,9 @@ export function CiSidebarIndicator({
           <ActivityIcon aria-hidden className="ui-icon text-muted-foreground" />
           <span className="shrink-0">{label}</span>
           {(detail || stale) && (
-            <span className="ml-auto flex min-w-0 items-center gap-1 text-muted-foreground text-xs">
+            <span className="ml-auto flex min-w-0 items-center gap-1 text-muted-foreground text-xs group-hover/button:text-foreground">
               {!!overview?.offline_runners && (
-                <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0 text-warning" />
+                <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0 text-warning-strong" />
               )}
               <span className="truncate">
                 {stale ? `Stale · ${formatCiClock(overview.updated_at!)}` : detail}
@@ -317,7 +318,7 @@ function SessionBadge({
       title={label}
       data-testid="ci-session-badge"
       data-state-ci={state}
-      className="ml-1.5 inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs"
+      className="ml-1.5 inline-flex shrink-0 items-center gap-0.5 text-foreground text-xs"
     >
       <CiStateIcon state={state} still={stale} className="size-3" />
       {stale ? "CI stale" : "CI"}
