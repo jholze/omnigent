@@ -432,6 +432,7 @@ def publish(
     :returns: The inserted event ids.
     """
     from omnigent.server import mcp_events
+    from omnigent.stores.approval_store import ApprovalStore, has_usable_callback
 
     mcp_events.record(
         event_type=event_type,
@@ -450,18 +451,21 @@ def publish(
         return []
     now_us = now_epoch_us()
     rows: list[NewOutboxRow] = []
+
     members: list[Any] = []
     if principal_id is not None:
         if principal_id.startswith("agent:"):
             account = store.get_account(principal_id.removeprefix("agent:"))
-            members = [account] if account is not None and not account.revoked else []
+            if account is not None and not account.revoked and has_usable_callback(account):
+                members = [account]
     elif project_id:
-        from omnigent.stores.approval_store import ApprovalStore
-
         location_uri = store.storage_location
-        members = ApprovalStore(location_uri).project_members(project_id, include_unscoped=True)
+        project_members = ApprovalStore(location_uri).project_members(
+            project_id, include_unscoped=True
+        )
+        members = [member for member in project_members if member.callback_usable]
     for member in members:
-        if not member.webhook_url or not _names_event(member.push_events, event_type):
+        if not _names_event(member.push_events, event_type):
             continue
         rows.append(
             NewOutboxRow(
@@ -760,6 +764,22 @@ def _build_request(
     return _signed_request(row, envelope, account.webhook_url, secrets_list)
 
 
+_PERMANENT_ERRORS = frozenset(
+    {
+        "no_signing_secret",
+        "callback_auth_missing",
+        "missing_signing_key",
+        "account_revoked",
+        "no_callback",
+        "out_of_scope",
+        "callback_rejected",
+        "bad_payload",
+        "target_unconfigured",
+    }
+)
+_PERMANENT_HTTP_STATUSES = frozenset({401, 403, 404, 410})
+
+
 async def deliver_row(
     client: httpx.AsyncClient,
     store: BotPushStore,
@@ -805,8 +825,14 @@ async def deliver_row(
         status = DELIVERED if updated else "lease_lost"
         _log_attempt(row, status, http_code, None)
         return status, http_code
-    dead = row.attempts >= limit
-    next_at = now_epoch_us() + int(backoff_seconds(row.attempts, active) * 1_000_000)
+    dead = (
+        row.attempts >= limit
+        or error_code in _PERMANENT_ERRORS
+        or http_code in _PERMANENT_HTTP_STATUSES
+    )
+    next_at = row.next_attempt_at
+    if not dead:
+        next_at = now_epoch_us() + int(backoff_seconds(row.attempts, active) * 1_000_000)
     updated = await asyncio.to_thread(
         store.mark_failed,
         row,

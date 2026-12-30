@@ -56,6 +56,7 @@ def _publish(world: World, event_type: str, key: str, **extra: Any) -> list[str]
         data={"session_id": world.session_id},
         dedupe_key=key,
         message=extra.pop("message", "m"),
+        principal_id=extra.pop("principal_id", None),
         location=world.db_uri,
     )
 
@@ -120,6 +121,83 @@ async def test_ac_aap_021_backoff_is_exponential_with_jitter_and_capped(attempt:
     delays = {bot_push.backoff_seconds(attempt, settings) for _ in range(50)}
     assert all(0.5 * ceiling <= d <= ceiling for d in delays)
     assert len(delays) > 1
+
+
+@pytest.mark.parametrize("callback_type", [None, "omnigent_signed", "grokbot_routine"])
+async def test_publish_skips_scoped_callbacks_without_credentials(
+    world: World, callback_type: str | None
+) -> None:
+    bot = world.make_bot("incomplete")
+    _set_account_columns(
+        world, bot, callback_type=callback_type, callback_auth=None, push_secret_version=None
+    )
+    assert _publish(world, "session.completed", "project") == []
+    assert (
+        _publish(world, "session.completed", "direct", principal_id=f"agent:{bot.account_id}")
+        == []
+    )
+    assert world.deliveries(bot) == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "no_signing_secret",
+        "callback_auth_missing",
+        "missing_signing_key",
+        "account_revoked",
+        "no_callback",
+        "out_of_scope",
+        "callback_rejected",
+        "bad_payload",
+        "target_unconfigured",
+        401,
+        403,
+        404,
+        410,
+    ],
+)
+async def test_permanent_failure_dead_letters_once(
+    world: World, monkeypatch: pytest.MonkeyPatch, failure: str | int
+) -> None:
+    bot = world.make_bot("permanent")
+    _publish(world, "session.completed", "permanent")
+    if isinstance(failure, str):
+        monkeypatch.setattr(bot_push, "_build_request", lambda *_: failure)
+    else:
+        world.receivers.status[bot.port] = failure
+
+    assert await world.deliver(now_us=now_epoch_us() + ONE_DAY_US) == 1
+    (row,) = world.deliveries(bot)
+    assert (row.status, row.attempts) == ("dead_letter", 1)
+    assert row.log_view()["next_attempt_at"] is None
+    assert row.last_http_code == (failure if isinstance(failure, int) else None)
+    assert row.last_error_code == (f"http_{failure}" if isinstance(failure, int) else failure)
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, httpx.ConnectError, 408, 429, 500, 502, 503])
+async def test_transient_failure_retries_until_limit(
+    world: World, monkeypatch: pytest.MonkeyPatch, failure: type[Exception] | int
+) -> None:
+    _use_settings(monkeypatch, max_attempts=2, backoff_base_seconds=5.0)
+    bot = world.make_bot("transient")
+    _publish(world, "session.completed", "transient")
+    if isinstance(failure, int):
+        world.receivers.status[bot.port] = failure
+    else:
+
+        def fail(request: httpx.Request) -> httpx.Response:
+            raise failure("unavailable")
+
+        monkeypatch.setattr(world.receivers, "handle", fail)
+
+    await world.deliver()
+    (row,) = world.deliveries(bot)
+    assert (row.status, row.attempts) == ("pending", 1)
+    assert row.next_attempt_at > now_epoch_us()
+    await world.deliver(now_us=row.next_attempt_at)
+    (row,) = world.deliveries(bot)
+    assert (row.status, row.attempts) == ("dead_letter", 2)
 
 
 async def test_ac_aap_021_failed_delivery_backs_off_then_dead_letters_then_retry_requeues(
@@ -1046,6 +1124,7 @@ async def test_first_callback_after_negative_lookup(
     _use_settings(monkeypatch, enabled=True)
     monkeypatch.setattr(mcp_events, "enabled", lambda: False)
     bot = world.make_bot("first-callback", callback=False)
+    assert world.push_store.issue_push_secret(bot.account_id) == 1
     url = "https://example.com/hook"
     if external:
         bot_push.prime_callback_account_cache(world.push_store)
