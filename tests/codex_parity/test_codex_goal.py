@@ -66,7 +66,9 @@ class _CodexGoalConversationStore:
             ),
         }
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         return self._conversations.get(conversation_id)
 
 

@@ -72,7 +72,9 @@ class _ConversationStore:
     def __init__(self, *conversations: Conversation) -> None:
         self._rows = {conversation.id: conversation for conversation in conversations}
 
-    def get_conversation(self, session_id: str) -> Conversation | None:
+    def get_conversation(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         return self._rows.get(session_id)
 
 

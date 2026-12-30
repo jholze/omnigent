@@ -22,9 +22,13 @@ unlike the Google builtin — there is no session_state round-trip layer.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from importlib import import_module
+from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from omnigent.policies.builtins._shell import (
     SHELL_TOOLS,
@@ -32,7 +36,7 @@ from omnigent.policies.builtins._shell import (
     split_command_segments,
 )
 from omnigent.policies.builtins.github import _DEFAULT_SHELL_TOOLS as _github_default_shell_tools
-from omnigent.policies.builtins.github import _normalize_repo, github_policy
+from omnigent.policies.builtins.github import _GH_WRITE_ACTIONS, _normalize_repo, github_policy
 from omnigent.policies.builtins.orchestration import _SHELL_TOOLS as _orchestration_shell_tools
 from omnigent.policies.builtins.working_dir import (
     _DEFAULT_SHELL_TOOLS as _working_dir_default_shell_tools,
@@ -1247,6 +1251,178 @@ def test_force_push_plus_refspec_allowed_when_opt_out() -> None:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Layer 1c — unparseable_action (here-documents / substitutions)
+# ══════════════════════════════════════════════════════════════════════════════
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+_UNPARSEABLE_BENIGN = [
+    "cat <<DATA\nplain text\nDATA\necho done",
+    "echo $(echo ready)",
+    "python3 <<'PY'\nprint(1)\nPY",
+]
+
+_UNPARSEABLE_GITHUB_WRITES = [
+    "cat <<EOF\ngit push origin main\nEOF",
+    "python3 <<'PY'\nimport os\nos.system(\"git push origin main\")\nPY",
+    "echo $(git push origin main)",
+    "cat <<EOF\ngh pr merge 1\nEOF",
+    "echo $(gh pr create --title x)",
+]
+
+
+_HIDING_FORMS = {
+    "heredoc": "cat <<EOF\n{command}\nEOF",
+    "python_heredoc": "python3 <<'PY'\nimport os\nos.system(\"{command}\")\nPY",
+    "substitution": "echo $({command})",
+    "backticks": "echo `{command}`",
+}
+
+_UX_SHELL_GUARDS = [("ux-builder", "ux_builder_git"), ("ux-reviewer", "ux_reviewer_git")]
+
+
+def _agent_policy(agent: str, policy_name: str) -> Callable[[PolicyEvent], Any]:
+    """
+    Build the guardrail *policy_name* exactly as shipped in *agent*'s config.
+
+    :param agent: Directory under ``agent-configs/``, e.g. ``"ux-builder"``.
+    :param policy_name: Guardrail policy key, e.g. ``"ux_builder_git"``.
+    :returns: The policy callable.
+    """
+    config_path = _REPO_ROOT / "agent-configs" / agent / "config.yaml"
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    function = config["guardrails"]["policies"][policy_name]["function"]
+    module_name, factory_name = function["path"].rsplit(".", 1)
+    return getattr(import_module(module_name), factory_name)(**function["arguments"])
+
+
+@pytest.mark.parametrize("command", _UNPARSEABLE_BENIGN)
+def test_ac_ap1_01_unparseable_allow_abstains_on_benign_commands(command: str) -> None:
+    policy = github_policy(unparseable_action="allow")
+    assert policy(_sh(command)) is None
+
+
+@pytest.mark.parametrize("command", [*_UNPARSEABLE_BENIGN, "echo `echo ready`"])
+def test_ac_ap1_02_unparseable_default_still_asks(command: str) -> None:
+    assert _action(github_policy()(_sh(command))) == "ASK"
+
+
+@pytest.mark.parametrize("command", _UNPARSEABLE_GITHUB_WRITES)
+def test_ac_ap1_03_unparseable_allow_removes_card_for_hidden_writes(command: str) -> None:
+    policy = github_policy(unparseable_action="allow")
+    assert policy(_sh(command)) is None
+
+
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+@pytest.mark.parametrize(
+    "command",
+    [
+        *_UNPARSEABLE_BENIGN,
+        "echo $(git --no-pager log tag) $(gh pr view 1)",
+        "git -C $(git rev-parse --show-toplevel) status",
+        "git -C `git rev-parse --show-toplevel` log --merges",
+        "git --git-dir=$(git rev-parse --git-dir) diff --stat",
+        "git -C $(cd $(dirname $(git rev-parse --git-common-dir)) && pwd) log -1",
+    ],
+)
+def test_ac_ap1_01_ux_agents_run_benign_unparseable_commands(
+    agent: str, guard: str, command: str
+) -> None:
+    for policy_name in ("github_no_writes", guard):
+        assert _action(_agent_policy(agent, policy_name)(_sh(command))) == "ALLOW", policy_name
+
+
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+@pytest.mark.parametrize("form", _HIDING_FORMS)
+def test_ac_ap1_03_ux_agents_deny_hidden_writes(agent: str, guard: str, form: str) -> None:
+    policy = _agent_policy(agent, guard)
+    writes = [
+        "git push origin main",
+        "git merge feature",
+        "/usr/bin/git push origin main",
+        "git --no-pager push origin main",
+        "git -c user.name=x -C /tmp/repo push origin main",
+        "git \\\n  push origin main",
+        "git -C $(git rev-parse --show-toplevel) push --force origin main",
+        "git -C `git rev-parse --show-toplevel` merge feature",
+        "git --git-dir=$(git rev-parse --git-dir) merge feature",
+        "git -C $(dirname $(git rev-parse --git-dir)) merge feature",
+        "git -C $(cd $(dirname $(git rev-parse --git-common-dir)) && pwd) merge feature",
+        "git -C $(git worktree list | sed 's/ (.*//' | head -1) merge feature",
+        "$(which git) merge feature",
+        "`which git` merge feature",
+        "gh -R octo/hello pr merge 1",
+        "gh pr -R octo/hello merge 1",
+        "gh api repos/octo/hello/pulls -X POST",
+        *(
+            f"gh {group} {action}"
+            for group in _GH_WRITE_ACTIONS
+            for action in _GH_WRITE_ACTIONS[group]
+        ),
+    ]
+    missed = [
+        write
+        for write in writes
+        if _action(policy(_sh(_HIDING_FORMS[form].format(command=write)))) != "DENY"
+    ]
+    assert missed == []
+
+
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+@pytest.mark.parametrize(
+    "call",
+    [
+        "subprocess.run(['git', 'push'])",
+        'subprocess.run(["git", "-C", repo, "push", "origin"])',
+        'subprocess.run(["gh", "pr", "--repo", repo, "comment", "1"])',
+        "spawn('gh', ['label', 'create', 'x'])",
+        "git -c user.name='Example User' merge feature",
+        "gh 'label' \"create\" x",
+        "printf 'set -e\\ngit merge feature\\n' | bash",
+        "bash -c $'cd x\\ngit merge feature'",
+    ],
+)
+def test_ac_ap1_03_ux_agents_deny_quoted_and_listed_writes(
+    agent: str, guard: str, call: str
+) -> None:
+    command = f"cat <<'EOF'\n{call}\nEOF"
+    assert _action(_agent_policy(agent, guard)(_sh(command))) == "DENY"
+
+
+@pytest.mark.parametrize("agent,guard", _UX_SHELL_GUARDS)
+@pytest.mark.parametrize("tool", sorted(SHELL_TOOLS))
+def test_ac_ap1_03_ux_agents_guard_every_shell_tool(agent: str, guard: str, tool: str) -> None:
+    event = tc(tool, {"command": "echo $(gh issue create -t x)"})
+    assert _action(_agent_policy(agent, "github_no_writes")(event)) == "ALLOW"
+    assert _action(_agent_policy(agent, guard)(event)) == "DENY"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git push --force https://github.com/octo/hello main",
+        "git push https://github.com/octo/hello --tags",
+        "git push https://github.com/octo/hello refs/tags/v1.0:refs/tags/v1.0",
+    ],
+)
+def test_ac_ap1_04_unparseable_allow_keeps_force_and_tag_push_denied(command: str) -> None:
+    policy = github_policy(
+        write_repos=["octo/hello"], write_branches=["main"], unparseable_action="allow"
+    )
+    assert _action(policy(_sh(command))) == "DENY"
+
+
+def test_ac_ap1_04_invalid_unparseable_action_raises() -> None:
+    with pytest.raises(ValueError, match="unparseable_action"):
+        github_policy(unparseable_action="maybe")
+
+
+def test_unparseable_deny_blocks_benign_heredoc() -> None:
+    policy = github_policy(unparseable_action="deny")
+    assert _action(policy(_sh("cat <<DATA\nplain text\nDATA\necho done"))) == "DENY"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Layer 2 — spec resolution through resolve_function_policy
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1324,6 +1500,11 @@ def test_registry_validates_factory_params() -> None:
     err_unknown = validate_factory_params(_HANDLER, {"bogus": 1})
     assert err_unknown is not None and "bogus" in err_unknown
     assert validate_factory_params(_HANDLER, {"read_all": "yes"}) is not None
+
+
+def test_registry_accepts_unparseable_action_param() -> None:
+    load_registry()
+    assert validate_factory_params(_HANDLER, {"unparseable_action": "allow"}) is None
 
 
 # ══════════════════════════════════════════════════════════════════════════════

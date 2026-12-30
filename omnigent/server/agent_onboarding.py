@@ -29,7 +29,7 @@ import os
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.orm import Session
 
@@ -48,6 +48,9 @@ from omnigent.stores.onboarding_store import (
     OnboardingRecord,
     OnboardingStore,
 )
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -213,7 +216,8 @@ class OnboardingService:
             "display_name": name,
         }
         callback: dict[str, Any] = {"name": "callback", "result": "not_configured"}
-        pushes = bot_push.store_for(self._store.storage_location)
+        location_uri = self._store.storage_location
+        pushes = bot_push.store_for(location_uri)
         target = None if pushes is None else pushes.get_account(account.id)
         if pushes is not None and target is not None and target.webhook_url:
             from omnigent.server.agent_account_tokens import webhook_host
@@ -417,7 +421,8 @@ class OnboardingService:
         events = callback.events
         if events is not None and (not events or set(events) - set(bot_push.available_events())):
             raise OnboardingError("invalid_events", "events must name bot-push event types")
-        store = bot_push.store_for(self._store.storage_location)
+        location_uri = self._store.storage_location
+        store = bot_push.store_for(location_uri)
         if store is None:
             raise OnboardingError("unavailable")
         current = store.get_account(account.id)
@@ -1095,6 +1100,7 @@ class OnboardingService:
         from omnigent.server import bot_push
 
         try:
+            location_uri = self._store.storage_location
             bot_push.publish(
                 event_type=event_type,
                 project_id=record.project_id,
@@ -1107,7 +1113,7 @@ class OnboardingService:
                 },
                 dedupe_key=f"onboarding:{record.id}:{record.generation}:{record.updated_at}",
                 message=record.status,
-                location=self._store.storage_location,
+                location=location_uri,
             )
         except Exception:  # the decision is stored; the event is extra
             _logger.exception("Onboarding event for %s failed", account.id)
@@ -1349,7 +1355,7 @@ def _resolve_gate_projects(
     return _only_account_project(account)
 
 
-def _gate_conversation_store() -> Any | None:
+def _gate_conversation_store() -> ConversationStore | None:
     from omnigent.server.agent_project_scope import current_project_scope
 
     scope = current_project_scope()
@@ -1491,7 +1497,8 @@ async def _send_activation_ping(request: Any, args: Mapping[str, Any]) -> dict[s
     account = store.account_by_ref(account_ref, include_revoked=False)
     if account is None:
         return {"status": "skipped", "reason": "no_account"}
-    return await send_ping(account.id, store.storage_location)
+    location_uri = store.storage_location
+    return await send_ping(account.id, location_uri)
 
 
 async def send_ping(account_id: str, location: str) -> dict[str, Any]:
@@ -1639,7 +1646,8 @@ def _service(request: Any) -> OnboardingService:
             return "online"
         return "offline"
 
-    return OnboardingService(store.storage_location, host_probe=probe)
+    location_uri = store.storage_location
+    return OnboardingService(location_uri, host_probe=probe)
 
 
 def _store_for_request(request: Any) -> OnboardingStore | None:

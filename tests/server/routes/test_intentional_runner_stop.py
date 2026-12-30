@@ -528,7 +528,7 @@ async def test_stop_arriving_during_status_lookup_matches_the_departed_runner(
     read = store.get_conversation
     entered, release = threading.Event(), threading.Event()
 
-    def blocked_read(session_id: str):
+    def blocked_read(session_id: str, *, label_keys: tuple[str, ...] | None = None):
         entered.set()
         assert release.wait(timeout=10), "test did not release the status lookup"
         return read(session_id)
@@ -658,7 +658,7 @@ async def test_offline_sweep_rechecks_runner_after_status_read(
     sessions._session_status_cache.pop(child_id)
     lookup = store.get_conversation
 
-    def rebind_during_read(session_id):
+    def rebind_during_read(session_id, *, label_keys: tuple[str, ...] | None = None):
         row = lookup(session_id)
         if rebound:
             store.replace_runner_id(session_id, "runner-replacement")

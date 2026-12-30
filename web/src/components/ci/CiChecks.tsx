@@ -37,13 +37,13 @@ interface Look {
 
 const LOOK: Record<CiCheckState | CiOverallState, Look> = {
   queued: { icon: ClockIcon, tint: "text-muted-foreground" },
-  running: { icon: LoaderCircleIcon, tint: "text-info" },
+  running: { icon: LoaderCircleIcon, tint: "text-info-mark" },
   passed: { icon: CheckIcon, tint: "text-success" },
   failed: { icon: XIcon, tint: "text-destructive" },
   skipped: { icon: MinusIcon, tint: "text-muted-foreground" },
   cancelled: { icon: BanIcon, tint: "text-muted-foreground" },
-  missing_required: { icon: CircleAlertIcon, tint: "text-warning" },
-  failed_non_blocking: { icon: TriangleAlertIcon, tint: "text-warning" },
+  missing_required: { icon: CircleAlertIcon, tint: "text-warning-strong" },
+  failed_non_blocking: { icon: TriangleAlertIcon, tint: "text-warning-strong" },
 };
 
 export function CiStateIcon({
@@ -160,7 +160,7 @@ export function CiFreshnessNote({
       data-stale={stale}
       className="inline-flex min-w-0 items-center gap-1.5 text-foreground text-xs"
     >
-      <ClockAlertIcon aria-hidden className="size-3.5 shrink-0 text-warning" />
+      <ClockAlertIcon aria-hidden className="size-3.5 shrink-0 text-warning-strong" />
       <span className="min-w-0">
         {[
           stale ? "Stale" : null,
@@ -289,9 +289,12 @@ export function CiCheckRow({
 /** Every workflow of a commit with its checks, failures first. */
 export function CiWorkflowList({
   summary,
+  heading: Heading = "h3",
   ...row
 }: {
   summary: Pick<CiSummary, "runs" | "missing_required">;
+  /** The level below the heading this list sits under. */
+  heading?: "h3" | "h5";
   now: number;
   still?: boolean;
   conversationId?: string | null;
@@ -307,7 +310,7 @@ export function CiWorkflowList({
       )}
       {summary.runs.map((run) => (
         <section key={run.id} aria-label={run.name} className="min-w-0">
-          <h4 className="flex min-w-0 items-center gap-2 font-medium text-muted-foreground text-xs">
+          <Heading className="flex min-w-0 items-center gap-2 font-medium text-muted-foreground text-xs">
             <span className="min-w-0 truncate">
               {run.name}
               {run.file && <span className="font-normal"> · {run.file}</span>}
@@ -318,7 +321,7 @@ export function CiWorkflowList({
                 Run
               </CiLink>
             )}
-          </h4>
+          </Heading>
           <ul className="divide-y divide-border/60">
             {sortCiChecks(run.checks).map((check, index) => (
               <CiCheckRow key={check.id ?? `${check.name}-${index}`} check={check} {...row} />

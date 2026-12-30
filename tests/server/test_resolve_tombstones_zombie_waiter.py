@@ -362,3 +362,62 @@ def test_reused_non_claude_id_still_consumes_verdict_once():
         assert S._consume_pre_resolved_harness_elicitation(sid, eid, fingerprint) is None
     finally:
         S._harness_pre_resolved_elicitations.pop(eid, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [None, "Overwrite?", "Delete?"])
+async def test_reconnect_during_decision_write(monkeypatch, replacement):
+    from omnigent.server import session_outbox
+
+    sid, eid = "conv_reconnect", "elicit_reconnect"
+    loop = asyncio.get_running_loop()
+    original = loop.create_future()
+    retry = loop.create_future()
+    fingerprint = S._harness_elicitation_request_fingerprint(_params("Overwrite?"))
+
+    def park(message, future):
+        monkeypatch.setitem(S._harness_elicitation_registry, eid, future)
+        monkeypatch.setitem(S._harness_elicitation_owners, eid, sid)
+        monkeypatch.setitem(
+            S._harness_parked_elicitations,
+            eid,
+            S._ParkedHarnessElicitation(
+                session_id=sid,
+                tool_name=None,
+                tool_input=None,
+                resolved_elsewhere=asyncio.Event(),
+                request_fingerprint=S._harness_elicitation_request_fingerprint(_params(message)),
+            ),
+        )
+
+    def reconnect():
+        if replacement is None:
+            S._harness_elicitation_registry.pop(eid)
+            S._harness_elicitation_owners.pop(eid)
+            S._harness_parked_elicitations.pop(eid)
+        else:
+            park(replacement, retry)
+
+    def record_decision(**kwargs):
+        loop.call_soon_threadsafe(reconnect)
+        return session_outbox.DecisionWrite()
+
+    park("Overwrite?", original)
+    monkeypatch.setattr(session_outbox, "record_decision", record_decision)
+    try:
+        result = await S._resolve_elicitation(
+            sid, {"elicitation_id": eid, "action": "accept"}, None
+        )
+        assert not original.done()
+        if replacement == "Delete?":
+            assert result == "stale"
+            assert not retry.done()
+            assert eid not in S._harness_pre_resolved_elicitations
+        else:
+            assert result is None
+            if replacement is not None:
+                assert retry.result().action == "accept"
+            tomb = S._consume_pre_resolved_harness_elicitation(sid, eid, fingerprint)
+            assert tomb is not None and tomb.result.action == "accept"
+    finally:
+        S._harness_pre_resolved_elicitations.pop(eid, None)

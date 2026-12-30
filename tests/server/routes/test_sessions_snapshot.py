@@ -136,7 +136,9 @@ class _ConversationStore:
         self.list_items_calls: list[dict[str, object]] = []
         self._conversations = conversations
 
-    def get_conversation(self, conversation_id: str) -> Conversation | None:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
         if self._conversations is not None:
             return self._conversations.get(conversation_id)
         return Conversation(

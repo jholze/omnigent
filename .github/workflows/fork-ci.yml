@@ -90,7 +90,8 @@ jobs:
     name: Pytest (SQLite)
     if: ${{ github.repository == 'jholze/omnigent' && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
-    timeout-minutes: 180
+    # Allow for the sequential server, main, inner and integration suites on the shared Mac.
+    timeout-minutes: 480
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -117,6 +118,8 @@ jobs:
       - name: Run pytest (SQLite, not databricks)
         shell: bash
         env:
+          # Rich needs a capable terminal for width and hyperlink tests.
+          TERM: xterm-256color
           PYTHONFAULTHANDLER: "1"
           OMNIGENT_TEST_TIMEOUT_SCALE: "4"
           # /tmp is a symlink on macOS, which the signer rejects. /private/tmp
@@ -141,14 +144,15 @@ jobs:
           export OMNIGENT_ADMIN_CREDENTIALS_PATH="${data_dir}/admin-credentials"
           export OMNIGENT_OIDC_ALLOWED_DOMAINS_PATH="${data_dir}/allowed_domains"
           : > "$OMNIGENT_OIDC_ALLOWED_DOMAINS_PATH"
-          export PYTEST_PROGRESS_LOG_DIR="${GITHUB_WORKSPACE}/artifacts/progress"
+          suites_failed=0
 
           run_suite() {
             local name="$1"
+            export PYTEST_PROGRESS_LOG_DIR="${GITHUB_WORKSPACE}/artifacts/progress/${name}"
             shift
             # sun_path allows 103 chars. oa-<letter>-<last 6 run-id digits>
             # keeps the tmux socket near 99 and isolates concurrent PRs.
-            # main=m, inner=i, integration=n (both suites start with i).
+            # Each suite needs a separate short path.
             # Positive slice: macOS bash 3.2 rejects ${var: -6}.
             local rid="${GITHUB_RUN_ID:-local}"
             if [ "${#rid}" -gt 6 ]; then
@@ -163,10 +167,19 @@ jobs:
             uv run pytest "$@" \
               --basetemp="$base" \
               -m "not databricks" \
-              --timeout=300 \
+              --timeout=300 -o faulthandler_timeout=120 \
               --junitxml="artifacts/pytest-${name}.xml" \
               -v --tb=short -r a \
-              || { rc=$?; [ "$rc" -eq 5 ] && echo "::notice::No tests collected in ${name}; treating as a pass." || exit "$rc"; }
+              || {
+                rc=$?
+                if [ "$rc" -eq 5 ]; then
+                  echo "::notice::No tests collected in ${name}; treating as a pass."
+                elif [ "$rc" -eq 1 ]; then
+                  suites_failed=1
+                else
+                  exit "$rc"
+                fi
+              }
           }
 
           # tests/inner prepends the tests directory to sys.path at import and
@@ -174,19 +187,29 @@ jobs:
           # tree its own job. A second process on this same runner keeps those
           # mutations off deploy/scripts imports in the main suite.
           # Integration stays serial: its session fixtures share one mock server.
-          # -n 4, not -n auto: this Mac also runs the other jobs, and auto
-          # spawned enough workers that xdist reported them "not properly
-          # terminated" for the rest of the suite.
+          # Keep at most three workers on the shared Mac.
+          # Capture these failures before the long parallel suite can exhaust the job budget.
+          run_suite focused tests/host/test_workspace_pull_requests.py \
+            tests/server/integration/test_sessions_rewind.py
+          # Release worker threads, database handles and caches between server groups.
+          run_suite routes tests/server/routes -n 2 --dist=worksteal
+          run_suite api tests/server/integration \
+            --ignore=tests/server/integration/test_sessions_rewind.py -n 2 --dist=worksteal
+          run_suite server tests/server --ignore=tests/server/routes \
+            --ignore=tests/server/integration -n 2 --dist=worksteal
           run_suite main tests \
+            --ignore=tests/host/test_workspace_pull_requests.py \
+            --ignore=tests/server \
             --ignore=tests/e2e \
             --ignore=tests/e2e_ui \
             --ignore=tests/codex_parity \
             --ignore=tests/integration \
             --ignore=tests/inner \
-            -n 4 \
+            -n 3 \
             --dist=worksteal
-          run_suite inner tests/inner -n 4 --dist=worksteal
+          run_suite inner tests/inner -n 3 --dist=worksteal
           run_suite integration tests/integration
+          exit "$suites_failed"
       - name: Upload pytest artifacts
         if: always()
         continue-on-error: true
@@ -201,7 +224,7 @@ jobs:
     name: Web (lint, typecheck, vitest, build)
     if: ${{ github.repository == 'jholze/omnigent' && (github.event_name == 'schedule' || ((github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'sync/'))) && (github.actor == 'jholze' || github.event.pull_request.user.login == 'jholze'))) && github.event.pull_request.draft != true }}
     runs-on: [self-hosted, macOS, ARM64, omnigent-ci]
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -235,14 +258,16 @@ jobs:
         run: pnpm --filter web run type-check
       - name: Unit tests (vitest run)
         env:
+          # Date and number assertions use US English on every runner.
+          LC_ALL: en_US.UTF-8
+          LANG: en_US.UTF-8
           # Node 26 turns on a global localStorage that stays undefined unless
           # --localstorage-file is set, and that getter shadows jsdom. Upstream
           # web CI is Node 22 and does not do this. Disable it so tests call
           # jsdom's Storage.
           NODE_OPTIONS: --no-experimental-webstorage
-        # The self-hosted runner runs the pytest lane at the same time; heavy
-        # Factory board files then pass 5 s on a busy machine, not on a quiet one.
-        run: pnpm --filter web run test --testTimeout=30000 --retry=2
+        # Vitest shares the Mac with the SQLite suite. Limit concurrent workers.
+        run: pnpm --filter web run test --maxWorkers=4 --testTimeout=30000 --retry=2
       - name: Build
         run: pnpm --filter web run build
 
