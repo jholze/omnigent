@@ -146,6 +146,7 @@ class World:
         *,
         owner: str = JENS,
         project_ids: tuple[str, ...] | None = None,
+        approval_member: bool = True,
         callback: bool = True,
         callback_type: str = "omnigent_signed",
         callback_auth: str | None = None,
@@ -159,7 +160,7 @@ class World:
             SqlAlchemyProjectStore(self.db_uri).create(own_project, f"p-{handle}", owner)
         scope = project_ids if project_ids is not None else (self.project_id,)
         result = SqlAlchemyChatStore(self.db_uri).create_agent_account(
-            owner, handle, handle, project_ids=(own_project,)
+            owner, handle, handle, project_ids=(own_project,), approval_member=approval_member
         )
         assert result.status is AccountStatus.CREATED, result.status
         assert result.issue is not None

@@ -85,6 +85,7 @@ class ChatAgentAccount:
     :param token_prefix: Eight-character display hint. Never the raw token.
     :param project_ids: Allowed project ids. ``None`` is unscoped (owner
         rights); an empty tuple denies every scoped request.
+    :param approval_member: Whether scoped projects can route approvals to this account.
     :param mcp_preset: MCP role preset. ``None`` keeps the full catalog.
     """
 
@@ -99,6 +100,7 @@ class ChatAgentAccount:
     revoked_at: int | None = None
     project_ids: tuple[str, ...] | None = None
     mcp_preset: str | None = None
+    approval_member: bool = True
 
 
 class AgentAccountLimits(TypedDict, total=False):
@@ -106,6 +108,7 @@ class AgentAccountLimits(TypedDict, total=False):
 
     project_ids: tuple[str, ...] | None
     mcp_preset: str | None
+    approval_member: bool
 
 
 @dataclass(frozen=True)
@@ -425,6 +428,7 @@ class ChatStore(ABC):
         webhook_url: str = "",
         project_ids: tuple[str, ...] | None = None,
         mcp_preset: str | None = None,
+        approval_member: bool = True,
     ) -> AccountWriteResult:
         """Create an agent account and mint its first ``ogc_`` token.
 
@@ -442,9 +446,9 @@ class ChatStore(ABC):
         owner_id: str,
         **limits: Unpack[AgentAccountLimits],
     ) -> AccountWriteResult:
-        """Replace the project allow-list, the MCP role preset, or both in one write.
+        """Update project scope, MCP preset and approval membership in one write.
 
-        A key that is not passed keeps its value. ``None`` removes that limit.
+        Omitted keys keep their values. ``None`` clears the scope or preset.
 
         A wrong owner or unknown id is ``not_found``. A revoked account is
         ``revoked_account``. A project the owner does not own is

@@ -2,11 +2,10 @@
 
 Backs ADR-0012. ``claim`` is an atomic compare-and-set on
 ``status = 'pending_bot'`` so the first answer wins across processes.
-Membership follows the onboarding gate: an agent account is a member of
-project P when it is not revoked, P is in its ``project_ids``, and its
-onboarding row for P is ``active`` or absent. Bot push may also include a
-non-revoked unscoped account (``project_ids`` NULL) with a usable callback
-when its owner owns P. The approval gate does not.
+Approval members must be enabled, non-revoked and scoped to the project.
+Bot push ignores approval membership and also includes unscoped accounts
+with usable callbacks for projects their owner owns. Both paths exclude
+accounts whose onboarding for the project is inactive.
 """
 
 from __future__ import annotations
@@ -342,7 +341,8 @@ class ApprovalStore:
     ) -> list[ProjectMember]:
         """Return every member bot of *project_id*, oldest account first.
 
-        With *include_unscoped*, also return non-revoked accounts whose
+        For bot push, *include_unscoped* ignores the approval flag and
+        also returns non-revoked accounts whose
         ``project_ids`` is NULL when they have a usable callback and their
         owner owns *project_id*: an unscoped account has its owner's rights,
         not server-wide ones. The default leaves those accounts out.
@@ -353,7 +353,10 @@ class ApprovalStore:
                 SqlChatAgentAccount.revoked_at.is_(None),
             )
             if not include_unscoped:
-                statement = statement.where(SqlChatAgentAccount.project_ids.is_not(None))
+                statement = statement.where(
+                    SqlChatAgentAccount.project_ids.is_not(None),
+                    SqlChatAgentAccount.approval_member.is_(True),
+                )
             accounts = session.execute(
                 statement.order_by(SqlChatAgentAccount.created_at, SqlChatAgentAccount.id)
             ).scalars()
@@ -375,6 +378,7 @@ class ApprovalStore:
                 select(SqlChatAgentAccount).where(
                     SqlChatAgentAccount.workspace_id == current_workspace_id(),
                     SqlChatAgentAccount.id == account_id,
+                    SqlChatAgentAccount.approval_member.is_(True),
                     SqlChatAgentAccount.revoked_at.is_(None),
                 )
             ).scalar_one_or_none()
@@ -391,6 +395,7 @@ class ApprovalStore:
                 select(SqlChatAgentAccount).where(
                     SqlChatAgentAccount.workspace_id == current_workspace_id(),
                     SqlChatAgentAccount.id == account_id,
+                    SqlChatAgentAccount.approval_member.is_(True),
                     SqlChatAgentAccount.revoked_at.is_(None),
                 )
             ).scalar_one_or_none()

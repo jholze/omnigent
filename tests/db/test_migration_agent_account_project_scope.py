@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.script import ScriptDirectory
@@ -80,12 +81,23 @@ def test_ac_035a_up_down_up_keeps_existing_accounts_unscoped(tmp_path: Path) -> 
     clear_engine_cache()
 
 
-def test_mcp_preset_up_down_up_keeps_existing_accounts_on_the_full_catalog(
+@pytest.mark.parametrize(
+    "parent,revision,column,expected",
+    [
+        ("us5e6f7a8b9c", "mp1a2b3c4d5e", "mcp_preset", None),
+        ("us9a0b1c2d3e", "am1a2b3c4d5e", "approval_member", True),
+    ],
+)
+def test_account_defaults_up_down_up(
     tmp_path: Path,
+    parent: str,
+    revision: str,
+    column: str,
+    expected: object,
 ) -> None:
     uri = f"sqlite:///{tmp_path / 'agent_mcp_preset.db'}"
     engine = sa.create_engine(uri)
-    _migrate(uri, engine, command.upgrade, "us5e6f7a8b9c")
+    _migrate(uri, engine, command.upgrade, parent)
     with engine.begin() as conn:
         conn.execute(
             sa.text(
@@ -97,13 +109,15 @@ def test_mcp_preset_up_down_up_keeps_existing_accounts_on_the_full_catalog(
         )
     before = _schema(engine)
 
-    _migrate(uri, engine, command.upgrade, "mp1a2b3c4d5e")
+    _migrate(uri, engine, command.upgrade, revision)
     with engine.connect() as conn:
-        assert conn.execute(sa.text(f"SELECT mcp_preset FROM {_TABLE}")).scalars().all() == [None]
+        assert conn.execute(sa.text(f"SELECT {column} FROM {_TABLE}")).scalars().all() == [
+            expected
+        ]
 
-    _migrate(uri, engine, command.downgrade, "us5e6f7a8b9c")
+    _migrate(uri, engine, command.downgrade, parent)
     assert _schema(engine) == before
-    _migrate(uri, engine, command.upgrade, "mp1a2b3c4d5e")
+    _migrate(uri, engine, command.upgrade, revision)
     with engine.connect() as conn:
         assert conn.execute(sa.text(f"SELECT handle FROM {_TABLE}")).scalars().all() == ["bot"]
 

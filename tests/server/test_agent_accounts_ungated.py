@@ -34,6 +34,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.chat_testkit import (
     AGENT_SECRET,
+    ANNA,
     JENS,
     WEBHOOK_OK,
     ensure_live_user,
@@ -172,6 +173,7 @@ async def test_ac_113a_ungated_create_scope_rotate_with_team_chat_off(
     created = await _create(flag_off_client, db_uri, UNGATED, "pm-ungated", [project])
     assert created.status_code == 201, created.text
     account_id = created.json()["account"]["id"]
+    assert created.json()["account"]["approval_member"] is True
     old_token = created.json()["token"]
     assert old_token.startswith("ogc_")
 
@@ -370,3 +372,29 @@ async def test_chat_alias_create_allows_omitted_or_null_webhook_url(
     assert _stored_webhook(db_uri, "pm-chat-ok") == WEBHOOK_OK
     assert unsafe.status_code == 422, unsafe.text
     assert unsafe.json()["error"]["code"] == "invalid_webhook"
+
+
+async def test_only_human_owner_can_toggle_approval_membership(flag_off_client, db_uri):
+    client = flag_off_client
+    ensure_live_user(db_uri, JENS)
+    ensure_live_user(db_uri, ANNA)
+    project = _project(db_uri, JENS, "Observed")
+    owner = headers_for(JENS)
+    body = dict(_account_body("observer", [project]), approval_member=False, mcp_preset="lead")
+    created = await client.post(UNGATED, json=body, headers=owner)
+    assert created.status_code == 201
+    account = created.json()["account"]
+    assert account["approval_member"] is False
+    path = f"{UNGATED}/{account['id']}"
+    bot = headers_for(token=created.json()["token"])
+    for headers, status in [(headers_for(ANNA), 404), (bot, 401)]:
+        denied = await client.patch(path, json={"approval_member": True}, headers=headers)
+        assert denied.status_code == status
+    for enabled in (True, False):
+        updated = await client.patch(path, json={"approval_member": enabled}, headers=owner)
+        assert updated.status_code == 200
+        assert updated.json() == {**account, "approval_member": enabled}
+        listed = await client.get(UNGATED, headers=owner)
+        assert listed.json() == [updated.json()]
+    scoped = await client.patch(path, json={"project_ids": [project]}, headers=owner)
+    assert scoped.json()["approval_member"] is False

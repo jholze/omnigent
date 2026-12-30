@@ -225,13 +225,25 @@ async def test_ac_aap_011_first_answer_wins_second_gets_409_and_all_get_resolved
 # ── AC-AAP-012: outsiders ────────────────────────────────────────────
 
 
-async def test_ac_aap_012_bot_outside_the_project_cannot_see_or_answer(world: World) -> None:
+@pytest.mark.parametrize("scoped_observer", [False, True])
+async def test_ac_aap_012_non_member_cannot_see_or_answer(
+    world: World, scoped_observer: bool
+) -> None:
     """AC-AAP-012: an outside bot gets 404 on answer and on pull; the request stays pending."""
     member = world.make_bot("inside-bot")
-    outsider = world.make_bot("outsider-bot", project_ids=("22222222222222222222222222222222",))
+    outsider = (
+        world.make_bot("observer", approval_member=False, events=("approval.requested",))
+        if scoped_observer
+        else world.make_bot("outsider-bot", project_ids=("22222222222222222222222222222222",))
+    )
     eid, task = world.post_hook("Bash", CURL)
     try:
         await world.wait_pending(member, eid)
+        if scoped_observer:
+            await world.wait_queued(outsider, eid)
+            await world.deliver()
+            (push,) = world.receivers.events(outsider.port, "approval.requested")
+            assert json.loads(push.content)["data"]["elicitation_id"] == eid
         answered = await world.resolve(outsider, eid, "accept")
         listed = await world.pending_ids(outsider)
         narrowed = await world.pending(outsider, project_id=world.project_id)
@@ -406,8 +418,13 @@ async def test_ac_aap_016_answer_child_tool_posts_to_the_resolve_route_with_via_
 # ── AC-AAP-017: no project bots ──────────────────────────────────────
 
 
-async def test_ac_aap_017_session_without_member_bots_keeps_the_owner_card(world: World) -> None:
+@pytest.mark.parametrize("with_observer", [False, True])
+async def test_ac_aap_017_session_without_member_bots_keeps_the_owner_card(
+    world: World, with_observer: bool
+) -> None:
     """AC-AAP-017: no member bots -> R2 is a normal owner card, audited as escalated_owner."""
+    if with_observer:
+        world.make_bot("observer", approval_member=False)
     eid, task = world.post_hook("Bash", CURL)
     deadline = time.monotonic() + 15
     while eid not in await world.owner_pending_ids() and time.monotonic() < deadline:

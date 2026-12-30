@@ -135,6 +135,7 @@ def _to_agent_account(row: SqlChatAgentAccount) -> ChatAgentAccount:
         last_seen_at=row.last_seen_at,
         revoked_at=row.revoked_at,
         project_ids=decode_project_ids(row.project_ids),
+        approval_member=row.approval_member,
         mcp_preset=row.mcp_preset,
     )
 
@@ -744,6 +745,7 @@ class SqlAlchemyChatStore(ChatStore):
         webhook_url: str = "",
         project_ids: tuple[str, ...] | None = None,
         mcp_preset: str | None = None,
+        approval_member: bool = True,
     ) -> AccountWriteResult:
         """Mint an agent account. See the base class."""
         raw, token_hash, token_prefix = mint_agent_token()
@@ -779,6 +781,7 @@ class SqlAlchemyChatStore(ChatStore):
                 created_at=created_at,
                 project_ids=encode_project_ids(project_ids),
                 mcp_preset=mcp_preset,
+                approval_member=approval_member,
             )
             session.add(row)
             session.flush()
@@ -851,6 +854,8 @@ class SqlAlchemyChatStore(ChatStore):
                 return AccountWriteResult(AccountStatus.PROJECT_NOT_FOUND)
             if "project_ids" in limits:
                 row.project_ids = encode_project_ids(project_ids)
+            if "approval_member" in limits:
+                row.approval_member = limits["approval_member"]
             if "mcp_preset" in limits:
                 row.mcp_preset = limits["mcp_preset"]
             session.flush()
