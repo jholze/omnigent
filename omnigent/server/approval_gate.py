@@ -63,6 +63,16 @@ OWNER_CARD: Any = object()
 
 _NATIVE_PERMISSION_SUFFIX = "_native_permission"
 _SDK_PERMISSION_SUFFIX = "_sdk_permission"
+_OWNER_PERMISSION_POLICIES = frozenset(
+    {
+        "native_permission",
+        "codex_native_hook_review",
+        "codex_native_command_approval",
+        "codex_native_file_change_approval",
+        "codex_native_permissions_approval",
+        "codex_native_apply_patch_approval",
+    }
+)
 _SETTINGS_TTL_SECONDS = 5.0
 _ESCALATION_POLL_SECONDS = 2.0
 _SUMMARY_KEYS = ("file_path", "path", "notebook_path", "command", "url", "pattern", "glob")
@@ -210,15 +220,26 @@ def store_for(conversation_store: Any | None) -> ApprovalStore | None:
         return found
 
 
+def _is_owner_permission(params: ElicitationRequestParams) -> bool:
+    # Codex also carries tool and plan approvals in ordinary question envelopes.
+    meta = getattr(params, "_meta", None)
+    return params.policy_name in _OWNER_PERMISSION_POLICIES or (
+        isinstance(meta, dict) and meta.get("codex_approval_kind") is not None
+    )
+
+
 def is_permission_card(params: ElicitationRequestParams) -> bool:
     """Recognize permission envelopes even when the SDK omits the tool name."""
-    return (params.policy_name or "").endswith((_NATIVE_PERMISSION_SUFFIX, _SDK_PERMISSION_SUFFIX))
+    return _is_owner_permission(params) or (params.policy_name or "").endswith(
+        (_NATIVE_PERMISSION_SUFFIX, _SDK_PERMISSION_SUFFIX)
+    )
 
 
 def is_collaborative_question(params: ElicitationRequestParams) -> bool:
-    """Both Claude bridges attach structured questions, never inferred from preview text."""
+    """Only structured questions can pass through a native or SDK permission envelope."""
     return (
-        params.phase == "pre_tool_use"
+        not _is_owner_permission(params)
+        and params.phase == "pre_tool_use"
         and getattr(params, "tool_name", None) == "AskUserQuestion"
         and structured_ask_user_question(getattr(params, "ask_user_question", None)) is not None
     )

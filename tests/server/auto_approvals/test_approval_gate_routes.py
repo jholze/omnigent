@@ -29,6 +29,7 @@ from omnigent.server._elicitation_registry import (
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
 )
+from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
 from omnigent.server.schemas import ElicitationRequestParams
 from omnigent.stores.approval_store import PENDING_BOT
 from tests._helpers.polling import poll_until_async
@@ -671,7 +672,14 @@ async def test_disabled_gate_keeps_permissions_owner_only(
 
 @pytest.mark.parametrize(
     "overrides",
-    [{"phase": "tool_call"}, {"tool_name": "Bash"}, {"ask_user_question": {"questions": []}}],
+    [
+        {"phase": "tool_call"},
+        {"tool_name": "Bash"},
+        {"ask_user_question": {"questions": []}},
+        {"_meta": {"codex_approval_kind": "plan_implementation"}},
+        {"policy_name": "native_permission"},
+        {"policy_name": "codex_native_permissions_approval"},
+    ],
 )
 async def test_question_requires_matching_structured_fields(overrides: dict[str, object]) -> None:
     params = ElicitationRequestParams(
@@ -684,18 +692,67 @@ async def test_question_requires_matching_structured_fields(overrides: dict[str,
     assert not approval_gate.is_collaborative_question(params.model_copy(update=overrides))
 
 
-@pytest.mark.parametrize("question", [False, True])
-async def test_observer_can_only_answer_sdk_questions(world: World, question: bool) -> None:
+@pytest.mark.parametrize(
+    "method",
+    [
+        "item/commandExecution/requestApproval",
+        "execCommandApproval",
+        "item/fileChange/requestApproval",
+        "item/permissions/requestApproval",
+        "applyPatchApproval",
+    ],
+)
+async def test_codex_approval_methods_require_owner(method: str) -> None:
+    params = parse_codex_elicitation_request({"id": 1, "method": method, "params": {}}).params
+    assert approval_gate.is_permission_card(params)
+
+
+@pytest.mark.parametrize(
+    ("policy", "approval_kind", "question"),
+    [
+        ("claude_sdk_permission", None, False),
+        ("claude_sdk_permission", None, True),
+        ("kiro_native_permission", None, False),
+        ("native_permission", None, False),
+        ("codex_native_hook_review", None, False),
+        ("codex_native_command_approval", None, False),
+        ("codex_native_mcp_elicitation", "mcp_tool_call", False),
+        ("codex_native_mcp_elicitation", None, True),
+        ("codex_native_request_user_input", "plan_implementation", False),
+        ("codex_native_request_user_input", None, True),
+        ("opencode_native_question", None, True),
+    ],
+)
+async def test_observer_can_only_answer_questions_after_cache_loss(
+    world: World, policy: str, approval_kind: str | None, question: bool
+) -> None:
     observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
-    adapter = ExecutorAdapter(lambda: pytest.fail("unexpected executor start"))
-    params = (
-        adapter._permission_card(
-            "AskUserQuestion", ASK_USER, ask_user_question=ASK_USER, phase="pre_tool_use"
+    if policy == "claude_sdk_permission":
+        adapter = ExecutorAdapter(lambda: pytest.fail("unexpected executor start"))
+        params = (
+            adapter._permission_card(
+                "AskUserQuestion", ASK_USER, ask_user_question=ASK_USER, phase="pre_tool_use"
+            )
+            if question
+            else adapter._permission_card("Bash", CURL)
         )
-        if question
-        else adapter._permission_card("Bash", CURL)
-    )
+    else:
+        params = ElicitationRequestParams(message="Choose", policy_name=policy)
+        if approval_kind:
+            params = params.model_copy(update={"_meta": {"codex_approval_kind": approval_kind}})
     eid = f"elicit_{world.session_id}"
+    gated = await approval_gate.gate_harness_elicitation(
+        None,
+        session_id=world.session_id,
+        params=params,
+        elicitation_id=eid,
+        tool_name=None,
+        tool_input=None,
+        conversation_store=None,
+        timeout_s=1,
+    )
+    assert gated is (approval_gate.NOT_GATED if question else approval_gate.OWNER_CARD)
+    approval_gate._owner_cards.clear()
     pending_elicitations.record_publish(
         world.session_id,
         {
