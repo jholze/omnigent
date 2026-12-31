@@ -147,6 +147,8 @@ class World:
         owner: str = JENS,
         project_ids: tuple[str, ...] | None = None,
         approval_member: bool = True,
+        unscoped: bool = False,
+        mcp_preset: str | None = None,
         callback: bool = True,
         callback_type: str = "omnigent_signed",
         callback_auth: str | None = None,
@@ -159,13 +161,19 @@ class World:
             own_project = uuid.uuid4().hex
             SqlAlchemyProjectStore(self.db_uri).create(own_project, f"p-{handle}", owner)
         scope = project_ids if project_ids is not None else (self.project_id,)
+        initial_scope = None if unscoped else (own_project,)
         result = SqlAlchemyChatStore(self.db_uri).create_agent_account(
-            owner, handle, handle, project_ids=(own_project,), approval_member=approval_member
+            owner,
+            handle,
+            handle,
+            project_ids=initial_scope,
+            approval_member=approval_member,
+            mcp_preset=mcp_preset,
         )
         assert result.status is AccountStatus.CREATED, result.status
         assert result.issue is not None
         account = result.issue.account
-        if scope != (own_project,):
+        if not unscoped and scope != initial_scope:
             with Session(get_or_create_engine(self.db_uri)) as session:
                 session.execute(
                     update(SqlChatAgentAccount)

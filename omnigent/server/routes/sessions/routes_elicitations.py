@@ -129,6 +129,11 @@ def register_elicitations_routes(
             # Overdue with nobody waiting (e.g. after a restart): now a timeout.
             escalation = await asyncio.to_thread(store.get_escalation, elicitation_id)
         account_id = approval_gate.caller_account_id(request)
+        # Owner fallbacks have no escalation row. Session edit rights cannot authorize a bot.
+        if account_id is not None and approval_gate.is_policy_owner_card(
+            session_id, elicitation_id
+        ):
+            raise OmnigentError("Elicitation not found", code=ErrorCode.NOT_FOUND)
         member = None
         if account_id is not None and store is not None:
             project_id = (

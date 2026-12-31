@@ -1130,6 +1130,12 @@ def _remember_owner_card(elicitation_id: str, context: _DecisionContext) -> None
     _owner_cards[elicitation_id] = (now, context)
 
 
+def is_policy_owner_card(session_id: str, elicitation_id: str) -> bool:
+    """Identify a policy fallback without consuming its pending audit context."""
+    entry = _owner_cards.get(elicitation_id)
+    return entry is not None and _normal_id(entry[1].session_id) == _normal_id(session_id)
+
+
 def audit_owner_answer(
     conversation_store: Any | None, elicitation_id: str, action: Any, decided_by: str | None
 ) -> None:

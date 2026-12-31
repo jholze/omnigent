@@ -418,22 +418,28 @@ async def test_ac_aap_016_answer_child_tool_posts_to_the_resolve_route_with_via_
 # ── AC-AAP-017: no project bots ──────────────────────────────────────
 
 
-@pytest.mark.parametrize("with_observer", [False, True])
+@pytest.mark.parametrize("caller", ["human", "observer", "unscoped"])
 async def test_ac_aap_017_session_without_member_bots_keeps_the_owner_card(
-    world: World, with_observer: bool
+    world: World, caller: str
 ) -> None:
-    """AC-AAP-017: no member bots -> R2 is a normal owner card, audited as escalated_owner."""
-    if with_observer:
-        world.make_bot("observer", approval_member=False)
+    """Only the human can resolve the R2 fallback, even with same-owner bots."""
+    bot = None
+    if caller != "human":
+        bot = world.make_bot("observer", approval_member=False, mcp_preset="lead")
+        if caller == "unscoped":
+            bot = world.make_bot("unscoped", unscoped=True, mcp_preset="lead")
     eid, task = world.post_hook("Bash", CURL)
-    deadline = time.monotonic() + 15
-    while eid not in await world.owner_pending_ids() and time.monotonic() < deadline:
-        await asyncio.sleep(0.05)
-    assert eid in await world.owner_pending_ids()
-    assert world.escalation(eid) is None
-
-    answered = await world.resolve(None, eid, "accept")
-    response = await asyncio.wait_for(task, 20)
+    try:
+        await _wait_owner_card(world, eid)
+        assert world.escalation(eid) is None
+        if bot is not None:
+            rejected = await world.resolve(bot, eid, "accept")
+            assert rejected.code == "not_found", rejected
+            assert eid in await world.owner_pending_ids()
+        answered = await world.resolve(None, eid, "accept")
+        response = await asyncio.wait_for(task, 20)
+    finally:
+        await _finish(task)
 
     assert answered.ok, answered.text
     assert _behavior(response) == "allow"
@@ -545,6 +551,17 @@ async def _wait_owner_card(world: World, elicitation_id: str) -> None:
             return
         await asyncio.sleep(0.05)
     raise AssertionError(f"{elicitation_id} never became an owner card")
+
+
+async def test_observer_can_answer_collaborative_question(world: World) -> None:
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
+    eid, task = world.post_hook("AskUserQuestion", ASK_USER)
+    try:
+        await _wait_owner_card(world, eid)
+        answered = await world.resolve(observer, eid, "accept")
+        assert answered.ok, answered.text
+    finally:
+        await _finish(task)
 
 
 async def test_ac_aap_012_member_bot_cannot_answer_a_passthrough_card(world: World) -> None:
