@@ -6475,6 +6475,7 @@ def reconcile_orphaned_running_status(
     stale_before: int,
     *,
     expected_runner_id: str | None = None,
+    honor_stop_marker: bool = False,
     host_session_recoverer: HostSessionRecoverer | None = None,
 ) -> bool:
     """
@@ -6500,6 +6501,7 @@ def reconcile_orphaned_running_status(
     :param conversation_store: Store performing the conditional transition.
     :param stale_before: Runner stamps at or after this epoch are fresh.
     :param expected_runner_id: The binding checked by the liveness probe.
+    :param honor_stop_marker: Suppress recovery for recorded stops while reporting is enabled.
     :returns: Whether this call performed the transition.
     """
     interrupted = (
@@ -6514,7 +6516,10 @@ def reconcile_orphaned_running_status(
     if (
         interrupted is not None
         and host_session_recoverer is not None
-        and interrupted.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) != interrupted.runner_id
+        and (
+            not honor_stop_marker
+            or interrupted.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) != interrupted.runner_id
+        )
     ):
 
         def recovery_owns_interruption() -> bool:

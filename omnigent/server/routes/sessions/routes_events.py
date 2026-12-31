@@ -1311,6 +1311,21 @@ def register_events_routes(
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
 
+    async def _record_undelivered_stop(
+        request: Request | _RunnerEventContext | StartupInputContext | OwnerWakeContext,
+        session_id: str,
+        runner_id: str | None,
+    ) -> None:
+        if runner_id is not None and request.app.state.feature_flags.enabled(
+            Feature.ORPHANED_TURN_SWEEP
+        ):
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {UNDELIVERED_STOP_RUNNER_LABEL_KEY: runner_id},
+                require_conversation=True,
+            )
+
     def _has_bound_runner_authority(
         request: Request | _RunnerEventContext | StartupInputContext | OwnerWakeContext, conv: Any
     ) -> bool:
@@ -3215,13 +3230,7 @@ def register_events_routes(
                 # newer turn is active, since the session-wide event would
                 # finalize that turn's display.
                 if not superseded:
-                    if conv.runner_id is not None:
-                        await asyncio.to_thread(
-                            conversation_store.set_labels,
-                            session_id,
-                            {UNDELIVERED_STOP_RUNNER_LABEL_KEY: conv.runner_id},
-                            require_conversation=True,
-                        )
+                    await _record_undelivered_stop(request, session_id, conv.runner_id)
                     _publish_interrupted(session_id, response_id=stopped_turn_id)
             elif not codex_child and not superseded:
                 # Fence left as is: it was set for this Stop and nothing has lifted it.
@@ -3412,13 +3421,7 @@ def register_events_routes(
                         "Please try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
-                if conv.runner_id is not None:
-                    await asyncio.to_thread(
-                        conversation_store.set_labels,
-                        session_id,
-                        {UNDELIVERED_STOP_RUNNER_LABEL_KEY: conv.runner_id},
-                        require_conversation=True,
-                    )
+                await _record_undelivered_stop(request, session_id, conv.runner_id)
                 if (
                     stop_conn is not None
                     and stop_conn.runner_id is not None
@@ -3435,6 +3438,9 @@ def register_events_routes(
                         conversation_store,
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
                         expected_runner_id=stop_conn.runner_id,
+                        honor_stop_marker=request.app.state.feature_flags.enabled(
+                            Feature.ORPHANED_TURN_SWEEP
+                        ),
                         host_session_recoverer=getattr(
                             request.app.state, "host_session_recoverer", None
                         ),
@@ -3447,7 +3453,7 @@ def register_events_routes(
                 await asyncio.to_thread(
                     conversation_store.set_labels, session_id, {RUN_INTERRUPTED_AT_LABEL_KEY: ""}
                 )
-            # Stop is non-sticky: no persistent marker is written. The
+            # The reporting marker never blocks a subsequent launch. The
             # runner tunnel dropping above flips ``runner_online`` to false
             # honestly, and the next message auto-relaunches the session on
             # its (still-online) host via the normal message-dispatch
@@ -4724,7 +4730,9 @@ def register_events_routes(
                 # The source's runner has never initialized this side chat.
                 _runner_needs_session_init = True
         # New work after a Stop is no longer covered by it.
-        if stopped_runner := conv.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY):
+        if (
+            stopped_runner := conv.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY)
+        ) and request.app.state.feature_flags.enabled(Feature.ORPHANED_TURN_SWEEP):
             await asyncio.to_thread(
                 conversation_store.replace_label_if,
                 session_id,

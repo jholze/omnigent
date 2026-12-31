@@ -12873,6 +12873,7 @@ async def _settle_orphaned_running_rows(
             conversation_store,
             now - RUNNER_LIVENESS_TTL_S,
             expected_runner_id=conv.runner_id,
+            honor_stop_marker=reporting_enabled(),
             host_session_recoverer=host_session_recoverer,
         )
         if settled:

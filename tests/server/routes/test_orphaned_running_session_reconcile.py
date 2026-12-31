@@ -25,7 +25,7 @@ import time
 from collections.abc import Coroutine, Iterator
 from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 import pytest
@@ -40,6 +40,7 @@ from omnigent.server import orphaned_turn_sweep, session_outbox, stall_watchdog
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.host_session_recovery import HostSessionRecoverer
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import helpers, orchestration
 from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
@@ -61,6 +62,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
+from tests.server.helpers import create_test_session
 
 
 def _seed_running_session(db_uri: str, *, runner_fresh: bool) -> str:
@@ -854,10 +856,103 @@ async def test_cancelled_startup_sweep_releases_its_reconnect_lease(db_uri: str)
 
 
 @pytest.mark.parametrize("control", ["stop_session", "interrupt"])
+@pytest.mark.parametrize("existing_marker", [False, True])
+async def test_disabled_sweep_skips_stop_marker_write(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, control: str, existing_marker: bool
+) -> None:
+    app.state.feature_flags = resolve_feature_flags({})
+    session_id = _seed_running_session(db_uri, runner_fresh=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    if existing_marker:
+        store.set_labels(session_id, {UNDELIVERED_STOP_RUNNER_LABEL_KEY: f"runner_{session_id}"})
+    with patch.object(
+        SqlAlchemyConversationStore,
+        "set_labels",
+        autospec=True,
+        side_effect=SqlAlchemyConversationStore.set_labels,
+    ) as writes:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events", json={"type": control, "data": {}}
+        )
+    assert response.is_success and response.json()["queued"] is False
+    writes.assert_not_called()
+    row = store.get_conversation(session_id)
+    assert row is not None and row.live_status == "running"
+    assert (UNDELIVERED_STOP_RUNNER_LABEL_KEY in row.labels) is existing_marker
+
+
+@pytest.mark.parametrize("settle_by_stop", [False, True])
+async def test_disabling_sweep_restores_recovery_despite_stop_marker(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, settle_by_stop: bool
+) -> None:
+    session_id = _seed_running_session(db_uri, runner_fresh=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    recoverer = Mock(enabled=Mock(return_value=False))
+    app.state.host_session_recoverer = recoverer
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
+    events = f"/v1/sessions/{session_id}/events"
+    assert (await client.post(events, json={"type": "interrupt", "data": {}})).is_success
+    store.clear_runner_liveness(f"runner_{session_id}")
+    app.state.feature_flags = resolve_feature_flags({})
+    if settle_by_stop:
+        assert (await client.post(events, json={"type": "stop_session", "data": {}})).is_success
+    else:
+        assert (await client.get("/v1/sessions")).is_success
+    recoverer.record_interruption.assert_called_once()
+    interrupted = recoverer.record_interruption.call_args.args[0]
+    assert interrupted.labels[UNDELIVERED_STOP_RUNNER_LABEL_KEY] == interrupted.runner_id
+
+
+async def test_send_clears_stop_marker_only_while_sweep_enabled(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session_id = (await create_test_session(client))["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    runner_id = f"runner_{session_id}"
+    assert store.set_runner_id(session_id, runner_id)
+    store.set_labels(session_id, {UNDELIVERED_STOP_RUNNER_LABEL_KEY: runner_id})
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=Mock()))
+    monkeypatch.setattr(sessions, "_ensure_runner_relay_ready", AsyncMock(return_value=None))
+    dispatch = AsyncMock(return_value=helpers._SessionEventDispatchResult(None, None))
+    monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", dispatch)
+    message = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    }
+    with patch.object(
+        SqlAlchemyConversationStore,
+        "replace_label_if",
+        autospec=True,
+        side_effect=SqlAlchemyConversationStore.replace_label_if,
+    ) as replacements:
+        app.state.feature_flags = resolve_feature_flags({})
+        response = await client.post(f"/v1/sessions/{session_id}/events", json=message)
+        assert response.is_success and response.json()["queued"] is True, response.text
+        replacements.assert_not_called()
+        assert store.get_labels(session_id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,)) == {
+            UNDELIVERED_STOP_RUNNER_LABEL_KEY: runner_id
+        }
+
+        app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "orphaned_turn_sweep"}
+        )
+        response = await client.post(f"/v1/sessions/{session_id}/events", json=message)
+        assert response.is_success and response.json()["queued"] is True, response.text
+        replacements.assert_called_once()
+        assert not store.get_labels(session_id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,))
+    assert dispatch.await_count == 2
+
+
+@pytest.mark.parametrize("control", ["stop_session", "interrupt"])
 async def test_turn_the_user_stopped_during_the_lease_is_not_reported(
-    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, control: str
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    control: str,
 ) -> None:
     """The control reaches no runner, whose stamp only expires afterwards."""
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
     failures = _record_failures(monkeypatch)
     session_id = _seed_running_session(db_uri, runner_fresh=True)
     resp = await client.post(
