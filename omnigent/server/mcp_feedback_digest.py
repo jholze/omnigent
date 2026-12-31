@@ -312,6 +312,42 @@ def tool_error_text(output: Any) -> str | None:
     return None
 
 
+def _async_arguments(arguments: Iterable[Any]) -> tuple[Any, ...] | None:
+    """Mask one JSON wrapper. Withhold free text for malformed or nested payloads."""
+    from omnigent.server.mcp_feedback_scrub import SCRUB_INPUT_MAX_CHARS
+
+    values: list[str] = []
+    decoded = None
+    remaining = SCRUB_INPUT_MAX_CHARS
+    for value in arguments:
+        # Only the target name and its serialized arguments are expected.
+        if not isinstance(value, str) or len(values) >= 2:
+            return None
+        remaining -= len(value)
+        if remaining < 0:
+            return None
+        values.append(value)
+        if not value.lstrip().startswith(("{", "[")):
+            continue
+        if decoded is not None:
+            return None
+        try:
+            # Keep duplicate keys and values for masking.
+            decoded = json.loads(value, object_pairs_hook=list)
+        except (ValueError, RecursionError):
+            return None
+        pending = [decoded]
+        while pending:
+            item = pending.pop()
+            if isinstance(item, list | tuple):
+                if isinstance(item, tuple) and item[0] == "args":
+                    return None
+                pending.extend(item)
+            elif isinstance(item, str) and item.lstrip().startswith(("{", "[", '"')):
+                return None
+    return (*values, decoded) if decoded is not None else None
+
+
 def sys_error_signal(
     *,
     tool: str,
@@ -329,23 +365,14 @@ def sys_error_signal(
     """
     from omnigent.runner.tool_dispatch import builtin_sys_tool_names
 
-    values = tuple(argument_values)
     if tool == "sys_call_async":
-        from omnigent.server.mcp_feedback_scrub import SCRUB_INPUT_MAX_CHARS
-
-        # The target arguments travel as a JSON string. Withhold text if unsafe to decode.
-        for value in values:
-            if not isinstance(value, str):
-                continue
-            try:
-                if len(value) > SCRUB_INPUT_MAX_CHARS:
-                    raise ValueError
-                if value.lstrip().startswith(("{", "[")):
-                    values += (json.loads(value),)
-            except (ValueError, RecursionError):
-                intent = None
-                error = "error"
-                break
+        values = _async_arguments(argument_values)
+        if values is None:
+            values = ()
+            intent = None
+            error = "error"
+    else:
+        values = tuple(argument_values)
     names = builtin_sys_tool_names()
 
     def scrub(text: str | None, limit: int) -> str | None:
@@ -549,7 +576,7 @@ def _deliver_space(
 ) -> bool | None:
     """Publish the digest to the owner's Space; ``None`` when Spaces are unavailable."""
     from omnigent.spaces.access import workspace_registrations
-    from omnigent.spaces.service import SpaceService, SpaceViewer
+    from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 
     if targets.space_store is None or targets.space_access is None:
         return None
@@ -581,9 +608,12 @@ def _deliver_space(
     version = space.get("version")
     if version is not None:
         publish["if_version"] = version
-    if not targets.space_access.is_private(space_id):
+    try:
+        service.publish(space_id, publish, require_private=True)
+    except SpaceError as exc:
+        if exc.code != "NOT_PRIVATE":
+            raise
         return None
-    service.publish(space_id, publish)
     return True
 
 

@@ -968,3 +968,27 @@ def test_digest_redacts_preexisting_samples_at_both_boundaries(legacy: str) -> N
 def test_credential_redaction_cannot_split_a_private_argument() -> None:
     title = "Reset password for ExampleProject"
     assert scrub_text(f"Rename to {title}", 200, argument_values=[title]) == "Rename to <value>"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not JSON",
+        "{",
+        '{"args":"broken"}',
+        json.dumps({"title": "x" * 4000}),
+        json.dumps([json.dumps({"title": "Example project"})]),
+    ],
+)
+def test_unsafe_async_payload_drops_free_text(payload: str) -> None:
+    signal = sys_error_signal(
+        tool="sys_call_async",
+        error="taken: Example project",
+        argument_values=["sys_session_rename", payload],
+        owner_key=_OWNER,
+        session_id="s-1",
+        agent_id=None,
+        created_at=1000,
+        intent="Rename to Example project",
+    )
+    assert signal.intent is None and signal.error_template == "error"

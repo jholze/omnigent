@@ -357,7 +357,9 @@ async def observe_call(
         if declared_args is None:
             chosen_names.append(tool)
         tool = safe_tool_name(tool, declared_args)
-        values = [*args.values(), *chosen_names]
+        # Early refusals still carry the intent in the original arguments.
+        values = [value for key, value in args.items() if key != INTENT_ARG]
+        values.extend(chosen_names)
         base = McpSignal(
             kind=KIND_CALL_ERROR,
             source=SOURCE_MCP_HTTP,
@@ -458,10 +460,15 @@ async def send_feedback(
     from omnigent.server.mcp_endpoint import ToolFailure
 
     raw_tool = without_mcp_prefix(_required_text(args, "tool").strip())
-    if raw_tool in known_tools:
-        tool = raw_tool
-    else:
-        tool = await asyncio.to_thread(sys_tool_name, raw_tool) or "general"
+    tool = (
+        raw_tool if raw_tool in known_tools else await asyncio.to_thread(sys_tool_name, raw_tool)
+    )
+    unknown = (args["tool"], raw_tool) if tool is None else None
+    tool = tool or "general"
+
+    def scrub_report(text: Any, limit: int = FEEDBACK_TEXT_MAX_CHARS) -> str | None:
+        return scrub_text(text, limit, argument_values=unknown)
+
     tried = _required_text(args, "tried")
     happened = _required_text(args, "happened")
     suggestion = args.get("suggestion")
@@ -493,11 +500,11 @@ async def send_feedback(
             tool, KIND_FEEDBACK, None if source == SOURCE_MCP_HTTP else source
         ),
         created_at=stamp,
-        intent=scrub_text(intent, INTENT_MAX_CHARS),
+        intent=scrub_report(intent, INTENT_MAX_CHARS),
         severity=severity,
-        tried=scrub_text(tried, FEEDBACK_TEXT_MAX_CHARS),
-        happened=scrub_text(happened, FEEDBACK_TEXT_MAX_CHARS),
-        suggestion=scrub_text(suggestion, FEEDBACK_TEXT_MAX_CHARS),
+        tried=scrub_report(tried),
+        happened=scrub_report(happened),
+        suggestion=scrub_report(suggestion),
         session_id=session_id or (_session_arg(args) if session_readable else None),
     )
     receipt = await asyncio.to_thread(store.record_feedback, signal, FEEDBACK_PER_DAY)

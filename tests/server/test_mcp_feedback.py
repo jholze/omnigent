@@ -24,6 +24,7 @@ from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
     KIND_DRY_RUN_ONLY,
     KIND_FEEDBACK,
+    McpSignalStore,
 )
 from tests.server.chat_testkit import (
     AGENT_SECRET,
@@ -420,6 +421,7 @@ async def test_ac6_a_bot_digest_shows_only_that_bot(
     [
         ("ogc_abcdefABCDEF0123456789", "general"),
         ("made_up_tool", "general"),
+        ("ExampleProject", "general"),
         ("create_session", "create_session"),
         ("sys_session_send", "sys_session_send"),
         ("mcp__omnigent__sys_session_send", "sys_session_send"),
@@ -434,10 +436,20 @@ async def test_ac7_send_feedback_stores_only_known_tool_names(
     await tools_call(
         feedback_client,
         "send_feedback",
-        {"tool": tool, "tried": "x", "happened": "y"},
+        {"tool": tool, "tried": "read", "happened": "failed", "intent": f"Report {tool}"},
         user=JENS,
     )
-    assert [row.tool for row in _rows(db_uri)] == [stored]
+    from omnigent.server.mcp_feedback_digest import build_digest, digest_html
+
+    (row,) = McpSignalStore(db_uri).list_since(JENS, 0)
+    assert row.tool == stored
+    digest = build_digest([row], now=row.created_at, days=7)
+    samples = digest["groups"][0]["samples"]
+    assert samples
+    if stored == "general":
+        assert (json.dumps(samples).count(tool), digest_html(digest).count(tool)) == (0, 0)
+    else:
+        assert row.intent == f"Report {tool}"
 
 
 @pytest.mark.parametrize("intent", [7, "x" * 201])
@@ -573,3 +585,16 @@ async def test_presets_and_read_only_requests(
     sent = await tools_call(feedback_client, "send_feedback", report, token=tokens["lead"])
     assert result_json(tool_result(sent))["recorded"] is True
     assert [row.kind for row in _rows(db_uri)] == [KIND_FEEDBACK]
+
+
+async def test_rate_limited_intent_before_validation(
+    feedback_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = await create_account(feedback_client, JENS, "example-agent")
+    monkeypatch.setattr("omnigent.server.mcp_endpoint.consume_mcp_request", lambda _: 1)
+    called = await tools_call(
+        feedback_client, "health", {"intent": "look up work"}, token=created.json()["token"]
+    )
+    assert "rate_limited" in json.dumps(called.json())
+    (row,) = _rows(db_uri)
+    assert (row.error_code, row.intent) == ("rate_limited", "look up work")

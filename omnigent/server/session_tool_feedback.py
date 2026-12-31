@@ -15,6 +15,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
+from fastapi import Request
 from fastapi.responses import Response
 
 from omnigent.entities import Conversation
@@ -42,8 +43,9 @@ from omnigent.tools.builtins.feedback import INTENT_ARG, INTENT_MAX_CHARS, SysSe
 
 _logger = logging.getLogger(__name__)
 
-# An error result is short; a larger one is a tool's data and not worth parsing here.
+# Bound envelope parsing separately from inspecting already available runner text.
 _MAX_ERROR_BODY_BYTES = 64 * 1024
+_MAX_FEEDBACK_OUTPUT = 1024 * 1024
 
 
 def is_feedback_tool(name: Any) -> bool:
@@ -89,6 +91,7 @@ class SessionFeedback:
         operation_id: str | None = None,
     ) -> None:
         self.report_started = False
+        self._output_error: str | None = None
         self._operation_id = operation_id
         self._app_state = app_state
         self._conversation = conversation
@@ -140,8 +143,52 @@ class SessionFeedback:
         maybe_deliver_digests(self._app_state)
         return {"result": {"output": json.dumps(stored)}}
 
+    def inspect_output(self, response: Response, output: str | memoryview) -> None:
+        """Keep large results' failure status without consuming a response stream."""
+        body = getattr(response, "body", None)
+        if body is not None and len(body) <= _MAX_ERROR_BODY_BYTES:
+            return  # _response_error handles the entire envelope.
+        if getattr(response, "mcp_failed", False) or len(output) > _MAX_FEEDBACK_OUTPUT:
+            return
+        if not feedback_enabled(self._app_state):
+            return
+        if isinstance(output, memoryview):
+            # The relay validated this JSON string before forwarding it.
+            output = json.loads(output.tobytes())
+        self._output_error = "error" if output.startswith("Error: ") else tool_error_text(output)
+
+    async def _failure_session_id(self, request: Request) -> str:
+        from omnigent.runner.identity import MCP_FEEDBACK_SIDE_CHAT_HEADER
+        from omnigent.server.mcp_identity import runner_authorized
+
+        parent = self._conversation
+        origin = request.headers.get(MCP_FEEDBACK_SIDE_CHAT_HEADER)
+        if (
+            not origin
+            or len(origin) > 128
+            or not runner_authorized(request, parent, bound_only=True)
+        ):
+            return parent.id
+        from omnigent.harnesses.codex_native.side_chat import is_side_chat_child
+        from omnigent.server.routes._sessions.orchestration import _codex_side_chat_thread_id
+
+        try:
+            child = await asyncio.to_thread(self._conversation_store.get_conversation, origin)
+        except Exception:
+            _logger.debug("session feedback: origin lookup failed", exc_info=True)
+            return parent.id
+        if (
+            child is not None
+            and not child.archived
+            and child.parent_conversation_id == parent.id
+            and _codex_side_chat_thread_id(child)
+            and is_side_chat_child(child.labels)
+        ):
+            return child.id
+        return parent.id
+
     async def record_failure(
-        self, params: Mapping[str, Any], intent: str, response: Response
+        self, params: Mapping[str, Any], intent: str, response: Response, request: Request
     ) -> None:
         """Store *intent* with the call's error if *response* is one. Never raises.
 
@@ -150,24 +197,27 @@ class SessionFeedback:
         """
         try:
             tool = sys_tool_name(params.get("name"))
-            error = _response_error(response, tool=tool)
+            error = self._output_error
+            if error is None:
+                error = _response_error(response, tool=tool)
             if tool is None or error is None or not feedback_enabled(self._app_state):
                 return
             caller = await self._caller()
             if caller is None:
                 return
             arguments = params.get("arguments")
+            origin = await self._failure_session_id(request)
             signal = sys_error_signal(
                 tool=tool,
                 error=error,
                 argument_values=arguments.values() if isinstance(arguments, dict) else (),
                 owner_key=caller.owner_key,
-                session_id=self._conversation.id,
+                session_id=origin,
                 agent_id=caller.account_id,
                 created_at=int(time.time()),
                 intent=intent,
             )
-            key = (caller.owner_key, self._conversation.id, signal.fingerprint)
+            key = (caller.owner_key, origin, signal.fingerprint)
             if not write_throttle(self._app_state).allow(key, signal.created_at):
                 return
             await asyncio.to_thread(self._app_state.mcp_signal_store.record, signal)
