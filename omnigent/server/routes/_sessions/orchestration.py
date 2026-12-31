@@ -476,6 +476,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_llm_model,
     _resolve_subagent_spec,
     _resource_event_item_from_sse,
+    _retry_orphan_check,
     _rollback_fresh_managed_host,
     _routing_decision_item_from_sse,
     _runner_supports_side_chat_settings,
@@ -12760,7 +12761,13 @@ async def _settle_orphaned_running_rows(
         runner the usual lease to reconnect before the turn counts as lost.
     :returns: Held session IDs mapped to their original runner and routing host.
     """
-    if liveness_lookup is None or _startup_reconnect_leases:
+
+    def reporting_enabled() -> bool:
+        if request is not None:
+            return bool(request.app.state.feature_flags.enabled(Feature.ORPHANED_TURN_SWEEP))
+        return is_enabled is not None and is_enabled()
+
+    if liveness_lookup is None or (_startup_reconnect_leases and reporting_enabled()):
         return {}
     suspects = []
     for conv in convs:
@@ -12812,7 +12819,12 @@ async def _settle_orphaned_running_rows(
         host_id = conv.host_id or await asyncio.to_thread(
             routing_host_id, conv, conversation_store
         )
-        connection = host_registry.get(host_id) if host_registry is not None and host_id else None
+        report_loss = reporting_enabled()
+        connection = (
+            host_registry.get(host_id)
+            if report_loss and host_registry is not None and host_id
+            else None
+        )
         if host_id is not None:
             key = (conv.id, conv.runner_id, host_id)
             if connection is not None:
@@ -12829,7 +12841,7 @@ async def _settle_orphaned_running_rows(
                         remote_hosts=remote_hosts,
                     )
                 if result.host_online is True or host_id in remote_hosts:
-                    if host_registry is not None:
+                    if report_loss and host_registry is not None:
                         observed = time.monotonic()
                         deadline = _remote_reconnect_deadlines.setdefault(
                             key, observed + RUNNER_DISCONNECT_GRACE_S
@@ -12842,12 +12854,17 @@ async def _settle_orphaned_running_rows(
                     if offline_hosts[host_id] is not False:
                         held[conv.id] = (conv.runner_id, host_id)
                         continue
-        if (
-            conv.host_id
-            and host_session_recoverer is not None
-            and await asyncio.to_thread(host_session_recoverer.enabled, conv.host_id)
-        ):
-            recovery = await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
+        # Durable recovery can belong to a different replica with the host tunnel.
+        if report_loss and conv.host_id:
+            try:
+                recovery = await asyncio.to_thread(
+                    conversation_store.get_session_recovery, conv.id
+                )
+            except Exception:
+                if request is None:
+                    raise  # The sweep retries the page. A read can retry on the next list.
+                _logger.exception("Could not check recovery for %s", conv.id)
+                continue
             if _host_recovery_owns_turn(recovery, conv):
                 continue
         settled = await asyncio.to_thread(
@@ -12855,19 +12872,21 @@ async def _settle_orphaned_running_rows(
             conv.id,
             conversation_store,
             now - RUNNER_LIVENESS_TTL_S,
+            expected_runner_id=conv.runner_id,
             host_session_recoverer=host_session_recoverer,
         )
         if settled:
             if host_id is not None:
                 _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, host_id), None)
-            await _report_orphaned_turn(conv, conversation_store, host_session_recoverer)
+            if report_loss and reporting_enabled():
+                await _report_orphaned_turn(conv, conversation_store, reporting_enabled)
     return held
 
 
 async def _report_orphaned_turn(
     conv: Conversation,
     conversation_store: ConversationStore,
-    host_session_recoverer: HostSessionRecoverer | None,
+    reporting_enabled: Callable[[], bool],
 ) -> None:
     """
     Report a turn that ended with its runner while no server was watching.
@@ -12880,20 +12899,21 @@ async def _report_orphaned_turn(
     """
     if _owned_by_parent_runtime(conv):
         return
-    # The stop may have landed on another replica after the candidate page was read.
-    labels = await asyncio.to_thread(
-        conversation_store.get_labels, conv.id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,)
-    )
-    if labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) == conv.runner_id:
+
+    def should_report() -> bool:
+        # A stop or recovery can land on another replica after the candidate read.
+        labels = conversation_store.get_labels(conv.id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,))
+        if labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) == conv.runner_id:
+            return False
+        if conv.host_id:
+            current = conversation_store.get_conversation(conv.id)
+            recovery = conversation_store.get_session_recovery(conv.id)
+            if current is None or _host_recovery_owns_turn(recovery, current):
+                return False
+        return reporting_enabled()
+
+    if not await asyncio.to_thread(_retry_orphan_check, conv.id, should_report, on_error=False):
         return
-    if host_session_recoverer is not None and await asyncio.to_thread(
-        host_session_recoverer.enabled, conv.host_id
-    ):
-        # Recovery may have bound a new runner since this row was read.
-        current = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
-        recovery = await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
-        if _host_recovery_owns_turn(recovery, current or conv):
-            return
     _logger.warning(
         "Session %s lost its turn with runner %s while no server was watching",
         conv.id,
@@ -12909,16 +12929,14 @@ async def _report_orphaned_turn(
         previous_status=conv.live_status,
     )
     session_triggers.notify("turn.failed", conv.id)
-    try:
-        await asyncio.to_thread(
-            conversation_store.set_labels,
-            conv.id,
-            {RUN_INTERRUPTED_AT_LABEL_KEY: str(int(time.time()))},
-        )
-    except Exception:  # noqa: BLE001 — the marker must not fail the read that settled the row
-        _logger.exception(
-            "Failed to mark the lost turn of %s", conv.id, extra={"session_id": conv.id}
-        )
+
+    interrupted_at = str(int(time.time()))
+
+    def mark_interrupted() -> bool:
+        conversation_store.set_labels(conv.id, {RUN_INTERRUPTED_AT_LABEL_KEY: interrupted_at})
+        return True
+
+    await asyncio.to_thread(_retry_orphan_check, conv.id, mark_interrupted, on_error=False)
 
 
 class _RelayTransportLost(Exception):

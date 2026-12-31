@@ -6459,11 +6459,22 @@ def _publish_status(
     session_stream.publish(session_id, payload)
 
 
+def _retry_orphan_check(session_id: str, check: Callable[[], bool], *, on_error: bool) -> bool:
+    """Retry idempotent work after winning settlement. Never replay notifications."""
+    for attempt in range(2):
+        try:
+            return check()
+        except Exception:  # noqa: BLE001 — store failures must not abort the session list
+            _logger.exception("Orphan check failed for %s (attempt %d)", session_id, attempt + 1)
+    return on_error
+
+
 def reconcile_orphaned_running_status(
     session_id: str,
     conversation_store: ConversationStore,
     stale_before: int,
     *,
+    expected_runner_id: str | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
 ) -> bool:
     """
@@ -6488,6 +6499,7 @@ def reconcile_orphaned_running_status(
     :param session_id: Session/conversation identifier to settle.
     :param conversation_store: Store performing the conditional transition.
     :param stale_before: Runner stamps at or after this epoch are fresh.
+    :param expected_runner_id: The binding checked by the liveness probe.
     :returns: Whether this call performed the transition.
     """
     interrupted = (
@@ -6495,23 +6507,30 @@ def reconcile_orphaned_running_status(
         if host_session_recoverer is not None
         else None
     )
-    if not conversation_store.settle_orphaned_live_status(session_id, stale_before):
+    if not conversation_store.settle_orphaned_live_status(
+        session_id, stale_before, expected_runner_id=expected_runner_id
+    ):
         return False
     if (
         interrupted is not None
         and host_session_recoverer is not None
         and interrupted.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) != interrupted.runner_id
     ):
-        host_session_recoverer.record_interruption(interrupted)
-        if host_session_recoverer.enabled(interrupted.host_id):
+
+        def recovery_owns_interruption() -> bool:
+            host_session_recoverer.record_interruption(interrupted)
+            if not host_session_recoverer.enabled(interrupted.host_id):
+                return False
             recovery = conversation_store.get_session_recovery(session_id)
-            if (
+            return (
                 recovery is not None
                 and recovery.host_id == interrupted.host_id
                 and recovery.runner_id == interrupted.runner_id
                 and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
-            ):
-                return True
+            )
+
+        if _retry_orphan_check(session_id, recovery_owns_interruption, on_error=True):
+            return True
     _publish_status(
         session_id,
         "idle",

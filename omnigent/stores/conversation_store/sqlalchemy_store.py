@@ -9201,22 +9201,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._clear_stuck_tool_call_labels(conversation_id)
         return settled
 
-    def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
+    def settle_orphaned_live_status(
+        self, conversation_id: str, stale_before: int, *, expected_runner_id: str | None = None
+    ) -> bool:
         """Settle a stale running row with one conditional update."""
 
-        def write(session: Session) -> bool:
-            result = cast(
-                _RowCountResult,
-                session.execute(
-                    update(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.id == conversation_id,
-                        *_orphaned_turn_conditions(stale_before),
-                    )
-                    .values(live_status=encode_session_live_status("idle"))
-                ),
+        statement = (
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.id == conversation_id,
+                *_orphaned_turn_conditions(stale_before),
             )
-            return result.rowcount == 1
+            .values(live_status=encode_session_live_status("idle"))
+        )
+        if expected_runner_id is not None:
+            statement = statement.where(SqlConversationMetadata.runner_id == expected_runner_id)
+
+        def write(session: Session) -> bool:
+            return cast(_RowCountResult, session.execute(statement)).rowcount == 1
 
         settled = run_write_transaction(
             self._session_immediate, "settle_orphaned_live_status", write

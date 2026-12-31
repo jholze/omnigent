@@ -3434,6 +3434,7 @@ def register_events_routes(
                         session_id,
                         conversation_store,
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
+                        expected_runner_id=stop_conn.runner_id,
                         host_session_recoverer=getattr(
                             request.app.state, "host_session_recoverer", None
                         ),

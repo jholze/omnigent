@@ -299,7 +299,10 @@ async def test_list_leaves_running_session_with_fresh_runner(
     assert item["status"] == "running"
 
 
+@pytest.mark.parametrize("fail_once", [False, True])
 async def test_list_reports_the_turn_an_orphaned_session_lost(
+    app: FastAPI,
+    fail_once: bool,
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -308,14 +311,72 @@ async def test_list_reports_the_turn_an_orphaned_session_lost(
     failures = _record_failures(monkeypatch)
     session_id = _seed_running_session(db_uri, runner_fresh=False)
 
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
+    notify = Mock()
+    monkeypatch.setattr(orchestration.session_triggers, "notify", notify)
+    get_labels = SqlAlchemyConversationStore.get_labels
+    set_labels = SqlAlchemyConversationStore.set_labels
+    reads = writes = 0
+
+    def read_labels(
+        self: SqlAlchemyConversationStore, conversation_id: str, keys: tuple[str, ...]
+    ) -> dict[str, str]:
+        nonlocal reads
+        if conversation_id == session_id and keys == (UNDELIVERED_STOP_RUNNER_LABEL_KEY,):
+            reads += 1
+            if fail_once and reads == 1:
+                raise TimeoutError
+        return get_labels(self, conversation_id, keys)
+
+    def write_labels(
+        self: SqlAlchemyConversationStore, conversation_id: str, updates: dict[str, str]
+    ) -> None:
+        nonlocal writes
+        if conversation_id == session_id and RUN_INTERRUPTED_AT_LABEL_KEY in updates:
+            writes += 1
+            if fail_once and writes == 1:
+                raise TimeoutError
+        set_labels(self, conversation_id, updates)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_labels", read_labels)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "set_labels", write_labels)
     for _ in range(2):
         assert (await client.get("/v1/sessions")).status_code == 200
+    assert reads == writes == 1 + int(fail_once)
+    notify.assert_called_once_with("turn.failed", session_id)
 
     await _drain_outbox_writes()
     assert failures == [(session_id, "runner_disconnected")]
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conv is not None
     assert int(conv.labels[RUN_INTERRUPTED_AT_LABEL_KEY]) > 0
+
+
+@pytest.mark.parametrize("child", [False, True])
+async def test_disabled_read_settles_without_reporting_unmarked_legacy_stop(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    child: bool,
+) -> None:
+    app.state.feature_flags = resolve_feature_flags({})
+    failures = _record_failures(monkeypatch)
+    notify = Mock()
+    monkeypatch.setattr(orchestration.session_triggers, "notify", notify)
+    if child:
+        parent_id, session_id = _seed_running_child(db_uri, runner_fresh=False)
+        path = f"/v1/sessions/{parent_id}/child_sessions"
+    else:
+        session_id = _seed_running_session(db_uri, runner_fresh=False)
+        path = "/v1/sessions"
+    assert (await client.get(path)).status_code == 200
+    await _drain_outbox_writes()
+    row = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert row and row.live_status == "idle"
+    assert not row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+    assert failures == []
+    notify.assert_not_called()
 
 
 # ── Facet 2: stop_session settles instead of false-succeeding ────────────
@@ -620,8 +681,13 @@ async def test_startup_sweep_gives_a_returning_host_a_full_lease(
     assert failures == [(session_id, "runner_disconnected")]
 
 
+@pytest.mark.parametrize("recovering", [False, True])
 async def test_remote_reads_expire_grace_despite_continuous_host_heartbeats(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    recovering: bool,
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     failures = _record_failures(monkeypatch)
     session_id = _seed_running_session(db_uri, runner_fresh=False)
@@ -631,6 +697,13 @@ async def test_remote_reads_expire_grace_despite_continuous_host_heartbeats(
     app.state.host_registry = _registry({})
     host_store.upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
     store.set_host_id(session_id, _HOST_ID, workspace="/work/repo")
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
+    app.state.host_session_recoverer = Mock(enabled=Mock(return_value=False))
+    if recovering:
+        pending = SessionRecovery(
+            _HOST_ID, f"runner_{session_id}", now_epoch(), phase="dispatching"
+        )
+        assert store.replace_session_recovery(session_id, None, pending)
     clock = Mock(wraps=time)
     monkeypatch.setattr(orchestration, "time", clock)
     start = time.monotonic()
@@ -640,7 +713,7 @@ async def test_remote_reads_expire_grace_despite_continuous_host_heartbeats(
         assert (await client.get("/v1/sessions")).status_code == 200
         await _drain_outbox_writes()
         row = store.get_conversation(session_id)
-        expired = elapsed >= orchestration.RUNNER_DISCONNECT_GRACE_S
+        expired = not recovering and elapsed >= orchestration.RUNNER_DISCONNECT_GRACE_S
         assert row and row.live_status == ("idle" if expired else "running")
         assert bool(row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)) is expired
         assert failures == ([(session_id, "runner_disconnected")] if expired else [])
@@ -690,6 +763,37 @@ async def test_remote_replica_defers_to_returning_host(
     row = owner.get_conversation(session_id)
     assert row and row.live_status == "running"
     assert not row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+
+
+async def test_sweep_rechecks_binding_in_conditional_update(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    failures = _record_failures(monkeypatch)
+    session_id = _seed_running_session(db_uri, runner_fresh=False)
+    store = SqlAlchemyConversationStore(db_uri)
+    settle = SqlAlchemyConversationStore.settle_orphaned_live_status
+
+    def replace_before_update(
+        self: SqlAlchemyConversationStore,
+        conversation_id: str,
+        stale_before: int,
+        *,
+        expected_runner_id: str | None = None,
+    ) -> bool:
+        assert store.replace_runner_id(session_id, "replacement")
+        store.touch_runner_liveness(["replacement"], stale_before - 1)
+        return settle(self, conversation_id, stale_before, expected_runner_id=expected_runner_id)
+
+    monkeypatch.setattr(
+        SqlAlchemyConversationStore, "settle_orphaned_live_status", replace_before_update
+    )
+    await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
+    await _drain_outbox_writes()
+    row = store.get_conversation(session_id)
+    assert row and row.runner_id == "replacement" and row.live_status == "running"
+    assert not row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+    assert failures == []
 
 
 async def test_retry_excludes_new_sessions_and_replaced_runners(
@@ -778,7 +882,12 @@ async def test_turn_the_user_stopped_during_the_lease_is_not_reported(
 
 @pytest.mark.parametrize(
     ("owner", "reported"),
-    [("recovery", False), ("parent-runtime", False), ("nobody", True)],
+    [
+        ("recovery", False),
+        ("late-remote-recovery", False),
+        ("parent-runtime", False),
+        ("nobody", True),
+    ],
 )
 async def test_only_a_turn_nobody_continues_is_reported(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, owner: str, reported: bool
@@ -794,14 +903,21 @@ async def test_only_a_turn_nobody_continues_is_reported(
     store.set_host_id(session_id, _HOST_ID, workspace="/work/repo")
     conv = store.get_conversation(session_id)
     assert conv is not None and conv.runner_id is not None
+    recoverer = Mock(enabled=Mock(return_value=owner != "late-remote-recovery"))
+    pending = SessionRecovery(
+        _HOST_ID, conv.runner_id, now_epoch(), phase="pending", response_id="turn"
+    )
     if owner == "recovery":
-        pending = SessionRecovery(
-            _HOST_ID, conv.runner_id, now_epoch(), phase="pending", response_id="turn"
-        )
         assert store.replace_session_recovery(session_id, None, pending)
+    elif owner == "late-remote-recovery":
+        # The host replica takes over between the conditional update and the report.
+        recoverer.record_interruption.side_effect = lambda _: store.replace_session_recovery(
+            session_id, None, pending
+        )
 
     await orchestration._settle_orphaned_running_rows(
         [conv],
+        is_enabled=lambda: True,
         conversation_store=store,
         liveness_lookup=lambda ids: {
             session_id: SessionLiveness(runner_online=False, host_online=True)
@@ -809,7 +925,7 @@ async def test_only_a_turn_nobody_continues_is_reported(
         },
         host_store=None,
         may_settle=lambda _conv: True,
-        host_session_recoverer=Mock(enabled=Mock(return_value=True)),
+        host_session_recoverer=recoverer,
     )
 
     await _drain_outbox_writes()
@@ -847,11 +963,13 @@ async def test_startup_sweep_retries_after_a_failed_read(
 
 
 async def test_reads_do_not_settle_while_runners_may_still_reconnect(
-    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """After a long outage every stamp is stale, but live runners are still returning."""
     failures = _record_failures(monkeypatch)
     session_id = _seed_running_session(db_uri, runner_fresh=False)
+
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
 
     async def listed_status() -> str:
         resp = await client.get("/v1/sessions")
@@ -951,6 +1069,7 @@ async def test_replica_observes_stop_after_loading_candidate(
     )
     await orchestration._settle_orphaned_running_rows(
         [candidate],
+        is_enabled=lambda: True,
         conversation_store=replica,
         host_store=None,
         may_settle=lambda _: True,
