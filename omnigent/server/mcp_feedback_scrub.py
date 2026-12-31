@@ -94,15 +94,20 @@ _SENTENCE_WORDS = (
 _AFTER_PATH = frozenset(_SENTENCE_WORDS.split())
 
 
+def _redact_credential_blocks(text: str) -> str:
+    # Keep header names, line endings and key delimiters intact until consumed.
+    text = _PRIVATE_KEY.sub("<token>", text)
+    return _BASIC.sub(r"\1 <token>", _scrub_credential_headers(text))
+
+
 def redact_credentials(text: str) -> str:
     """*text* without private keys, credential headers and provider tokens."""
-    text = _PRIVATE_KEY.sub("<token>", text)
-    text = _BASIC.sub(r"\1 <token>", _scrub_credential_headers(text))
+    text = _redact_credential_blocks(text)
     text = redact_log_text(text, include_whitespace_credentials=True)
     return _TOKEN.sub("<token>", text)
 
 
-def _redact_labeled_values(text: str) -> str:
+def _redact_labeled_values(text: str, *, quoted: bool) -> str:
     parts: list[str] = []
     cursor = 0
     # Match labels independently so a preceding label cannot hide the next assignment.
@@ -110,7 +115,7 @@ def _redact_labeled_values(text: str) -> str:
         if label.end() < cursor:
             continue
         value = _CREDENTIAL_VALUE.match(text, label.end())
-        if value is None:
+        if value is None or bool(value["quote"]) != quoted:
             continue
         end = value.end()
         if delimiter := value["quote"]:
@@ -124,17 +129,23 @@ def _redact_labeled_values(text: str) -> str:
     return "".join(parts) + text[cursor:]
 
 
+def _redact_labels(text: str) -> str:
+    # A single-word substitution could remove the opening quote of a passphrase.
+    text = _redact_labeled_values(text, quoted=True)
+    text = _redact_labeled_values(text, quoted=False)
+    text = redact_log_text(text, include_whitespace_credentials=True)
+    return _TOKEN.sub("<token>", text)
+
+
 def _redact_normalized(text: str) -> str:
     text = _WHITESPACE.sub(" ", text.translate(_FORMATTING)).strip()
-    text = _redact_labeled_values(text)
-    text = redact_log_text(text, include_whitespace_credentials=True)
-    return _LONG_TOKEN.sub("<token>", _TOKEN.sub("<token>", text))
+    return _LONG_TOKEN.sub("<token>", _redact_labels(text))
 
 
 def redact_feedback_text(text: str) -> str:
     """Preserve header line boundaries on the first pass, then check normalized labels."""
     text = text[:SCRUB_INPUT_MAX_CHARS].translate(_FORMATTING)
-    text = redact_credentials(_redact_labeled_values(text))
+    text = _redact_labels(_redact_credential_blocks(text))
     return _redact_normalized(text)
 
 
