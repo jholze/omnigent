@@ -135,33 +135,39 @@ Merge order:
 PM HUB and other important sessions are idle: the restart interrupts live
 turns.
 
-The script picks the launch layout from
-`~/Library/LaunchAgents/ai.omnigent.server.plist`. It does not create that
-plist and it does not switch layouts.
+The script checks `launchctl print system/<label>` and
+`launchctl print gui/<uid>/<label>` for each job. It rejects a label loaded
+in both domains. It copies each active plist from `/Library/LaunchDaemons`
+or `~/Library/LaunchAgents` without printing its contents. Deploy and wheel
+rollback leave the launch layout unchanged.
 
-**Local mode** (no server plist). One job, `ai.omnigent.host`, runs
+**Local mode** (no loaded server, GUI server plist or system host). The GUI job `ai.omnigent.host` runs
 `python -m omnigent.host.service_entry --local` and that process spawns the
 server. Restart is unchanged: `omnigent server stop`, then wait for launchd
 (KeepAlive) to start the host again. Do not `launchctl kickstart` right after
 the stop: that started a second server. The script kickstarts the host once,
 without `-k`, only if no server process came back within 180 s.
 
-**Server mode** (server plist present). Two launchd jobs:
+**Server mode** requires both jobs to be loaded. Before installation the
+script checks the loaded host arguments for `--server` and rejects `--local`,
+including a GUI host paired with a system server.
 
 | Job | Program |
 |---|---|
 | `ai.omnigent.server` | `python -P -m omnigent.cli server --host 127.0.0.1 --port 6767 … --no-open` (KeepAlive true) |
 | `ai.omnigent.host` | `python -m omnigent.host.service_entry --server http://127.0.0.1:6767` |
 
-Restart is one `launchctl kickstart -k gui/$(id -u)/ai.omnigent.server`, then
-a wait of at most 180 s until exactly one
-`omnigent.cli server --host 127.0.0.1 --port 6767` process is running, that
-process is not one that was already running before the kickstart, and
-`/health` is 200. Then one
-`launchctl kickstart -k gui/$(id -u)/ai.omnigent.host`, and a check that
-exactly one `omnigent.host.service_entry --server` is running and that the
-host pids from before that kickstart are gone. If a job is already coming
-up, the script does not kickstart it again.
+For each GUI job the script runs `launchctl kickstart -k gui/<uid>/<label>`
+once. For a system job it checks that the launchd PID is the only matching
+process and the deploying user can signal it. It sends one SIGTERM without
+sudo and waits for launchd to restart the job via KeepAlive. The server
+uses `KeepAlive=true`. The host uses `SuccessfulExit=false`.
+
+The server goes first. Within 180 s there must be exactly one new server
+process and curl must complete `/health` on port 6767 with exit code 0 and
+HTTP 200. Only then does the script restart the host and wait up to 60 s
+for one new `service_entry --server` process. Each new system PID must match
+launchd. A timeout fails the operation without starting another server.
 
 Steps, in both modes:
 
@@ -194,11 +200,18 @@ the same backup directory. If those files stay in place,
 
 Build rollback (either mode): `scripts/fork/deploy-local.sh --rollback <old-sha>`
 reinstalls from `wheels-<old-sha>` and restarts the mode that is active now.
+If launchd reports a stopped system job with no PID and no matching process
+exists, wheel rollback can still reinstall the old wheels. It waits for
+KeepAlive to recover that job and applies the same PID and health checks.
+Conflicting PID information blocks installation. A normal deploy requires
+running system jobs.
+
 A migration that already ran is not undone by that; if the old code cannot
 read the new schema, stop the server and restore `db-<ts>/chat.db` first.
 
-Layout rollback (server mode back to local mode):
-`scripts/fork/deploy-local.sh --rollback-mode <backup-dir>`. The directory
+Layout rollback from server mode to local mode is GUI-only.
+`scripts/fork/deploy-local.sh --rollback-mode <backup-dir>` refuses to make
+changes if either job is loaded in the system domain. The directory
 must already contain `ai.omnigent.host.plist` from before the switch (the
 `--local` host job: `service_entry` and `--local`). `local_server.*` files
 are restored if present. Before it changes anything, the script checks that

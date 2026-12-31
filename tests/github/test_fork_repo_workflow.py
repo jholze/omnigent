@@ -519,27 +519,64 @@ EOF
 chmod +x "$HOME/.local/bin/omnigent"
 TOOL_PY="$HOME/.local/bin/omnigent"
 git() { echo abcdef01; }
-uv() { echo install >> events; }
+uv() {
+    echo install >> events
+    case "$layout" in
+        system-recover-server) echo 102 > server ;;
+        system-recover-host) echo 202 > host ;;
+        system-stale-recovery) echo 103 > server ;;
+    esac
+}
 sqlite3() { if [[ $* == *alembic* ]]; then echo abcdef01; else echo 1; fi; }
 id() { echo 501; }
 echo 101 > server
 echo 201 > host
+case "$layout" in
+    system-recover-server|system-stopped|system-stale-recovery|system-invalid|system-running|system-pgrep-error)
+        : > server ;;
+    system-recover-host) : > host ;;
+esac
 pgrep() {
-    if [[ $2 == *'cli server'* ]]; then cat server; else cat host; fi
+    case "$2" in
+        *'cli server'*)
+            if [[ $layout == system-pgrep-error ]]; then return 2; fi
+            [[ -s server ]] && cat server ;;
+        *--local*) if [[ $layout == mixed-local ]]; then cat host; fi ;;
+        *) if [[ $layout != mixed-local ]]; then cat host; fi ;;
+    esac
 }
 launchctl() {
     local job=${!#}
     job=${job##*.}
     if [[ $1 == print ]]; then
         case "$layout:$2" in
+            mixed-local:gui/501/ai.omnigent.host) ;;
+            mixed-local:system/ai.omnigent.host) return 1 ;;
             gui:gui/501/*|local:gui/501/ai.omnigent.host|both:*) ;;
             gui:*|local:*|*:gui/*) return 1 ;;
         esac
         echo private-marker
+        if [[ $job == host ]]; then
+            echo 'arguments = {'
+            if [[ $layout == mixed-local || $layout == local ]]; then
+                echo --local
+            else
+                echo --server
+            fi
+            echo '}'
+        fi
         case "$layout:$job" in
+            system-conflict:server|system-stale-recovery:server) echo 'state = not running' ;;
+            system-invalid:server) printf 'state = not running\npid = 0\n' ;;
+            system-running:server) echo 'state = running' ;;
             invalid:host) echo 'pid = 0' ;;
             stale:server) echo 'pid = 101' ;;
-            *) echo "pid = $(cat "$job")" ;;
+            *)
+                if [[ -s $job ]]; then
+                    echo "pid = $(cat "$job")"
+                else
+                    echo 'state = spawn scheduled'
+                fi ;;
         esac
     else
         echo "$*" >> events
@@ -556,6 +593,7 @@ curl() {
     case "${!#}" in
         http://127.0.0.1:6767/health)
             echo health >> events
+            if [[ $layout == timeout ]]; then echo 200; return 28; fi
             if [[ $layout == unhealthy ]]; then echo 503; else echo 200; fi ;;
         http://127.0.0.1:6767/v1/info) echo '{"single_user":false}' ;;
         *) return 1 ;;
@@ -580,6 +618,8 @@ main "$@"
     [
         ("system-only", [], ["-TERM 101", "health", "-TERM 201"]),
         ("system", ["--rollback", "abcdef01"], ["-TERM 101", "health", "-TERM 201"]),
+        ("system-recover-server", ["--rollback", "abcdef01"], ["health", "-TERM 201"]),
+        ("system-recover-host", ["--rollback", "abcdef01"], ["-TERM 101", "health"]),
         (
             "gui",
             [],
@@ -607,6 +647,9 @@ def test_deploy_active_jobs(tmp_path, layout, args, expected):
     [
         ("both", [], "both system and GUI"),
         ("invalid", [], "launchd PID"),
+        ("mixed-local", [], "--server"),
+        ("timeout", ["install", "-TERM 101", "health"], "server: expected one new PID"),
+        ("system-stopped", [], "launchd PID"),
         ("stale", ["install", "-TERM 101"], "server: expected one new PID"),
         ("stuck-server", ["install", "-TERM 101"], "server: expected one new PID"),
         ("unhealthy", ["install", "-TERM 101", "health"], "server: expected one new PID"),
@@ -623,4 +666,24 @@ def test_deploy_daemon_failure_stops_without_retry(tmp_path, layout, expected, e
     result = _run_deploy(tmp_path, layout)
     assert result.returncode != 0
     assert error in result.stderr
+    assert events.read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [
+        ("system-conflict", []),
+        ("system-invalid", []),
+        ("system-pgrep-error", []),
+        ("system-running", []),
+        ("system-stopped", ["install"]),
+        ("system-stale-recovery", ["install"]),
+    ],
+)
+def test_deploy_rollback_requires_consistent_daemon_recovery(tmp_path, layout, expected):
+    events = tmp_path / "events"
+    events.touch()
+    result = _run_deploy(tmp_path, layout, "--rollback", "abcdef01")
+    assert result.returncode != 0
+    assert "PID" in result.stderr
     assert events.read_text().splitlines() == expected

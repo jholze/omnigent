@@ -50,8 +50,9 @@ POLL_SLEEP="${DEPLOY_LOCAL_POLL_SLEEP:-3}"
 VERIFY_SETTLE="${DEPLOY_LOCAL_VERIFY_SETTLE:-5}"
 
 log() { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
-server_pids() { pgrep -f "${SERVER_PATTERN}" || true; }
-host_server_pids() { pgrep -f "${HOST_SERVER_PATTERN}" || true; }
+# Only pgrep's "no match" status is evidence that a process is absent.
+server_pids() { pgrep -f "${SERVER_PATTERN}" || [ "$?" = 1 ]; }
+host_server_pids() { pgrep -f "${HOST_SERVER_PATTERN}" || [ "$?" = 1 ]; }
 host_local_pids() { pgrep -f "${HOST_LOCAL_PATTERN}" || true; }
 count_sessions() { sqlite3 -readonly "${DB}" "select count(*) from conversations;"; }
 
@@ -120,20 +121,48 @@ loaded_job() {
   printf '%s\n' "${target}"
 }
 
+# Inspect only the loaded arguments, even if the plist on disk has changed.
+host_uses_server() {
+  launchctl print "$1" 2>/dev/null | awk '
+    $1 == "arguments" && $2 == "=" && $3 == "{" { args = 1; next }
+    $1 == "}" { args = 0 }
+    args && $1 ~ /^--server(=|$)/ { server = 1 }
+    args && $1 == "--local" { local_mode = 1 }
+    END { exit !(server && !local_mode) }'
+}
+
+# An empty result is valid only for a job explicitly waiting without a PID.
 job_pid() {
   launchctl print "$1" 2>/dev/null | awk '
-    $1 == "pid" && $2 == "=" && NF == 3 && $3 ~ /^[1-9][0-9]*$/ && $3 > 1 { pid = $3; count++ }
-    END { if (count != 1) exit 1; print pid }'
+    $1 == "state" && $2 == "=" && !seen_state {
+      seen_state = 1
+      stopped = ($0 ~ /^[[:space:]]*state = (not running|spawn scheduled|waiting|exited|stopped)[[:space:]]*$/)
+    }
+    $1 == "pid" {
+      count++
+      if ($2 == "=" && NF == 3 && $3 ~ /^[1-9][0-9]*$/ && $3 > 1) pid = $3
+    }
+    END {
+      if (stopped && !count) exit 0
+      if (stopped || count != 1 || !pid) exit 1
+      print pid
+    }'
 }
 
 # Require the job PID to be the sole matching process before signaling it.
 daemon_pid() {
-  local target="$1" processes="$2" pid
-  if ! pid="$(job_pid "${target}")" || [ "${pid}" != "${processes}" ] || ! kill -0 "${pid}" 2>/dev/null; then
-    echo "${target}: expected one matching, signalable launchd PID" >&2
-    return 1
+  local target="$1" list_pids="$2" allow_stopped="$3" processes pid
+  if processes="$("${list_pids}")" && pid="$(job_pid "${target}")" && [ "${pid}" = "${processes}" ]; then
+    if [ -z "${pid}" ] && [ "${allow_stopped}" = 1 ]; then
+      return 0
+    fi
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      printf '%s\n' "${pid}"
+      return 0
+    fi
   fi
-  printf '%s\n' "${pid}"
+  echo "${target}: expected one matching, signalable launchd PID" >&2
+  return 1
 }
 
 usage() {
@@ -177,24 +206,36 @@ restart_local_mode() {
   fi
 }
 
+health_code() {
+  curl -s -m "$1" -o /dev/null -w '%{http_code}' "${URL}/health"
+}
+
 job_ready() {
-  local target="$1" current="$2" previous="$3" signaled="$4" pid
+  local target="$1" current="$2" previous="$3" signaled="$4" pid health
   [ "$(line_count "${current}")" = 1 ] && ! pids_alive "${previous}" || return 1
-  if [ -n "${signaled}" ]; then
+  if [[ "${target}" == system/* ]]; then
     pid="$(job_pid "${target}")" || return 1
     [ "${pid}" != "${signaled}" ] && [ "${pid}" = "${current}" ] || return 1
   fi
   if [ "${target}" = "${server_job}" ]; then
-    [ "$(curl -s -m 3 -o /dev/null -w '%{http_code}' "${URL}/health")" = 200 ] || return 1
+    health="$(health_code 3)" || return 1
+    [ "${health}" = 200 ] || return 1
   fi
 }
 
 restart_job() {
   local target="$1" list_pids="$2" previous="$3" timeout="$4" deadline current signaled=""
   if [[ "${target}" == system/* ]]; then
-    signaled="$(daemon_pid "${target}" "$("${list_pids}")")" || return 1
-    log "sending SIGTERM to ${target} (PID ${signaled})"
-    kill -TERM "${signaled}" || return 1
+    # KeepAlive may already have recovered a stopped job during reinstall.
+    if [ "${rollback}" != 1 ] || [ -n "${previous}" ]; then
+      signaled="$(daemon_pid "${target}" "${list_pids}" "${rollback}")" || return 1
+    fi
+    if [ -n "${signaled}" ]; then
+      log "sending SIGTERM to ${target} (PID ${signaled})"
+      kill -TERM "${signaled}" || return 1
+    else
+      log "waiting for KeepAlive to recover ${target}"
+    fi
   else
     log "kickstart -k ${target}"
     launchctl kickstart -k "${target}" || return 1
@@ -202,7 +243,7 @@ restart_job() {
 
   deadline=$((SECONDS + timeout))
   while true; do
-    current="$("${list_pids}")"
+    current="$("${list_pids}")" || return 1
     if job_ready "${target}" "${current}" "${previous}" "${signaled}"; then
       return 0
     fi
@@ -216,7 +257,10 @@ restart_job() {
 
 restart_server_mode() {
   restart_job "${server_job}" server_pids "${old_pids}" "${SERVER_HEALTH_WAIT}" || return 1
-  restart_job "${host_job}" host_server_pids "$(host_server_pids | tr '\n' ' ')" "${HOST_PROCESS_WAIT}"
+  if [[ "${host_job}" == gui/* ]]; then
+    old_host_pids="$(host_server_pids | tr '\n' ' ')" || return 1
+  fi
+  restart_job "${host_job}" host_server_pids "${old_host_pids}" "${HOST_PROCESS_WAIT}"
 }
 
 verify_deploy() {
@@ -232,7 +276,7 @@ c = Config(); c.set_main_option('script_location', os.path.join(os.path.dirname(
 print(' '.join(ScriptDirectory.from_config(c).get_heads()))")"
   db_rev="$(sqlite3 -readonly "${DB}" 'select group_concat(version_num, " ") from alembic_version;')"
   after="$(count_sessions)"
-  health="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "${URL}/health" || true)"
+  health="$(health_code 5)" || health=error
   log "server processes: ${n} | health: ${health} | alembic db=${db_rev} code=${head_rev} | sessions ${before} -> ${after}"
   installed_version="$("${HOME}/.local/bin/omnigent" --version)"
   printf '%s\n' "${installed_version}"
@@ -371,7 +415,7 @@ restore_local_mode() {
     done
   fi
   n="$(line_count "$(server_pids)")"
-  health="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "${URL}/health" || true)"
+  health="$(health_code 5)" || health=error
   host_n="$(line_count "$(host_server_pids)")"
   local_n="$(line_count "$(host_local_pids)")"
   log "server processes: ${n} | health: ${health} | host --local: ${local_n} | host --server: ${host_n}"
@@ -443,7 +487,7 @@ main() {
   fi
 
   ts="$(date +%Y%m%d-%H%M%S)"
-  local server_job host_job
+  local server_job host_job old_host_pids
   server_job="$(loaded_job ai.omnigent.server)"
   host_job="$(loaded_job ai.omnigent.host)"
 
@@ -465,13 +509,17 @@ main() {
     fi
     server_mode=1
     log "mode: server (${server_job}, ${host_job})"
+    if ! host_uses_server "${host_job}"; then
+      echo "${host_job}: dedicated server requires host --server" >&2
+      exit 1
+    fi
     if [[ "${server_job}" == system/* ]]; then
       SERVER_PLIST="${LAUNCH_DAEMONS}/ai.omnigent.server.plist"
-      daemon_pid "${server_job}" "$(server_pids)" >/dev/null
+      daemon_pid "${server_job}" server_pids "${rollback}" >/dev/null
     fi
     if [[ "${host_job}" == system/* ]]; then
       HOST_PLIST="${LAUNCH_DAEMONS}/ai.omnigent.host.plist"
-      daemon_pid "${host_job}" "$(host_server_pids)" >/dev/null
+      daemon_pid "${host_job}" host_server_pids "${rollback}" >/dev/null
     fi
   else
     log "mode: local"
@@ -511,7 +559,15 @@ main() {
   log "backing up DB to ${BACKUPS}/db-${ts}"
   sqlite3 "${DB}" ".backup '${BACKUPS}/db-${ts}/chat.db'"
   before="$(count_sessions)"
-  old_pids="$(server_pids | tr '\n' ' ')"
+  # A daemon can exit or respawn while the backup is running.
+  if [[ "${server_job}" == system/* ]]; then
+    old_pids="$(daemon_pid "${server_job}" server_pids "${rollback}")"
+  else
+    old_pids="$(server_pids | tr '\n' ' ')"
+  fi
+  if [[ "${host_job}" == system/* ]]; then
+    old_host_pids="$(daemon_pid "${host_job}" host_server_pids "${rollback}")"
+  fi
 
   # 3. Install (same shape as the existing uv receipt).
   log "installing ${whl##*/} from ${wheels}"
