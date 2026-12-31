@@ -10998,6 +10998,10 @@ def _resolve_upload_path(path: str, roots: list[Path]) -> tuple[Path, Path]:
     raise first_escape
 
 
+class DownloadedText(str):
+    """Successful file contents, even if the file itself looks like a tool error."""
+
+
 async def _execute_file_tool(
     tool_name: str,
     args: _JsonObject,
@@ -11130,7 +11134,7 @@ async def _execute_file_tool(
                 timeout=30.0,
             )
             if resp.status_code == 200:
-                return resp.text
+                return DownloadedText(resp.text)
             return f"Error: download returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: {DownloadFileTool.name()} failed: {exc}"

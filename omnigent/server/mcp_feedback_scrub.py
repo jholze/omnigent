@@ -114,6 +114,8 @@ def scrub_text(
     if not isinstance(value, str):
         return None
     text = _storable(value[:SCRUB_INPUT_MAX_CHARS])
+    # Argument masking can destroy the key that identifies a credential.
+    text = redact_credentials(text)
     was_cut = len(value) > SCRUB_INPUT_MAX_CHARS
     if argument_values is not None:
         echoed = _argument_strings(argument_values)
@@ -124,7 +126,6 @@ def scrub_text(
         text = _drop_split_tail(text)
     if argument_values is not None:
         text = _QUOTED.sub("<value>", text)
-    text = redact_credentials(text)
     text = _URL.sub("<url>", text)
     text = _EMAIL.sub("<email>", text)
     text = _UUID.sub("<id>", text)

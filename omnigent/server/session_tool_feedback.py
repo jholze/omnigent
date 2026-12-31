@@ -150,7 +150,7 @@ class SessionFeedback:
         """
         try:
             tool = sys_tool_name(params.get("name"))
-            error = _response_error(response)
+            error = _response_error(response, tool=tool)
             if tool is None or error is None or not feedback_enabled(self._app_state):
                 return
             caller = await self._caller()
@@ -180,7 +180,7 @@ def _failure(message: str) -> dict[str, Any]:
     return {"error": {"code": -32000, "message": message}}
 
 
-def _response_error(response: Response) -> str | None:
+def _response_error(response: Response, *, tool: str | None = None) -> str | None:
     """The error an in-session agent gets from a proxy *response*, or ``None``."""
     body = getattr(response, "body", None)
     if body is None or len(body) > _MAX_ERROR_BODY_BYTES:
@@ -193,6 +193,9 @@ def _response_error(response: Response) -> str | None:
             return None
         return str(error.get("message") or "error")
     result = payload.get("result") or {}
+    # Older runners supply no download status. File bytes cannot establish failure.
+    if tool == "sys_files_download" and result.get("isError") is not True:
+        return None
     content = result.get("content")
     if not isinstance(content, list):
         return None  # it waits for an approval

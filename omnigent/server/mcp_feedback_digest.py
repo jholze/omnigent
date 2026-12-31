@@ -385,6 +385,8 @@ def mine_sys_tool_errors(
             item.data.call_id: (name, _call_arguments(item.data), item.created_at)
             for item in calls.data
             if (name := sys_tool_name(getattr(item.data, "name", None))) is not None
+            # History lacks download status and may contain arbitrary file contents.
+            and name != "sys_files_download"
         }
         if not names:
             continue

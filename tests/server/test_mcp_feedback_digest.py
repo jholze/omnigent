@@ -886,3 +886,62 @@ def test_digest_masks_arguments_in_error_and_intent() -> None:
     assert title not in json.dumps(digest["groups"][0]["samples"])
     assert title not in digest_html(digest)
     assert signal.intent == "Rename to <value>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["password", "pass"])
+@pytest.mark.parametrize("source", ["sys_tool", "mcp_http"])
+async def test_credentials_hidden_before_argument_masking(
+    db_uri: str, title: str, source: str
+) -> None:
+    canary = "SyntheticCanary"
+    text = f"check password={canary}"
+    if source == "sys_tool":
+        rows = [
+            sys_error_signal(
+                tool="sys_session_rename",
+                error=text,
+                argument_values=[title],
+                owner_key=_OWNER,
+                session_id="s-1",
+                agent_id="a-1",
+                created_at=1000,
+                intent=text,
+            )
+        ]
+    else:
+        store = McpSignalStore(db_uri)
+        await observe_call(
+            SimpleNamespace(mcp_signal_store=store),
+            _CALLER,
+            tool="rename_session",
+            args={"title": title},
+            intent=text,
+            outcome="error",
+            error_code="invalid_arguments",
+            error_message=text,
+            confirm=False,
+            declared_args=frozenset({"title"}),
+            now=1000,
+        )
+        rows = store.list_since(_OWNER, 0)
+    digest = build_digest(rows, now=1001, days=7)
+    assert digest["groups"][0]["samples"][0]["intent"].startswith("check ")
+    assert canary not in (str(rows) + json.dumps(digest) + digest_html(digest))
+
+
+def test_history_never_mines_download_content_as_error() -> None:
+    history = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=1001)],
+        items={
+            ("s-1", "function_call"): [
+                _item(1000, call_id="c", name="sys_files_download", arguments="{}")
+            ],
+            ("s-1", "function_call_output"): [
+                _item(1001, call_id="c", output='{"error":"SyntheticPayload"}')
+            ],
+        },
+    )
+    digest = build_digest(mine_sys_tool_errors(history, _OWNER, 0), now=1002, days=7)
+    assert "SyntheticPayload" not in json.dumps(digest) + digest_html(digest)
+    assert not digest["groups"]

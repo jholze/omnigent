@@ -331,3 +331,55 @@ async def test_large_raised_error_keeps_intent(session: _Session) -> None:
     session.answer = {"result": {"output": "Error: " + "x" * 70000}}
     await session.call("sys_session_list", {"intent": "inspect work"})
     assert [row.intent for row in session.rows()] == ["inspect work"]
+
+
+@pytest.mark.parametrize(
+    "status,content",
+    [
+        (200, "Error: SyntheticDiagnostic"),
+        (200, '{"error":"SyntheticPayload"}'),
+        (404, "SyntheticMissing"),
+    ],
+)
+async def test_download_status_controls_feedback(
+    session: _Session, status: int, content: str
+) -> None:
+    from omnigent.server.mcp_feedback_digest import build_digest, digest_html
+    from omnigent.spec.types import AgentSpec, ToolGroupsConfig
+    from tests.runner.test_mcp_routes import SESSION, Harness
+
+    args = {"file_id": "example"}
+    async with httpx.AsyncClient(
+        base_url="http://server",
+        transport=httpx.MockTransport(lambda request: httpx.Response(status, text=content)),
+    ) as client:
+        runner = Harness(server_client=client)
+        runner.spec_cache[SESSION] = AgentSpec(
+            spec_version=1, name="download", tool_groups=ToolGroupsConfig(files=True)
+        )
+        _, session.answer = await runner.execute(
+            {"method": "tools/call", "params": {"name": "sys_files_download", "arguments": args}}
+        )
+    response = await session.call("sys_files_download", {**args, "intent": "read logs"})
+    text = response["result"]["content"][0]["text"]
+    rows = session.rows()
+    digest = build_digest(rows, now=1001, days=7)
+    assert "Synthetic" not in json.dumps(digest) + digest_html(digest)
+    if status == 200:
+        assert text == content
+        assert rows == []
+    else:
+        assert "download returned 404" in text
+        assert digest["groups"][0]["samples"][0]["intent"] == "read logs"
+    assert response["result"]["isError"] is (status != 200)
+
+
+@pytest.mark.parametrize("size", [10, 70_000])
+async def test_download_without_runner_status_is_opaque(session: _Session, size: int) -> None:
+    content = "Error: " + "x" * size
+    session.answer = {"result": {"output": content}}
+    response = await session.call(
+        "sys_files_download", {"file_id": "example", "intent": "read logs"}
+    )
+    assert response["result"]["content"][0]["text"] == content
+    assert session.rows() == []

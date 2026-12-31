@@ -19607,7 +19607,11 @@ async def _forward_runner_mcp_output(
         len(output_json),
         extra={"session_id": session_id},
     )
-    return _mcp_ok_text_json_response(rpc_id, output_json)
+    return _mcp_ok_text_json_response(
+        rpc_id,
+        output_json,
+        raised=tool_name != "sys_files_download" and output_json[:8] == b'"Error: ',
+    )
 
 
 class _McpFailedStream(StreamingResponse):
@@ -19652,9 +19656,7 @@ def _mcp_ok_text_json_response(
         stream_type = _McpFailedStream if is_error is True or raised else StreamingResponse
         return stream_type(chunks(), media_type="application/json")
     body = b"".join((prefix, text_json, suffix))
-    response_type = (
-        _McpFailedResponse if is_error is True or text_json[:8] == b'"Error: ' else Response
-    )
+    response_type = _McpFailedResponse if is_error is True or raised else Response
     return response_type(content=body, media_type="application/json")
 
 
@@ -20453,7 +20455,7 @@ async def _handle_mcp_tools_call(
             rpc_id,
             _mcp_text_json_chunks(output),
             is_error=exec_data.get("isError"),
-            raised=output.startswith("Error: "),
+            raised=namespaced_name != "sys_files_download" and output.startswith("Error: "),
         )
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:
