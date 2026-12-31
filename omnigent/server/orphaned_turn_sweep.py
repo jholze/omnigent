@@ -84,6 +84,7 @@ async def sweep_orphaned_turns(
     from omnigent.server.routes._sessions.orchestration import (
         HOST_OFFLINE_HOLD_S,
         HOST_OFFLINE_RECHECK_S,
+        _remote_reconnect_deadlines,
         _settle_orphaned_running_rows,
         hold_orphan_settlement,
     )
@@ -155,5 +156,10 @@ async def sweep_orphaned_turns(
         if not held_hosts or final_pass or not active():
             return
         _logger.info("Orphaned turns wait for %d host(s)", len(held_hosts))
-        await _wait_for_held_host(host_registry, held_hosts, deadline, stop, active)
+        # A remote tunnel never appears in our local registry.
+        wake_at = min(
+            _remote_reconnect_deadlines.get((session_id, runner_id, host_id), deadline)
+            for session_id, (runner_id, host_id) in held.items()
+        )
+        await _wait_for_held_host(host_registry, held_hosts, min(deadline, wake_at), stop, active)
         retry_ids = list(held)

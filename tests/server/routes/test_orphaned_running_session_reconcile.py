@@ -620,6 +620,45 @@ async def test_startup_sweep_gives_a_returning_host_a_full_lease(
     assert failures == [(session_id, "runner_disconnected")]
 
 
+async def test_remote_reads_expire_grace_despite_continuous_host_heartbeats(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failures = _record_failures(monkeypatch)
+    session_id = _seed_running_session(db_uri, runner_fresh=False)
+    store = SqlAlchemyConversationStore(db_uri)
+    host_store = HostStore(db_uri)
+    app.state.host_store = host_store
+    app.state.host_registry = _registry({})
+    host_store.upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
+    store.set_host_id(session_id, _HOST_ID, workspace="/work/repo")
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(orchestration, "time", clock)
+    start = time.monotonic()
+    for elapsed in (0, 89, 90, 180, 3600, 300000):
+        clock.monotonic.return_value = start + elapsed
+        host_store.heartbeat(_HOST_ID)
+        assert (await client.get("/v1/sessions")).status_code == 200
+        await _drain_outbox_writes()
+        row = store.get_conversation(session_id)
+        expired = elapsed >= orchestration.RUNNER_DISCONNECT_GRACE_S
+        assert row and row.live_status == ("idle" if expired else "running")
+        assert bool(row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)) is expired
+        assert failures == ([(session_id, "runner_disconnected")] if expired else [])
+
+
+async def test_sweep_rechecks_remote_host_when_grace_expires(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.05)
+    failures = _record_failures(monkeypatch)
+    session_id, _ = _seed_hostless_child_of_host_bound_parent(db_uri, host_age_s=60)
+    HostStore(db_uri).upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
+    await asyncio.wait_for(_sweep(db_uri, _registry({})), 5)
+    await _drain_outbox_writes()
+    assert failures == [(session_id, "runner_disconnected")]
+
+
 async def test_remote_replica_defers_to_returning_host(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
