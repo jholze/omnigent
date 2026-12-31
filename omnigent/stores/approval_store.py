@@ -15,6 +15,7 @@ import json
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError, StatementError
@@ -35,6 +36,9 @@ from omnigent.db.utils import (
 )
 from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids, owner_has_projects
 
+if TYPE_CHECKING:
+    from omnigent.stores.bot_push_store import PushAccount
+
 PENDING_BOT = "pending_bot"
 TIMEOUT = "timeout"
 FINAL_STATUSES = frozenset({"accept", "decline", "cancel", TIMEOUT})
@@ -53,6 +57,7 @@ class ProjectMember:
     owner_id: str
     webhook_url: str
     secret_version: int
+    callback_usable: bool
     # Bot-push subscriptions; ``None`` means every event (ADR-0012 3.7).
     push_events: tuple[str, ...] | None = None
 
@@ -410,8 +415,8 @@ class ApprovalStore:
             return [project for project in projects if project not in inactive]
 
 
-def _unscoped_callback_usable(row: SqlChatAgentAccount) -> bool:
-    """True when a NULL ``project_ids`` account has a URL and a deliverable callback."""
+def has_usable_callback(row: SqlChatAgentAccount | PushAccount) -> bool:
+    """Check for a callback URL and stored credentials without decrypting them."""
     if not row.webhook_url:
         return False
     if row.callback_type == "grokbot_routine":
@@ -424,7 +429,7 @@ def _is_unscoped_recipient(session: Session, row: SqlChatAgentAccount, project_i
     """True for an unscoped account with a usable callback whose owner owns *project_id*."""
     return (
         row.project_ids is None
-        and _unscoped_callback_usable(row)
+        and has_usable_callback(row)
         and owner_has_projects(session, row.owner_id, (project_id,))
     )
 
@@ -494,6 +499,7 @@ def _to_member(row: SqlChatAgentAccount) -> ProjectMember:
         owner_id=row.owner_id,
         webhook_url=row.webhook_url or "",
         secret_version=row.secret_version,
+        callback_usable=has_usable_callback(row),
         push_events=decode_push_events(row.push_events),
     )
 

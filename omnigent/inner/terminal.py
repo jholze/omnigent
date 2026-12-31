@@ -37,7 +37,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native import owner_claim
 from omnigent.process_logging import redact_log_text
 from omnigent.runner.identity import strip_runner_auth_secrets
-from omnigent.util.tmux_compat import tmux_unavailable_reason
+from omnigent.util.tmux_compat import tmux_client_env, tmux_unavailable_reason
 
 if TYPE_CHECKING:
     from omnigent.terminals.file_staging import StagingArea
@@ -49,6 +49,7 @@ from ._subprocess_lifecycle import await_cleanup_task
 from .agent_env import strip_desktop_session_env
 from .claude_gateway_shim import gateway_body_transform
 from .claude_model_access import ClaudeModelAccess
+from .claude_token_launch import ClaudeTokenLaunch, take_claude_token
 from .credential_proxy import prepare_credential_proxy_runtime
 from .datamodel import EgressRuleEntry, OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
@@ -1108,6 +1109,7 @@ def reap_orphaned_terminals() -> int:
                     check=False,
                     capture_output=True,
                     timeout=_REAP_KILL_TIMEOUT_S,
+                    env=tmux_client_env(),
                 )
             except (OSError, subprocess.TimeoutExpired):
                 logger.warning(
@@ -1428,6 +1430,8 @@ class TerminalInstance:
     launch_cwd: str | None = None
     # Runtime-owned observation; never part of the portable terminal spec.
     program_status_app: str | None = None
+    # Hand Claude its subscription token through a descriptor, not the environment.
+    hide_claude_token: bool = False
     program_status: ProgramStatusReader | None = field(default=None, init=False, repr=False)
     # Owned per-launch egress proxy. ``None`` when the sandbox
     # carries no ``egress_rules`` or the backend doesn't need a
@@ -2017,6 +2021,12 @@ class TerminalInstance:
         self._exec_launcher_path = Path(launcher_path)
         return launcher_path
 
+    def _launch_files_dir(self) -> Path:
+        """Return this launch's private directory for files the pane reads at startup."""
+        if self._launch_command_tmpdir is None:
+            self._launch_command_tmpdir = create_private_tmpdir()
+        return self._launch_command_tmpdir
+
     def _release_exec_launcher(self) -> None:
         """Remove this launch's startup files: the exec launcher and any launch script."""
         launcher_path = self._exec_launcher_path
@@ -2061,6 +2071,17 @@ class TerminalInstance:
         )
         if self._clipboard_bridge is not None:
             self._clipboard_bridge.prepare_environment(env)
+        command, args = self.command, self.args
+        token_launch: ClaudeTokenLaunch | None = None
+        # Model access already replaces the token with a placeholder.
+        if self.hide_claude_token and self.model_access is None:
+            token_launch = take_claude_token(
+                command,
+                args,
+                env,
+                defer_expansion=bool(self.sandbox_policy and self.sandbox_policy.active),
+            )
+            command, args = token_launch.command, token_launch.args
 
         # Build the command to run inside tmux. If a sandbox policy
         # is configured, wrap the command in the sandbox launcher so
@@ -2103,15 +2124,21 @@ class TerminalInstance:
                     with contextlib.suppress(BaseException):
                         await await_cleanup_task(broker_task)
                     raise
-            cli_path = shutil.which(self.command) or self.command
+            cli_path = shutil.which(command) or command
             if sandbox_for_launcher.copy_on_write_namespace:
                 host_cwd = "/"
             launcher_path = await self._create_exec_launcher(
                 cli_path, sandbox_for_launcher, cwd=effective_cwd
             )
-            inner_cmd = [launcher_path, *self.args]
+            inner_cmd = [launcher_path, *args]
         else:
-            inner_cmd = [self.command, *self.args]
+            inner_cmd = [command, *args]
+        if token_launch is not None:
+            inner_cmd = token_launch.wrap(
+                inner_cmd,
+                self._launch_files_dir(),
+                sandboxed=bool(sandbox_for_launcher and sandbox_for_launcher.active),
+            )
         if self.program_status_app is not None:
             status_path = self.private_dir / "program-status.json"
             status_path.unlink(missing_ok=True)
@@ -2132,9 +2159,8 @@ class TerminalInstance:
         if len(os.fsencode(inner_str)) > _TMUX_INLINE_COMMAND_BYTES:
             # Not under private_dir, which sandboxed pane processes can write, so
             # nothing in the sandbox can alter the script before tmux runs it.
-            self._launch_command_tmpdir = create_private_tmpdir()
             descriptor, script_path = tempfile.mkstemp(
-                prefix="launch-", suffix=".sh", dir=self._launch_command_tmpdir
+                prefix="launch-", suffix=".sh", dir=self._launch_files_dir()
             )
             with os.fdopen(descriptor, "wb") as script:
                 script.write(os.fsencode(f"exec {inner_str}\n"))
@@ -3319,6 +3345,7 @@ class TerminalInstance:
                 "#{pane_dead} #{pane_dead_status}",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=tmux_client_env(),
             )
         except OSError as exc:
             note_process_start_refusal(exc)
@@ -3438,6 +3465,7 @@ class TerminalInstance:
                 *cmd,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
+                env=tmux_client_env(),
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
@@ -3453,6 +3481,7 @@ class TerminalInstance:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=tmux_client_env(),
             )
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
@@ -3483,7 +3512,7 @@ class TerminalInstance:
         """
         cmd = [*self._tmux_base_cmd(), *args]
         try:
-            proc = subprocess.run(cmd, capture_output=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, check=False, env=tmux_client_env())
         except OSError as exc:
             raise _tmux_process_start_error(cmd, exc) from exc
         if proc.returncode != 0:
