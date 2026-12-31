@@ -103,12 +103,14 @@ async def resolve_project_session_create(
     *source_session_id* (the verified agent session a server route starts an
     identity's session for) and *from_agent* (whether a runner sent the request)
     decide which identities it may start.
+
+    ``""`` names no project. A child create without one is filed later, by
+    :func:`project_id_from_parent`, once its parent is authorized.
     """
     fields_set = set(body.model_fields_set)
     project_id = getattr(body, "project_id", None)
-    if project_id is None:
-        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
-            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+    if not project_id:
+        _require_agent_id(body)
         return ProjectCreateResolution(body=body)
     if project_store is None:
         raise OmnigentError(
@@ -121,8 +123,7 @@ async def resolve_project_session_create(
 
     if "project_id" not in fields_set:
         # Scope-derived filing must not opt into saved launch defaults.
-        if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
-            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+        _require_agent_id(body)
         return ProjectCreateResolution(body=body, project_id=project_id, project=project)
 
     # Nested agents inherit filing, while the composer or MCP chooses their placement.
@@ -223,6 +224,39 @@ async def resolve_project_session_create(
         factory_active=factory_active,
         launch_labels=launch_labels,
     )
+
+
+def _require_agent_id(body: Any) -> None:
+    if getattr(body, "agent_id", None) is None and "agent_id" in body.__class__.model_fields:
+        raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+
+
+async def project_id_from_parent(
+    request: Any,
+    *,
+    requested: str | None,
+    parent: Conversation,
+    user_id: str | None,
+    project_store: ProjectStore | None,
+) -> str | None:
+    """Where to file a child create that names no project, for an authorized *parent*.
+
+    Only the filing carries over, not the project's launch defaults. With agent
+    scope on, the child stays unfiled and follows its parent's filing. A parent
+    project the caller cannot see also leaves it unfiled.
+
+    :param requested: ``None`` to inherit, or ``""`` for no project.
+    :raises OmnigentError: When a scoped agent account may not create there.
+    """
+    from omnigent.server.agent_project_scope import require_project_in_scope
+    from omnigent.server.agent_session_scope import agent_scope_enabled
+
+    parent_project_id = parent.project_id if requested is None else None
+    require_project_in_scope(parent_project_id)
+    if parent_project_id is None or project_store is None or agent_scope_enabled(request):
+        return None
+    project = await asyncio.to_thread(project_store.get, parent_project_id, user_id=user_id)
+    return project.id if project is not None else None
 
 
 async def authorize_role_continuation(

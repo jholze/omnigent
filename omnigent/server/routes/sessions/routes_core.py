@@ -3104,6 +3104,7 @@ def register_core_routes(
             host_type=parsed_metadata.host_type,
         )
         from omnigent.server.routes._session_create_validation import (
+            project_id_from_parent,
             resolve_project_session_create,
             server_sandbox_providers,
         )
@@ -3173,6 +3174,21 @@ def register_core_routes(
         if sandbox_profile is not None and parsed_metadata.host_type == "managed":
             parsed_metadata = parsed_metadata.model_copy(
                 update={"sandbox_provider": sandbox_profile["provider"]}
+            )
+
+        if not parsed_metadata.project_id:
+            parsed_metadata = parsed_metadata.model_copy(
+                update={
+                    "project_id": await project_id_from_parent(
+                        request,
+                        requested=parsed_metadata.project_id,
+                        parent=parent_conv,
+                        user_id=user_id,
+                        project_store=project_store,
+                    )
+                    if parent_conv is not None
+                    else None
+                }
             )
 
         bundle_bytes = await bundle.read()

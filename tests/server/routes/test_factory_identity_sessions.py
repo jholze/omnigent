@@ -4673,11 +4673,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 32, ordinary),
-            ("", "read_only", read_only, 32, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 32, ordinary),
-            ("factory", "default_native", manual, 34, ordinary),
-            ("factory", "default_native", automatic, 34, named),
+            ("factory", "read_only", read_only, 33, ordinary),
+            ("", "read_only", read_only, 33, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 33, ordinary),
+            ("factory", "default_native", manual, 35, ordinary),
+            ("factory", "default_native", automatic, 35, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -4756,10 +4756,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         descendant = SqlAlchemyConversationStore(db_uri).get_conversation(grandchild.json()["id"])
         assert descendant is not None
         assert descendant.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
-        # The unfiled descendant uses the Codex role default independently of Factory.
+        # Its parent is filed in the Factory project, so it needs manual approval like it.
+        assert descendant.project_id == session.project_id == project_id
         assert (
             descendant.terminal_launch_args
-            == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+            == PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         )
 
 
@@ -6509,7 +6510,8 @@ async def test_factory_child_keeps_default_when_parent_mode_is_not_inherited(
         assert child.terminal_launch_args is None
     if mode == "same-name":
         assert sum("FROM agents" in sql for sql in statements) == 2
-        assert not any("FROM projects" in sql for sql in statements)
+        # Only the child's filing reads the project, not its launch args.
+        assert sum("FROM projects" in sql for sql in statements) == 1
 
 
 @pytest.mark.parametrize(
@@ -6750,8 +6752,10 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         if expected
         else ["--dangerously-bypass-approvals-and-sandbox"]
     )
+    # A collaborator who does not own the parent's project gets an unfiled child.
+    assert child.project_id == (None if collaborator else project_id)
     if scenario in ("claude-bundle", "approve-for-me"):
-        assert _application_statement_count(statements) == 24
+        assert _application_statement_count(statements) == 25
     if scenario in ("claude-bundle", "approve-for-me", "custom-codex-to-claude"):
         assert (
             sum(
@@ -6762,12 +6766,13 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         )
         assert not any("FROM agents" in sql for sql in statements)
     if direct_grant:
-        assert sum("FROM projects" in sql for sql in statements) == int(not globally_off)
+        # The child's filing reads the project once, and Factory once more when it is on.
+        assert sum("FROM projects" in sql for sql in statements) == 1 + int(not globally_off)
         assert sum("FROM project_identities" in sql for sql in statements) == int(
             scenario == "direct-grant"
         )
         if globally_off:
-            assert _application_statement_count(statements) == 21
+            assert _application_statement_count(statements) == 22
         assert SqlAlchemyPermissionStore(db_uri).revoke(BOB, parent)
         refused = await post_session_bundle(client.post, "/v1/sessions", bundle, metadata=metadata)
         assert refused.status_code == 404, refused.text
