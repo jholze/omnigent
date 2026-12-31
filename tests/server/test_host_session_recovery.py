@@ -557,14 +557,29 @@ async def test_failed_session_keeps_its_original_interruption_time(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("age", [60, RECOVERY_MAX_AGE_S + 1, None])
+@pytest.mark.parametrize(
+    "age,disconnected",
+    [
+        pytest.param(60, False, id="60"),
+        pytest.param(RECOVERY_MAX_AGE_S + 1, False, id=str(RECOVERY_MAX_AGE_S + 1)),
+        pytest.param(None, False, id="None"),
+        pytest.param(60, True, id="recent-disconnect"),
+        pytest.param(RECOVERY_MAX_AGE_S + 1, True, id="expired-disconnect"),
+    ],
+)
 async def test_persisted_running_session_does_not_receive_a_fresh_deadline(
-    recovery: Any, age: int | None
+    recovery: Any, age: int | None, disconnected: bool
 ) -> None:
     if age is None:
         recovery.store.clear_runner_liveness("old")
     else:
-        recovery.store.touch_runner_liveness(["old"], recovery.clock[0] - age)
+        # Record the interruption after turn start, then let the outage age.
+        recovery.clock[0] += 10
+        if disconnected:
+            recovery.store.clear_runner_liveness("old", disconnected_at=recovery.clock[0])
+        else:
+            recovery.store.touch_runner_liveness(["old"], recovery.clock[0])
+        recovery.clock[0] += age
     await recovery.service.recover(recovery.connection, [])
     state = recovery.store.get_session_recovery(recovery.conv.id)
     if age is None:
@@ -573,6 +588,7 @@ async def test_persisted_running_session_does_not_receive_a_fresh_deadline(
     else:
         assert state.interrupted_at == recovery.clock[0] - age
         assert state.phase == ("failed" if age > RECOVERY_MAX_AGE_S else "submitted")
+    assert recovery.launch.await_count == (age in {60, None})
     assert recovery.initializer.initialize.await_count == (age in {60, None})
 
 
