@@ -2107,6 +2107,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
                 # The server's live host-Chrome and chrome_browser answers (off here).
+                "mcp_feedback": False,
                 "chrome_browser_agent_tools": False,
                 "chrome_browser": False,
                 "pending_id": message_body["pending_id"],
@@ -2474,6 +2475,7 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
         {
             "type": "message",
             "content": [{"type": "input_text", "text": "Follow up"}],
+            "mcp_feedback": False,
             "codex_side_thread_id": "thread-side",
             "model_override": "gpt-6-sol",
             **({"reasoning_effort": saved_effort} if effort is not None else {}),

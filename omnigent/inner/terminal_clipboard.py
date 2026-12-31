@@ -51,6 +51,9 @@ def _serve(
     tmux_socket: str,
 ) -> None:
     """Accept text only; never execute a command supplied by the pane."""
+    # Imported here: panes run this file as a script without the package.
+    from omnigent.util.tmux_compat import tmux_client_env
+
     while not stopped.is_set():
         try:
             connection, _ = listener.accept()
@@ -75,6 +78,7 @@ def _serve(
                     stderr=subprocess.DEVNULL,
                     timeout=_IO_TIMEOUT,
                     check=False,
+                    env=tmux_client_env(),
                 )
                 connection.settimeout(0.2)
                 connection.sendall(b"\x00" if result.returncode == 0 else b"\x01")

@@ -1136,11 +1136,21 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
 
 @pytest.mark.asyncio
 async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
-    relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch
+    relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
     """A Codex side chat on its parent's relay sends ``sys_session_message`` as itself."""
-    from omnigent.harnesses.codex_native import forwarder, side_chat
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
 
+    from omnigent.harnesses.codex_native import forwarder, side_chat
+    from omnigent.server.mcp_feedback import SignalCaller, send_feedback
+    from omnigent.stores.mcp_signal_store import SOURCE_SYS_TOOL, McpSignalStore
+
+    monkeypatch.setattr(
+        "omnigent.runner.app.server_agent_feedback_enabled", AsyncMock(return_value=True)
+    )
+    store = McpSignalStore(db_uri)
+    caller = SignalCaller("session", "owner@example.com", "agent")
     mcp_calls: list[tuple[str, str]] = []
     null_post = NullServerClient.post
 
@@ -1148,6 +1158,15 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         if not url.endswith("/mcp"):
             return await null_post(client, url, **kwargs)
         mcp_calls.append((kwargs["json"]["params"]["name"], url))
+        if kwargs["json"]["params"]["name"] == "sys_send_feedback":
+            await send_feedback(
+                SimpleNamespace(mcp_signal_store=store),
+                caller,
+                kwargs["json"]["params"]["arguments"],
+                known_tools=frozenset({"general"}),
+                session_id=url.split("/")[-2],
+                source=SOURCE_SYS_TOOL,
+            )
         result = {"content": [{"type": "text", "text": "{}"}], "isError": False}
         request = httpx.Request("POST", f"http://server{url}")
         return httpx.Response(200, json={"result": result}, request=request)
@@ -1172,6 +1191,8 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
 
     async def call_from(thread_id: str | None, name: str) -> None:
         params: dict[str, Any] = {"name": name, "arguments": {"session_id": parent}}
+        if name == "sys_send_feedback":
+            params["arguments"] = {"tool": "general", "tried": "read", "happened": "failed"}
         if thread_id is not None:
             params["_meta"] = {"threadId": thread_id}
         result = await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
@@ -1189,6 +1210,7 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         )
         try:
             for thread_id, name in (
+                ("thread_side", "sys_send_feedback"),
                 ("thread_side", "sys_session_message"),
                 (None, "sys_session_message"),
                 ("thread_parent", "sys_session_message"),
@@ -1198,8 +1220,10 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         finally:
             side_chat.unregister_side_chat_forwarder(relay_env.bridge_dir, codex_client)
 
+    assert [row.session_id for row in store.list_since(caller.owner_key, 0)] == ["conv_side"]
     parent_mcp = f"/v1/sessions/{parent}/mcp"
     assert mcp_calls == [
+        ("sys_send_feedback", "/v1/sessions/conv_side/mcp"),
         ("sys_session_message", "/v1/sessions/conv_side/mcp"),
         ("sys_session_message", parent_mcp),
         ("sys_session_message", parent_mcp),
@@ -1507,6 +1531,7 @@ class _SwitchableServerClient:
         self.agent_id = agent_id
         self.bridge_id = bridge_id
         self.workflows_enabled = False
+        self.feedback_enabled = False
         self.chrome_browser_enabled = False
 
     class _Response:
@@ -1543,6 +1568,7 @@ class _SwitchableServerClient:
                 {
                     "features": {
                         "workflows": self.workflows_enabled,
+                        "mcp_feedback": self.feedback_enabled,
                         "chrome_browser": self.chrome_browser_enabled,
                         "chrome_browser_agent_tools": self.chrome_browser_enabled,
                     }
@@ -2145,7 +2171,7 @@ async def test_native_revision_refreshes_relay_before_turn_without_reset(
 
 
 @pytest.mark.asyncio
-async def test_native_relay_updates_workflow_tools_after_server_reconnect(
+async def test_native_relay_updates_flagged_tools_after_server_reconnect(
     tmp_path: Path,
 ) -> None:
     from omnigent.runner.journal_tools import JOURNAL_TOOL_NAMES
@@ -2164,10 +2190,13 @@ async def test_native_relay_updates_workflow_tools_after_server_reconnect(
             try:
                 for enabled in (False, True, False):
                     server_client.workflows_enabled = enabled
+                    server_client.feedback_enabled = not enabled
                     await app.state.catch_up_scan()
                     await _launch_bridged(client, session_id)
                     names = _relay_tool_names(relay_file)
                     assert names & JOURNAL_TOOL_NAMES == (JOURNAL_TOOL_NAMES if enabled else set())
+                    assert ("sys_send_feedback" in names) is not enabled
+                    assert ('"intent"' in relay_file.read_text()) is not enabled
                     assert "list_comments" in names
             finally:
                 await client.delete(f"/v1/sessions/{session_id}")

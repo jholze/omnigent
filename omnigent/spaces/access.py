@@ -235,6 +235,11 @@ class SharedPage:
 class SpaceAccess(ABC):
     """A deployment's access rules for spaces. Blocking; called off the event loop."""
 
+    def is_private(self, space_id: str) -> bool:
+        """Unknown access policies cannot attest to owner-only access."""
+        del space_id
+        return False
+
     def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
         """Whether a grant on the space is one share mode *mode* doesn't take (in
         :data:`SPACE_GRANT_LEVELS_BY_MODE`). A template is checked for one under the space's
@@ -329,6 +334,13 @@ class PermissionStoreSpaceAccess(SpaceAccess):
     def lists_shared(self) -> bool:
         """Grants in the permission store are listed by grantee, when it keeps any."""
         return self._grants() is not None
+
+    def is_private(self, space_id: str) -> bool:
+        grants = self._grants()
+        if grants is None:
+            return True
+        page, cursor = grants.list_for_space(space_id, after_user_id=None)
+        return not page and cursor is None
 
     def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
         """Reads at most :data:`_MODE_CHECK_PAGES` pages of the space's grants; more than that

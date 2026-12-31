@@ -6,20 +6,16 @@
 #   scripts/fork/deploy-local.sh --rollback <old-sha>
 #   scripts/fork/deploy-local.sh --rollback-mode <backup-dir>
 #
-# Local mode (no ~/Library/LaunchAgents/ai.omnigent.server.plist): the host
+# Local mode (no dedicated server job or agent plist): the host
 # job runs `service_entry --local` and spawns the server. Stop once with
 # `omnigent server stop` and let launchd (KeepAlive) start the host again.
 # Kickstart the host once, without -k, only if no server process is back
 # within 180s. Kickstarting while a server is already coming up started a
 # second server before.
 #
-# Server mode (ai.omnigent.server.plist exists): ai.omnigent.server runs
-# `omnigent.cli server` (KeepAlive) and ai.omnigent.host runs
-# `service_entry --server`. Restart with one `launchctl kickstart -k` of the
-# server, wait up to 180s for exactly one server process that is not a
-# pre-restart pid and /health 200, then one `launchctl kickstart -k` of the
-# host. The host wait also requires the pre-kickstart host pids to be gone.
-# Do not kickstart either job a second time.
+# Server mode: restart the dedicated server once, wait for a single new
+# healthy process, then restart the host once. GUI jobs use kickstart -k.
+# System jobs run as the deploying user and rely on KeepAlive after SIGTERM.
 #
 # --rollback reinstalls ~/omnigent-backups/wheels-<sha> and restarts whichever
 # mode is active. --rollback-mode switches back to local mode from a backup
@@ -35,6 +31,7 @@ BACKUPS="${HOME}/omnigent-backups"
 DB="${HOME}/.omnigent/chat.db"
 DATA_DIR="${HOME}/.omnigent"
 LAUNCH_AGENTS="${HOME}/Library/LaunchAgents"
+LAUNCH_DAEMONS="/Library/LaunchDaemons"
 HOST_PLIST="${LAUNCH_AGENTS}/ai.omnigent.host.plist"
 SERVER_PLIST="${LAUNCH_AGENTS}/ai.omnigent.server.plist"
 URL="http://127.0.0.1:6767"
@@ -53,8 +50,9 @@ POLL_SLEEP="${DEPLOY_LOCAL_POLL_SLEEP:-3}"
 VERIFY_SETTLE="${DEPLOY_LOCAL_VERIFY_SETTLE:-5}"
 
 log() { printf '[deploy %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
-server_pids() { pgrep -f "${SERVER_PATTERN}" || true; }
-host_server_pids() { pgrep -f "${HOST_SERVER_PATTERN}" || true; }
+# Only pgrep's "no match" status is evidence that a process is absent.
+server_pids() { pgrep -f "${SERVER_PATTERN}" || [ "$?" = 1 ]; }
+host_server_pids() { pgrep -f "${HOST_SERVER_PATTERN}" || [ "$?" = 1 ]; }
 host_local_pids() { pgrep -f "${HOST_LOCAL_PATTERN}" || true; }
 count_sessions() { sqlite3 -readonly "${DB}" "select count(*) from conversations;"; }
 
@@ -106,7 +104,83 @@ first_omnigent_wheel() {
   return 1
 }
 
-in_server_mode() { [ -f "${SERVER_PLIST}" ]; }
+# launchctl print can include credentials. Only expose the target or its PID.
+loaded_job() {
+  local label="$1" uid candidate diagnostic status target=""
+  uid="$(id -u)" || return 1
+  for candidate in "system/${label}" "gui/${uid}/${label}"; do
+    diagnostic="$(launchctl print "${candidate}" 2>&1 >/dev/null)" || {
+      status=$?
+      # 113 means service not found. A missing login domain has its own diagnostic.
+      if [ "${status}" = 113 ]; then
+        continue
+      fi
+      if [[ "${candidate}" == gui/* && "${diagnostic}" == "Could not find domain for user gui: ${uid}" ]]; then
+        continue
+      fi
+      echo "cannot query ${candidate} (launchctl exit ${status})" >&2
+      return 1
+    }
+    if [ -n "${target}" ]; then
+      echo "${label} loaded in both system and GUI domains" >&2
+      return 1
+    fi
+    target="${candidate}"
+  done
+  printf '%s\n' "${target}"
+}
+
+# Check the exact arguments after the loaded service module, not the plist on disk.
+host_mode_matches() {
+  launchctl print "$1" 2>/dev/null | awk -v mode="$2" -v url="${URL}" '
+    $1 == "arguments" && $2 == "=" && $3 == "{" { args = 1; blocks++; next }
+    args && $1 == "}" { args = 0; next }
+    args && $1 == "omnigent.host.service_entry" { modules++; next }
+    args && modules {
+      if (NF != 1) invalid = 1
+      values[++count] = $1
+    }
+    END {
+      if (args || invalid || blocks != 1 || modules != 1) exit 1
+      if (mode == "local") exit !(count == 1 && values[1] == "--local")
+      exit !((count == 1 && values[1] == "--server=" url) ||
+             (count == 2 && values[1] == "--server" && values[2] == url))
+    }'
+}
+
+# An empty result is valid only for a job explicitly waiting without a PID.
+job_pid() {
+  launchctl print "$1" 2>/dev/null | awk '
+    $1 == "state" && $2 == "=" && !seen_state {
+      seen_state = 1
+      stopped = ($0 ~ /^[[:space:]]*state = (not running|spawn scheduled|waiting|exited|stopped)[[:space:]]*$/)
+    }
+    $1 == "pid" {
+      count++
+      if ($2 == "=" && NF == 3 && $3 ~ /^[1-9][0-9]*$/ && $3 > 1) pid = $3
+    }
+    END {
+      if (stopped && !count) exit 0
+      if (stopped || count != 1 || !pid) exit 1
+      print pid
+    }'
+}
+
+# Require the job PID to be the sole matching process before signaling it.
+daemon_pid() {
+  local target="$1" list_pids="$2" allow_stopped="$3" processes pid
+  if processes="$("${list_pids}")" && pid="$(job_pid "${target}")" && [ "${pid}" = "${processes}" ]; then
+    if [ -z "${pid}" ] && [ "${allow_stopped}" = 1 ]; then
+      return 0
+    fi
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      printf '%s\n' "${pid}"
+      return 0
+    fi
+  fi
+  echo "${target}: expected one matching, signalable launchd PID" >&2
+  return 1
+}
 
 usage() {
   cat >&2 <<'EOF'
@@ -149,51 +223,63 @@ restart_local_mode() {
   fi
 }
 
-# kickstart -k the dedicated server once, then the host once. A slow health
-# check is not a reason to kickstart the server again.
-restart_server_mode() {
-  local uid deadline n old_host_pids
-  uid="$(id -u)"
-  log "server mode: kickstart -k ai.omnigent.server"
-  if ! launchctl kickstart -k "gui/${uid}/ai.omnigent.server"; then
-    echo "kickstart of ai.omnigent.server failed" >&2
-    return 1
+health_code() {
+  curl -s -m "$1" -o /dev/null -w '%{http_code}' "${URL}/health"
+}
+
+job_ready() {
+  local target="$1" current="$2" previous="$3" signaled="$4" pid health
+  [ "$(line_count "${current}")" = 1 ] && ! pids_alive "${previous}" || return 1
+  if [[ "${target}" == system/* ]]; then
+    pid="$(job_pid "${target}")" || return 1
+    [ "${pid}" != "${signaled}" ] && [ "${pid}" = "${current}" ] || return 1
   fi
-  deadline=$((SECONDS + SERVER_HEALTH_WAIT))
-  while true; do
-    n="$(line_count "$(server_pids)")"
-    # A still-running pre-restart server is not the new process.
-    if [ "${n}" = 1 ] && ! alive_old && curl -fsS -m 3 "${URL}/health" >/dev/null 2>&1; then
-      break
-    fi
-    if [ "${SECONDS}" -ge "${deadline}" ]; then
-      echo "server did not reach exactly one healthy process within 180s; not kickstarting again" >&2
-      return 1
-    fi
-    sleep "${POLL_SLEEP}"
-  done
-  old_host_pids="$(host_server_pids | tr '\n' ' ')"
-  log "server mode: kickstart -k ai.omnigent.host (old pids: ${old_host_pids:-none})"
-  if ! launchctl kickstart -k "gui/${uid}/ai.omnigent.host"; then
-    echo "kickstart of ai.omnigent.host failed" >&2
-    return 1
+  if [ "${target}" = "${server_job}" ]; then
+    health="$(health_code 3)" || return 1
+    [ "${health}" = 200 ] || return 1
   fi
-  deadline=$((SECONDS + HOST_PROCESS_WAIT))
+}
+
+restart_job() {
+  local target="$1" list_pids="$2" previous="$3" timeout="$4" deadline current signaled=""
+  if [[ "${target}" == system/* ]]; then
+    # A KeepAlive respawn during installation may still be running the old build.
+    signaled="$(daemon_pid "${target}" "${list_pids}" "${rollback}")" || return 1
+    if [ -n "${signaled}" ]; then
+      log "sending SIGTERM to ${target} (PID ${signaled})"
+      kill -TERM "${signaled}" || return 1
+    else
+      log "waiting for KeepAlive to recover ${target}"
+    fi
+  else
+    log "kickstart -k ${target}"
+    launchctl kickstart -k "${target}" || return 1
+  fi
+
+  deadline=$((SECONDS + timeout))
   while true; do
-    n="$(line_count "$(host_server_pids)")"
-    if [ "${n}" = 1 ] && ! pids_alive "${old_host_pids}"; then
+    current="$("${list_pids}")" || return 1
+    if job_ready "${target}" "${current}" "${previous}" "${signaled}"; then
       return 0
     fi
     if [ "${SECONDS}" -ge "${deadline}" ]; then
-      echo "expected exactly 1 omnigent.host.service_entry --server process" >&2
+      echo "${target}: expected one new PID and healthy server within ${timeout}s (old: ${previous:-none}, current: ${current:-none})" >&2
       return 1
     fi
     sleep "${POLL_SLEEP}"
   done
 }
 
+restart_server_mode() {
+  restart_job "${server_job}" server_pids "${old_pids}" "${SERVER_HEALTH_WAIT}" || return 1
+  if [[ "${host_job}" == gui/* ]]; then
+    old_host_pids="$(host_server_pids | tr '\n' ' ')" || return 1
+  fi
+  restart_job "${host_job}" host_server_pids "${old_host_pids}" "${HOST_PROCESS_WAIT}"
+}
+
 verify_deploy() {
-  local n head_rev db_rev after health fail host_n single_user info_json
+  local n head_rev db_rev after health fail host_n single_user info_json installed_version
   sleep "${VERIFY_SETTLE}"
   n="$(line_count "$(server_pids)")"
   # -P keeps this checkout off sys.path so the check imports the installed package.
@@ -205,15 +291,16 @@ c = Config(); c.set_main_option('script_location', os.path.join(os.path.dirname(
 print(' '.join(ScriptDirectory.from_config(c).get_heads()))")"
   db_rev="$(sqlite3 -readonly "${DB}" 'select group_concat(version_num, " ") from alembic_version;')"
   after="$(count_sessions)"
-  health="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "${URL}/health" || true)"
+  health="$(health_code 5)" || health=error
   log "server processes: ${n} | health: ${health} | alembic db=${db_rev} code=${head_rev} | sessions ${before} -> ${after}"
-  "${HOME}/.local/bin/omnigent" --version
+  installed_version="$("${HOME}/.local/bin/omnigent" --version)"
+  printf '%s\n' "${installed_version}"
   fail=0
   [ "${n}" = 1 ] || { echo "expected exactly 1 server process, found ${n}" >&2; fail=1; }
   [ "${health}" = 200 ] || { echo "/health is ${health}" >&2; fail=1; }
   [ "${db_rev}" = "${head_rev}" ] || { echo "migration not at head" >&2; fail=1; }
   [ "${after}" -ge "${before}" ] || { echo "session count dropped" >&2; fail=1; }
-  "${HOME}/.local/bin/omnigent" --version | grep -q "${sha:0:8}" || { echo "installed build is not ${short}" >&2; fail=1; }
+  [[ "${installed_version}" == *"${sha:0:8}"* ]] || { echo "installed build is not ${short}" >&2; fail=1; }
   if [ "${server_mode}" = 1 ]; then
     host_n="$(line_count "$(host_server_pids)")"
     single_user="error"
@@ -343,7 +430,7 @@ restore_local_mode() {
     done
   fi
   n="$(line_count "$(server_pids)")"
-  health="$(curl -s -m 5 -o /dev/null -w '%{http_code}' "${URL}/health" || true)"
+  health="$(health_code 5)" || health=error
   host_n="$(line_count "$(host_server_pids)")"
   local_n="$(line_count "$(host_local_pids)")"
   log "server processes: ${n} | health: ${health} | host --local: ${local_n} | host --server: ${host_n}"
@@ -415,20 +502,45 @@ main() {
   fi
 
   ts="$(date +%Y%m%d-%H%M%S)"
-  server_mode=0
-  if in_server_mode; then
-    server_mode=1
-  fi
+  local server_job host_job old_host_pids
+  server_job="$(loaded_job ai.omnigent.server)"
+  host_job="$(loaded_job ai.omnigent.host)"
 
   if [ "${rollback_mode}" = 1 ]; then
+    if [[ "${server_job}" == system/* || "${host_job}" == system/* ]]; then
+      echo "--rollback-mode cannot replace system jobs with GUI agents" >&2
+      exit 1
+    fi
     log "rollback-mode from ${rollback_dir} (plist contents not shown)"
     restore_local_mode "${rollback_dir}"
     return 0
   fi
 
-  if [ "${server_mode}" = 1 ]; then
-    log "mode: server (ai.omnigent.server.plist present)"
+  server_mode=0
+  if [ -n "${server_job}" ] || [ -f "${SERVER_PLIST}" ] || [[ "${host_job}" == system/* ]]; then
+    if [ -z "${server_job}" ] || [ -z "${host_job}" ]; then
+      echo "server mode requires both server and host jobs to be loaded" >&2
+      exit 1
+    fi
+    server_mode=1
+    log "mode: server (${server_job}, ${host_job})"
+    if ! host_mode_matches "${host_job}" server; then
+      echo "${host_job}: dedicated server requires host --server ${URL}" >&2
+      exit 1
+    fi
+    if [[ "${server_job}" == system/* ]]; then
+      SERVER_PLIST="${LAUNCH_DAEMONS}/ai.omnigent.server.plist"
+      daemon_pid "${server_job}" server_pids "${rollback}" >/dev/null
+    fi
+    if [[ "${host_job}" == system/* ]]; then
+      HOST_PLIST="${LAUNCH_DAEMONS}/ai.omnigent.host.plist"
+      daemon_pid "${host_job}" host_server_pids "${rollback}" >/dev/null
+    fi
   else
+    if [[ "${host_job}" != gui/* ]] || ! host_mode_matches "${host_job}" local; then
+      echo "local mode requires a loaded GUI host with --local" >&2
+      exit 1
+    fi
     log "mode: local"
   fi
 
@@ -466,7 +578,15 @@ main() {
   log "backing up DB to ${BACKUPS}/db-${ts}"
   sqlite3 "${DB}" ".backup '${BACKUPS}/db-${ts}/chat.db'"
   before="$(count_sessions)"
-  old_pids="$(server_pids | tr '\n' ' ')"
+  # A daemon can exit or respawn while the backup is running.
+  if [[ "${server_job}" == system/* ]]; then
+    old_pids="$(daemon_pid "${server_job}" server_pids "${rollback}")"
+  else
+    old_pids="$(server_pids | tr '\n' ' ')"
+  fi
+  if [[ "${host_job}" == system/* ]]; then
+    old_host_pids="$(daemon_pid "${host_job}" host_server_pids "${rollback}")"
+  fi
 
   # 3. Install (same shape as the existing uv receipt).
   log "installing ${whl##*/} from ${wheels}"

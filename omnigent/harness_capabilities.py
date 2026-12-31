@@ -183,6 +183,7 @@ class HarnessCapabilities:
     factory_role_mode: str | None = None
     factory_backlog_notes: bool = False
     parent_answerable_questions: bool = False
+    mcp_feedback: bool = False
 
     def as_dict(self) -> dict[str, str | bool | None]:
         """Return a JSON-serializable view for the ``/v1/harnesses`` catalog."""
@@ -206,6 +207,7 @@ class HarnessCapabilities:
             "instruction_delivery": self.instruction_delivery.value,
             "workspace_file_mentions": self.workspace_file_mentions,
             **({"parent_answerable_questions": True} if self.parent_answerable_questions else {}),
+            **({"mcp_feedback": True} if self.mcp_feedback else {}),
             **({"automatic_task_changes": True} if self.automatic_task_changes else {}),
             **({"workspace_trust_preanswered": True} if self.workspace_trust_preanswered else {}),
             "factory_role_mode": self.factory_role_mode,

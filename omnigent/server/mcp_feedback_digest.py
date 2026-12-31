@@ -4,7 +4,8 @@
 reads ``{"error": ...}`` outputs of in-session ``sys_*`` tools from stored
 conversation items. :func:`maybe_deliver_digests` writes the digest to each
 owner's "MCP Feedback" Space and Inbox at most once a week, without a model
-turn; it runs after an ``/mcp`` call, at most once an hour per process.
+turn; it runs after an ``/mcp`` call or a signal from a session, at most once an hour
+per process.
 """
 
 from __future__ import annotations
@@ -25,13 +26,14 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import deployment_gate_enabled
 from omnigent.server.mcp_feedback import (
+    PRINCIPAL_SESSION,
     TEMPLATE_MAX_CHARS,
     feedback_enabled,
     fingerprint,
     flush_dry_runs,
     sys_tool_name,
 )
-from omnigent.server.mcp_feedback_scrub import scrub_text
+from omnigent.server.mcp_feedback_scrub import redact_feedback_text, scrub_text
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
     KIND_DIGEST_DELIVERED,
@@ -42,6 +44,7 @@ from omnigent.stores.mcp_signal_store import (
     McpSignal,
     McpSignalStore,
 )
+from omnigent.tools.builtins.feedback import INTENT_ARG, INTENT_MAX_CHARS
 
 _logger = logging.getLogger(__name__)
 
@@ -180,9 +183,19 @@ def fix_hint(signal: McpSignal) -> tuple[str, str]:
     for rule in _RULES:
         if rule.matches(signal):
             return rule.rule_id, rule.hint.format(
-                tool=signal.tool, template=signal.error_template or "no message"
+                tool=signal.tool,
+                template=redact_feedback_text(signal.error_template or "no message"),
             )
     return "unclassified", UNCLASSIFIED
+
+
+def _safe_sample(fields: dict[str, Any]) -> dict[str, Any]:
+    """Also protect stored signals and digests produced by older servers."""
+    return {
+        key: redact_feedback_text(value) if isinstance(value, str) else value
+        for key, value in fields.items()
+        if value is not None
+    }
 
 
 def _sample(signal: McpSignal) -> dict[str, Any]:
@@ -197,7 +210,7 @@ def _sample(signal: McpSignal) -> dict[str, Any]:
         "happened": signal.happened,
         "suggestion": signal.suggestion,
     }
-    return {key: value for key, value in fields.items() if value is not None}
+    return _safe_sample(fields)
 
 
 def build_digest(
@@ -252,16 +265,19 @@ def build_digest(
     }
 
 
-def _call_arguments(data: Any) -> list[Any]:
-    """The call's argument values, so the error text cannot echo them; ``[]`` if unparsable."""
+def _call_arguments(data: Any) -> tuple[list[Any], bool]:
+    """Return argument values and whether an intent could have been recorded."""
     try:
         parsed = json.loads(getattr(data, "arguments", "") or "{}")
     except (TypeError, ValueError):
-        return []
-    return list(parsed.values()) if isinstance(parsed, dict) else []
+        return [], False
+    if not isinstance(parsed, dict):
+        return [], False
+    has_intent = isinstance(parsed.pop(INTENT_ARG, None), str)
+    return list(parsed.values()), has_intent
 
 
-def _error_text(output: Any) -> str | None:
+def tool_error_text(output: Any) -> str | None:
     """The message of an ``{"error": ...}`` tool output, in any form a harness stores it.
 
     claude-sdk stores the JSON itself, claude-native the MCP text blocks around it, and
@@ -296,13 +312,75 @@ def _error_text(output: Any) -> str | None:
     return None
 
 
-def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) -> list[McpSignal]:
+def sys_error_signal(
+    *,
+    tool: str,
+    error: str,
+    argument_values: Iterable[Any],
+    owner_key: str,
+    session_id: str,
+    agent_id: str | None,
+    created_at: int,
+    intent: str | None = None,
+) -> McpSignal:
+    """The ``call_error`` signal of one failed in-session ``sys_*`` call.
+
+    Mined and recorded errors both come from here, so one failure has one fingerprint.
+    """
+    from omnigent.runner.tool_dispatch import builtin_sys_tool_names
+
+    values = tuple(argument_values)
+    if tool == "sys_call_async":
+        from omnigent.server.mcp_feedback_scrub import SCRUB_INPUT_MAX_CHARS
+
+        # The target arguments travel as a JSON string. Withhold text if unsafe to decode.
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            try:
+                if len(value) > SCRUB_INPUT_MAX_CHARS:
+                    raise ValueError
+                if value.lstrip().startswith(("{", "[")):
+                    values += (json.loads(value),)
+            except (ValueError, RecursionError):
+                intent = None
+                error = "error"
+                break
+    names = builtin_sys_tool_names()
+
+    def scrub(text: str | None, limit: int) -> str | None:
+        return scrub_text(text, limit, argument_values=values, known_names=names)
+
+    template = scrub(error, TEMPLATE_MAX_CHARS)
+    return McpSignal(
+        kind=KIND_CALL_ERROR,
+        source=SOURCE_SYS_TOOL,
+        tool=tool[:64],
+        principal_kind=PRINCIPAL_SESSION,
+        owner_key=owner_key,
+        account_id=agent_id,
+        fingerprint=fingerprint(tool, "sys_error", template),
+        created_at=created_at,
+        error_code="sys_error",
+        error_template=template,
+        intent=scrub(intent, INTENT_MAX_CHARS),
+        session_id=session_id,
+    )
+
+
+def mine_sys_tool_errors(
+    conversation_store: Any, owner_key: str, since: int, *, stored: Iterable[McpSignal] = ()
+) -> list[McpSignal]:
     """``call_error`` signals for ``sys_*`` tool outputs of ``{"error": ...}`` in the
     owner's sessions updated at or after *since*. Reads at most
     :data:`SESSIONS_MINED` sessions and :data:`ITEMS_PER_SESSION` items of each type.
     """
-    from omnigent.runner.tool_dispatch import builtin_sys_tool_names
-
+    recorded: dict[tuple[str | None, str], list[int]] = {}
+    for signal in stored:
+        if signal.source == SOURCE_SYS_TOOL and signal.kind == KIND_CALL_ERROR:
+            recorded.setdefault((signal.session_id, signal.fingerprint), []).append(
+                signal.created_at
+            )
     page = conversation_store.list_conversations(
         limit=SESSIONS_MINED, kind=None, owned_by=owner_key, sort_by="updated_at"
     )
@@ -314,9 +392,11 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
             conversation.id, limit=ITEMS_PER_SESSION, order="desc", type="function_call"
         )
         names = {
-            item.data.call_id: (name, _call_arguments(item.data))
+            item.data.call_id: (name, _call_arguments(item.data), item.created_at)
             for item in calls.data
             if (name := sys_tool_name(getattr(item.data, "name", None))) is not None
+            # History lacks download status and may contain arbitrary file contents.
+            and name != "sys_files_download"
         }
         if not names:
             continue
@@ -325,30 +405,29 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
         )
         for item in outputs.data:
             call = names.get(getattr(item.data, "call_id", None))
-            error = _error_text(getattr(item.data, "output", "")) if call else None
+            error = tool_error_text(getattr(item.data, "output", "")) if call else None
             if call is None or error is None or item.created_at < since:
                 continue
-            tool, arguments = call
-            template = scrub_text(
-                error,
-                TEMPLATE_MAX_CHARS,
+            tool, (arguments, has_intent), started = call
+            signal = sys_error_signal(
+                tool=tool,
+                error=error,
                 argument_values=arguments,
-                known_names=builtin_sys_tool_names(),
+                owner_key=owner_key,
+                session_id=conversation.id,
+                agent_id=getattr(conversation, "agent_id", None),
+                created_at=item.created_at,
             )
-            signals.append(
-                McpSignal(
-                    kind=KIND_CALL_ERROR,
-                    source=SOURCE_SYS_TOOL,
-                    tool=tool[:64],
-                    principal_kind="session",
-                    owner_key=owner_key,
-                    fingerprint=fingerprint(tool, "sys_error", template),
-                    created_at=item.created_at,
-                    error_code="sys_error",
-                    error_template=template,
-                    session_id=conversation.id,
+            # The proxy records between invocation and output. History may arrive much later.
+            times = recorded.get((signal.session_id, signal.fingerprint)) if has_intent else None
+            if times:
+                match = next(
+                    (stamp for stamp in times if started - 1 <= stamp <= item.created_at + 1), None
                 )
-            )
+                if match is not None:
+                    times.remove(match)
+                    continue
+            signals.append(signal)
     return signals
 
 
@@ -371,7 +450,8 @@ def owner_digest(
     signals = store.list_since(owner_key, since, account_id=account_id)
     if conversation_store is not None and account_id is None:
         try:
-            signals.extend(mine_sys_tool_errors(conversation_store, owner_key, since))
+            mined = mine_sys_tool_errors(conversation_store, owner_key, since, stored=signals)
+            signals.extend(mined)
         except Exception:  # mining is best effort; stored signals still count
             _logger.warning("mcp feedback: mining sys_* errors failed", exc_info=True)
     return build_digest(signals, now=stamp, days=days)
@@ -379,6 +459,10 @@ def owner_digest(
 
 def _when(epoch: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(epoch))
+
+
+def _origin(group: dict[str, Any]) -> str:
+    return " · in session" if group["source"] == SOURCE_SYS_TOOL else ""
 
 
 def digest_markdown(digest: dict[str, Any]) -> str:
@@ -389,7 +473,7 @@ def digest_markdown(digest: dict[str, Any]) -> str:
     ]
     for index, group in enumerate(digest["groups"][:5], start=1):
         lines.append(
-            f"{index}. **{group['tool']}** · {group['kind']}"
+            f"{index}. **{group['tool']}** · {group['kind']}{_origin(group)}"
             f"{' · ' + group['error_code'] if group.get('error_code') else ''}"
             f" · {group['count']}× · {len(group['agents'])} agent(s)"
         )
@@ -405,15 +489,15 @@ def digest_html(digest: dict[str, Any]) -> str:
     rows = []
     for group in digest["groups"]:
         samples = "".join(
-            f"<li><code>{escape(json.dumps(sample, ensure_ascii=False))}</code></li>"
+            f"<li><code>{escape(json.dumps(_safe_sample(sample), ensure_ascii=False))}</code></li>"
             for sample in group["samples"]
         )
         rows.append(
             "<section>"
-            f"<h2>{escape(group['tool'])} <small>{escape(group['kind'])}"
+            f"<h2>{escape(group['tool'])} <small>{escape(group['kind'])}{_origin(group)}"
             f"{' · ' + escape(group['error_code']) if group.get('error_code') else ''}"
             f" · {group['count']}× · weight {group['weight']}</small></h2>"
-            f"<p><strong>Fix:</strong> {escape(group['fix_hint'])}</p>"
+            f"<p><strong>Fix:</strong> {escape(redact_feedback_text(group['fix_hint']))}</p>"
             f"<p>Agents: {escape(', '.join(group['agents']))} · first "
             f"{_when(group['first_seen'])} · last {_when(group['last_seen'])}</p>"
             f"<ul>{samples}</ul></section>"
@@ -489,11 +573,16 @@ def _deliver_space(
             break
     if space_id is None:
         space_id = service.create(SPACE_NAME)["id"]
+    space = service.get(space_id)
+    if space.get("share_mode") != "space" or not targets.space_access.is_private(space_id):
+        return None
     revision = service.create_revision(space_id, {"html": digest_html(digest), "sdk_version": 1})
     publish: dict[str, Any] = {"revision_id": revision["id"]}
-    version = service.get(space_id).get("version")
+    version = space.get("version")
     if version is not None:
         publish["if_version"] = version
+    if not targets.space_access.is_private(space_id):
+        return None
     service.publish(space_id, publish)
     return True
 
@@ -640,8 +729,8 @@ def deliver_due_digests(
 def maybe_deliver_digests(app_state: Any, *, now: float | None = None) -> asyncio.Task | None:
     """Start a delivery pass in the background if an hour has passed since the last one.
 
-    Called after an ``/mcp`` call while the feature is on, so nothing runs while it
-    is off and there is no timer. Returns the started task, if any.
+    Called after an ``/mcp`` call or a signal from a session while the feature is on, so
+    nothing runs while it is off and there is no timer. Returns the started task, if any.
     """
     if not feedback_enabled(app_state):
         return None

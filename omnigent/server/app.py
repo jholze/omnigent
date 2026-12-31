@@ -4900,15 +4900,12 @@ def create_app(
     # refill their model catalog from the session's host, from background
     # tasks with no request in scope.
     set_server_host_registry(host_registry)
-    # Mirror per-session live state (turn status, pending-approval count,
-    # runner liveness) onto the conversations row so replicas that don't
-    # hold a session's runner tunnel serve the same sidebar fields. The
-    # scheduled-task store additionally enables the event-driven
-    # run-completion hook (persist_scheduled_run_completion) fired from
-    # _publish_status when a fired conversation's turn reaches terminal.
-    session_live_state.configure(
-        conversation_store, scheduled_task_store, host_session_recoverer=host_session_recoverer
-    )
+    # Only session owners can mirror live state and scheduled-run completion
+    # to the conversations store. The project plane has read-only access.
+    if plane != "project":
+        session_live_state.configure(
+            conversation_store, scheduled_task_store, host_session_recoverer=host_session_recoverer
+        )
     # Extend a managed sandbox while its runner tunnel is live (the managed-path
     # caller for SandboxHostLauncher.keep_alive); no-op without a sandbox config.
     managed_host_keepalive.configure(conversation_store, host_store, sandbox_config)

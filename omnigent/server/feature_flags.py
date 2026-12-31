@@ -199,11 +199,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.MCP_FEEDBACK,
         description=(
             "Record failed and unconfirmed /mcp tool calls and agent feedback locally, "
-            "and deliver a weekly digest of the top issues"
+            "let in-session agents report friction with sys_send_feedback, and deliver a "
+            "weekly digest of the top issues"
         ),
         owner="server",
         review_by_release="0.34.0",
-        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
@@ -1191,6 +1191,13 @@ def _serving_feature_enabled(feature: Feature) -> bool:
     except Exception:
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
+
+
+def feedback_turn_flag() -> dict[str, bool]:
+    """Stamp both states so a connected runner sees opt-in and withdrawal."""
+    if _serving_feature_flags is None:
+        return {}
+    return {Feature.MCP_FEEDBACK.value: _serving_feature_enabled(Feature.MCP_FEEDBACK)}
 
 
 def child_questions_to_parent_stamp() -> bool | None:

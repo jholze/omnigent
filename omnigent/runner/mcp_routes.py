@@ -232,7 +232,8 @@ def register_mcp_routes(
         if method == "tools/call":
             import json as _json
 
-            from omnigent.runner.tool_dispatch import execute_tool
+            from omnigent.runner.tool_dispatch import DownloadedText, execute_tool
+            from omnigent.tools.builtins.download_file import DownloadFileTool
 
             tool_name = cast(str, params.get("name") or "")
             arguments = cast(_JsonObject, params.get("arguments") or {})
@@ -431,6 +432,13 @@ def register_mcp_routes(
                             }
                         },
                     )
+            if tool_name == DownloadFileTool.name():
+                return JSONResponse(
+                    content={
+                        "result": {"output": output},
+                        "isError": not isinstance(output, DownloadedText),
+                    }
+                )
             return JSONResponse(content={"result": {"output": output}})
 
         return JSONResponse(

@@ -112,6 +112,7 @@ from omnigent.util.json_serialization import (
     json_value_transport_safe,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
+from omnigent.util.tmux_compat import tmux_client_env
 
 if TYPE_CHECKING:
     import httpx
@@ -8899,6 +8900,7 @@ def _run_tmux(socket_path: str, *args: str, allow_missing_target: bool = False) 
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except subprocess.TimeoutExpired as exc:
         delivery_diagnostics.record_tmux_failure(operation, timeout_s=_TMUX_SEND_TIMEOUT_S)
@@ -8950,6 +8952,7 @@ def _usable_composer_height(socket_path: str, tmux_target: str) -> Iterator[bool
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
         lines = proc.stdout.splitlines()
         width, height, policy = lines[0].split()
@@ -9022,6 +9025,7 @@ def _capture_pane(socket_path: str, tmux_target: str, *, join_wrapped: bool = Fa
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except (subprocess.SubprocessError, OSError):
         return ""
@@ -9082,6 +9086,7 @@ def _claude_pane_state(socket_path: str, tmux_target: str) -> _ClaudePaneState:
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except (subprocess.SubprocessError, OSError):
         return _ClaudePaneState(None)
@@ -9152,6 +9157,7 @@ def _request_claude_repaint(
             capture_output=True,
             text=True,
             timeout=_TMUX_SEND_TIMEOUT_S,
+            env=tmux_client_env(),
         )
     except (subprocess.SubprocessError, OSError):
         return 0

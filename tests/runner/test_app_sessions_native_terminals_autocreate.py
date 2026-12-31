@@ -407,6 +407,7 @@ async def test_auto_create_pi_terminal_launches_required_terminal(
     )
     tool_names = {tool["name"] for tool in config["tools"]}
     assert {"list_comments", "sys_session_list"} <= tool_names
+    assert "sys_send_feedback" not in tool_names  # the server does not collect feedback
     # Pi uses its own shell and file tools, so the extension gets no relayed
     # sys_os_* that would be a second route to the workspace.
     assert not {name for name in tool_names if name.startswith("sys_os_")}
@@ -781,6 +782,16 @@ async def test_auto_create_pi_terminal_registers_selected_registry_mcp_tools(
     }
 
     class _RegistryGatewayClient(NullServerClient):
+        async def get(self, url: str, **kwargs: Any) -> NullServerClient._Response:
+            if url != "/v1/info":
+                return await super().get(url, **kwargs)
+
+            class _Info(NullServerClient._Response):
+                def json(self) -> dict[str, Any]:
+                    return {"features": {"mcp_feedback": True}}
+
+            return _Info()
+
         async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
             body = kwargs.get("json") or {}
             if body.get("method") != "tools/list":
@@ -828,6 +839,9 @@ async def test_auto_create_pi_terminal_registers_selected_registry_mcp_tools(
     assert not any(name.startswith("broken__") for name in tool_names)
     assert tool_names.count("list_comments") == 1
     assert tools["list_comments"]["description"] != "Proxy copy"
+    # The server collects feedback, so Omnigent's sys_* tools take an intent.
+    assert "intent" in tools["sys_send_feedback"]["parameters"]["properties"]
+    assert "intent" not in tools["list_comments"]["parameters"]["properties"]
 
 
 @pytest.mark.asyncio
@@ -3575,6 +3589,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     )
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
     monkeypatch.delenv("API_TIMEOUT_MS", raising=False)
+    monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
 
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.forwarder.supervise_forwarder",

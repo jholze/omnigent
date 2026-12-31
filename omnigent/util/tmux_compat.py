@@ -22,8 +22,26 @@ def _log_once(reason: str, message: str, *args: object) -> None:
 
 # Managed terminals enable ``allow-passthrough``, which tmux added in 3.3.
 MIN_TMUX_VERSION = (3, 3)
+CLAUDE_OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 MIN_TMUX_VERSION_HINT = ".".join(str(part) for part in MIN_TMUX_VERSION)
 _TMUX_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
+
+
+def tmux_client_env() -> dict[str, str]:
+    """
+    Return this process's environment for a tmux control client.
+
+    The Claude subscription token is left out: a client never needs it, and
+    ``ps -E`` shows the environment of every running process.
+
+    :returns: A copy of ``os.environ``, e.g. ``{"PATH": "/usr/bin"}``.
+    """
+    token = os.environ.get(CLAUDE_OAUTH_TOKEN_ENV)
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if name != CLAUDE_OAUTH_TOKEN_ENV and not (token and (token in name or token in value))
+    }
 
 
 def tmux_version(tmux_path: str) -> tuple[int, int] | None:
@@ -43,6 +61,7 @@ def tmux_version(tmux_path: str) -> tuple[int, int] | None:
             errors="replace",
             timeout=10,
             check=False,
+            env=tmux_client_env(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         _log_once("version-run-failed", "tmux -V could not run: %s: %s", type(exc).__name__, exc)

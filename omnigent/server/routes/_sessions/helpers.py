@@ -10387,6 +10387,7 @@ async def _dispatch_skill_slash_command_to_runner(
         conversation_store,
     )
 
+    from omnigent.server.feature_flags import feedback_turn_flag
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
@@ -10405,6 +10406,7 @@ async def _dispatch_skill_slash_command_to_runner(
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
         **host_chrome_turn_flag(),
+        **feedback_turn_flag(),
         **child_questions_turn_flag(),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
@@ -13975,6 +13977,12 @@ async def _handle_advise_models_mcp(
     )
 
 
+class _McpFailedResponse(Response):
+    """Keep tool status available without decoding a large JSON body."""
+
+    mcp_failed = True
+
+
 def _mcp_ok_response(rpc_id: int | str | None, result: dict[str, Any]) -> Response:
     """
     Wrap *result* in a JSON-RPC 2.0 success response.
@@ -13987,7 +13995,8 @@ def _mcp_ok_response(rpc_id: int | str | None, result: dict[str, Any]) -> Respon
         carrying the JSON-RPC 2.0 envelope.
     """
     body = json.dumps({"jsonrpc": "2.0", "id": rpc_id, "result": result})
-    return Response(content=body, media_type="application/json")
+    response_type = _McpFailedResponse if result.get("isError") is True else Response
+    return response_type(content=body, media_type="application/json")
 
 
 def _mcp_error_response(
@@ -14014,7 +14023,10 @@ def _mcp_error_response(
             "error": {"code": code, "message": message},
         }
     )
-    return Response(content=body, media_type="application/json")
+    from omnigent.runner.mcp_execution_registry import RUNNER_MCP_EXECUTION_DETACHED_CODE
+
+    response_type = Response if code == RUNNER_MCP_EXECUTION_DETACHED_CODE else _McpFailedResponse
+    return response_type(content=body, media_type="application/json")
 
 
 def _mcp_input_required_response(

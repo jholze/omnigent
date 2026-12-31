@@ -17,6 +17,7 @@ import pytest
 from omnigent.harnesses.claude_native import caller_settings as settings
 from omnigent.harnesses.claude_native import settings_validation as validation
 from omnigent.host.harness_startup import env_wrapper_launch
+from omnigent.inner.claude_token_launch import take_claude_token
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.terminals import program_status
@@ -41,9 +42,13 @@ def _instance(tmp_path: Path, args: list[str], *, name: str = "terminal") -> Ter
 
 
 @pytest.fixture
-def validator(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncMock:
+def bridge_root(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+
+
+@pytest.fixture
+def validator(monkeypatch: pytest.MonkeyPatch, bridge_root: None) -> AsyncMock:
     validate = AsyncMock()
     monkeypatch.setattr(validation, "validate_caller_settings", validate)
     return validate
@@ -187,7 +192,7 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
             )
             executable.chmod(0o700)
             expansion = (
-                f"TOKEN=${{SENTINEL_SRC}} "
+                f"ANTHROPIC_API_KEY=dummy-key TOKEN=${{SENTINEL_SRC}} "
                 f"CAPTURE={shlex.quote(str(tmp_path / f'{name}-capture.json'))} "
             )
         content = json.dumps({"env": {"CALLER": name}, "permissions": {"allow": ["Read"]}})
@@ -253,6 +258,10 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
             assert instance.args == expected
         if expanded:
             capture = tmp_path / f"{name}-capture.json"
+            launch = take_claude_token("/usr/bin/env", instance.args, instance.env)
+            assert launch.command == "/usr/bin/env"
+            pane = launch.wrap([launch.command, *launch.args], instance.private_dir)
+            assert all(token not in word and argument not in word for word in pane)
             master, slave = os.openpty()
             process = subprocess.Popen(
                 [
@@ -263,8 +272,7 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
                     "--app",
                     "claude-code",
                     "--",
-                    instance.command,
-                    *instance.args,
+                    *pane,
                 ],
                 cwd=tmp_path,
                 env=instance.env,
@@ -468,3 +476,32 @@ def test_known_argument_boundary_preserves_wrapper_options(
         )
         == expected
     )
+
+
+async def test_inline_settings_reject_login_alias_before_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bridge_root: None
+) -> None:
+    bridge = tmp_path / "bridge"
+    bridge.mkdir(mode=0o700)
+    baseline = bridge / "claude-settings.json"
+    baseline.write_text("{}")
+    executable = tmp_path / "claude"
+    executable.touch(mode=0o700)
+    instance = _instance(
+        tmp_path,
+        [
+            "-S",
+            "ANTHROPIC_AUTH_TOKEN=${CLAUDE_CODE_OAUTH_TOKEN} "
+            f"{shlex.quote(str(executable))} --settings "
+            """'{"env":{"FLAG":"yes"}}'""",
+            "--settings",
+            str(baseline),
+        ],
+    )
+    instance.command = "env"
+    instance.env["CLAUDE_CODE_OAUTH_TOKEN"] = "dummy-subscription-login"
+    doctor = AsyncMock(return_value=("", ""))
+    monkeypatch.setattr(validation, "_run_doctor", doctor)
+    with pytest.raises(validation.CallerSettingsError):
+        await settings.prepare_claude_caller_settings(instance, bridge_dir=bridge, args_start=0)
+    assert doctor.await_count == 0

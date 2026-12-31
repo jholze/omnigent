@@ -181,3 +181,25 @@ def test_too_many_argument_values_drop_the_message() -> None:
 
 def test_lone_surrogates_do_not_break_storing() -> None:
     assert scrub_text("bad \ud800 text", 300, argument_values=["\udfff"]) == "bad <value> text"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "API key: Bearer SyntheticCanary",
+        "token password = SyntheticCanary",
+        "password: ```a SyntheticCanary```",
+        "pass_word: `correct SyntheticCanary horse`",
+        "aPi\u200b_kEy：SyntheticCanary",
+    ],
+)
+def test_formatted_values_are_redacted_before_masking(text: str) -> None:
+    assert "SyntheticCanary" not in (scrub_text(text, 200, argument_values=["pass", "API"]) or "")
+
+
+@pytest.mark.timeout(5)
+def test_long_malformed_credentials_are_bounded() -> None:
+    for unit in ("pass_word\n", "API\u00a0 - ", "password=`" + "\\`" * 2000, "token ", "a."):
+        text = unit * (1_000_000 // len(unit))
+        result = scrub_text(text, 200, argument_values=["\u200b", "password"])
+        assert result is None or len(result) <= 200

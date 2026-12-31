@@ -32,6 +32,8 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 
+from omnigent.util.tmux_compat import tmux_client_env
+
 _logger = logging.getLogger(__name__)
 
 # DEC private modes xterm.js reports on, plus 2031, which tmux 3.6 reports on
@@ -124,6 +126,7 @@ async def _tmux(tmux: str, socket: str, *args: str, capture: bool = False) -> tu
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
+        env=tmux_client_env(),
     )
     try:
         out, _ = await proc.communicate()
@@ -176,7 +179,7 @@ async def _probe(tmux: str, client_env: Mapping[str, str]) -> frozenset[str] | N
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
-            env={**os.environ, **client_env},
+            env={**tmux_client_env(), **client_env},
         )
         # The control client registers asynchronously; wait for it to show up
         # before releasing the pane.

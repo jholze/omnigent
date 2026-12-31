@@ -221,7 +221,7 @@ from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.ci_runs import ci_runs_for
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, feedback_turn_flag
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
@@ -416,6 +416,7 @@ from omnigent.server.routes._sessions.helpers import (
     _mcp_error_response,
     _mcp_input_required_response,
     _mcp_ok_response,
+    _McpFailedResponse,
     _merge_pending_file_blocks,
     _message_text,
     _model_options_held,
@@ -9459,6 +9460,7 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
+    event.update(feedback_turn_flag())
     event.update(child_questions_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
@@ -10587,6 +10589,7 @@ async def _forward_event_to_runner(
         **browser_agent_tools_turn_flag(conv.labels),
         # So a runner hears host Chrome turned on without asking the server.
         **host_chrome_turn_flag(),
+        **feedback_turn_flag(),
         **child_questions_turn_flag(),
     }
     runner_body[FACTORY_ROLE_AUTOMATION_KEY] = body.data.get(FACTORY_ROLE_AUTOMATION_KEY) is True
@@ -11886,6 +11889,7 @@ async def _forward_codex_side_chat_turn(
         json={
             "type": "message",
             **child_questions_turn_flag(),
+            **feedback_turn_flag(),
             "content": body.data.get("content"),
             "codex_side_thread_id": child_thread_id,
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
@@ -19695,7 +19699,15 @@ async def _forward_runner_mcp_output(
         len(output_json),
         extra={"session_id": session_id},
     )
-    return _mcp_ok_text_json_response(rpc_id, output_json)
+    return _mcp_ok_text_json_response(
+        rpc_id,
+        output_json,
+        raised=tool_name != "sys_files_download" and output_json[:8] == b'"Error: ',
+    )
+
+
+class _McpFailedStream(StreamingResponse):
+    mcp_failed = True
 
 
 def _mcp_ok_text_json_response(
@@ -19703,6 +19715,7 @@ def _mcp_ok_text_json_response(
     text_json: bytes | memoryview | AsyncGenerator[bytes, None],
     *,
     is_error: bool | None = None,
+    raised: bool = False,
 ) -> Response:
     """
     The JSON-RPC success response for one text content block, from its JSON string.
@@ -19715,6 +19728,7 @@ def _mcp_ok_text_json_response(
     :param text_json: The text as a serialized JSON string, quotes included,
         or bounded chunks of that string.
     :param is_error: Optional MCP tool error status.
+    :param raised: Runner exception text, independent of the wire status.
     :returns: A :class:`Response` with ``Content-Type: application/json``.
     """
     head = json.dumps({"jsonrpc": "2.0", "id": rpc_id})[:-1].encode()
@@ -19731,9 +19745,11 @@ def _mcp_ok_text_json_response(
                 yield chunk
             yield suffix
 
-        return StreamingResponse(chunks(), media_type="application/json")
+        stream_type = _McpFailedStream if is_error is True or raised else StreamingResponse
+        return stream_type(chunks(), media_type="application/json")
     body = b"".join((prefix, text_json, suffix))
-    return Response(content=body, media_type="application/json")
+    response_type = _McpFailedResponse if is_error is True or raised else Response
+    return response_type(content=body, media_type="application/json")
 
 
 _MCP_TEXT_JSON_CHUNK_CHARS = 16_384
@@ -20528,7 +20544,10 @@ async def _handle_mcp_tools_call(
 
     if len(output) > 4 * _MCP_TEXT_JSON_CHUNK_CHARS:
         return _mcp_ok_text_json_response(
-            rpc_id, _mcp_text_json_chunks(output), is_error=exec_data.get("isError")
+            rpc_id,
+            _mcp_text_json_chunks(output),
+            is_error=exec_data.get("isError"),
+            raised=namespaced_name != "sys_files_download" and output.startswith("Error: "),
         )
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:

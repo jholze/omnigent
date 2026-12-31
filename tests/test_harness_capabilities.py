@@ -478,3 +478,8 @@ def test_sdk_harnesses_only_advertise_effort_their_executor_applies() -> None:
     ):
         assert caps[harness].effort is not EffortFamily.NONE, harness
         assert "reasoning_effort" in inspect.getsource(module), harness
+
+
+def test_claude_harnesses_support_session_feedback() -> None:
+    for name in ("claude-native", "claude-sdk"):
+        assert harness_capabilities()[name].as_dict()["mcp_feedback"] is True

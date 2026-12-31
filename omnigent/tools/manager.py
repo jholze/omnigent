@@ -42,6 +42,7 @@ from omnigent.tools.builtins import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysSendFeedbackTool,
     SysSessionAnswerChildTool,
     SysSessionAnswerQuestionTool,
     SysSessionArchiveTool,
@@ -602,6 +603,8 @@ class ToolManager:
         self._tools[SysSessionCompactTool.name()] = SysSessionCompactTool()
         self._tools[SysSessionRenameTool.name()] = SysSessionRenameTool()
         self._tools[UiOpenFileTool.name()] = UiOpenFileTool()
+        # The runner drops it unless the server collects feedback.
+        self._tools[SysSendFeedbackTool.name()] = SysSendFeedbackTool()
 
     def _register_agent_mgmt_tools(self) -> None:
         """
