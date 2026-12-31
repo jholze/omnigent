@@ -416,6 +416,7 @@ from omnigent.server.routes._sessions.helpers import (
     _mcp_error_response,
     _mcp_input_required_response,
     _mcp_ok_response,
+    _McpFailedResponse,
     _merge_pending_file_blocks,
     _message_text,
     _model_options_held,
@@ -11885,6 +11886,7 @@ async def _forward_codex_side_chat_turn(
         json={
             "type": "message",
             **child_questions_turn_flag(),
+            **feedback_turn_flag(),
             "content": body.data.get("content"),
             "codex_side_thread_id": child_thread_id,
             **({"model_override": conv.model_override} if conv.model_override is not None else {}),
@@ -19608,11 +19610,16 @@ async def _forward_runner_mcp_output(
     return _mcp_ok_text_json_response(rpc_id, output_json)
 
 
+class _McpFailedStream(StreamingResponse):
+    mcp_failed = True
+
+
 def _mcp_ok_text_json_response(
     rpc_id: int | str | None,
     text_json: bytes | memoryview | AsyncGenerator[bytes, None],
     *,
     is_error: bool | None = None,
+    raised: bool = False,
 ) -> Response:
     """
     The JSON-RPC success response for one text content block, from its JSON string.
@@ -19625,6 +19632,7 @@ def _mcp_ok_text_json_response(
     :param text_json: The text as a serialized JSON string, quotes included,
         or bounded chunks of that string.
     :param is_error: Optional MCP tool error status.
+    :param raised: Runner exception text, independent of the wire status.
     :returns: A :class:`Response` with ``Content-Type: application/json``.
     """
     head = json.dumps({"jsonrpc": "2.0", "id": rpc_id})[:-1].encode()
@@ -19641,9 +19649,13 @@ def _mcp_ok_text_json_response(
                 yield chunk
             yield suffix
 
-        return StreamingResponse(chunks(), media_type="application/json")
+        stream_type = _McpFailedStream if is_error is True or raised else StreamingResponse
+        return stream_type(chunks(), media_type="application/json")
     body = b"".join((prefix, text_json, suffix))
-    return Response(content=body, media_type="application/json")
+    response_type = (
+        _McpFailedResponse if is_error is True or text_json[:8] == b'"Error: ' else Response
+    )
+    return response_type(content=body, media_type="application/json")
 
 
 _MCP_TEXT_JSON_CHUNK_CHARS = 16_384
@@ -20438,7 +20450,10 @@ async def _handle_mcp_tools_call(
 
     if len(output) > 4 * _MCP_TEXT_JSON_CHUNK_CHARS:
         return _mcp_ok_text_json_response(
-            rpc_id, _mcp_text_json_chunks(output), is_error=exec_data.get("isError")
+            rpc_id,
+            _mcp_text_json_chunks(output),
+            is_error=exec_data.get("isError"),
+            raised=output.startswith("Error: "),
         )
     result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
     if "isError" in exec_data:

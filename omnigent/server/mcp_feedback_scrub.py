@@ -119,7 +119,7 @@ def scrub_text(
         echoed = _argument_strings(argument_values)
         if echoed is None:
             return None
-        text = _mask_arguments(text, echoed, known_names)
+        text = _mask_arguments(_WHITESPACE.sub(" ", text), echoed, known_names)
     if was_cut:
         text = _drop_split_tail(text)
     if argument_values is not None:
@@ -224,7 +224,12 @@ def _argument_strings(values: Iterable[Any]) -> set[str] | None:
                 return None
             if text:
                 # As is, percent-encoded in a route path, and escaped by JSON or repr().
-                found |= {text, quote(text, safe=""), json.dumps(text)[1:-1], repr(text)[1:-1]}
+                found |= {
+                    _WHITESPACE.sub(" ", text),
+                    quote(text, safe=""),
+                    json.dumps(text)[1:-1],
+                    repr(text)[1:-1],
+                }
     return found
 
 

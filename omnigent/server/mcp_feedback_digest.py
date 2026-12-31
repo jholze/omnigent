@@ -16,7 +16,6 @@ import json
 import logging
 import re
 import time
-from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -321,6 +320,22 @@ def sys_error_signal(
     from omnigent.runner.tool_dispatch import builtin_sys_tool_names
 
     values = tuple(argument_values)
+    if tool == "sys_call_async":
+        from omnigent.server.mcp_feedback_scrub import SCRUB_INPUT_MAX_CHARS
+
+        # The target arguments travel as a JSON string. Withhold text if unsafe to decode.
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            try:
+                if len(value) > SCRUB_INPUT_MAX_CHARS:
+                    raise ValueError
+                if value.lstrip().startswith(("{", "[")):
+                    values += (json.loads(value),)
+            except (ValueError, RecursionError):
+                intent = None
+                error = "error"
+                break
     names = builtin_sys_tool_names()
 
     def scrub(text: str | None, limit: int) -> str | None:
@@ -350,11 +365,12 @@ def mine_sys_tool_errors(
     owner's sessions updated at or after *since*. Reads at most
     :data:`SESSIONS_MINED` sessions and :data:`ITEMS_PER_SESSION` items of each type.
     """
-    recorded = Counter(
-        (signal.session_id, signal.fingerprint, signal.created_at)
-        for signal in stored
-        if signal.source == SOURCE_SYS_TOOL and signal.kind == KIND_CALL_ERROR
-    )
+    recorded: dict[tuple[str | None, str], list[int]] = {}
+    for signal in stored:
+        if signal.source == SOURCE_SYS_TOOL and signal.kind == KIND_CALL_ERROR:
+            recorded.setdefault((signal.session_id, signal.fingerprint), []).append(
+                signal.created_at
+            )
     page = conversation_store.list_conversations(
         limit=SESSIONS_MINED, kind=None, owned_by=owner_key, sort_by="updated_at"
     )
@@ -366,7 +382,7 @@ def mine_sys_tool_errors(
             conversation.id, limit=ITEMS_PER_SESSION, order="desc", type="function_call"
         )
         names = {
-            item.data.call_id: (name, _call_arguments(item.data))
+            item.data.call_id: (name, _call_arguments(item.data), item.created_at)
             for item in calls.data
             if (name := sys_tool_name(getattr(item.data, "name", None))) is not None
         }
@@ -380,7 +396,7 @@ def mine_sys_tool_errors(
             error = tool_error_text(getattr(item.data, "output", "")) if call else None
             if call is None or error is None or item.created_at < since:
                 continue
-            tool, (arguments, has_intent) = call
+            tool, (arguments, has_intent), started = call
             signal = sys_error_signal(
                 tool=tool,
                 error=error,
@@ -390,17 +406,16 @@ def mine_sys_tool_errors(
                 agent_id=getattr(conversation, "agent_id", None),
                 created_at=item.created_at,
             )
-            # Output timestamps and the proxy write can straddle a second boundary.
-            if has_intent:
-                for offset in (0, -1, 1):
-                    key = (signal.session_id, signal.fingerprint, signal.created_at + offset)
-                    if recorded[key]:
-                        recorded[key] -= 1
-                        break
-                else:
-                    signals.append(signal)
-            else:
-                signals.append(signal)
+            # The proxy records between invocation and output. History may arrive much later.
+            times = recorded.get((signal.session_id, signal.fingerprint)) if has_intent else None
+            if times:
+                match = next(
+                    (stamp for stamp in times if started - 1 <= stamp <= item.created_at + 1), None
+                )
+                if match is not None:
+                    times.remove(match)
+                    continue
+            signals.append(signal)
     return signals
 
 

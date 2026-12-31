@@ -922,6 +922,10 @@ def register_agent_routes(
             if feedback_on and (problem := intent_problem(intent)) is not None:
                 return _mcp_error_response(rpc_id, -32000, problem)
             sends_feedback = is_feedback_tool(tool_name)
+            if sends_feedback:
+                # Bind policy evaluation and approval retries to the same server operation.
+                tool_name = "sys_send_feedback"
+                params = {**params, "name": tool_name}
             if sends_feedback and not feedback_on:
                 return _mcp_error_response(
                     rpc_id, -32000, "Agent feedback is disabled on this server"
@@ -982,7 +986,12 @@ def register_agent_routes(
                     else (),
                 )
             )
-            if feedback is not None and intent is not None:
+            # A denied report must not write a signal through the failure path either.
+            if (
+                feedback is not None
+                and intent is not None
+                and (not sends_feedback or feedback.report_started)
+            ):
                 await feedback.record_failure(params, intent, response)
             return response
 

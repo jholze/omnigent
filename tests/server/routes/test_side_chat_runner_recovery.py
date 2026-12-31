@@ -536,6 +536,7 @@ async def test_side_chat_recovery_gates_on_source_edit_access_at_the_routes(
             json={
                 "type": "message",
                 "content": message["data"]["content"],
+                "mcp_feedback": False,
                 "codex_side_thread_id": "thread-side",
             },
         )

@@ -6,6 +6,7 @@ argument values of its own.
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 
@@ -72,6 +73,10 @@ class McpSignalStore:
             self._engine, query_name_prefix="omnigent.mcp_signal_store"
         )
 
+        self._feedback_session = make_named_managed_session_maker(
+            self._engine, query_name_prefix="omnigent.mcp_signal_store", immediate=True
+        )
+
     def record(self, signal: McpSignal) -> str:
         """Insert *signal* and return its id."""
         signal_id = signal.id or uuid.uuid4().hex
@@ -82,41 +87,58 @@ class McpSignalStore:
 
         return run_write_transaction(self._session, "record_mcp_signal", _write)
 
-    def feedback_recorded(self, signal_id: str) -> bool:
-        """Look up a session operation before charging the daily quota again."""
-        with self._session("lookup_feedback_operation") as session:
-            return (
-                session.get(
-                    SqlMcpToolSignal, {"workspace_id": current_workspace_id(), "id": signal_id}
-                )
-                is not None
-            )
+    def record_feedback(self, signal: McpSignal, limit: int) -> str | None:
+        """Return the original receipt on retry, or None when the daily quota is full."""
+        signal_id = signal.id or uuid.uuid4().hex
+        principal = (signal.principal_kind, signal.owner_key, signal.account_id)
 
-    def record_feedback_once(self, signal: McpSignal) -> str:
-        try:
-            return self.record(signal)
-        except IntegrityError:
-            if signal.id and self.feedback_recorded(signal.id):
+        def write(session: Session) -> str | None:
+            # SQLite already holds the immediate write lock. Other engines serialize on
+            # a transient unique key even for principals without an account row.
+            if self._engine.dialect.name != "sqlite":
+                lock_id = uuid.uuid5(
+                    uuid.NAMESPACE_URL, "feedback-lock:" + json.dumps(principal)
+                ).hex
+                lock = _to_row(signal, lock_id)
+                session.add(lock)
+                session.flush()
+                session.delete(lock)
+                session.flush()
+            if (
+                signal.id
+                and session.get(SqlMcpToolSignal, (current_workspace_id(), signal.id)) is not None
+            ):
                 return signal.id
-            raise
+            if self._count_feedback(session, *principal, signal.created_at - 86_400) >= limit:
+                return None
+            session.add(_to_row(signal, signal_id))
+            return signal_id
+
+        return run_write_transaction(self._feedback_session, "record_feedback", write)
 
     def count_feedback_since(
         self, principal_kind: str, owner_key: str, account_id: str | None, since: int
     ) -> int:
         """Feedback rows one principal wrote at or after *since* (daily cap)."""
         with self._session("count_mcp_feedback") as session:
-            statement = select(func.count()).where(
-                SqlMcpToolSignal.workspace_id == current_workspace_id(),
-                SqlMcpToolSignal.kind == KIND_FEEDBACK,
-                SqlMcpToolSignal.owner_key == owner_key,
-                SqlMcpToolSignal.principal_kind == principal_kind,
-                SqlMcpToolSignal.created_at >= since,
-            )
-            if account_id is None:
-                statement = statement.where(SqlMcpToolSignal.account_id.is_(None))
-            else:
-                statement = statement.where(SqlMcpToolSignal.account_id == account_id)
-            return int(session.execute(statement).scalar_one())
+            return self._count_feedback(session, principal_kind, owner_key, account_id, since)
+
+    @staticmethod
+    def _count_feedback(
+        session: Session, principal_kind: str, owner_key: str, account_id: str | None, since: int
+    ) -> int:
+        statement = select(func.count()).where(
+            SqlMcpToolSignal.workspace_id == current_workspace_id(),
+            SqlMcpToolSignal.kind == KIND_FEEDBACK,
+            SqlMcpToolSignal.owner_key == owner_key,
+            SqlMcpToolSignal.principal_kind == principal_kind,
+            SqlMcpToolSignal.created_at >= since,
+        )
+        if account_id is None:
+            statement = statement.where(SqlMcpToolSignal.account_id.is_(None))
+        else:
+            statement = statement.where(SqlMcpToolSignal.account_id == account_id)
+        return int(session.execute(statement).scalar_one())
 
     def list_since(
         self, owner_key: str, since: int, *, account_id: str | None = None

@@ -88,6 +88,7 @@ class SessionFeedback:
         permission_store: PermissionStore | None,
         operation_id: str | None = None,
     ) -> None:
+        self.report_started = False
         self._operation_id = operation_id
         self._app_state = app_state
         self._conversation = conversation
@@ -116,6 +117,7 @@ class SessionFeedback:
         from omnigent.runner.tool_dispatch import builtin_tool_names
         from omnigent.server.mcp_endpoint import ToolFailure
 
+        self.report_started = True
         del actor  # the session's owner owns the report, whoever's turn it is
         try:
             caller = await self._caller()
@@ -182,7 +184,7 @@ def _response_error(response: Response) -> str | None:
     """The error an in-session agent gets from a proxy *response*, or ``None``."""
     body = getattr(response, "body", None)
     if body is None or len(body) > _MAX_ERROR_BODY_BYTES:
-        return None
+        return "error" if getattr(response, "mcp_failed", False) else None
     payload = json.loads(bytes(body))
     error = payload.get("error")
     if isinstance(error, dict):

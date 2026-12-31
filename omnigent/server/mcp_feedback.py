@@ -357,6 +357,7 @@ async def observe_call(
         if declared_args is None:
             chosen_names.append(tool)
         tool = safe_tool_name(tool, declared_args)
+        values = [*args.values(), *chosen_names]
         base = McpSignal(
             kind=KIND_CALL_ERROR,
             source=SOURCE_MCP_HTTP,
@@ -367,11 +368,12 @@ async def observe_call(
             fingerprint="",
             created_at=stamp,
             arg_keys=argument_names(args, declared_args),
-            intent=scrub_text(intent, INTENT_MAX_CHARS),
+            intent=scrub_text(
+                intent, INTENT_MAX_CHARS, argument_values=values, known_names=known_names
+            ),
             session_id=_session_arg(args),
         )
         if outcome == "error":
-            values = [*args.values(), *chosen_names]
             template = scrub_text(
                 error_message,
                 TEMPLATE_MAX_CHARS,
@@ -479,22 +481,6 @@ async def send_feedback(
         signal_id = uuid.uuid5(
             uuid.NAMESPACE_URL, f"omnigent:feedback:{session_id}:{operation_id}"
         ).hex
-        if await asyncio.to_thread(store.feedback_recorded, signal_id):
-            return {"id": signal_id, "recorded": True}
-    sent_today = await asyncio.to_thread(
-        store.count_feedback_since,
-        caller.principal_kind,
-        caller.owner_key,
-        caller.account_id,
-        stamp - 86_400,
-    )
-    if sent_today >= FEEDBACK_PER_DAY:
-        raise ToolFailure(
-            f"feedback limit reached ({FEEDBACK_PER_DAY} a day)",
-            code="rate_limited",
-            http_status=429,
-            retry_after_seconds=3600,
-        )
     signal = McpSignal(
         id=signal_id,
         kind=KIND_FEEDBACK,
@@ -514,10 +500,15 @@ async def send_feedback(
         suggestion=scrub_text(suggestion, FEEDBACK_TEXT_MAX_CHARS),
         session_id=session_id or (_session_arg(args) if session_readable else None),
     )
-    signal_id = await asyncio.to_thread(
-        store.record_feedback_once if signal_id else store.record, signal
-    )
-    return {"id": signal_id, "recorded": True}
+    receipt = await asyncio.to_thread(store.record_feedback, signal, FEEDBACK_PER_DAY)
+    if receipt is None:
+        raise ToolFailure(
+            f"feedback limit reached ({FEEDBACK_PER_DAY} a day)",
+            code="rate_limited",
+            http_status=429,
+            retry_after_seconds=3600,
+        )
+    return {"id": receipt, "recorded": True}
 
 
 def digest_days(args: Mapping[str, Any]) -> int:

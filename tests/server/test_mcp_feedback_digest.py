@@ -132,7 +132,7 @@ async def test_observe_call_writes_errors_and_expired_dry_runs(db_uri: str) -> N
             _CALLER,
             tool=tool,
             args={"session_id": "abc", "title": "private words", **extra},
-            intent="look up the session",
+            intent="look up the session private  words",
             outcome=outcome,
             error_code="not_found" if outcome == "error" else None,
             error_message="session abc not found" if outcome == "error" else None,
@@ -160,7 +160,7 @@ async def test_observe_call_writes_errors_and_expired_dry_runs(db_uri: str) -> N
         (KIND_DRY_RUN_ONLY, "create_session"),
     ]
     error = next(row for row in rows if row.kind == KIND_CALL_ERROR)
-    assert error.intent == "look up the session"
+    assert error.intent == "look up the session <value>"
     assert error.arg_keys == "session_id,title"
     assert error.error_code == "not_found"
     assert "private words" not in json.dumps([row.__dict__ for row in rows])
@@ -411,7 +411,7 @@ def test_mine_sys_tool_errors_reads_error_outputs_of_owned_sessions() -> None:
 
 
 @pytest.mark.parametrize(
-    "age,with_intent,expected", [(-1, True, 2), (300, True, 3), (0, False, 3)]
+    "age,with_intent,expected", [(-1, True, 2), (45, True, 2), (300, True, 3), (0, False, 3)]
 )
 def test_a_failure_recorded_with_its_intent_is_counted_once(
     db_uri: str, age: int, with_intent: bool, expected: int
@@ -427,7 +427,10 @@ def test_a_failure_recorded_with_its_intent_is_counted_once(
         items={
             ("s-1", "function_call"): [
                 _item(
-                    now, call_id=call, name="sys_session_rename", arguments=json.dumps(arguments)
+                    now - 60,
+                    call_id=call,
+                    name="sys_session_rename",
+                    arguments=json.dumps(arguments),
                 )
                 for call in names
             ],

@@ -372,6 +372,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        mcp_feedback=True,
         automatic_task_changes=True,
         # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
         workspace_trust_preanswered=True,
@@ -636,6 +637,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
+        mcp_feedback=True,
         automatic_task_changes=True,
         # Role automation create and update share native server review.
         # Runs roles without a launch mode; claude-native carries the native default.

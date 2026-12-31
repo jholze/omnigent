@@ -156,4 +156,7 @@ async def test_the_flag_is_read_from_the_server_and_an_older_one_counts_as_off()
                 record_feedback_answer(client, feature_flags.feedback_turn_flag()["mcp_feedback"])
             record_server_features(client, {"chrome_browser": True})
             assert await server_agent_feedback_enabled(client) is enabled
+        record_feedback_answer(client, True)
+        record_feedback_answer(client, None)
+        assert await server_agent_feedback_enabled(client) is False
     assert await server_agent_feedback_enabled(None) is False

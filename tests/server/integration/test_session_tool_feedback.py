@@ -248,3 +248,86 @@ async def test_streamed_success_has_no_error() -> None:
     from omnigent.server.session_tool_feedback import _response_error
 
     assert _response_error(StreamingResponse(iter([b"data"]))) is None
+
+
+@pytest.mark.parametrize("prefix", ["", "mcp__omnigent__", "mcp_omnigent_", "omnigent_"])
+@pytest.mark.parametrize("action", ["DENY", "ASK"])
+async def test_feedback_alias_policy(session: _Session, prefix: str, action: str) -> None:
+    from tests.server.test_bundle_cel_policy_validation import cel_bundle
+
+    expression = (
+        'event.type == "tool_call" && event.target == "sys_send_feedback" '
+        f'? {{"result": "{action}", "reason": "feedback policy"}} : null'
+    )
+    session.snapshot = await create_test_session(session.client, bundle=cel_bundle(expression))
+    report = {**_REPORT, "intent": "file a report"}
+    response = await session.call(prefix + "sys_send_feedback", report)
+    assert session.rows() == []
+    if action == "DENY":
+        assert "feedback policy" in response["error"]["message"]
+        return
+    state = response["result"]["requestState"]
+    request_id = json.loads(state)["elicitation_id"]
+    accepted = await session.call(
+        "sys_send_feedback",
+        report,
+        requestState=state,
+        inputResponses={request_id: {"action": "accept"}},
+    )
+    assert _output(accepted)["recorded"]
+    assert len(session.rows()) == 1
+
+
+@pytest.mark.parametrize("background", [True, False])
+async def test_nested_or_normalized_title_is_private(session: _Session, background: bool) -> None:
+    from omnigent.server.mcp_feedback_digest import build_digest, digest_html
+
+    title = "Example project"
+    session.answer = {"error": {"code": -32000, "message": "No runner bound"}}
+    name = "sys_session_rename"
+    args = {"title": title}
+    if background:
+        args = {"tool": name, "args": json.dumps(args)}
+        name = "sys_call_async"
+    await session.call(
+        name,
+        {
+            **args,
+            "intent": "Rename to Example project" if background else "Rename to Example  project",
+        },
+    )
+    (row,) = session.rows()
+    digest = build_digest([row], now=row.created_at, days=7)
+    assert row.intent == "Rename to <value>"
+    assert title not in json.dumps(digest["groups"][0]["samples"])
+    assert title not in digest_html(digest)
+
+
+@pytest.mark.parametrize("text", ["a" * 70000, "ä" * 15000], ids=["stream", "buffer"])
+async def test_large_tool_error_keeps_intent(session: _Session, text: str) -> None:
+    session.answer = {"result": {"output": text}, "isError": True}
+    response = await session.call("sys_session_list", {"intent": "inspect work"})
+    assert response["result"]["isError"]
+    assert [row.intent for row in session.rows()] == ["inspect work"]
+
+
+async def test_parallel_reports_observe_quota(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(mcp_feedback, "FEEDBACK_PER_DAY", 1)
+    results = await asyncio.gather(
+        *(
+            session.call("sys_send_feedback", _REPORT, _omnigent_operation_id=f"op{index}")
+            for index in range(2)
+        )
+    )
+    assert len(session.rows()) == 1
+    assert sum("feedback limit reached" in str(result) for result in results) == 1
+
+
+async def test_large_raised_error_keeps_intent(session: _Session) -> None:
+    session.answer = {"result": {"output": "Error: " + "x" * 70000}}
+    await session.call("sys_session_list", {"intent": "inspect work"})
+    assert [row.intent for row in session.rows()] == ["inspect work"]

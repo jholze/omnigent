@@ -262,8 +262,9 @@ _AGENT_FEEDBACK_RECHECK_S = 60.0
 
 
 def record_feedback_answer(server_client: httpx.AsyncClient | None, answer: object) -> None:
-    if server_client is not None and isinstance(answer, bool):
-        _feedback_answers[server_client] = answer
+    if server_client is not None:
+        # A message from an older server must revoke a previous positive stamp.
+        _feedback_answers[server_client] = answer is True
 
 
 async def server_agent_feedback_enabled(server_client: httpx.AsyncClient | None) -> bool:
