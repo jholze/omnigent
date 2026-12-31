@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -33,7 +34,11 @@ from omnigent.server.mcp_feedback_digest import (
     DeliveryTargets,
     build_digest,
     deliver_due_digests,
+    digest_html,
+    digest_markdown,
     mine_sys_tool_errors,
+    owner_digest,
+    sys_error_signal,
 )
 from omnigent.server.mcp_feedback_scrub import scrub_text
 from omnigent.stores.mcp_signal_store import (
@@ -127,7 +132,7 @@ async def test_observe_call_writes_errors_and_expired_dry_runs(db_uri: str) -> N
             _CALLER,
             tool=tool,
             args={"session_id": "abc", "title": "private words", **extra},
-            intent="look up the session",
+            intent="look up the session private  words",
             outcome=outcome,
             error_code="not_found" if outcome == "error" else None,
             error_message="session abc not found" if outcome == "error" else None,
@@ -155,7 +160,7 @@ async def test_observe_call_writes_errors_and_expired_dry_runs(db_uri: str) -> N
         (KIND_DRY_RUN_ONLY, "create_session"),
     ]
     error = next(row for row in rows if row.kind == KIND_CALL_ERROR)
-    assert error.intent == "look up the session"
+    assert error.intent == "look up the session <value>"
     assert error.arg_keys == "session_id,title"
     assert error.error_code == "not_found"
     assert "private words" not in json.dumps([row.__dict__ for row in rows])
@@ -405,6 +410,63 @@ def test_mine_sys_tool_errors_reads_error_outputs_of_owned_sessions() -> None:
     assert build_digest(mined, now=5_000, days=7)["groups"][0]["rule"] == "buffered_send"
 
 
+@pytest.mark.parametrize(
+    "age,with_intent,expected", [(-1, True, 2), (45, True, 2), (300, True, 3), (0, False, 3)]
+)
+def test_a_failure_recorded_with_its_intent_is_counted_once(
+    db_uri: str, age: int, with_intent: bool, expected: int
+) -> None:
+    """A stored failure replaces its mined twin; the others of that kind still count."""
+    now = int(time.time())
+    arguments = {"title": "x", "intent": "rename 'x' now"}
+    if not with_intent:
+        arguments.pop("intent")
+    names = ("c1", "c2")
+    conversations = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=now, agent_id="a-1")],
+        items={
+            ("s-1", "function_call"): [
+                _item(
+                    now - 60,
+                    call_id=call,
+                    name="sys_session_rename",
+                    arguments=json.dumps(arguments),
+                )
+                for call in names
+            ],
+            ("s-1", "function_call_output"): [
+                _item(now, call_id=call, output=json.dumps({"error": "title x is taken"}))
+                for call in names
+            ],
+        },
+    )
+    store = McpSignalStore(db_uri)
+    store.record(
+        sys_error_signal(
+            tool="sys_session_rename",
+            error="title x is taken",
+            argument_values=["x"],
+            owner_key=_OWNER,
+            session_id="s-1",
+            agent_id="a-1",
+            created_at=now - age,
+            intent="name it after the ticket",
+        )
+    )
+
+    digest = owner_digest(store, conversations, _OWNER, days=7, now=now + 1)
+
+    (group,) = digest["groups"]
+    assert (group["count"], group["source"], group["agents"]) == (expected, "sys_tool", ["a-1"])
+    assert group["last_seen"] == max(now, now - age)
+    if age <= 0:
+        assert any(
+            sample.get("intent") == "name it after the ticket" for sample in group["samples"]
+        )
+    assert "call_error · in session" in digest_markdown(digest)
+    assert "call_error · in session" in digest_html(digest)
+
+
 _BUFFERED = {"error": "session is busy, message buffered"}
 
 
@@ -477,14 +539,14 @@ def test_a_failed_opencode_tool_call_is_mined() -> None:
     text = [{"type": "text", "text": json.dumps(_BUFFERED)}]
     for error in (None, {"type": "unknown", "message": ""}):
         output = opencode_tool_content_text(text, error=error)
-        assert digest_module._error_text(output) == _BUFFERED["error"], output
+        assert digest_module.tool_error_text(output) == _BUFFERED["error"], output
 
 
 @pytest.mark.parametrize(
     "output", ["", "not json", "[]", '{"result": "ok"}', '{"error": null}', "[" * 50_000, "7"]
 )
 def test_other_tool_outputs_are_no_errors(output: str) -> None:
-    assert digest_module._error_text(output) is None
+    assert digest_module.tool_error_text(output) is None
 
 
 def test_only_sys_tools_omnigent_ships_count() -> None:
@@ -806,3 +868,103 @@ def test_a_failed_space_is_retried_even_when_the_inbox_worked(
     assert deliver_due_digests(store, conversations, targets, now=2_000) == []
     assert deliver_due_digests(store, conversations, targets, now=5_600) == [_OWNER]
     assert attempts == [2_000, 5_600]
+
+
+def test_digest_masks_arguments_in_error_and_intent() -> None:
+    title = "Example project"
+    signal = sys_error_signal(
+        tool="sys_session_rename",
+        error=f"taken: {title}",
+        argument_values=iter([title]),
+        owner_key=_OWNER,
+        session_id="s-1",
+        agent_id=None,
+        created_at=1000,
+        intent=f"Rename to {title}",
+    )
+    digest = build_digest([signal], now=1001, days=7)
+    assert title not in json.dumps(digest["groups"][0]["samples"])
+    assert title not in digest_html(digest)
+    assert signal.intent == "Rename to <value>"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["password", "pass"])
+@pytest.mark.parametrize("source", ["sys_tool", "mcp_http"])
+async def test_credentials_hidden_before_argument_masking(
+    db_uri: str, title: str, source: str
+) -> None:
+    canary = "SyntheticCanary"
+    text = f"check password={canary}"
+    if source == "sys_tool":
+        rows = [
+            sys_error_signal(
+                tool="sys_session_rename",
+                error=text,
+                argument_values=[title],
+                owner_key=_OWNER,
+                session_id="s-1",
+                agent_id="a-1",
+                created_at=1000,
+                intent=text,
+            )
+        ]
+    else:
+        store = McpSignalStore(db_uri)
+        await observe_call(
+            SimpleNamespace(mcp_signal_store=store),
+            _CALLER,
+            tool="rename_session",
+            args={"title": title},
+            intent=text,
+            outcome="error",
+            error_code="invalid_arguments",
+            error_message=text,
+            confirm=False,
+            declared_args=frozenset({"title"}),
+            now=1000,
+        )
+        rows = store.list_since(_OWNER, 0)
+    digest = build_digest(rows, now=1001, days=7)
+    assert digest["groups"][0]["samples"][0]["intent"].startswith("check ")
+    assert canary not in (str(rows) + json.dumps(digest) + digest_html(digest))
+
+
+def test_history_never_mines_download_content_as_error() -> None:
+    history = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=1001)],
+        items={
+            ("s-1", "function_call"): [
+                _item(1000, call_id="c", name="sys_files_download", arguments="{}")
+            ],
+            ("s-1", "function_call_output"): [
+                _item(1001, call_id="c", output='{"error":"SyntheticPayload"}')
+            ],
+        },
+    )
+    digest = build_digest(mine_sys_tool_errors(history, _OWNER, 0), now=1002, days=7)
+    assert "SyntheticPayload" not in json.dumps(digest) + digest_html(digest)
+    assert not digest["groups"]
+
+
+@pytest.mark.parametrize(
+    "legacy", ["API\u00a0key: SyntheticCanary", "check <url><token>?code=SyntheticCanary"]
+)
+def test_digest_redacts_preexisting_samples_at_both_boundaries(legacy: str) -> None:
+    row = replace(
+        _SIGNAL,
+        intent=legacy,
+        error_template=legacy,
+        tried=legacy,
+        happened=legacy,
+        suggestion=legacy,
+    )
+    digest = build_digest([row], now=1001, days=7)
+    safe = json.dumps(digest)
+    digest["groups"][0]["samples"][0]["intent"] = legacy
+    assert "SyntheticCanary" not in safe + digest_html(digest)
+
+
+def test_credential_redaction_cannot_split_a_private_argument() -> None:
+    title = "Reset password for ExampleProject"
+    assert scrub_text(f"Rename to {title}", 200, argument_values=[title]) == "Rename to <value>"

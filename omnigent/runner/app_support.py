@@ -162,6 +162,7 @@ class _CommentRelayBinding:
     :param bridge_dir: Directory the relay wrote ``tool_relay.json`` into,
         e.g. ``Path("/tmp/omnigent-bridge/conv_abc123")``.
     :param workflows_enabled: Whether the workflow tools were advertised.
+    :param feedback_enabled: Whether ``sys_send_feedback`` and ``intent`` were advertised.
     :param routing_available: The routing stamp the advertised surface was built
         under; the advisor is advertised only while it is ``True``.
     :param host_chrome: Whether the browser tools were advertised as the host's
@@ -172,6 +173,7 @@ class _CommentRelayBinding:
     spec_entry: _SpecEntry | None
     bridge_dir: Path
     workflows_enabled: bool = False
+    feedback_enabled: bool = False
     routing_available: bool = False
     child_questions_available: bool = False
     host_chrome: bool = False

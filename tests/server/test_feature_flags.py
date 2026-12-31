@@ -54,6 +54,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
     )
     assert flags.frontend_dict() == {
         "ci_status": False,
+        "mcp_feedback": False,
         "sandbox_profiles": False,
         "usage_page": False,
         "harness_install": False,

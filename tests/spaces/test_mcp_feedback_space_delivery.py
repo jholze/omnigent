@@ -100,3 +100,18 @@ def test_a_retry_for_a_failing_inbox_publishes_no_further_revision(
     assert spaces.service(1).get_revision(space["id"])["revision_id"] == published
     assert len(inbox.cards) == 1
     assert store.last_delivery(_OWNER) == 9_200
+
+
+def test_digest_skips_shared_space(spaces: Fixture, db_uri: str) -> None:
+    from omnigent.spaces.access import FULL_ACCESS
+
+    service = spaces.service(1)
+    space = service.create(SPACE_NAME)
+    spaces.access.share(space, 2, FULL_ACCESS)
+    store = McpSignalStore(db_uri)
+    store.record(_SIGNAL)
+    targets = DeliveryTargets(
+        space_store=spaces.store, space_access=spaces.access, spaces_available=lambda: True
+    )
+    assert deliver_due_digests(store, None, targets, now=2000) == []
+    assert service.get(space["id"])["published_revision"] is None

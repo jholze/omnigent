@@ -3283,6 +3283,7 @@ async def test_skill_slash_command_persists_visible_item_and_hidden_meta_message
             "browser_agent_tools": False,
             "browser_trusted_input": False,
             # The server's live host-Chrome and chrome_browser answers, off here.
+            "mcp_feedback": False,
             "chrome_browser_agent_tools": False,
             "chrome_browser": False,
             # The forwarded message is the meta item; its store id lets the
@@ -12783,7 +12784,12 @@ async def test_codex_side_chat_message_drives_parent_thread_without_child_init(
     assert forwarded == [
         (
             f"/v1/sessions/{parent['id']}/events",
-            {"type": "message", "content": content, "codex_side_thread_id": "thread_side"},
+            {
+                "type": "message",
+                "content": content,
+                "mcp_feedback": False,
+                "codex_side_thread_id": "thread_side",
+            },
         )
     ]
 

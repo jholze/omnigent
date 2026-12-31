@@ -91,6 +91,9 @@ class GrantedAccess(SpaceAccess):
     def forget(self, space_id: str) -> None:
         self.grants = {key: value for key, value in self.grants.items() if key[1] != space_id}
 
+    def is_private(self, space_id: str) -> bool:
+        return not any(app == space_id for _, app in self.grants)
+
     def has_grants_outside_mode(self, space_id: str, mode: str) -> bool:
         # A template takes only "Can use as template" grants.
         return mode == "template" and any(

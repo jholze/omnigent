@@ -916,8 +916,8 @@ stays in the server's own database. Successful calls are never stored.
 * Every tool accepts an optional `intent`, a string of at most 200 characters that says why it is called. It never reaches a route, and it is stored only with a failed call, an unconfirmed dry run, or a report.
 * Failed calls are recorded, also refused and rate-limited ones, unknown tool names, and watched turns that failed. The same failure of one caller is stored at most once a minute.
 * A dry run without a `confirm: true` call to the same tool within 10 minutes is recorded as `dry_run_only`, each repeated one too. Waiting dry runs are kept in memory, so a restart drops them.
-* `feedback_digest` (`days` 1–30, default 7) and `GET /v1/mcp-feedback/digest?days=7` return the top 10 groups with count, agents, first and last time, two samples, and a fix hint. A person sees their own calls, those of their bots, and `sys_*` tool errors from their sessions. A bot sees only its own calls.
-* Once a week, each owner with rows gets the digest as a new revision of their "MCP Feedback" space and as an Inbox card, where these features are on. The check runs after an `/mcp` call, at most once an hour. If one of the two fails, only that one is tried again. Rows older than 30 days are deleted then.
+* `feedback_digest` (`days` 1–30, default 7) and `GET /v1/mcp-feedback/digest?days=7` return the top 10 groups with count, agents, first and last time, two samples, and a fix hint. `source` is `mcp_http` for `/mcp` and `sys_tool` for sessions. A person sees their own calls, those of their bots, and `sys_*` tool errors from their sessions. A bot sees only its own calls.
+* Once a week, each owner with rows gets the digest as a new revision of their "MCP Feedback" space and as an Inbox card, where these features are on. The check runs after an `/mcp` call or a signal from a session, at most once an hour. If one of the two fails, only that one is tried again. Rows older than 30 days are deleted then.
 
 Stored rows have the names of declared arguments, never their values, and only tool names that
 Omnigent ships. Tokens, emails, URLs, paths, ids, and argument values are replaced in every text.
@@ -930,6 +930,16 @@ Deleting a user deletes the rows of that user and their bots.
 The feature adds about 2,150 tokens to the full `tools/list`, most of it for `intent`. The sizes
 [above](#toolset-profiles-and-role-presets) are without it. While it is off, `tools/list` and all
 calls are as before, and `intent` is refused as an unknown argument.
+
+**Agents inside a session** use the same feature through their `sys_*` tools:
+
+* `sys_send_feedback` takes the fields of `send_feedback` without `session_id`. The server adds the session, its agent, and its owner. The limit of 20 reports a day counts per agent and owner. Call it directly, not through `sys_call_async`.
+* Every `sys_*` tool accepts an optional `intent` of at most 200 characters. The server takes it out before policies and the tool see the call, and stores it only when the call fails, at most once a minute for the same failure of a session. It stays in the session history like every other argument. An `intent` inside the arguments of a `sys_call_async` target is dropped and never stored.
+* The digest groups reports from sessions apart from `/mcp` reports about the same tool. A failed call that was stored with its `intent` is not counted again from the session history.
+
+This adds about 1,500 tokens to the tools of a session, and 1,700 for an agent that can start others.
+Connected runners receive the current setting with each turn. The server skips automatic digest
+publication to a Space unless it can verify owner-only access. Native harnesses that read their tools only at startup, such as Pi, need a new terminal.
 
 ### Untrusted content
 

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -452,14 +452,37 @@ async def test_ac2_intent_must_be_a_short_string(
 
 
 async def test_ac2_a_huge_refused_intent_does_not_block_the_server(
-    feedback_client: httpx.AsyncClient, db_uri: str
+    feedback_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The refused call is still recorded, and its text may not cost quadratic time."""
     ensure_live_user(db_uri, JENS)
-    # Measure processing cost across threads without counting runner scheduling delays.
-    started = time.process_time()
-    called = await tools_call(feedback_client, "health", {"intent": "a." * 200_000}, user=JENS)
-    assert time.process_time() - started < 5
+    from omnigent.server import mcp_feedback_scrub
+
+    lengths: list[int] = []
+    normalize = mcp_feedback_scrub._storable
+
+    def checked_normalize(text: str) -> str:
+        lengths.append(len(text))
+        return normalize(text)
+
+    monkeypatch.setattr(mcp_feedback_scrub, "_storable", checked_normalize)
+    huge = "a." * 200_000
+    mcp_feedback_scrub.scrub_text(huge, 200)
+    assert lengths == [mcp_feedback_scrub.SCRUB_INPUT_MAX_CHARS]
+    lengths.clear()
+    request = asyncio.create_task(
+        tools_call(feedback_client, "health", {"intent": huge}, user=JENS)
+    )
+    loop = asyncio.get_running_loop()
+    gaps = []
+    while not request.done():
+        start = loop.time()
+        await asyncio.sleep(0.01)
+        gaps.append(loop.time() - start)
+    called = await request
+    # Bound individual stalls, independent of how long asynchronous database work takes.
+    assert max(gaps) < 1
+    assert lengths and max(lengths) <= mcp_feedback_scrub.SCRUB_INPUT_MAX_CHARS
     assert "intent must be a string" in json.dumps(tool_result(called))
     (row,) = _rows(db_uri)
     assert (row.kind, row.error_code) == (KIND_CALL_ERROR, "invalid_arguments")
