@@ -52,6 +52,7 @@ class Feature(StrEnum):
     CANVAS = "canvas"
     IMPORT_REVIEW = "import_review"
     TEAM_CHAT = "team_chat"
+    AGENT_APPROVAL_MEMBERSHIP = "agent_approval_membership"
     AGENT_ONBOARDING = "agent_onboarding"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
@@ -560,6 +561,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.20.0",
         frontend_visible=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.AGENT_APPROVAL_MEMBERSHIP,
+        description="Allow scoped bots to opt out of approvals after the account schema upgrade",
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.AGENT_ONBOARDING,
@@ -1190,6 +1198,11 @@ def child_questions_to_parent_stamp() -> bool | None:
     if _serving_feature_flags is None:
         return None
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
+def agent_approval_membership_enabled() -> bool:
+    """Use the approval_member column only after migration and fleet upgrade."""
+    return _serving_feature_enabled(Feature.AGENT_APPROVAL_MEMBERSHIP)
 
 
 def kms_envelope_writes_enabled() -> bool:

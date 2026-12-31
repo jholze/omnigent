@@ -188,6 +188,7 @@ class AccountStatus(StrEnum):
     LIMIT = "limit"
     UPDATED = "updated"
     PROJECT_NOT_FOUND = "project_not_found"
+    MEMBERSHIP_DISABLED = "membership_disabled"
 
 
 @dataclass(frozen=True)

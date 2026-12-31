@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select, update
+from sqlalchemy import Select, select, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
@@ -33,6 +33,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.server.feature_flags import agent_approval_membership_enabled
 from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids, owner_has_projects
 
 if TYPE_CHECKING:
@@ -353,15 +354,9 @@ class ApprovalStore:
         not server-wide ones. The default leaves those accounts out.
         """
         with self._session("list_project_member_bots") as session:
-            statement = select(SqlChatAgentAccount).where(
-                SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                SqlChatAgentAccount.revoked_at.is_(None),
-            )
+            statement = _active_accounts(require_approval=not include_unscoped)
             if not include_unscoped:
-                statement = statement.where(
-                    SqlChatAgentAccount.project_ids.is_not(None),
-                    SqlChatAgentAccount.approval_member.is_(True),
-                )
+                statement = statement.where(SqlChatAgentAccount.project_ids.is_not(None))
             accounts = session.execute(
                 statement.order_by(SqlChatAgentAccount.created_at, SqlChatAgentAccount.id)
             ).scalars()
@@ -380,12 +375,7 @@ class ApprovalStore:
         """Return the account when it is a member of *project_id*, else ``None``."""
         with self._session("get_project_member_bot") as session:
             row = session.execute(
-                select(SqlChatAgentAccount).where(
-                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                    SqlChatAgentAccount.id == account_id,
-                    SqlChatAgentAccount.approval_member.is_(True),
-                    SqlChatAgentAccount.revoked_at.is_(None),
-                )
+                _active_accounts(require_approval=True).where(SqlChatAgentAccount.id == account_id)
             ).scalar_one_or_none()
             if row is None or project_id not in (decode_project_ids(row.project_ids) or ()):
                 return None
@@ -405,13 +395,11 @@ class ApprovalStore:
         operation = "list_member_projects" if require_approval else "list_scoped_projects"
         with self._session(operation) as session:
             row = session.execute(
-                select(SqlChatAgentAccount).where(
-                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                    SqlChatAgentAccount.id == account_id,
-                    SqlChatAgentAccount.revoked_at.is_(None),
+                _active_accounts(require_approval=require_approval).where(
+                    SqlChatAgentAccount.id == account_id
                 )
             ).scalar_one_or_none()
-            if row is None or (require_approval and not row.approval_member):
+            if row is None:
                 return []
             projects = decode_project_ids(row.project_ids) or ()
             inactive = {
@@ -425,6 +413,16 @@ class ApprovalStore:
                 ).scalars()
             }
             return [project for project in projects if project not in inactive]
+
+
+def _active_accounts(*, require_approval: bool) -> Select[tuple[SqlChatAgentAccount]]:
+    statement = select(SqlChatAgentAccount).where(
+        SqlChatAgentAccount.workspace_id == current_workspace_id(),
+        SqlChatAgentAccount.revoked_at.is_(None),
+    )
+    if require_approval and agent_approval_membership_enabled():
+        statement = statement.where(SqlChatAgentAccount.approval_member.is_(True))
+    return statement
 
 
 def has_usable_callback(row: SqlChatAgentAccount | PushAccount) -> bool:

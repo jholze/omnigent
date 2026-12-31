@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Literal
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, StrictBool, model_validator
 
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
@@ -56,7 +56,7 @@ class AgentAccountBody(BaseModel):
     project_ids: list[str] | None = None
     # MCP role preset. Omitted or null keeps the full tool catalog.
     mcp_preset: McpPreset | None = None
-    approval_member: bool = True
+    approval_member: StrictBool = True
 
 
 class AgentAccountScopeBody(BaseModel):
@@ -69,7 +69,7 @@ class AgentAccountScopeBody(BaseModel):
 
     project_ids: list[str] | None = None
     mcp_preset: McpPreset | None = None
-    approval_member: bool = True
+    approval_member: StrictBool = True
 
     @model_validator(mode="after")
     def _require_a_field(self) -> AgentAccountScopeBody:
@@ -295,6 +295,8 @@ def register_agent_account_routes(
         )
         if result.status is AccountStatus.HANDLE_TAKEN:
             raise OmnigentError("handle already exists", code=ErrorCode.CONFLICT)
+        if result.status is AccountStatus.MEMBERSHIP_DISABLED:
+            raise OmnigentError("Approval membership is disabled", code=ErrorCode.CONFLICT)
         if result.status is AccountStatus.PROJECT_NOT_FOUND:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if result.status is AccountStatus.LIMIT:
@@ -387,6 +389,8 @@ def register_agent_account_routes(
             raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
         if result.status is AccountStatus.REVOKED_ACCOUNT:
             raise OmnigentError("agent account is revoked", code=ErrorCode.CONFLICT)
+        if result.status is AccountStatus.MEMBERSHIP_DISABLED:
+            raise OmnigentError("Approval membership is disabled", code=ErrorCode.CONFLICT)
         if result.status is AccountStatus.PROJECT_NOT_FOUND:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if result.account is None:

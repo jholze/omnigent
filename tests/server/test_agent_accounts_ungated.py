@@ -24,8 +24,9 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
-from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.approval_store import ApprovalStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -374,13 +375,20 @@ async def test_chat_alias_create_allows_omitted_or_null_webhook_url(
     assert unsafe.json()["error"]["code"] == "invalid_webhook"
 
 
-async def test_only_human_owner_can_toggle_approval_membership(flag_off_client, db_uri):
+async def test_only_human_owner_can_toggle_approval_membership(
+    flag_off_client, db_uri, monkeypatch
+):
     client = flag_off_client
     ensure_live_user(db_uri, JENS)
     ensure_live_user(db_uri, ANNA)
     project = _project(db_uri, JENS, "Observed")
     owner = headers_for(JENS)
     body = dict(_account_body("observer", [project]), approval_member=False, mcp_preset="lead")
+    assert (await client.post(UNGATED, json=body, headers=owner)).status_code == 409
+    app = client._transport.app
+    defaults = app.state.feature_flags
+    enabled_flags = resolve_feature_flags({FEATURES_ENV_VAR: "agent_approval_membership"})
+    monkeypatch.setattr(app.state, "feature_flags", enabled_flags)
     created = await client.post(UNGATED, json=body, headers=owner)
     assert created.status_code == 201
     account = created.json()["account"]
@@ -398,3 +406,17 @@ async def test_only_human_owner_can_toggle_approval_membership(flag_off_client, 
         assert listed.json() == [updated.json()]
     scoped = await client.patch(path, json={"project_ids": [project]}, headers=owner)
     assert scoped.json()["approval_member"] is False
+    for invalid in (None, 0, "false"):
+        rejected = await client.patch(path, json={"approval_member": invalid}, headers=owner)
+        assert rejected.status_code == 422
+    approvals = ApprovalStore(db_uri)
+    assert approvals.project_members(project) == []
+    app.state.feature_flags = defaults
+    blocked = await client.patch(
+        path, json={"project_ids": None, "approval_member": True}, headers=owner
+    )
+    assert blocked.status_code == 409
+    assert [member.account_id for member in approvals.project_members(project)] == [account["id"]]
+    app.state.feature_flags = enabled_flags
+    assert (await client.get(UNGATED, headers=owner)).json() == [account]
+    assert approvals.project_members(project) == []

@@ -99,8 +99,9 @@ _policy_cache: dict[str | None, tuple[float, ApprovalPolicy]] = {}
 _stores: dict[str, ApprovalStore] = {}
 _store_override: ApprovalStore | None = None
 _stores_lock = threading.Lock()
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by unguessable elicitation_id
-_owner_cards: dict[str, tuple[float, _DecisionContext]] = {}
+_owner_cards: WorkspaceScopedCache[tuple[str, str], tuple[float, _DecisionContext | None]] = (
+    WorkspaceScopedCache()
+)
 # Escalations this process is waiting on, by session; read by the session snapshot.
 _waiting_by_session: WorkspaceScopedCache[str, dict[str, Escalation]] = WorkspaceScopedCache()
 
@@ -871,7 +872,7 @@ async def gate_harness_elicitation(
         and the same call resumes the wait).
     """
     try:
-        return await _gate(
+        result = await _gate(
             request,
             session_id=session_id,
             params=params,
@@ -885,7 +886,16 @@ async def gate_harness_elicitation(
         raise
     except Exception:
         _logger.exception("approval gate failed for %s; showing the normal card", elicitation_id)
+        # No decision to audit, but a failed evaluation still requires the owner.
+        _remember_owner_card(session_id, elicitation_id, None)
         return NOT_GATED
+    if isinstance(result, _DecisionContext):
+        _remember_owner_card(session_id, elicitation_id, result)
+        return NOT_GATED
+    if result is NOT_GATED:
+        # A new passthrough question can reuse an abandoned permission prompt's id.
+        _owner_cards.pop((_normal_id(session_id), elicitation_id), None)
+    return result
 
 
 async def _gate(
@@ -971,8 +981,7 @@ async def _gate(
             outcome="escalated_owner",
             decided_by=decided_by,
         )
-        _remember_owner_card(elicitation_id, context)
-        return NOT_GATED
+        return context
     # Parsing a long command must not hold up the event loop.
     summary = await asyncio.to_thread(args_summary, tool_input)
     now = int(time.time())
@@ -1012,12 +1021,10 @@ async def _gate(
             outcome="escalated_owner",
             decided_by=decided_by,
         )
-        _remember_owner_card(elicitation_id, context)
-        return NOT_GATED
+        return context
     if created:
         # A retried hook can switch from an owner card to a bot escalation.
-        if is_policy_owner_card(session_id, elicitation_id):
-            _owner_cards.pop(elicitation_id, None)
+        _owner_cards.pop((owner_session, elicitation_id), None)
         await asyncio.to_thread(
             _audit,
             store,
@@ -1125,26 +1132,31 @@ def _owner_session_id(escalation: Escalation, request: Any) -> str:
 # ── Owner cards (no member bots) ────────────────────────────────────
 
 
-def _remember_owner_card(elicitation_id: str, context: _DecisionContext) -> None:
+def _remember_owner_card(
+    session_id: str, elicitation_id: str, context: _DecisionContext | None
+) -> None:
     now = time.monotonic()
     for key, (created, _context) in list(_owner_cards.items()):
         if now - created > _OWNER_CARD_TTL_SECONDS:
             _owner_cards.pop(key, None)
-    _owner_cards[elicitation_id] = (now, context)
+    _owner_cards[_normal_id(session_id), elicitation_id] = (now, context)
 
 
 def is_policy_owner_card(session_id: str, elicitation_id: str) -> bool:
     """Identify a policy fallback without consuming its pending audit context."""
-    entry = _owner_cards.get(elicitation_id)
-    return entry is not None and _normal_id(entry[1].session_id) == _normal_id(session_id)
+    return (_normal_id(session_id), elicitation_id) in _owner_cards
 
 
 def audit_owner_answer(
-    conversation_store: Any | None, elicitation_id: str, action: Any, decided_by: str | None
+    conversation_store: Any | None,
+    session_id: str,
+    elicitation_id: str,
+    action: Any,
+    decided_by: str | None,
 ) -> None:
     """Audit the human answer to an R2 owner card the gate escalated."""
-    entry = _owner_cards.pop(elicitation_id, None)
-    if entry is None:
+    entry = _owner_cards.pop((_normal_id(session_id), elicitation_id), None)
+    if entry is None or entry[1] is None:
         return
     context = entry[1]
     outcome = action if action in ("accept", "decline", "cancel") else "cancel"

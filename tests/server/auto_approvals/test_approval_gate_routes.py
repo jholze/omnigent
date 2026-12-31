@@ -432,6 +432,11 @@ async def test_ac_aap_017_session_without_member_bots_keeps_the_owner_card(
     try:
         await _wait_owner_card(world, eid)
         assert world.escalation(eid) is None
+        with workspace_scope(42):
+            assert not approval_gate.is_policy_owner_card(world.session_id, eid)
+            approval_gate._remember_owner_card(world.session_id, eid, None)
+            approval_gate.audit_owner_answer(None, world.session_id, eid, "decline", None)
+        assert approval_gate.is_policy_owner_card(world.session_id, eid)
         if bot is not None:
             rejected = await world.resolve(bot, eid, "accept")
             assert rejected.code == "not_found", rejected
@@ -553,9 +558,17 @@ async def _wait_owner_card(world: World, elicitation_id: str) -> None:
     raise AssertionError(f"{elicitation_id} never became an owner card")
 
 
-async def test_observer_can_answer_collaborative_question(world: World) -> None:
+@pytest.mark.parametrize("reuse_id", [False, True])
+async def test_observer_can_answer_collaborative_question(world: World, reuse_id: bool) -> None:
     observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
-    eid, task = world.post_hook("AskUserQuestion", ASK_USER)
+    previous_id = None
+    if reuse_id:
+        previous_id, first = world.post_hook("Bash", CURL)
+        try:
+            await _wait_owner_card(world, previous_id)
+        finally:
+            await _finish(first)
+    eid, task = world.post_hook("AskUserQuestion", ASK_USER, elicitation_id=previous_id)
     try:
         await _wait_owner_card(world, eid)
         answered = await world.resolve(observer, eid, "accept")
@@ -877,19 +890,24 @@ async def test_ac_aap_005_r3_is_denied_in_a_session_without_workspace(world: Wor
 # ── AC-AAP-013: the gate fails to a card, never to allow ────────────
 
 
+@pytest.mark.parametrize("tool,arguments", [("Read", {"file_path": "README.md"}), ("Bash", CURL)])
 async def test_ac_aap_013_gate_error_shows_the_owner_card(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, str]
 ) -> None:
     """AC-AAP-013: an exception inside the gate publishes the normal card, no approval."""
 
     def _broken(*_args: object, **_kwargs: object) -> None:
         raise RuntimeError("policy store unavailable")
 
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
     monkeypatch.setattr(approval_gate, "evaluate", _broken)
-    eid, task = world.post_hook("Read", {"file_path": "README.md"})
+    eid, task = world.post_hook(tool, arguments)
     try:
         await _wait_owner_card(world, eid)
+        assert (await world.resolve(observer, eid, "accept")).code == "not_found"
         assert not task.done()
+        assert (await world.resolve(None, eid, "accept")).ok
+        assert _behavior(await asyncio.wait_for(task, 20)) == "allow"
     finally:
         await _finish(task)
 

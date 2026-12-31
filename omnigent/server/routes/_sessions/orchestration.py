@@ -3891,6 +3891,7 @@ async def _resolve_elicitation(
             await asyncio.to_thread(
                 approval_gate.audit_owner_answer,
                 conversation_store,
+                session_id,
                 elicitation_id,
                 data.get("action"),
                 decided_by,

@@ -8,9 +8,9 @@ import uuid
 from collections.abc import Callable, Collection
 from typing import Unpack
 
-from sqlalchemy import Select, and_, delete, func, or_, select, update
+from sqlalchemy import Select, and_, delete, func, inspect, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import (
@@ -35,6 +35,7 @@ from omnigent.db.utils import (
 from omnigent.server.agent_account_tokens import agent_account_limit, mint_agent_token
 from omnigent.server.chat_access import principal_kind
 from omnigent.server.chat_mentions import parse_mentions
+from omnigent.server.feature_flags import agent_approval_membership_enabled
 from omnigent.stores.chat_store import (
     AccountStatus,
     AccountWriteResult,
@@ -122,6 +123,13 @@ def _to_thread(row: SqlChatThread) -> ChatThread:
     )
 
 
+def _account_query() -> Select[tuple[SqlChatAgentAccount]]:
+    statement = select(SqlChatAgentAccount)
+    if agent_approval_membership_enabled():
+        statement = statement.options(undefer(SqlChatAgentAccount.approval_member))
+    return statement
+
+
 def _to_agent_account(row: SqlChatAgentAccount) -> ChatAgentAccount:
     """Copy an agent-account row into a detached value. The raw token is omitted."""
     return ChatAgentAccount(
@@ -135,7 +143,9 @@ def _to_agent_account(row: SqlChatAgentAccount) -> ChatAgentAccount:
         last_seen_at=row.last_seen_at,
         revoked_at=row.revoked_at,
         project_ids=decode_project_ids(row.project_ids),
-        approval_member=row.approval_member,
+        approval_member=True
+        if "approval_member" in inspect(row).unloaded
+        else row.approval_member,
         mcp_preset=row.mcp_preset,
     )
 
@@ -511,7 +521,7 @@ class SqlAlchemyChatStore(ChatStore):
         with self._session("list_chat_agent_accounts") as session:
             rows = (
                 session.execute(
-                    select(SqlChatAgentAccount)
+                    _account_query()
                     .where(
                         SqlChatAgentAccount.workspace_id == current_workspace_id(),
                         SqlChatAgentAccount.revoked_at.is_(None),
@@ -748,6 +758,9 @@ class SqlAlchemyChatStore(ChatStore):
         approval_member: bool = True,
     ) -> AccountWriteResult:
         """Mint an agent account. See the base class."""
+        membership_enabled = agent_approval_membership_enabled()
+        if not membership_enabled and not approval_member:
+            return AccountWriteResult(AccountStatus.MEMBERSHIP_DISABLED)
         raw, token_hash, token_prefix = mint_agent_token()
         account_id = uuid.uuid4().hex
         principal_id = f"agent:{account_id}"
@@ -781,8 +794,9 @@ class SqlAlchemyChatStore(ChatStore):
                 created_at=created_at,
                 project_ids=encode_project_ids(project_ids),
                 mcp_preset=mcp_preset,
-                approval_member=approval_member,
             )
+            if membership_enabled:
+                row.approval_member = approval_member
             session.add(row)
             session.flush()
             return AccountWriteResult(
@@ -852,10 +866,12 @@ class SqlAlchemyChatStore(ChatStore):
                 return AccountWriteResult(AccountStatus.REVOKED_ACCOUNT)
             if project_ids is not None and not owner_has_projects(session, owner_id, project_ids):
                 return AccountWriteResult(AccountStatus.PROJECT_NOT_FOUND)
+            if "approval_member" in limits:
+                if "approval_member" in inspect(row).unloaded:
+                    return AccountWriteResult(AccountStatus.MEMBERSHIP_DISABLED)
+                row.approval_member = limits["approval_member"]
             if "project_ids" in limits:
                 row.project_ids = encode_project_ids(project_ids)
-            if "approval_member" in limits:
-                row.approval_member = limits["approval_member"]
             if "mcp_preset" in limits:
                 row.mcp_preset = limits["mcp_preset"]
             session.flush()
@@ -874,7 +890,7 @@ class SqlAlchemyChatStore(ChatStore):
         """Resolve a live token hash to the account. See the base class."""
         with self._session("lookup_chat_agent_token") as session:
             row = session.execute(
-                select(SqlChatAgentAccount).where(
+                _account_query().where(
                     SqlChatAgentAccount.token_hash == token_hash,
                     SqlChatAgentAccount.revoked_at.is_(None),
                 )
@@ -931,7 +947,7 @@ class SqlAlchemyChatStore(ChatStore):
         """Return a live account. See the base class."""
         with self._session("get_chat_agent_account") as session:
             row = session.execute(
-                select(SqlChatAgentAccount).where(
+                _account_query().where(
                     SqlChatAgentAccount.workspace_id == current_workspace_id(),
                     SqlChatAgentAccount.principal_id == principal_id,
                     SqlChatAgentAccount.revoked_at.is_(None),
@@ -1418,7 +1434,7 @@ def _bot_streak(session: Session, channel_id: str, thread_root_id: str | None) -
 def _owned_account(session: Session, account_id: str, owner_id: str) -> SqlChatAgentAccount | None:
     """Return the account when *owner_id* owns it. A wrong owner looks missing."""
     return session.execute(
-        select(SqlChatAgentAccount).where(
+        _account_query().where(
             SqlChatAgentAccount.workspace_id == current_workspace_id(),
             SqlChatAgentAccount.id == account_id,
             SqlChatAgentAccount.owner_id == owner_id,

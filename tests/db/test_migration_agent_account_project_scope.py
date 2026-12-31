@@ -10,7 +10,12 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.script import ScriptDirectory
 
+from omnigent.db import utils
+from omnigent.db.db_models import SqlChatAgentAccount
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
+from omnigent.server import feature_flags
+from omnigent.stores.approval_store import ApprovalStore
+from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore, encode_project_ids
 
 _REVISION = "ps1a2b3c4d5e"
 _PARENT = "dx1a2b3c4d5e"
@@ -123,3 +128,45 @@ def test_account_defaults_up_down_up(
 
     engine.dispose()
     clear_engine_cache()
+
+
+def test_approval_membership_rollout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    uri = f"sqlite:///{tmp_path / 'membership.db'}"
+    engine = sa.create_engine(uri)
+    _migrate(uri, engine, command.upgrade, "us9a0b1c2d3e")
+    # Use the actual parent schema without the store constructor upgrading it.
+    monkeypatch.setitem(utils._engine_cache, uri, engine)
+    flags = feature_flags.resolve_feature_flags({})
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    project = uuid.uuid4().hex
+    account_id = uuid.uuid4().hex
+    with sa.orm.Session(engine) as session:
+        session.add(
+            SqlChatAgentAccount(
+                id=account_id,
+                principal_id="agent:one",
+                owner_id="owner",
+                display_name="Bot",
+                handle="bot",
+                token_hash="hash",
+                token_prefix="prefix",
+                webhook_url="",
+                created_at=1,
+                project_ids=encode_project_ids([project]),
+            )
+        )
+        session.commit()
+    chat = SqlAlchemyChatStore(uri)
+    approvals = ApprovalStore(uri)
+    assert chat.account_for_token_hash("hash").approval_member is True
+    assert approvals.member_for_account(account_id, project) is not None
+    assert approvals.member_project_ids(account_id) == [project]
+    assert [member.account_id for member in approvals.project_members(project)] == [account_id]
+    assert "approval_member" not in _schema(engine)[0][_TABLE]
+    _migrate(uri, engine, command.upgrade, "am1a2b3c4d5e")
+    flags = feature_flags.resolve_feature_flags(
+        {feature_flags.FEATURES_ENV_VAR: "agent_approval_membership"}
+    )
+    assert chat.list_active_agent_accounts()[0].approval_member is True
+    assert [member.account_id for member in approvals.project_members(project)] == [account_id]
+    engine.dispose()
