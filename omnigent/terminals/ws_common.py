@@ -9,6 +9,8 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Final
 
+from omnigent.util.tmux_compat import tmux_client_env
+
 if TYPE_CHECKING:
     from fastapi import WebSocket
 
@@ -57,6 +59,7 @@ async def _tmux_session_alive(socket_path: str, tmux_target: str) -> bool:
             "#{pane_dead}",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=tmux_client_env(),
         )
     except (OSError, ValueError):
         _logger.debug("tmux pane-dead probe spawn failed", exc_info=True)
@@ -89,6 +92,7 @@ async def _check_pane_dead_definitive(socket_path: str, tmux_target: str) -> boo
             "#{pane_dead}",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            env=tmux_client_env(),
         )
     except (OSError, ValueError):
         _logger.debug("tmux pane-dead probe spawn failed", exc_info=True)

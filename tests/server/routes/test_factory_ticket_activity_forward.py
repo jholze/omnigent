@@ -26,8 +26,9 @@ from omnigent.planes.http_client import HttpTicketActivity
 from omnigent.planes.listeners import serve, wire_ticket_activity_peer
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
-from omnigent.server import shutdown_state
+from omnigent.server import session_live_state, shutdown_state
 from omnigent.server.auth import LEVEL_READ
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.polling import poll_until
 from tests.server.routes.test_factory_ticket_updates_ws import _next_ticket, _watching
 from tests.server.routes.test_factory_ticket_updates_ws import board as board
@@ -44,6 +45,20 @@ PLANE_TOKEN = "test-plane-token"
 def _no_inherited_zygote_fd(monkeypatch: pytest.MonkeyPatch) -> None:
     # An inherited fd number would wrap an unrelated socket and block an event loop.
     monkeypatch.delenv(ZYGOTE_HARNESS_FD_ENV_VAR, raising=False)
+
+
+@pytest.mark.parametrize("plane", ["project", "session", "all"])
+def test_live_state_store_by_plane(db_uri: str, tmp_path: Path, plane: str) -> None:
+    session_live_state.configure(None)
+    try:
+        _app(db_uri, tmp_path, "factory", plane=plane)
+        store = session_live_state.conversation_store()
+        if plane == "project":
+            assert store is None
+        else:
+            assert isinstance(store, SqlAlchemyConversationStore)
+    finally:
+        session_live_state.configure(None)
 
 
 def _comment(client: TestClient, project: str, ticket: str, text: str) -> httpx.Response:

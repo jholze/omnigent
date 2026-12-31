@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -19,6 +20,7 @@ import omnigent.server.routes._sessions.helpers as helpers
 from omnigent.debug_logging import _attributes
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.server import session_live_state
 from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
@@ -32,11 +34,13 @@ _NON_FAILURE_STATUSES = frozenset({"idle", "running", "waiting", "launching"})
 
 
 @pytest.fixture(autouse=True)
-def _clean_status_cache() -> None:
+def _clean_status_cache() -> Iterator[None]:
     """Keep the module-level status caches from leaking between tests."""
+    session_live_state.configure(None)
     helpers._session_status_cache.clear()
     helpers._session_active_response_cache.clear()
     yield
+    session_live_state.configure(None)
     helpers._session_status_cache.clear()
     helpers._session_active_response_cache.clear()
 
