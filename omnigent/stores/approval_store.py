@@ -16,7 +16,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Select, select, update
+from sqlalchemy import Select, false, select, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
@@ -33,7 +33,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
-from omnigent.server.feature_flags import agent_approval_membership_enabled
+from omnigent.server.feature_flags import agent_approval_membership_state
 from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids, owner_has_projects
 
 if TYPE_CHECKING:
@@ -420,7 +420,13 @@ def _active_accounts(*, require_approval: bool) -> Select[tuple[SqlChatAgentAcco
         SqlChatAgentAccount.workspace_id == current_workspace_id(),
         SqlChatAgentAccount.revoked_at.is_(None),
     )
-    if require_approval and agent_approval_membership_enabled():
+    if not require_approval:
+        return statement
+    membership = agent_approval_membership_state()
+    if membership is None:
+        # Deny even pending approvals without assuming the column exists.
+        return statement.where(false())
+    if membership:
         statement = statement.where(SqlChatAgentAccount.approval_member.is_(True))
     return statement
 

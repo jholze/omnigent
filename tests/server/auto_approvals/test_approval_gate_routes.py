@@ -24,7 +24,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.policies.approval_policy import default_policy_text
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
-from omnigent.server import approval_gate
+from omnigent.server import approval_gate, feature_flags
 from omnigent.server._elicitation_registry import (
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
@@ -263,6 +263,30 @@ async def test_ac_aap_012_non_member_cannot_see_or_answer(
     assert listed == []
     assert narrowed.code == "not_found"
     assert still is not None and still.status == PENDING_BOT
+
+
+async def test_flag_failure_with_pending_approval(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    member = world.make_bot("member")
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
+    eid, task = world.post_hook("Bash", CURL)
+
+    def unavailable() -> feature_flags.FeatureFlags:
+        raise RuntimeError("flag provider unavailable")
+
+    try:
+        await world.wait_pending(member, eid)
+        with monkeypatch.context() as outage:
+            outage.setattr(feature_flags, "_serving_feature_flags", unavailable)
+            for bot in (observer, member):
+                assert await world.pending_ids(bot) == []
+                assert (await world.resolve(bot, eid, "accept")).code == "not_found"
+            assert world.escalation(eid).status == PENDING_BOT
+        assert (await world.resolve(member, eid, "decline")).ok
+        assert _behavior(await asyncio.wait_for(task, 20)) == "deny"
+    finally:
+        await _finish(task)
 
 
 # ── AC-AAP-005 (bot answer) ──────────────────────────────────────────

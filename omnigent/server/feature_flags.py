@@ -1181,16 +1181,21 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
-def _serving_feature_enabled(feature: Feature) -> bool:
-    """Read a live opt-in gate; off outside a server or when the provider fails."""
+def _serving_feature_state(feature: Feature) -> bool | None:
+    """Opt-in gates default off outside a server. None indicates provider failure."""
     current = _serving_feature_flags
     if current is None:
         return False
     try:
         return current().enabled(feature)
     except Exception:
-        _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
-        return False
+        _logger.warning("Couldn't read %s", feature.value, exc_info=True)
+        return None
+
+
+def _serving_feature_enabled(feature: Feature) -> bool:
+    """Read a live opt-in gate; off outside a server or when the provider fails."""
+    return _serving_feature_state(feature) is True
 
 
 def child_questions_to_parent_stamp() -> bool | None:
@@ -1200,9 +1205,14 @@ def child_questions_to_parent_stamp() -> bool | None:
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
 
 
+def agent_approval_membership_state() -> bool | None:
+    """Only an explicit off state permits legacy scope-based approval rights."""
+    return _serving_feature_state(Feature.AGENT_APPROVAL_MEMBERSHIP)
+
+
 def agent_approval_membership_enabled() -> bool:
     """Use the approval_member column only after migration and fleet upgrade."""
-    return _serving_feature_enabled(Feature.AGENT_APPROVAL_MEMBERSHIP)
+    return agent_approval_membership_state() is True
 
 
 def kms_envelope_writes_enabled() -> bool:

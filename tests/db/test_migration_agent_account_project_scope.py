@@ -162,6 +162,18 @@ def test_approval_membership_rollout(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert approvals.member_for_account(account_id, project) is not None
     assert approvals.member_project_ids(account_id) == [project]
     assert [member.account_id for member in approvals.project_members(project)] == [account_id]
+
+    def unavailable() -> feature_flags.FeatureFlags:
+        raise RuntimeError("flag provider unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(feature_flags, "_serving_feature_flags", unavailable)
+        assert approvals.project_members(project) == []
+        assert approvals.member_for_account(account_id, project) is None
+        assert approvals.member_project_ids(account_id) == []
+        assert approvals.scoped_project_ids(account_id) == [project]
+        recipients = approvals.project_members(project, include_unscoped=True)
+        assert [member.account_id for member in recipients] == [account_id]
     assert "approval_member" not in _schema(engine)[0][_TABLE]
     _migrate(uri, engine, command.upgrade, "am1a2b3c4d5e")
     flags = feature_flags.resolve_feature_flags(
