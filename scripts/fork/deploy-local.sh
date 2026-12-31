@@ -106,29 +106,46 @@ first_omnigent_wheel() {
 
 # launchctl print can include credentials. Only expose the target or its PID.
 loaded_job() {
-  local label="$1" gui target=""
-  gui="gui/$(id -u)/${label}"
-  if launchctl print "system/${label}" >/dev/null 2>&1; then
-    target="system/${label}"
-  fi
-  if launchctl print "${gui}" >/dev/null 2>&1; then
+  local label="$1" uid candidate diagnostic status target=""
+  uid="$(id -u)" || return 1
+  for candidate in "system/${label}" "gui/${uid}/${label}"; do
+    diagnostic="$(launchctl print "${candidate}" 2>&1 >/dev/null)" || {
+      status=$?
+      # 113 means service not found. A missing login domain has its own diagnostic.
+      if [ "${status}" = 113 ]; then
+        continue
+      fi
+      if [[ "${candidate}" == gui/* && "${diagnostic}" == "Could not find domain for user gui: ${uid}" ]]; then
+        continue
+      fi
+      echo "cannot query ${candidate} (launchctl exit ${status})" >&2
+      return 1
+    }
     if [ -n "${target}" ]; then
       echo "${label} loaded in both system and GUI domains" >&2
       return 1
     fi
-    target="${gui}"
-  fi
+    target="${candidate}"
+  done
   printf '%s\n' "${target}"
 }
 
-# Inspect only the loaded arguments, even if the plist on disk has changed.
-host_uses_server() {
-  launchctl print "$1" 2>/dev/null | awk '
-    $1 == "arguments" && $2 == "=" && $3 == "{" { args = 1; next }
-    $1 == "}" { args = 0 }
-    args && $1 ~ /^--server(=|$)/ { server = 1 }
-    args && $1 == "--local" { local_mode = 1 }
-    END { exit !(server && !local_mode) }'
+# Check the exact arguments after the loaded service module, not the plist on disk.
+host_mode_matches() {
+  launchctl print "$1" 2>/dev/null | awk -v mode="$2" -v url="${URL}" '
+    $1 == "arguments" && $2 == "=" && $3 == "{" { args = 1; blocks++; next }
+    args && $1 == "}" { args = 0; next }
+    args && $1 == "omnigent.host.service_entry" { modules++; next }
+    args && modules {
+      if (NF != 1) invalid = 1
+      values[++count] = $1
+    }
+    END {
+      if (args || invalid || blocks != 1 || modules != 1) exit 1
+      if (mode == "local") exit !(count == 1 && values[1] == "--local")
+      exit !((count == 1 && values[1] == "--server=" url) ||
+             (count == 2 && values[1] == "--server" && values[2] == url))
+    }'
 }
 
 # An empty result is valid only for a job explicitly waiting without a PID.
@@ -226,10 +243,8 @@ job_ready() {
 restart_job() {
   local target="$1" list_pids="$2" previous="$3" timeout="$4" deadline current signaled=""
   if [[ "${target}" == system/* ]]; then
-    # KeepAlive may already have recovered a stopped job during reinstall.
-    if [ "${rollback}" != 1 ] || [ -n "${previous}" ]; then
-      signaled="$(daemon_pid "${target}" "${list_pids}" "${rollback}")" || return 1
-    fi
+    # A KeepAlive respawn during installation may still be running the old build.
+    signaled="$(daemon_pid "${target}" "${list_pids}" "${rollback}")" || return 1
     if [ -n "${signaled}" ]; then
       log "sending SIGTERM to ${target} (PID ${signaled})"
       kill -TERM "${signaled}" || return 1
@@ -509,8 +524,8 @@ main() {
     fi
     server_mode=1
     log "mode: server (${server_job}, ${host_job})"
-    if ! host_uses_server "${host_job}"; then
-      echo "${host_job}: dedicated server requires host --server" >&2
+    if ! host_mode_matches "${host_job}" server; then
+      echo "${host_job}: dedicated server requires host --server ${URL}" >&2
       exit 1
     fi
     if [[ "${server_job}" == system/* ]]; then
@@ -522,6 +537,10 @@ main() {
       daemon_pid "${host_job}" host_server_pids "${rollback}" >/dev/null
     fi
   else
+    if [[ "${host_job}" != gui/* ]] || ! host_mode_matches "${host_job}" local; then
+      echo "local mode requires a loaded GUI host with --local" >&2
+      exit 1
+    fi
     log "mode: local"
   fi
 

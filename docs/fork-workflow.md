@@ -137,11 +137,13 @@ turns.
 
 The script checks `launchctl print system/<label>` and
 `launchctl print gui/<uid>/<label>` for each job. It rejects a label loaded
-in both domains. It copies each active plist from `/Library/LaunchDaemons`
+in both domains and stops if a query fails for any reason other than a
+missing service or login domain. It copies each active plist from `/Library/LaunchDaemons`
 or `~/Library/LaunchAgents` without printing its contents. Deploy and wheel
 rollback leave the launch layout unchanged.
 
-**Local mode** (no loaded server, GUI server plist or system host). The GUI job `ai.omnigent.host` runs
+**Local mode** requires a loaded GUI host with `--local`, no loaded server
+and no GUI server plist. The GUI job `ai.omnigent.host` runs
 `python -m omnigent.host.service_entry --local` and that process spawns the
 server. Restart is unchanged: `omnigent server stop`, then wait for launchd
 (KeepAlive) to start the host again. Do not `launchctl kickstart` right after
@@ -149,8 +151,9 @@ the stop: that started a second server. The script kickstarts the host once,
 without `-k`, only if no server process came back within 180 s.
 
 **Server mode** requires both jobs to be loaded. Before installation the
-script checks the loaded host arguments for `--server` and rejects `--local`,
-including a GUI host paired with a system server.
+script requires the loaded host to target `http://127.0.0.1:6767` using
+`--server URL` or `--server=URL`. This also applies to a GUI host paired
+with a system server.
 
 | Job | Program |
 |---|---|
@@ -201,8 +204,11 @@ the same backup directory. If those files stay in place,
 Build rollback (either mode): `scripts/fork/deploy-local.sh --rollback <old-sha>`
 reinstalls from `wheels-<old-sha>` and restarts the mode that is active now.
 If launchd reports a stopped system job with no PID and no matching process
-exists, wheel rollback can still reinstall the old wheels. It waits for
-KeepAlive to recover that job and applies the same PID and health checks.
+exists, wheel rollback can still reinstall the old wheels. After installation
+it checks the job again. A process already running may have loaded the faulty
+build, so the script verifies its PID and sends SIGTERM once. If the job is
+still stopped, the script waits for KeepAlive without sending a signal.
+The same PID and health checks apply in both cases.
 Conflicting PID information blocks installation. A normal deploy requires
 running system jobs.
 
