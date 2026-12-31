@@ -813,6 +813,25 @@ async def test_ac_aap_012_reused_id_from_another_session_is_refused(world: World
     assert world.audit(eid, session_id=other_session) == []
 
 
+async def test_hook_retry_after_owner_card_allows_new_approval_member(world: World) -> None:
+    eid, first = world.post_hook("Bash", CURL)
+    try:
+        await _wait_owner_card(world, eid)
+        assert world.escalation(eid) is None
+    finally:
+        await _finish(first)
+
+    member = world.make_bot("new-member")
+    _, retry = world.post_hook("Bash", CURL, elicitation_id=eid)
+    try:
+        await world.wait_pending(member, eid)
+        answered = await world.resolve(member, eid, "accept")
+        assert answered.ok, answered.text
+        assert _behavior(await asyncio.wait_for(retry, 20)) == "allow"
+    finally:
+        await _finish(retry)
+
+
 async def test_ac_aap_011_hook_retry_with_same_id_and_input_gets_the_verdict(
     world: World,
 ) -> None:

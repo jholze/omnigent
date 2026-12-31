@@ -1015,6 +1015,9 @@ async def _gate(
         _remember_owner_card(elicitation_id, context)
         return NOT_GATED
     if created:
+        # A retried hook can switch from an owner card to a bot escalation.
+        if is_policy_owner_card(session_id, elicitation_id):
+            _owner_cards.pop(elicitation_id, None)
         await asyncio.to_thread(
             _audit,
             store,
