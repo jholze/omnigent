@@ -2727,7 +2727,9 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
+    def clear_runner_liveness(
+        self, runner_id: str, not_after: int | None = None, *, disconnected_at: int | None = None
+    ) -> None:
         """
         Clear ``runner_last_seen`` for every session bound to a runner.
 
@@ -2736,6 +2738,7 @@ class ConversationStore(ABC):
         :data:`RUNNER_LIVENESS_TTL_S`. Must NOT bump ``updated_at``.
 
         :param runner_id: The disconnected runner's id.
+        :param disconnected_at: Optional epoch second starting the runner's reconnect grace.
         :param not_after: When given, only clear a row whose
             ``runner_last_seen`` is ``NULL`` or ``<= not_after`` — the
             runner may have re-tunnelled to another replica, which
@@ -2773,7 +2776,12 @@ class ConversationStore(ABC):
 
     @abstractmethod
     def settle_orphaned_live_status(
-        self, conversation_id: str, stale_before: int, *, expected_runner_id: str | None = None
+        self,
+        conversation_id: str,
+        stale_before: int,
+        *,
+        expected_runner_id: str | None = None,
+        disconnected_before: int | None = None,
     ) -> bool:
         """Atomically settle a stale running session to idle.
 
@@ -2784,6 +2792,7 @@ class ConversationStore(ABC):
         :param conversation_id: Session/conversation identifier.
         :param stale_before: Runner stamps at or after this epoch are fresh.
         :param expected_runner_id: When supplied, only settle this runner's binding.
+        :param disconnected_before: Protect disconnects newer than this epoch second.
         :returns: Whether this call performed the transition.
         """
         ...

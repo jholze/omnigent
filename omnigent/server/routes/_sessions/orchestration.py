@@ -12710,8 +12710,8 @@ async def _host_row_offline(
     )
 
 
-# Neither a cleared runner stamp nor a remote host heartbeat dates the outage.
-# Give each binding one window from the first observation of a missing runner.
+# First-observation fallback for undated disconnects and remote host returns.
+# For dated runner drops this cache only schedules the sweep retry.
 _remote_reconnect_deadlines: WorkspaceScopedCache[tuple[str, str, str | None], float] = (
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=16384))
 )
@@ -12822,8 +12822,11 @@ async def _settle_orphaned_running_rows(
             else None
         )
         key = (conv.id, conv.runner_id, host_id)
-        # Disconnect clears the stamp immediately, before the tunnel replica's grace ends.
-        needs_grace = host_id is None and conv.runner_last_seen is None
+        needs_grace = (
+            host_id is None
+            and conv.runner_last_seen is None
+            and conv.runner_disconnected_at is None
+        )
         if host_id is not None:
             if connection is not None:
                 _remote_reconnect_deadlines.pop(key, None)
@@ -12853,6 +12856,14 @@ async def _settle_orphaned_running_rows(
             if observed < deadline:
                 held[conv.id] = (conv.runner_id, host_id)
                 continue
+        # A long-lived host or an expired local deadline says nothing about a
+        # second drop after a reconnect seen only by the tunnel replica.
+        if report_loss and conv.runner_disconnected_at is not None:
+            remaining = conv.runner_disconnected_at + RUNNER_DISCONNECT_GRACE_S - time.time()
+            if remaining > 0:
+                _remote_reconnect_deadlines[key] = time.monotonic() + remaining
+                held[conv.id] = (conv.runner_id, host_id)
+                continue
         # Durable recovery can belong to a different replica with the host tunnel.
         if report_loss and conv.host_id:
             try:
@@ -12873,6 +12884,9 @@ async def _settle_orphaned_running_rows(
             now - RUNNER_LIVENESS_TTL_S,
             expected_runner_id=conv.runner_id,
             honor_stop_marker=reporting_enabled(),
+            disconnected_before=math.floor(time.time() - RUNNER_DISCONNECT_GRACE_S)
+            if report_loss
+            else None,
             host_session_recoverer=host_session_recoverer,
         )
         if settled:

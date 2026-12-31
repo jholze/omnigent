@@ -6476,6 +6476,7 @@ def reconcile_orphaned_running_status(
     *,
     expected_runner_id: str | None = None,
     honor_stop_marker: bool = False,
+    disconnected_before: int | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
 ) -> bool:
     """
@@ -6501,6 +6502,7 @@ def reconcile_orphaned_running_status(
     :param conversation_store: Store performing the conditional transition.
     :param stale_before: Runner stamps at or after this epoch are fresh.
     :param expected_runner_id: The binding checked by the liveness probe.
+    :param disconnected_before: Only settle disconnects at or before this epoch second.
     :param honor_stop_marker: Suppress recovery for recorded stops while reporting is enabled.
     :returns: Whether this call performed the transition.
     """
@@ -6510,7 +6512,10 @@ def reconcile_orphaned_running_status(
         else None
     )
     if not conversation_store.settle_orphaned_live_status(
-        session_id, stale_before, expected_runner_id=expected_runner_id
+        session_id,
+        stale_before,
+        expected_runner_id=expected_runner_id,
+        disconnected_before=disconnected_before,
     ):
         return False
     if (

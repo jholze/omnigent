@@ -7215,7 +7215,13 @@ def create_app(
         ):
             session_live_state.touch_runner_liveness([runner_id])
         else:
-            session_live_state.clear_runner_liveness(runner_id)
+            if app.state.feature_flags.enabled(Feature.ORPHANED_TURN_SWEEP):
+                # Round up so epoch-second storage never shortens a runner's grace.
+                session_live_state.clear_runner_liveness(
+                    runner_id, disconnected_at=math.ceil(time.time())
+                )
+            else:
+                session_live_state.clear_runner_liveness(runner_id)
 
         # Replace any pending timer so a rapid drop-reconnect-drop gives
         # each outage a full grace window.

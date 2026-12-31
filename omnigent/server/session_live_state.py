@@ -870,7 +870,7 @@ def last_liveness_stamp(runner_id: str) -> int | None:
     return _last_liveness_stamp.get(runner_id)
 
 
-def clear_runner_liveness(runner_id: str) -> None:
+def clear_runner_liveness(runner_id: str, *, disconnected_at: int | None = None) -> None:
     """
     Clear ``runner_last_seen`` for a gracefully-disconnected runner.
 
@@ -882,12 +882,16 @@ def clear_runner_liveness(runner_id: str) -> None:
     there before this disconnect was processed.
 
     :param runner_id: The disconnected runner's id.
+    :param disconnected_at: Epoch second of the drop, captured before queueing.
     """
     if _store is None:
         return
+    clear = _store.clear_runner_liveness
+    if disconnected_at is not None:
+        clear = functools.partial(clear, disconnected_at=disconnected_at)
     submit(
         "runner_liveness_clear",
-        _store.clear_runner_liveness,
+        clear,
         runner_id,
         last_liveness_stamp(runner_id),
     )

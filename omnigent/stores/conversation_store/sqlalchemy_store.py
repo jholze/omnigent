@@ -659,6 +659,11 @@ def _effort_marker(effort: str | None, source: str | None) -> str | None:
     return source if effort is not None and source != EFFORT_SOURCE_CALLER else None
 
 
+def _runner_heartbeat(stamp: int | None) -> int | None:
+    """Keep the storage-only disconnect encoding out of liveness and recovery reads."""
+    return stamp if stamp is not None and stamp >= 0 else None
+
+
 def _to_conversation(
     row: SqlConversation,
     meta: SqlConversationMetadata | None = None,
@@ -745,7 +750,12 @@ def _to_conversation(
             else None
         ),
         pending_elicitation_count=meta.pending_elicitation_count if meta else None,
-        runner_last_seen=meta.runner_last_seen if meta else None,
+        runner_last_seen=_runner_heartbeat(meta.runner_last_seen) if meta else None,
+        runner_disconnected_at=(
+            -meta.runner_last_seen
+            if meta and meta.runner_last_seen is not None and meta.runner_last_seen < 0
+            else None
+        ),
         next_position=row.next_position,
         background_work_running=meta.background_work_running if meta else None,
         blocked_on=meta.blocked_on if meta else None,
@@ -2901,7 +2911,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.id == conversation_id,
                 )
             ).one_or_none()
-        return (row.runner_id, row.runner_last_seen) if row is not None else None
+        return (
+            (row.runner_id, _runner_heartbeat(row.runner_last_seen)) if row is not None else None
+        )
 
     def get_session_connectivity(
         self, conversation_ids: list[str]
@@ -2963,7 +2975,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 host_id=row.host_id,
                 needs_workspace=row.id in needs_workspace_ids,
                 imported=row.id in imported_ids,
-                runner_last_seen=row.runner_last_seen,
+                runner_last_seen=_runner_heartbeat(row.runner_last_seen),
             )
             for row in meta_rows
         }
@@ -3014,7 +3026,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         pending_counts = {row.id: row.pending_elicitation_count for row in meta_rows}
         runner_ids = {row.id: row.runner_id for row in meta_rows}
         blocked = {row.id: row.blocked_on for row in meta_rows}
-        runner_seen = {row.id: row.runner_last_seen for row in meta_rows}
+        runner_seen = {row.id: _runner_heartbeat(row.runner_last_seen) for row in meta_rows}
         costs = {
             row.id: json.loads(row.session_usage).get("total_cost_usd")
             for row in meta_rows
@@ -9072,7 +9084,9 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "touch_runner_liveness", write)
 
-    def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
+    def clear_runner_liveness(
+        self, runner_id: str, not_after: int | None = None, *, disconnected_at: int | None = None
+    ) -> None:
         """
         Clear ``runner_last_seen`` for sessions bound to a runner.
 
@@ -9080,6 +9094,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         (sidebar ordering) is untouched by construction. See the abstract method.
 
         :param runner_id: The disconnected runner's id.
+        :param disconnected_at: Optional epoch second starting the runner's reconnect grace.
         :param not_after: When given, skip a row whose stamp is newer —
             another replica already re-stamped it after the runner
             reconnected there.
@@ -9091,14 +9106,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 SqlConversationMetadata.workspace_id == current_workspace_id(),
                 SqlConversationMetadata.runner_id == runner_id,
             )
+            stamp = SqlConversationMetadata.runner_last_seen
             if not_after is not None:
-                stmt = stmt.where(
-                    or_(
-                        SqlConversationMetadata.runner_last_seen.is_(None),
-                        SqlConversationMetadata.runner_last_seen <= not_after,
-                    )
-                )
-            session.execute(stmt.values(runner_last_seen=None))
+                stmt = stmt.where(or_(stamp.is_(None), stamp <= not_after))
+            # Keep a later drop if an older disconnect write arrives out of order.
+            # A heartbeat replaces the disconnect even if no reader sees the reconnect.
+            cleared = -disconnected_at if disconnected_at is not None else None
+            if cleared is not None:
+                stmt = stmt.where(or_(stamp.is_(None), stamp >= cleared))
+            session.execute(stmt.values(runner_last_seen=cleared))
 
         run_write_transaction(self._session_immediate, "clear_runner_liveness", write)
 
@@ -9202,7 +9218,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         return settled
 
     def settle_orphaned_live_status(
-        self, conversation_id: str, stale_before: int, *, expected_runner_id: str | None = None
+        self,
+        conversation_id: str,
+        stale_before: int,
+        *,
+        expected_runner_id: str | None = None,
+        disconnected_before: int | None = None,
     ) -> bool:
         """Settle a stale running row with one conditional update."""
 
@@ -9216,6 +9237,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         if expected_runner_id is not None:
             statement = statement.where(SqlConversationMetadata.runner_id == expected_runner_id)
+        if disconnected_before is not None:
+            # A reconnect and second drop can race the liveness probe.
+            stamp = SqlConversationMetadata.runner_last_seen
+            statement = statement.where(or_(stamp.is_(None), stamp >= -disconnected_before))
 
         def write(session: Session) -> bool:
             return cast(_RowCountResult, session.execute(statement)).rowcount == 1

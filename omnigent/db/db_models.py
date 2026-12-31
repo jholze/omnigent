@@ -941,8 +941,8 @@ class SqlConversationMetadata(OmnigentBase):
     # tunnel so any replica can serve the sidebar's live fields.
     # Writes must never bump conversations.updated_at (it drives
     # sidebar ordering).
-    # Epoch seconds the bound runner's tunnel was last seen alive;
-    # runner_online is derived from freshness (like host_is_live).
+    # Positive epoch seconds are heartbeats. Negative seconds date a disconnect
+    # while reading as stale to older replicas. NULL means no timestamp.
     runner_last_seen: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Last relay-observed turn status (enum_codecs.SESSION_LIVE_STATUS);
     # NULL means no relay has ever reported on this session.

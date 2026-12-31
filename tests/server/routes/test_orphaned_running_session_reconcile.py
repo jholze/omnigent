@@ -300,8 +300,13 @@ async def test_list_leaves_running_session_with_fresh_runner(
     assert item["status"] == "running"
 
 
-async def test_hostless_disconnect_grace_resets_on_reconnect_and_expires_once(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("binding", ["legacy-hostless", "hostless", "local-host"])
+async def test_disconnect_grace_resets_on_reconnect_and_expires_once(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    binding: str,
 ) -> None:
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
     failures = _record_failures(monkeypatch)
@@ -312,19 +317,35 @@ async def test_hostless_disconnect_grace_resets_on_reconnect_and_expires_once(
     owner = SqlAlchemyConversationStore(db_uri)
     clock = Mock(wraps=time)
     monkeypatch.setattr(orchestration, "time", clock)
-    start = time.monotonic()
+    start = now_epoch()
+    if binding == "local-host":
+        app.state.host_registry = _registry({_HOST_ID: start - 120})
+        owner.set_host_id(session_id, _HOST_ID, workspace="/work/repo")
 
-    # The tunnel replica clears the stamp immediately. Another replica serves the list.
-    for elapsed in (0, 88, 89, 90, 179, 180, 181):
+    # B misses the first reconnect entirely. The second saves the turn, then
+    # the final drop is permanent. A late first read must not restart grace.
+    legacy = binding == "legacy-hostless"
+    for elapsed in (0, 80, 85, 91, 92, 100, 189, 190, 191):
+        clock.time.return_value = start + elapsed
         clock.monotonic.return_value = start + elapsed
-        if elapsed in (0, 90):
-            owner.clear_runner_liveness(runner_id)
-        if elapsed == 89:
-            owner.touch_runner_liveness([runner_id], now_epoch())
+        if elapsed in (0, 85, 100):
+            owner.clear_runner_liveness(
+                runner_id, disconnected_at=None if legacy else start + elapsed
+            )
+            assert owner.get_runner_liveness(session_id) == (runner_id, None)
+            assert (
+                owner.get_session_connectivity([session_id])[session_id].runner_last_seen is None
+            )
+            if not legacy and elapsed != 0:
+                continue
+        if elapsed in (80, 92):
+            owner.touch_runner_liveness([runner_id], start + elapsed)
+            if not legacy and elapsed == 80:
+                continue
         assert (await client.get("/v1/sessions")).is_success
         await _drain_outbox_writes()
         row = owner.get_conversation(session_id)
-        expired = elapsed >= 180
+        expired = elapsed >= 190
         assert row and row.live_status == ("idle" if expired else "running")
         assert bool(row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)) is expired
         assert failures == ([(session_id, "runner_disconnected")] if expired else [])
@@ -405,6 +426,10 @@ async def test_disabled_read_settles_without_reporting_unmarked_legacy_stop(
     else:
         session_id = _seed_running_session(db_uri, runner_fresh=False)
         path = "/v1/sessions"
+        # Disabling the feature also ignores an outstanding dated disconnect.
+        SqlAlchemyConversationStore(db_uri).clear_runner_liveness(
+            f"runner_{session_id}", disconnected_at=now_epoch()
+        )
     assert (await client.get(path)).status_code == 200
     await _drain_outbox_writes()
     row = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
@@ -639,8 +664,9 @@ def _sweep(db_uri: str, host_registry: Mock) -> Coroutine[None, None, None]:
     )
 
 
+@pytest.mark.parametrize("dated", [False, True])
 async def test_startup_sweep_reports_a_lost_turn_without_any_read(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, dated: bool
 ) -> None:
     """Only the top-level session whose runner is gone is settled and reported.
 
@@ -649,7 +675,9 @@ async def test_startup_sweep_reports_a_lost_turn_without_any_read(
     monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
     failures = _record_failures(monkeypatch)
     lost_id = _seed_running_session(db_uri, runner_fresh=False)
-    SqlAlchemyConversationStore(db_uri).clear_runner_liveness(f"runner_{lost_id}")
+    SqlAlchemyConversationStore(db_uri).clear_runner_liveness(
+        f"runner_{lost_id}", disconnected_at=now_epoch() + 1 if dated else None
+    )
     monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.05)
     live_id, child_id = _seed_running_child(db_uri, runner_fresh=False)
 
@@ -802,8 +830,9 @@ async def test_remote_replica_defers_to_returning_host(
     assert not row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
 
 
-async def test_sweep_rechecks_binding_in_conditional_update(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("replacement", [True, False])
+async def test_sweep_rechecks_binding_and_disconnect_in_conditional_update(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, replacement: bool
 ) -> None:
     monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
     failures = _record_failures(monkeypatch)
@@ -817,10 +846,22 @@ async def test_sweep_rechecks_binding_in_conditional_update(
         stale_before: int,
         *,
         expected_runner_id: str | None = None,
+        disconnected_before: int | None = None,
     ) -> bool:
-        assert store.replace_runner_id(session_id, "replacement")
-        store.touch_runner_liveness(["replacement"], stale_before - 1)
-        return settle(self, conversation_id, stale_before, expected_runner_id=expected_runner_id)
+        if replacement:
+            assert store.replace_runner_id(session_id, "replacement")
+            store.touch_runner_liveness(["replacement"], stale_before - 1)
+        else:
+            assert expected_runner_id is not None
+            store.touch_runner_liveness([expected_runner_id], now_epoch())
+            store.clear_runner_liveness(expected_runner_id, disconnected_at=now_epoch())
+        return settle(
+            self,
+            conversation_id,
+            stale_before,
+            expected_runner_id=expected_runner_id,
+            disconnected_before=disconnected_before,
+        )
 
     monkeypatch.setattr(
         SqlAlchemyConversationStore, "settle_orphaned_live_status", replace_before_update
@@ -828,7 +869,11 @@ async def test_sweep_rechecks_binding_in_conditional_update(
     await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
     await _drain_outbox_writes()
     row = store.get_conversation(session_id)
-    assert row and row.runner_id == "replacement" and row.live_status == "running"
+    assert (
+        row
+        and row.runner_id == ("replacement" if replacement else f"runner_{session_id}")
+        and row.live_status == "running"
+    )
     assert not row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
     assert failures == []
 
