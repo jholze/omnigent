@@ -13,6 +13,7 @@ import omnigent.server.mcp_endpoint as mcp_endpoint
 import omnigent.server.routes.sessions.routes_core as routes_core
 from omnigent.db.db_models import SqlChatThread, SqlConversation, SqlUser
 from omnigent.db.utils import get_or_create_engine, now_epoch_us
+from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.mcp_chat import CHAT_TOOL_NAMES
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -379,6 +380,16 @@ async def test_ac_070d_every_tool_matches_the_owner(chat_client, db_uri: str, mo
         for allow, session_id in ((True, allowed_session), (False, denied_session)):
             target_account = account["id"] if allow else foreign_account_id
             arguments = _arguments(name, session_id, allow=allow, account_id=target_account)
+            if name == "answer_elicitation" and allow:
+                # Session access permits answering a known collaborative prompt.
+                pending_elicitations.record_publish(
+                    session_id,
+                    {
+                        "type": "response.elicitation_request",
+                        "elicitation_id": arguments["elicitation_id"],
+                        "params": {"message": "Which option?"},
+                    },
+                )
             bot = await tools_call(chat_client, name, arguments, token=token)
             owner = await tools_call(chat_client, name, arguments, user=JENS)
             bot_outcome = _outcome(bot)

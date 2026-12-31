@@ -22,8 +22,11 @@ import pytest
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.policies.approval_policy import default_policy_text
+from omnigent.runtime import pending_elicitations
 from omnigent.server import approval_gate
+from omnigent.server._elicitation_registry import _harness_pre_resolved_elicitations
 from omnigent.stores.approval_store import PENDING_BOT
+from tests._helpers.polling import poll_until_async
 from tests.server.auto_approvals.testkit import World, policy_settings
 from tests.server.chat_testkit import ANNA, JENS, headers_for, tool_payload, tools_call
 
@@ -452,6 +455,33 @@ async def test_ac_aap_017_session_without_member_bots_keeps_the_owner_card(
     assert outcomes[0] == "escalated_owner" and outcomes[-1] == "accept"
 
 
+@pytest.mark.parametrize("state", ["parked", "disconnected", "restart"])
+async def test_owner_card_requires_positive_authorization_after_cache_loss(
+    world: World, state: str
+) -> None:
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
+    eid, task = world.post_hook("Bash", CURL)
+    try:
+        await _wait_owner_card(world, eid)
+        if state != "parked":
+            await _finish(task)
+        approval_gate._owner_cards.clear()
+        if state == "restart":
+            pending_elicitations.reset_for_tests()
+        assert (await world.resolve(observer, eid, "accept")).code == "not_found"
+        assert eid not in _harness_pre_resolved_elicitations
+        if state != "parked":
+            _, task = world.post_hook("Bash", CURL, elicitation_id=eid)
+            await poll_until_async(
+                lambda: approval_gate.is_policy_owner_card(world.session_id, eid)
+            )
+            await _wait_owner_card(world, eid)
+        assert (await world.resolve(None, eid, "decline")).ok
+        assert _behavior(await asyncio.wait_for(task, 20)) == "deny"
+    finally:
+        await _finish(task)
+
+
 # ── AC-AAP-030: pull fallback ────────────────────────────────────────
 
 
@@ -549,10 +579,12 @@ ASK_USER = {
 }
 
 
-async def _wait_owner_card(world: World, elicitation_id: str) -> None:
+async def _wait_owner_card(
+    world: World, elicitation_id: str, session_id: str | None = None
+) -> None:
     deadline = asyncio.get_running_loop().time() + 15
     while asyncio.get_running_loop().time() < deadline:
-        if elicitation_id in await world.owner_pending_ids():
+        if elicitation_id in await world.owner_pending_ids(session_id):
             return
         await asyncio.sleep(0.05)
     raise AssertionError(f"{elicitation_id} never became an owner card")
@@ -845,6 +877,33 @@ async def test_hook_retry_after_owner_card_allows_new_approval_member(world: Wor
         await _finish(retry)
 
 
+async def test_retry_resumes_persisted_escalation_after_notification_error(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def fail_notification(*args: object) -> None:
+        raise RuntimeError("notification failed")
+
+    member = world.make_bot("retry-member")
+    with monkeypatch.context() as patch:
+        patch.setattr(approval_gate, "notify_members", fail_notification)
+        eid, first = world.post_hook("Bash", CURL)
+        try:
+            await _wait_owner_card(world, eid)
+            assert approval_gate.is_policy_owner_card(world.session_id, eid)
+            assert world.escalation(eid).status == PENDING_BOT
+        finally:
+            await _finish(first)
+
+    _, retry = world.post_hook("Bash", CURL, elicitation_id=eid)
+    try:
+        await poll_until_async(lambda: approval_gate.pending_approvals_for(world.session_id))
+        answered = await world.resolve(member, eid, "accept")
+        assert answered.ok, answered.text
+        assert _behavior(await asyncio.wait_for(retry, 20)) == "allow"
+    finally:
+        await _finish(retry)
+
+
 async def test_ac_aap_011_hook_retry_with_same_id_and_input_gets_the_verdict(
     world: World,
 ) -> None:
@@ -868,23 +927,33 @@ async def test_ac_aap_011_hook_retry_with_same_id_and_input_gets_the_verdict(
 async def test_ac_aap_005_r3_is_denied_in_a_session_without_workspace(world: World) -> None:
     """AC-AAP-005: R3 is denied and audited without roots; R2 still shows the owner card."""
     world.make_bot("no-roots-bot")
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
     session_id = world.new_session(with_workspace=False)
 
     denied = await world.hook("Bash", FORCE_PUSH, session_id=session_id)
     eid, card = world.post_hook("Bash", CURL, session_id=session_id)
     try:
-        deadline = time.monotonic() + 15
-        while eid not in await world.owner_pending_ids(session_id) and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
-        owner_cards = await world.owner_pending_ids(session_id)
+        await _wait_owner_card(world, eid, session_id)
+        assert approval_gate.is_policy_owner_card(session_id, eid)
+        rejected = await world.resolve(observer, eid, "accept", session_id=session_id)
+        assert rejected.code == "not_found"
+        assert (await world.resolve(None, eid, "decline", session_id=session_id)).ok
+        assert _behavior(await asyncio.wait_for(card, 20)) == "deny"
     finally:
         await _finish(card)
 
     assert _behavior(denied) == "deny"
     (row,) = world.audit(session_id=session_id)
     assert (row.risk_class, row.outcome, row.rule_id) == ("R3", "deny", "r3.force_push")
-    assert eid in owner_cards
     assert world.escalation(eid) is None
+
+    question_id, question = world.post_hook("AskUserQuestion", ASK_USER, session_id=session_id)
+    try:
+        await _wait_owner_card(world, question_id, session_id)
+        assert (await world.resolve(observer, question_id, "accept", session_id=session_id)).ok
+        assert _behavior(await asyncio.wait_for(question, 20)) == "allow"
+    finally:
+        await _finish(question)
 
 
 # ── AC-AAP-013: the gate fails to a card, never to allow ────────────

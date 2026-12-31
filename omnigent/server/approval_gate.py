@@ -58,6 +58,7 @@ _logger = logging.getLogger(__name__)
 
 #: Returned by :func:`gate_harness_elicitation` when the normal card path applies.
 NOT_GATED: Any = object()
+OWNER_CARD: Any = object()
 
 _PERMISSION_POLICY_SUFFIX = "_native_permission"
 _SETTINGS_TTL_SECONDS = 5.0
@@ -207,12 +208,11 @@ def store_for(conversation_store: Any | None) -> ApprovalStore | None:
         return found
 
 
-def is_permission_card(params: ElicitationRequestParams, tool_name: str | None) -> bool:
+def is_permission_card(params: ElicitationRequestParams) -> bool:
     """Whether the card is a harness tool-permission prompt the gate decides."""
     policy_name = getattr(params, "policy_name", None)
     return (
-        bool(tool_name)
-        and getattr(params, "phase", None) == "pre_tool_use"
+        getattr(params, "phase", None) == "pre_tool_use"
         and isinstance(policy_name, str)
         and policy_name.endswith(_PERMISSION_POLICY_SUFFIX)
     )
@@ -274,13 +274,12 @@ def evaluate(
     session_id: str,
     tool_name: str,
     tool_input: Mapping[str, Any] | None,
-) -> tuple[ApprovalPolicy, ApprovalDecision, str | None] | None:
+) -> tuple[ApprovalPolicy, ApprovalDecision | None, str | None] | None:
     """Decide one call for *session_id*.
 
-    :returns: ``None`` when the session is unknown, or records no workspace
-        and the call is not R3. Without a workspace there is no root to judge
-        "inside the workspace" against, so only R3 denial applies; R3 rules
-        that depend on the roots themselves are skipped.
+    :returns: ``None`` for an unknown session. A missing decision keeps the
+        policy available to distinguish questions from owner cards. Without
+        workspace roots only root-independent R3 denials apply.
     """
     context = _session_context(conversation_store, session_id)
     if context is None:
@@ -291,7 +290,7 @@ def evaluate(
         policy, _roots = _effective_policy(store, project_id, [])
         decision = decide(policy, tool_name, tool_input, [])
         if decision.outcome != "deny" or decision.rule_id in _ROOT_DEPENDENT_RULES:
-            return None
+            return policy, None, project_id
         return policy, decision, project_id
     policy, roots = _effective_policy(store, project_id, roots)
     return policy, decide(policy, tool_name, tool_input, roots), project_id
@@ -862,12 +861,13 @@ async def gate_harness_elicitation(
 ) -> Any:
     """Decide a harness permission card before it is published.
 
-    Fails to the normal card: an unexpected error returns :data:`NOT_GATED`,
+    An unexpected error returns :data:`OWNER_CARD`,
     never an approval. Request errors (an id owned by another session) still
     reach the hook as 400.
 
-    :returns: :data:`NOT_GATED` to publish the normal card; an
-        :class:`ElicitationResult` verdict; or ``None`` when the hook
+    :returns: :data:`NOT_GATED` for a normal card, :data:`OWNER_CARD` for a
+        permission fallback, an :class:`ElicitationResult` verdict, or
+        ``None`` when the hook
         disconnected while bots were deciding (a retry with the same id
         and the same call resumes the wait).
     """
@@ -886,12 +886,11 @@ async def gate_harness_elicitation(
         raise
     except Exception:
         _logger.exception("approval gate failed for %s; showing the normal card", elicitation_id)
-        # No decision to audit, but a failed evaluation still requires the owner.
-        _remember_owner_card(session_id, elicitation_id, None)
-        return NOT_GATED
-    if isinstance(result, _DecisionContext):
-        _remember_owner_card(session_id, elicitation_id, result)
-        return NOT_GATED
+        result = OWNER_CARD
+    if result is OWNER_CARD or isinstance(result, _DecisionContext):
+        context = result if isinstance(result, _DecisionContext) else None
+        _remember_owner_card(session_id, elicitation_id, context)
+        return OWNER_CARD
     if result is NOT_GATED:
         # A new passthrough question can reuse an abandoned permission prompt's id.
         _owner_cards.pop((_normal_id(session_id), elicitation_id), None)
@@ -909,7 +908,7 @@ async def _gate(
     conversation_store: Any | None,
     timeout_s: float,
 ) -> Any:
-    if not is_permission_card(params, tool_name) or tool_name is None:
+    if not is_permission_card(params) or not tool_name:
         return NOT_GATED
     if not approval_settings().enabled:
         return NOT_GATED
@@ -924,6 +923,8 @@ async def _gate(
                 raise _foreign_id()
             if existing.call_fingerprint == fingerprint:
                 # The same call again (a hook retry): resume or return its verdict.
+                if existing.status == PENDING_BOT:
+                    _owner_cards.pop((owner_session, elicitation_id), None)
                 return await _wait_for_bots(request, store, existing, timeout_s)
             if existing.status == PENDING_BOT:
                 await finalize(store, existing, status="cancel", decided_by="system:superseded")
@@ -937,10 +938,12 @@ async def _gate(
         evaluate, conversation_store, session_id, tool_name, tool_input
     )
     if evaluated is None:
-        return NOT_GATED
+        return OWNER_CARD
     policy, decision, project_id = evaluated
-    if not policy.enabled or policy.is_passthrough(tool_name):
+    if policy.is_passthrough(tool_name):
         return NOT_GATED
+    if decision is None or not policy.enabled:
+        return OWNER_CARD
     context = _DecisionContext(
         session_id=session_id, project_id=project_id, tool_name=tool_name, decision=decision
     )
@@ -1022,9 +1025,9 @@ async def _gate(
             decided_by=decided_by,
         )
         return context
-    if created:
-        # A retried hook can switch from an owner card to a bot escalation.
+    if escalation.status == PENDING_BOT:
         _owner_cards.pop((owner_session, elicitation_id), None)
+    if created:
         await asyncio.to_thread(
             _audit,
             store,

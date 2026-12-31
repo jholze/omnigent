@@ -754,7 +754,8 @@ async def _publish_and_wait_for_harness_elicitation(
         if reserved and elicitation_id not in _harness_elicitation_registry:
             _harness_elicitation_owners.pop(elicitation_id, None)
         raise
-    if gated is not approval_gate.NOT_GATED:
+    owner_only = gated is approval_gate.OWNER_CARD
+    if not owner_only and gated is not approval_gate.NOT_GATED:
         if reserved and elicitation_id not in _harness_elicitation_registry:
             _harness_elicitation_owners.pop(elicitation_id, None)
         return cast("ElicitationResult | None", gated)
@@ -773,6 +774,7 @@ async def _publish_and_wait_for_harness_elicitation(
         resolved_elsewhere=asyncio.Event(),
         request_fingerprint=request_fingerprint,
         effects=effects,
+        owner_only=owner_only,
     )
     # Before any registry write, so a refused call cannot touch another session's entries.
     _refuse_foreign_harness_elicitation(elicitation_id, session_id)
@@ -3482,6 +3484,37 @@ async def _resolve_native_delivery(
     return True
 
 
+def _agent_prompt_fingerprint(session_id: str, elicitation_id: str) -> str | None:
+    """Require a known session prompt before an agent can answer outside a bot escalation."""
+    from omnigent.server import approval_gate
+
+    pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    if pending is None:
+        return None
+    try:
+        params = ElicitationRequestParams.model_validate(pending[1].get("params"))
+    except ValidationError:
+        return None
+    if params.target_session_id not in (None, session_id):
+        return None
+    parked = _harness_parked_elicitations.get(elicitation_id)
+    fingerprint = _harness_elicitation_request_fingerprint(params)
+    if parked is None:
+        # A remote or disconnected permission hook cannot prove this is a passthrough.
+        if (
+            approval_gate.is_permission_card(params)
+            or elicitation_id in _harness_elicitation_registry
+        ):
+            return None
+    elif (
+        parked.session_id != session_id
+        or parked.owner_only
+        or parked.request_fingerprint != fingerprint
+    ):
+        return None
+    return fingerprint
+
+
 async def _resolve_elicitation(
     session_id: str,
     data: dict[str, Any],
@@ -3490,6 +3523,7 @@ async def _resolve_elicitation(
     decided_by: str | None = None,
     *,
     resolved_by: str | None = None,
+    agent_prompt_fingerprint: str | None = None,
     question_claim: str | None = None,
     question_ancestor_ids: tuple[str, ...] | None = None,
     conversation: Conversation | None = None,
@@ -3660,6 +3694,11 @@ async def _resolve_elicitation(
                         "This command approval changed. Refresh it before remembering a rule.",
                         code=ErrorCode.INVALID_INPUT,
                     )
+        # The decision write can race a replacement prompt or a hook disconnect.
+        if agent_prompt_fingerprint is not None and (
+            _agent_prompt_fingerprint(session_id, elicitation_id) != agent_prompt_fingerprint
+        ):
+            return "stale"
         if isinstance(elicitation_id, str) and await _resolve_native_delivery(
             session_id, elicitation_id, data, conversation_store, pending_event=question_event
         ):
@@ -3743,7 +3782,9 @@ async def _resolve_elicitation(
                 # tombstone with the question's params: a later, different
                 # question that reuses this id must not inherit the verdict.
                 gap_fingerprint = (
-                    answered_parked.request_fingerprint if answered_parked is not None else None
+                    answered_parked.request_fingerprint
+                    if answered_parked is not None
+                    else agent_prompt_fingerprint
                 )
                 pending_entry = (
                     (session_id, question_event)
