@@ -938,8 +938,8 @@ calls are as before, and `intent` is refused as an unknown argument.
 * The digest groups reports from sessions apart from `/mcp` reports about the same tool. A failed call that was stored with its `intent` is not counted again from the session history.
 
 This adds about 1,500 tokens to the tools of a session, and 1,700 for an agent that can start others.
-Runners notice that the feature went off within a minute, at the next turn, and that it went on when
-they reconnect. Native harnesses that read their tools only at startup, such as Pi, need a new terminal.
+Connected runners receive the current setting with each turn. The server skips automatic digest
+publication to a Space unless it can verify owner-only access. Native harnesses that read their tools only at startup, such as Pi, need a new terminal.
 
 ### Untrusted content
 

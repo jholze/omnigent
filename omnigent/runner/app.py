@@ -146,6 +146,7 @@ from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
     invalidate_server_features,
+    record_feedback_answer,
     server_agent_feedback_enabled,
     server_orchestrator_skills_enabled,
     server_workflows_enabled,
@@ -9888,6 +9889,7 @@ def create_runner_app(
                 HOST_CHROME_AGENT_TOOLS_TURN_KEY,
             )
 
+            record_feedback_answer(server_client, body.get("mcp_feedback"))
             await apply_host_chrome_answer(
                 server_client, body.get(HOST_CHROME_AGENT_TOOLS_TURN_KEY)
             )

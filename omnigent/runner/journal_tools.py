@@ -84,6 +84,7 @@ def invalidate_server_features(server_client: httpx.AsyncClient | None) -> None:
     if server_client is None:
         return
     # A read already in flight may predate the reconnect; the next ask sends its own.
+    _feedback_answers.pop(server_client, None)
     _server_info_reads.pop(server_client, None)
     _info_epochs[server_client] = _info_epochs.get(server_client, 0) + 1
     if cached := _server_features.get(server_client):
@@ -255,13 +256,20 @@ async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> b
     return await server_feature_enabled(server_client, "workflows")
 
 
-# How long an "on" is trusted before the next turn asks again, so turning it off is heard,
-# and how long a failed read is not repeated.
+# Turn answers take precedence over concurrent /v1/info reads and unrelated Chrome updates.
+_feedback_answers: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionary()
 _AGENT_FEEDBACK_RECHECK_S = 60.0
 
 
+def record_feedback_answer(server_client: httpx.AsyncClient | None, answer: object) -> None:
+    if server_client is not None and isinstance(answer, bool):
+        _feedback_answers[server_client] = answer
+
+
 async def server_agent_feedback_enabled(server_client: httpx.AsyncClient | None) -> bool:
-    """Whether the server collects agent feedback; see :func:`server_features_all_on`."""
+    """Use the latest turn stamp, falling back to server info for older servers."""
+    if server_client is not None and server_client in _feedback_answers:
+        return _feedback_answers[server_client]
     return await server_features_all_on(
         server_client,
         ("mcp_feedback",),

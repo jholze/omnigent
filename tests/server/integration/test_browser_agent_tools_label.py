@@ -94,7 +94,9 @@ async def test_each_turn_carries_the_servers_live_host_chrome_answer(
             forwarded.append(json.loads(request.content))
         return httpx.Response(202, json={"queued": True})
 
-    both = frozenset({Feature.CHROME_BROWSER, Feature.CHROME_BROWSER_AGENT_TOOLS})
+    enabled_together = frozenset(
+        {Feature.CHROME_BROWSER, Feature.CHROME_BROWSER_AGENT_TOOLS, Feature.MCP_FEEDBACK}
+    )
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_handler), base_url="http://runner"
     ) as fake_runner:
@@ -103,7 +105,7 @@ async def test_each_turn_carries_the_servers_live_host_chrome_answer(
         created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
         assert created.status_code == 201, created.text
         session_id = created.json()["id"]
-        for enabled in (frozenset(), both, frozenset({Feature.CHROME_BROWSER})):
+        for enabled in (frozenset(), enabled_together, frozenset({Feature.CHROME_BROWSER})):
             # A live provider changing its answer between turns.
             app.state.feature_flags = FeatureFlags(enabled_features=enabled)
             resp = await client.post(
@@ -116,6 +118,7 @@ async def test_each_turn_carries_the_servers_live_host_chrome_answer(
             assert resp.status_code == 202, resp.text
 
     turns = [body for body in forwarded if body.get("type") == "message"]
+    assert [turn["mcp_feedback"] for turn in turns] == [False, True, False]
     assert [turn["chrome_browser_agent_tools"] for turn in turns] == [False, True, False]
 
 

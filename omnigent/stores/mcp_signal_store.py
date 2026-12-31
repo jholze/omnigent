@@ -82,6 +82,24 @@ class McpSignalStore:
 
         return run_write_transaction(self._session, "record_mcp_signal", _write)
 
+    def feedback_recorded(self, signal_id: str) -> bool:
+        """Look up a session operation before charging the daily quota again."""
+        with self._session("lookup_feedback_operation") as session:
+            return (
+                session.get(
+                    SqlMcpToolSignal, {"workspace_id": current_workspace_id(), "id": signal_id}
+                )
+                is not None
+            )
+
+    def record_feedback_once(self, signal: McpSignal) -> str:
+        try:
+            return self.record(signal)
+        except IntegrityError:
+            if signal.id and self.feedback_recorded(signal.id):
+                return signal.id
+            raise
+
     def count_feedback_since(
         self, principal_kind: str, owner_key: str, account_id: str | None, since: int
     ) -> int:

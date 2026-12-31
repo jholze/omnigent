@@ -10377,3 +10377,35 @@ async def test_parent_answer_reaches_sdk_question_hook(
         finally:
             request.cancel()
             await asyncio.gather(request, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_feedback_schema_changes_rebuild_sdk_client() -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.runner.tool_dispatch import shape_feedback_tool_schemas
+
+    fake_sdk = _make_recovery_fake_sdk()
+    fake_sdk.tool = _SDKTools.tool
+    fake_sdk.create_sdk_mcp_server = _SDKTools.create_sdk_mcp_server
+    executor = ClaudeSDKExecutor()
+    messages = []
+    schemas = [
+        {"name": name, "parameters": {"type": "object", "properties": {}}}
+        for name in ("sys_session_list", "sys_send_feedback")
+    ]
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        for index, (enabled, count) in enumerate([(False, 1), (True, 2), (True, 2), (False, 3)]):
+            messages.append(
+                {"role": "user", "content": f"question {index}", "session_id": "feedback"}
+            )
+            tools = shape_feedback_tool_schemas(schemas, enabled=enabled)
+            events = [event async for event in executor.run_turn(messages, tools, "")]
+            assert not [event for event in events if isinstance(event, ExecutorError)]
+            assert len(fake_sdk.created_clients) == count
+            advertised = {
+                tool.name: tool.parameters
+                for tool in fake_sdk.created_clients[-1].options.mcp_servers["omnigent"]["tools"]
+            }
+            assert ("sys_send_feedback" in advertised) is enabled
+            assert ("intent" in advertised["sys_session_list"]["properties"]) is enabled
+            messages.append({"role": "assistant", "content": "done"})

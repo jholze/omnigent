@@ -1358,6 +1358,7 @@ class _ClaudeClientState:
     transcript: ClaudeCompactionTranscript = field(default_factory=ClaudeCompactionTranscript)
     # Host-reported account state of each Claude MCP server when last checked.
     mcp_auth: dict[str, str] = field(default_factory=dict)
+    feedback_tools: frozenset[str] = frozenset()
     # A status or reconnect request from the /mcp panel timed out, so the CLI may
     # still be busy with it and would hold the next prompt.
     mcp_control_timed_out: bool = False
@@ -4696,6 +4697,16 @@ class ClaudeSDKExecutor(Executor):
             yield TurnComplete(response=None)
             return
 
+        feedback_tools = frozenset(
+            name
+            for tool in tools
+            if isinstance((name := tool.get("name")), str)
+            and name.startswith("sys_")
+            and (
+                name == "sys_send_feedback"
+                or "intent" in ((tool.get("parameters") or {}).get("properties") or {})
+            )
+        )
         state = self._clients.get(session_key)
         if state is not None and prompt == "/compact" and state.mcp_control_timed_out:
             # The busy CLI would hold the command, and a new one has nothing to compact.
@@ -4705,7 +4716,11 @@ class ClaudeSDKExecutor(Executor):
             # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
             # holds the prompt. Rebuild with history for conversational turns, but let
             # /compact operate on the existing client's context.
-            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
+            rebuild = (
+                state.effort != reasoning_effort
+                or state.mcp_control_timed_out
+                or state.feedback_tools != feedback_tools
+            )
             if not rebuild:
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
@@ -5078,6 +5093,8 @@ class ClaudeSDKExecutor(Executor):
         except BaseException:
             await asyncio.to_thread(_release_client_cli, mcp_relay, cli_launcher)
             raise
+        if not resume_session:
+            client_state.feedback_tools = feedback_tools
         client = client_state.client
         runtime_connection = client_state.runtime_connection
         if mcp_relay is not None or cli_launcher is not None:

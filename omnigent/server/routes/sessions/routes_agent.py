@@ -904,6 +904,7 @@ def register_agent_routes(
             return response
 
         if method == "tools/call":
+            from omnigent.runner.mcp_execution_registry import MCP_OPERATION_ID_PARAM
             from omnigent.server.mcp_feedback import feedback_enabled
             from omnigent.server.mcp_identity import mcp_policy_actor
             from omnigent.server.session_tool_feedback import (
@@ -925,6 +926,7 @@ def register_agent_routes(
                 return _mcp_error_response(
                     rpc_id, -32000, "Agent feedback is disabled on this server"
                 )
+            disabled = None
             if (
                 isinstance(tool_name, str)
                 and tool_name in {tool.name() for tool in JOURNAL_TOOLS}
@@ -932,35 +934,53 @@ def register_agent_routes(
                     Feature.WORKFLOWS
                 )
             ):
-                return _mcp_error_response(rpc_id, -32601, "Workflows are disabled on this server")
+                disabled = _mcp_error_response(
+                    rpc_id, -32601, "Workflows are disabled on this server"
+                )
             if isinstance(tool_name, str) and tool_name in SPACE_TOOL_NAMES:
                 spaces_available = getattr(request.app.state, "spaces_available", None)
                 if spaces_available is None or not spaces_available():
-                    return _mcp_error_response(
+                    disabled = _mcp_error_response(
                         rpc_id, -32601, "Spaces are disabled on this server"
                     )
 
+            if disabled is not None and not (feedback_on and intent is not None):
+                return disabled
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
             feedback = (
-                SessionFeedback(request.app.state, conv, conversation_store, permission_store)
+                SessionFeedback(
+                    request.app.state,
+                    conv,
+                    conversation_store,
+                    permission_store,
+                    params.get(MCP_OPERATION_ID_PARAM),
+                )
                 if feedback_on and conv is not None
                 else None
             )
-            response = await _handle_mcp_tools_call(
-                rpc_id,
-                session_id,
-                params,
-                conversation_store,
-                agent_store,
-                runner_router,
-                actor=actor,
-                credential_user=user_id,
-                request=request,
-                execute_tool=feedback.send if feedback is not None and sends_feedback else None,
-                ancestry=ancestry,
-                authorized_caller=user_id,
-                required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
+            response = (
+                disabled
+                if disabled is not None
+                else await _handle_mcp_tools_call(
+                    rpc_id,
+                    session_id,
+                    params,
+                    conversation_store,
+                    agent_store,
+                    runner_router,
+                    actor=actor,
+                    credential_user=user_id,
+                    request=request,
+                    execute_tool=feedback.send
+                    if feedback is not None and sends_feedback
+                    else None,
+                    ancestry=ancestry,
+                    authorized_caller=user_id,
+                    required_policies=pi_ask_path_required_policies(params["name"])
+                    if pi_ask
+                    else (),
+                )
             )
             if feedback is not None and intent is not None:
                 await feedback.record_failure(params, intent, response)

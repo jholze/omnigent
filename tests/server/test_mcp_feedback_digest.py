@@ -410,10 +410,17 @@ def test_mine_sys_tool_errors_reads_error_outputs_of_owned_sessions() -> None:
     assert build_digest(mined, now=5_000, days=7)["groups"][0]["rule"] == "buffered_send"
 
 
-def test_a_failure_recorded_with_its_intent_is_counted_once(db_uri: str) -> None:
+@pytest.mark.parametrize(
+    "age,with_intent,expected", [(-1, True, 2), (300, True, 3), (0, False, 3)]
+)
+def test_a_failure_recorded_with_its_intent_is_counted_once(
+    db_uri: str, age: int, with_intent: bool, expected: int
+) -> None:
     """A stored failure replaces its mined twin; the others of that kind still count."""
     now = int(time.time())
     arguments = {"title": "x", "intent": "rename 'x' now"}
+    if not with_intent:
+        arguments.pop("intent")
     names = ("c1", "c2")
     conversations = _FakeConversations(
         conversations=[SimpleNamespace(id="s-1", updated_at=now, agent_id="a-1")],
@@ -439,7 +446,7 @@ def test_a_failure_recorded_with_its_intent_is_counted_once(db_uri: str) -> None
             owner_key=_OWNER,
             session_id="s-1",
             agent_id="a-1",
-            created_at=now + 1,
+            created_at=now - age,
             intent="name it after the ticket",
         )
     )
@@ -447,8 +454,12 @@ def test_a_failure_recorded_with_its_intent_is_counted_once(db_uri: str) -> None
     digest = owner_digest(store, conversations, _OWNER, days=7, now=now + 1)
 
     (group,) = digest["groups"]
-    assert (group["count"], group["source"], group["agents"]) == (2, "sys_tool", ["a-1"])
-    assert group["samples"][0]["intent"] == "name it after the ticket"
+    assert (group["count"], group["source"], group["agents"]) == (expected, "sys_tool", ["a-1"])
+    assert group["last_seen"] == max(now, now - age)
+    if age <= 0:
+        assert any(
+            sample.get("intent") == "name it after the ticket" for sample in group["samples"]
+        )
     assert "call_error · in session" in digest_markdown(digest)
     assert "call_error · in session" in digest_html(digest)
 
@@ -854,3 +865,21 @@ def test_a_failed_space_is_retried_even_when_the_inbox_worked(
     assert deliver_due_digests(store, conversations, targets, now=2_000) == []
     assert deliver_due_digests(store, conversations, targets, now=5_600) == [_OWNER]
     assert attempts == [2_000, 5_600]
+
+
+def test_digest_masks_arguments_in_error_and_intent() -> None:
+    title = "Example project"
+    signal = sys_error_signal(
+        tool="sys_session_rename",
+        error=f"taken: {title}",
+        argument_values=iter([title]),
+        owner_key=_OWNER,
+        session_id="s-1",
+        agent_id=None,
+        created_at=1000,
+        intent=f"Rename to {title}",
+    )
+    digest = build_digest([signal], now=1001, days=7)
+    assert title not in json.dumps(digest["groups"][0]["samples"])
+    assert title not in digest_html(digest)
+    assert signal.intent == "Rename to <value>"

@@ -221,7 +221,7 @@ from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.ci_runs import ci_runs_for
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, feedback_turn_flag
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
@@ -9456,6 +9456,7 @@ def _build_native_terminal_message_event(
 
     # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
     event.update(host_chrome_turn_flag())
+    event.update(feedback_turn_flag())
     event.update(child_questions_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
@@ -10584,6 +10585,7 @@ async def _forward_event_to_runner(
         **browser_agent_tools_turn_flag(conv.labels),
         # So a runner hears host Chrome turned on without asking the server.
         **host_chrome_turn_flag(),
+        **feedback_turn_flag(),
         **child_questions_turn_flag(),
     }
     runner_body[FACTORY_ROLE_AUTOMATION_KEY] = body.data.get(FACTORY_ROLE_AUTOMATION_KEY) is True

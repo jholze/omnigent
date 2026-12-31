@@ -26,6 +26,7 @@ from omnigent.server.mcp_feedback import (
     feedback_enabled,
     send_feedback,
     sys_tool_name,
+    without_mcp_prefix,
     write_throttle,
 )
 from omnigent.server.mcp_feedback_digest import (
@@ -47,7 +48,7 @@ _MAX_ERROR_BODY_BYTES = 64 * 1024
 
 def is_feedback_tool(name: Any) -> bool:
     """Whether *name* is ``sys_send_feedback``, bare or with a harness's MCP prefix."""
-    return sys_tool_name(name) == SysSendFeedbackTool.name()
+    return isinstance(name, str) and without_mcp_prefix(name) == SysSendFeedbackTool.name()
 
 
 def take_intent(params: dict[str, Any]) -> tuple[dict[str, Any], Any]:
@@ -85,7 +86,9 @@ class SessionFeedback:
         conversation: Conversation,
         conversation_store: ConversationStore,
         permission_store: PermissionStore | None,
+        operation_id: str | None = None,
     ) -> None:
+        self._operation_id = operation_id
         self._app_state = app_state
         self._conversation = conversation
         self._conversation_store = conversation_store
@@ -124,6 +127,7 @@ class SessionFeedback:
                 arguments,
                 known_tools=builtin_tool_names(),
                 source=SOURCE_SYS_TOOL,
+                operation_id=self._operation_id,
                 session_id=self._conversation.id,
             )
         except ToolFailure as exc:
@@ -176,9 +180,10 @@ def _failure(message: str) -> dict[str, Any]:
 
 def _response_error(response: Response) -> str | None:
     """The error an in-session agent gets from a proxy *response*, or ``None``."""
-    if len(response.body) > _MAX_ERROR_BODY_BYTES:
+    body = getattr(response, "body", None)
+    if body is None or len(body) > _MAX_ERROR_BODY_BYTES:
         return None
-    payload = json.loads(bytes(response.body))
+    payload = json.loads(bytes(body))
     error = payload.get("error")
     if isinstance(error, dict):
         # The runner reattaches and asks again, so the call has not failed yet.

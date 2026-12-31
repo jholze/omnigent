@@ -50,14 +50,14 @@ class _Session:
             self.executed.append(body["params"])
         return httpx.Response(200, json=self.answer)
 
-    async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    async def call(self, name: str, arguments: dict[str, Any], **params: Any) -> dict[str, Any]:
         response = await self.client.post(
             f"/v1/sessions/{self.snapshot['id']}/mcp",
             json={
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": name, "arguments": arguments},
+                "params": {"name": name, "arguments": arguments, **params},
             },
         )
         assert response.status_code == 200, response.text
@@ -222,3 +222,29 @@ async def test_with_the_feature_off_nothing_is_stored(session: _Session) -> None
     assert "disabled" in refused["error"]["message"]
     assert [call["arguments"] for call in session.executed] == [{"title": "x"}]
     assert session.rows() == []
+
+
+async def test_report_retry_at_limit_returns_same_receipt(
+    session: _Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_feedback, "FEEDBACK_PER_DAY", 1)
+    first = await session.call("sys_send_feedback", _REPORT, _omnigent_operation_id="op1")
+    retry = await session.call("sys_send_feedback", _REPORT, _omnigent_operation_id="op1")
+    assert _output(first) == _output(retry)
+    assert len(session.rows()) == 1
+
+
+@pytest.mark.parametrize("session", ["mcp_feedback,-workflows,-spaces"], indirect=True)
+@pytest.mark.parametrize("name", ["sys_space_list", "sys_journal_read"])
+async def test_disabled_tool_records_failure(session: _Session, name: str) -> None:
+    response = await session.call(name, {"intent": "inspect work"})
+    assert response["error"]["code"] == -32601
+    assert [row.intent for row in session.rows()] == ["inspect work"]
+
+
+async def test_streamed_success_has_no_error() -> None:
+    from fastapi.responses import StreamingResponse
+
+    from omnigent.server.session_tool_feedback import _response_error
+
+    assert _response_error(StreamingResponse(iter([b"data"]))) is None

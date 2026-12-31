@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-import time
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -457,20 +456,33 @@ async def test_ac2_a_huge_refused_intent_does_not_block_the_server(
 ) -> None:
     """The refused call is still recorded, and its text may not cost quadratic time."""
     ensure_live_user(db_uri, JENS)
-    # Count both intent and error scrubbing, excluding unrelated threads and request setup.
-    scrub = mcp_feedback.scrub_text
-    cpu_seconds: list[float] = []
+    from omnigent.server import mcp_feedback_scrub
 
-    def timed_scrub(*args: Any, **kwargs: Any) -> str | None:
-        started = time.thread_time()
-        try:
-            return scrub(*args, **kwargs)
-        finally:
-            cpu_seconds.append(time.thread_time() - started)
+    lengths: list[int] = []
+    normalize = mcp_feedback_scrub._storable
 
-    monkeypatch.setattr(mcp_feedback, "scrub_text", timed_scrub)
-    called = await tools_call(feedback_client, "health", {"intent": "a." * 200_000}, user=JENS)
-    assert cpu_seconds and sum(cpu_seconds) < 5
+    def checked_normalize(text: str) -> str:
+        lengths.append(len(text))
+        return normalize(text)
+
+    monkeypatch.setattr(mcp_feedback_scrub, "_storable", checked_normalize)
+    huge = "a." * 200_000
+    mcp_feedback_scrub.scrub_text(huge, 200)
+    assert lengths == [mcp_feedback_scrub.SCRUB_INPUT_MAX_CHARS]
+    lengths.clear()
+    request = asyncio.create_task(
+        tools_call(feedback_client, "health", {"intent": huge}, user=JENS)
+    )
+    loop = asyncio.get_running_loop()
+    gaps = []
+    while not request.done():
+        start = loop.time()
+        await asyncio.sleep(0.01)
+        gaps.append(loop.time() - start)
+    called = await request
+    # Bound individual stalls, independent of how long asynchronous database work takes.
+    assert max(gaps) < 1
+    assert lengths and max(lengths) <= mcp_feedback_scrub.SCRUB_INPUT_MAX_CHARS
     assert "intent must be a string" in json.dumps(tool_result(called))
     (row,) = _rows(db_uri)
     assert (row.kind, row.error_code) == (KIND_CALL_ERROR, "invalid_arguments")

@@ -113,11 +113,11 @@ def sys_tool_name(name: Any) -> str | None:
 
     if not isinstance(name, str):
         return None
-    bare = _without_mcp_prefix(name)
+    bare = without_mcp_prefix(name)
     return bare if bare in builtin_sys_tool_names() else None
 
 
-def _without_mcp_prefix(name: str) -> str:
+def without_mcp_prefix(name: str) -> str:
     for prefix in _MCP_TOOL_PREFIXES:
         if name.startswith(prefix):
             return name.removeprefix(prefix)
@@ -438,6 +438,7 @@ async def send_feedback(
     now: int | None = None,
     source: str = SOURCE_MCP_HTTP,
     session_id: str | None = None,
+    operation_id: str | None = None,
 ) -> dict[str, Any]:
     """Store one ``feedback`` row and return ``{id, recorded}``.
 
@@ -454,7 +455,7 @@ async def send_feedback(
     """
     from omnigent.server.mcp_endpoint import ToolFailure
 
-    raw_tool = _without_mcp_prefix(_required_text(args, "tool").strip())
+    raw_tool = without_mcp_prefix(_required_text(args, "tool").strip())
     if raw_tool in known_tools:
         tool = raw_tool
     else:
@@ -471,6 +472,15 @@ async def send_feedback(
         )
     store: McpSignalStore = app_state.mcp_signal_store
     stamp = int(time.time()) if now is None else now
+    signal_id = ""
+    if operation_id and session_id:
+        import uuid
+
+        signal_id = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"omnigent:feedback:{session_id}:{operation_id}"
+        ).hex
+        if await asyncio.to_thread(store.feedback_recorded, signal_id):
+            return {"id": signal_id, "recorded": True}
     sent_today = await asyncio.to_thread(
         store.count_feedback_since,
         caller.principal_kind,
@@ -486,6 +496,7 @@ async def send_feedback(
             retry_after_seconds=3600,
         )
     signal = McpSignal(
+        id=signal_id,
         kind=KIND_FEEDBACK,
         source=source,
         tool=tool,
@@ -503,7 +514,9 @@ async def send_feedback(
         suggestion=scrub_text(suggestion, FEEDBACK_TEXT_MAX_CHARS),
         session_id=session_id or (_session_arg(args) if session_readable else None),
     )
-    signal_id = await asyncio.to_thread(store.record, signal)
+    signal_id = await asyncio.to_thread(
+        store.record_feedback_once if signal_id else store.record, signal
+    )
     return {"id": signal_id, "recorded": True}
 
 

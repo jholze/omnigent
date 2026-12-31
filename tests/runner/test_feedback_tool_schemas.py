@@ -13,7 +13,8 @@ import pytest
 
 from omnigent.runner import tool_dispatch
 from omnigent.runner.journal_tools import (
-    invalidate_server_features,
+    record_feedback_answer,
+    record_server_features,
     server_agent_feedback_enabled,
 )
 from omnigent.runner.tool_dispatch import (
@@ -143,7 +144,16 @@ async def test_the_flag_is_read_from_the_server_and_an_older_one_counts_as_off()
         transport=httpx.MockTransport(info), base_url="http://server"
     ) as client:
         assert await server_agent_feedback_enabled(client) is False
-        features["mcp_feedback"] = True
-        invalidate_server_features(client)
-        assert await server_agent_feedback_enabled(client) is True
+        from unittest.mock import patch
+
+        from omnigent.server import feature_flags
+
+        for enabled in (True, False):
+            flags = feature_flags.resolve_feature_flags(
+                {"OMNIGENT_FEATURES": "mcp_feedback" if enabled else "-mcp_feedback"}
+            )
+            with patch.object(feature_flags, "_serving_feature_flags", lambda flags=flags: flags):
+                record_feedback_answer(client, feature_flags.feedback_turn_flag()["mcp_feedback"])
+            record_server_features(client, {"chrome_browser": True})
+            assert await server_agent_feedback_enabled(client) is enabled
     assert await server_agent_feedback_enabled(None) is False

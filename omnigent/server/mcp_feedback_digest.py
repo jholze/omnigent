@@ -256,18 +256,16 @@ def build_digest(
     }
 
 
-def _call_arguments(data: Any) -> list[Any]:
-    """The call's argument values, so the error text cannot echo them; ``[]`` if unparsable.
-
-    ``intent`` never reached the tool, so its error cannot echo it.
-    """
+def _call_arguments(data: Any) -> tuple[list[Any], bool]:
+    """Return argument values and whether an intent could have been recorded."""
     try:
         parsed = json.loads(getattr(data, "arguments", "") or "{}")
     except (TypeError, ValueError):
-        return []
+        return [], False
     if not isinstance(parsed, dict):
-        return []
-    return [value for key, value in parsed.items() if key != INTENT_ARG]
+        return [], False
+    has_intent = isinstance(parsed.pop(INTENT_ARG, None), str)
+    return list(parsed.values()), has_intent
 
 
 def tool_error_text(output: Any) -> str | None:
@@ -322,12 +320,13 @@ def sys_error_signal(
     """
     from omnigent.runner.tool_dispatch import builtin_sys_tool_names
 
-    template = scrub_text(
-        error,
-        TEMPLATE_MAX_CHARS,
-        argument_values=argument_values,
-        known_names=builtin_sys_tool_names(),
-    )
+    values = tuple(argument_values)
+    names = builtin_sys_tool_names()
+
+    def scrub(text: str | None, limit: int) -> str | None:
+        return scrub_text(text, limit, argument_values=values, known_names=names)
+
+    template = scrub(error, TEMPLATE_MAX_CHARS)
     return McpSignal(
         kind=KIND_CALL_ERROR,
         source=SOURCE_SYS_TOOL,
@@ -339,16 +338,23 @@ def sys_error_signal(
         created_at=created_at,
         error_code="sys_error",
         error_template=template,
-        intent=scrub_text(intent, INTENT_MAX_CHARS),
+        intent=scrub(intent, INTENT_MAX_CHARS),
         session_id=session_id,
     )
 
 
-def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) -> list[McpSignal]:
+def mine_sys_tool_errors(
+    conversation_store: Any, owner_key: str, since: int, *, stored: Iterable[McpSignal] = ()
+) -> list[McpSignal]:
     """``call_error`` signals for ``sys_*`` tool outputs of ``{"error": ...}`` in the
     owner's sessions updated at or after *since*. Reads at most
     :data:`SESSIONS_MINED` sessions and :data:`ITEMS_PER_SESSION` items of each type.
     """
+    recorded = Counter(
+        (signal.session_id, signal.fingerprint, signal.created_at)
+        for signal in stored
+        if signal.source == SOURCE_SYS_TOOL and signal.kind == KIND_CALL_ERROR
+    )
     page = conversation_store.list_conversations(
         limit=SESSIONS_MINED, kind=None, owned_by=owner_key, sort_by="updated_at"
     )
@@ -374,36 +380,28 @@ def mine_sys_tool_errors(conversation_store: Any, owner_key: str, since: int) ->
             error = tool_error_text(getattr(item.data, "output", "")) if call else None
             if call is None or error is None or item.created_at < since:
                 continue
-            tool, arguments = call
-            signals.append(
-                sys_error_signal(
-                    tool=tool,
-                    error=error,
-                    argument_values=arguments,
-                    owner_key=owner_key,
-                    session_id=conversation.id,
-                    agent_id=getattr(conversation, "agent_id", None),
-                    created_at=item.created_at,
-                )
+            tool, (arguments, has_intent) = call
+            signal = sys_error_signal(
+                tool=tool,
+                error=error,
+                argument_values=arguments,
+                owner_key=owner_key,
+                session_id=conversation.id,
+                agent_id=getattr(conversation, "agent_id", None),
+                created_at=item.created_at,
             )
+            # Output timestamps and the proxy write can straddle a second boundary.
+            if has_intent:
+                for offset in (0, -1, 1):
+                    key = (signal.session_id, signal.fingerprint, signal.created_at + offset)
+                    if recorded[key]:
+                        recorded[key] -= 1
+                        break
+                else:
+                    signals.append(signal)
+            else:
+                signals.append(signal)
     return signals
-
-
-def _without_recorded(mined: Iterable[McpSignal], stored: Iterable[McpSignal]) -> list[McpSignal]:
-    """*mined* without the failures already in *stored*, which has those with an ``intent``."""
-    recorded = Counter(
-        (signal.session_id, signal.fingerprint)
-        for signal in stored
-        if signal.source == SOURCE_SYS_TOOL and signal.kind == KIND_CALL_ERROR
-    )
-    rest = []
-    for signal in mined:
-        key = (signal.session_id, signal.fingerprint)
-        if recorded[key] > 0:
-            recorded[key] -= 1
-        else:
-            rest.append(signal)
-    return rest
 
 
 def owner_digest(
@@ -425,8 +423,8 @@ def owner_digest(
     signals = store.list_since(owner_key, since, account_id=account_id)
     if conversation_store is not None and account_id is None:
         try:
-            mined = mine_sys_tool_errors(conversation_store, owner_key, since)
-            signals.extend(_without_recorded(mined, signals))
+            mined = mine_sys_tool_errors(conversation_store, owner_key, since, stored=signals)
+            signals.extend(mined)
         except Exception:  # mining is best effort; stored signals still count
             _logger.warning("mcp feedback: mining sys_* errors failed", exc_info=True)
     return build_digest(signals, now=stamp, days=days)
@@ -548,11 +546,16 @@ def _deliver_space(
             break
     if space_id is None:
         space_id = service.create(SPACE_NAME)["id"]
+    space = service.get(space_id)
+    if space.get("share_mode") != "space" or not targets.space_access.is_private(space_id):
+        return None
     revision = service.create_revision(space_id, {"html": digest_html(digest), "sdk_version": 1})
     publish: dict[str, Any] = {"revision_id": revision["id"]}
-    version = service.get(space_id).get("version")
+    version = space.get("version")
     if version is not None:
         publish["if_version"] = version
+    if not targets.space_access.is_private(space_id):
+        return None
     service.publish(space_id, publish)
     return True
 

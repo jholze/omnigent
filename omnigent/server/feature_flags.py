@@ -1185,6 +1185,13 @@ def _serving_feature_enabled(feature: Feature) -> bool:
         return False
 
 
+def feedback_turn_flag() -> dict[str, bool]:
+    """Stamp both states so a connected runner sees opt-in and withdrawal."""
+    if _serving_feature_flags is None:
+        return {}
+    return {Feature.MCP_FEEDBACK.value: _serving_feature_enabled(Feature.MCP_FEEDBACK)}
+
+
 def child_questions_to_parent_stamp() -> bool | None:
     """The server's live child-question answer; absent outside a serving process."""
     if _serving_feature_flags is None:
