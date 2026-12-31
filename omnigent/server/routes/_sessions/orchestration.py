@@ -12674,7 +12674,11 @@ def set_relay_input_terminal_hook(hook: Callable[..., Awaitable[None]] | None) -
 
 
 async def _host_row_offline(
-    host_store: HostStore | None, host_id: str, *, updated_since: float | None = None
+    host_store: HostStore | None,
+    host_id: str,
+    *,
+    updated_since: float | None = None,
+    hold_remote: bool = False,
 ) -> bool | None:
     """
     Report whether a user-run host's row shows it offline on every replica.
@@ -12682,6 +12686,7 @@ async def _host_row_offline(
     :param host_store: Persistent host registrations, or ``None`` without hosts.
     :param host_id: The host to check.
     :param updated_since: Optional oldest host observation eligible for recovery.
+    :param hold_remote: Also defer to the replica with the live host tunnel.
     :returns: ``True`` for a stale non-sandbox host within the optional window;
         ``False`` when live, managed, missing or too old; ``None`` when unreadable.
     """
@@ -12692,6 +12697,8 @@ async def _host_row_offline(
     except Exception:  # noqa: BLE001 — an unreadable row proves nothing
         _logger.warning("Host lookup failed for host=%s", host_id, exc_info=True)
         return None
+    if hold_remote and host is not None and host_is_live(host):
+        return True
     return (
         host is not None
         and host.sandbox_provider is None
@@ -12726,7 +12733,7 @@ async def _settle_orphaned_running_rows(
     host_registry: HostRegistry | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     request: Request | None = None,
-) -> set[str]:
+) -> dict[str, tuple[str, str]]:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
 
@@ -12742,10 +12749,10 @@ async def _settle_orphaned_running_rows(
     :param may_settle: Whether the caller may settle a row, e.g. owners only.
     :param host_registry: Hosts connected here; one that just returned gives its
         runner the usual lease to reconnect before the turn counts as lost.
-    :returns: Hosts whose sessions stay running because they may still resume them.
+    :returns: Held session IDs mapped to their original runner and routing host.
     """
     if liveness_lookup is None or _startup_reconnect_leases:
-        return set()
+        return {}
     suspects = [
         conv
         for conv in convs
@@ -12768,8 +12775,8 @@ async def _settle_orphaned_running_rows(
                 changeable.append(conv)
         suspects = changeable
     if not suspects:
-        return set()
-    held: set[str] = set()
+        return {}
+    held: dict[str, tuple[str, str]] = {}
     liveness = await asyncio.to_thread(liveness_lookup, [conv.id for conv in suspects])
     offline_hosts: dict[str, bool | None] = {}
     now = int(time.time())
@@ -12781,7 +12788,7 @@ async def _settle_orphaned_running_rows(
         result = liveness.get(conv.id)
         # False means no replica has a tunnel and the heartbeat expired, so
         # reconnecting runners within grace survive.
-        if result is None or result.runner_online:
+        if result is None or result.runner_online or conv.runner_id is None:
             continue
         # A hostless sub-agent shares its parent's runner, so the hold is the tunnel host's.
         host_id = conv.host_id or await asyncio.to_thread(
@@ -12790,17 +12797,33 @@ async def _settle_orphaned_running_rows(
         connection = host_registry.get(host_id) if host_registry is not None and host_id else None
         if host_id is not None and connection is not None:
             if now - connection.connected_at < RUNNER_DISCONNECT_GRACE_S:
-                held.add(host_id)
+                held[conv.id] = (conv.runner_id, host_id)
                 continue
-        elif host_id is not None and result.host_online is not True:
+        elif host_id is not None and result.host_online is True:
+            # Only the tunnel owner knows when this host reconnected.
+            if host_registry is not None:
+                held[conv.id] = (conv.runner_id, host_id)
+                continue
+        elif host_id is not None:
             # A sleeping host can resume its runner; a read must not end that
             # bounded wait on another replica.
             if host_id not in offline_hosts:
                 offline_hosts[host_id] = await _host_row_offline(
-                    host_store, host_id, updated_since=hold_stale_before
+                    host_store,
+                    host_id,
+                    updated_since=hold_stale_before,
+                    hold_remote=host_registry is not None,
                 )
             if offline_hosts[host_id] is not False:
-                held.add(host_id)
+                held[conv.id] = (conv.runner_id, host_id)
+                continue
+        if (
+            conv.host_id
+            and host_session_recoverer is not None
+            and await asyncio.to_thread(host_session_recoverer.enabled, conv.host_id)
+        ):
+            recovery = await asyncio.to_thread(conversation_store.get_session_recovery, conv.id)
+            if _host_recovery_owns_turn(recovery, conv):
                 continue
         settled = await asyncio.to_thread(
             reconcile_orphaned_running_status,

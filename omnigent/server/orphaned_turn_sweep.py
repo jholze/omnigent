@@ -98,20 +98,24 @@ async def sweep_orphaned_turns(
             return
     # The hold is measured from the host's last update, which precedes this start.
     deadline = time.monotonic() + HOST_OFFLINE_HOLD_S + 2 * SWEEP_GRACE_S
+    stale_before = int(time.time()) - RUNNER_LIVENESS_TTL_S
+    after_id = None
+    page_size = 1000
+    held: dict[str, tuple[str, str]] = {}
+    retry_ids: list[str] | None = None
     while active():
         final_pass = time.monotonic() >= deadline
         try:
-            held_hosts: set[str] = set()
-            stale_before = int(time.time()) - RUNNER_LIVENESS_TTL_S
-            after_id = None
-            page_size = 1000
             while active():
-                session_ids = await asyncio.to_thread(
-                    conversation_store.list_orphaned_session_ids,
-                    stale_before,
-                    after_id=after_id,
-                    limit=page_size,
-                )
+                if retry_ids is None:
+                    session_ids = await asyncio.to_thread(
+                        conversation_store.list_orphaned_session_ids,
+                        stale_before,
+                        after_id=after_id,
+                        limit=page_size,
+                    )
+                else:
+                    session_ids = retry_ids[-page_size:]
                 if not session_ids or not active():
                     break
                 conversations = await asyncio.to_thread(
@@ -119,18 +123,24 @@ async def sweep_orphaned_turns(
                 )
                 if not active():
                     return
-                held_hosts.update(
-                    await _settle_orphaned_running_rows(
-                        list(conversations.values()),
-                        conversation_store=conversation_store,
-                        liveness_lookup=liveness_lookup,
-                        host_store=host_store,
-                        host_registry=host_registry,
-                        host_session_recoverer=host_session_recoverer,
-                        may_settle=lambda _conv: True,
-                        is_enabled=active,
-                    )
+                rows = list(conversations.values())
+                if retry_ids is not None:
+                    rows = [row for row in rows if row.runner_id == held[row.id][0]]
+                deferred = await _settle_orphaned_running_rows(
+                    rows,
+                    conversation_store=conversation_store,
+                    liveness_lookup=liveness_lookup,
+                    host_store=host_store,
+                    host_registry=host_registry,
+                    host_session_recoverer=host_session_recoverer,
+                    may_settle=lambda _conv: True,
+                    is_enabled=active,
                 )
+                if retry_ids is not None:
+                    del retry_ids[-page_size:]
+                    for session_id in session_ids:
+                        held.pop(session_id)
+                held.update(deferred)
                 if len(session_ids) < page_size:
                     break
                 after_id = session_ids[-1]
@@ -141,7 +151,9 @@ async def sweep_orphaned_turns(
                 return
             await _wait_for_stop(stop, HOST_OFFLINE_RECHECK_S)
             continue
+        held_hosts = {host_id for _, host_id in held.values()}
         if not held_hosts or final_pass or not active():
             return
         _logger.info("Orphaned turns wait for %d host(s)", len(held_hosts))
         await _wait_for_held_host(host_registry, held_hosts, deadline, stop, active)
+        retry_ids = list(held)

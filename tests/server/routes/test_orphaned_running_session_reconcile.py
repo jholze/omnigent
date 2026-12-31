@@ -620,6 +620,64 @@ async def test_startup_sweep_gives_a_returning_host_a_full_lease(
     assert failures == [(session_id, "runner_disconnected")]
 
 
+async def test_remote_replica_defers_to_returning_host(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    failures = _record_failures(monkeypatch)
+    session_id, _ = _seed_hostless_child_of_host_bound_parent(db_uri, host_age_s=60)
+    owner = SqlAlchemyConversationStore(db_uri)
+    HostStore(db_uri).upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
+    returning = _registry({_HOST_ID: time.time()})
+    remote = _registry({})
+    waiting = asyncio.Barrier(3)
+    resume = asyncio.Event()
+
+    async def wait_for_runner(*args: object) -> None:
+        await waiting.wait()
+        await resume.wait()
+
+    monkeypatch.setattr(orphaned_turn_sweep, "_wait_for_held_host", wait_for_runner)
+    async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+        tasks.create_task(_sweep(db_uri, remote))
+        tasks.create_task(_sweep(db_uri, returning))
+        await waiting.wait()
+        row = owner.get_conversation(session_id)
+        assert row and row.runner_id and row.live_status == "running"
+        owner.touch_runner_liveness([row.runner_id], now_epoch())
+        resume.set()
+    await _drain_outbox_writes()
+    assert failures == []
+    row = owner.get_conversation(session_id)
+    assert row and row.live_status == "running"
+    assert not row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
+
+
+async def test_retry_excludes_new_sessions_and_replaced_runners(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
+    failures = _record_failures(monkeypatch)
+    session_id, _ = _seed_hostless_child_of_host_bound_parent(db_uri, host_age_s=60)
+    store = SqlAlchemyConversationStore(db_uri)
+    connected: dict[str, float] = {}
+    added: list[str] = []
+
+    async def reconnect(*args: object) -> None:
+        added.append(_seed_running_session(db_uri, runner_fresh=False))
+        assert store.replace_runner_id(session_id, "replacement")
+        connected[_HOST_ID] = time.time() - 2 * RUNNER_LIVENESS_TTL_S
+
+    monkeypatch.setattr(orphaned_turn_sweep, "_wait_for_held_host", reconnect)
+    await asyncio.wait_for(_sweep(db_uri, _registry(connected)), 10)
+    await _drain_outbox_writes()
+    assert len(added) == 1
+    assert failures == []
+    for key in [session_id, *added]:
+        row = store.get_conversation(key)
+        assert row and row.live_status == "running"
+
+
 async def test_startup_sweep_survives_a_host_flap_during_its_pass(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -718,7 +776,8 @@ async def test_only_a_turn_nobody_continues_is_reported(
     await _drain_outbox_writes()
     assert failures == ([(session_id, "runner_disconnected")] if reported else [])
     settled = store.get_conversation(session_id)
-    assert settled is not None and settled.live_status == "idle"
+    assert settled is not None
+    assert settled.live_status == ("running" if owner == "recovery" else "idle")
     assert bool(settled.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)) is reported
 
 
