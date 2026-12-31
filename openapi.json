@@ -61,6 +61,11 @@
       "AgentAccountBody": {
         "description": "`POST /v1/agent-accounts`.",
         "properties": {
+          "approval_member": {
+            "default": true,
+            "title": "Approval Member",
+            "type": "boolean"
+          },
           "display_name": {
             "title": "Display Name",
             "type": "string"
@@ -144,6 +149,10 @@
       "AgentAccountResponse": {
         "description": "An agent account. The raw token is not repeated on this object.",
         "properties": {
+          "approval_member": {
+            "title": "Approval Member",
+            "type": "boolean"
+          },
           "display_name": {
             "title": "Display Name",
             "type": "string"
@@ -206,7 +215,8 @@
           "display_name",
           "handle",
           "token_prefix",
-          "secret_version"
+          "secret_version",
+          "approval_member"
         ],
         "title": "AgentAccountResponse",
         "type": "object"
@@ -237,6 +247,11 @@
       "AgentAccountScopeBody": {
         "description": "`PATCH /v1/agent-accounts/{id}`. Pass at least one field.\n\nAn omitted field keeps its value. `project_ids`: a list scopes the\naccount; an explicit `null` removes the scope; an empty list is 400.\n`mcp_preset`: a role preset, or `null` for the full tool catalog.",
         "properties": {
+          "approval_member": {
+            "default": true,
+            "title": "Approval Member",
+            "type": "boolean"
+          },
           "mcp_preset": {
             "anyOf": [
               {
@@ -21485,7 +21500,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
+        "description": "Update project scope, MCP role preset or approval membership.\n\nOmitted fields keep their values. Setting `approval_member` to false\nexcludes the account from approvals without changing push subscriptions.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
         "operationId": "update_agent_account_scope_v1_agent_accounts__account_id__patch",
         "parameters": [
           {
@@ -22478,7 +22493,7 @@
         ]
       },
       "patch": {
-        "description": "Replace the project allow-list (FR-111), the MCP role preset, or both.\n\nEvery refusal leaves the account unchanged. An omitted field keeps its value.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
+        "description": "Update project scope, MCP role preset or approval membership.\n\nOmitted fields keep their values. Setting `approval_member` to false\nexcludes the account from approvals without changing push subscriptions.\n\n`[]` is 400. A project the caller does not own is 404. `null`\nreturns the account to unscoped owner rights. A callback that a delegated\norchestrator set is cleared when that orchestrator does not reach the new scope.\nThat happens after the scope is stored; after a 500, send the request again.",
         "operationId": "update_agent_account_scope_v1_chat_agent_accounts__account_id__patch",
         "parameters": [
           {
