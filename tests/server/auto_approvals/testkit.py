@@ -317,9 +317,13 @@ class World:
         *,
         session_id: str | None = None,
         via_session: str | None = None,
+        content: dict[str, Any] | None = None,
     ) -> Outcome:
         """Bots answer through MCP ``answer_elicitation``; humans and parents use REST."""
         sid = session_id or self.session_id
+        body: dict[str, Any] = {"action": action}
+        if content is not None:
+            body["content"] = content
         if bot is not None:
             return Outcome.of(
                 await tools_call(
@@ -328,7 +332,7 @@ class World:
                     {
                         "session_id": sid,
                         "elicitation_id": elicitation_id,
-                        "action": action,
+                        **body,
                         "confirm": True,
                     },
                     token=bot.token,
@@ -337,7 +341,7 @@ class World:
         query = f"?via_session={via_session}" if via_session else ""
         response = await self.client.post(
             f"/v1/sessions/{sid}/elicitations/{elicitation_id}/resolve{query}",
-            json={"action": action},
+            json=body,
             headers=headers_for(JENS),
         )
         return Outcome.of_rest(response)

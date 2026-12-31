@@ -23,8 +23,13 @@ import pytest
 from omnigent.db.db_models import workspace_scope
 from omnigent.policies.approval_policy import default_policy_text
 from omnigent.runtime import pending_elicitations
+from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 from omnigent.server import approval_gate
-from omnigent.server._elicitation_registry import _harness_pre_resolved_elicitations
+from omnigent.server._elicitation_registry import (
+    _harness_parked_elicitations,
+    _harness_pre_resolved_elicitations,
+)
+from omnigent.server.schemas import ElicitationRequestParams
 from omnigent.stores.approval_store import PENDING_BOT
 from tests._helpers.polling import poll_until_async
 from tests.server.auto_approvals.testkit import World, policy_settings
@@ -590,11 +595,15 @@ async def _wait_owner_card(
     raise AssertionError(f"{elicitation_id} never became an owner card")
 
 
-@pytest.mark.parametrize("reuse_id", [False, True])
-async def test_observer_can_answer_collaborative_question(world: World, reuse_id: bool) -> None:
+@pytest.mark.parametrize("state", ["parked", "reuse_id", "disconnected", "disabled"])
+async def test_observer_can_answer_collaborative_question(
+    world: World, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if state == "disabled":
+        policy_settings(monkeypatch, enabled=False)
     observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
     previous_id = None
-    if reuse_id:
+    if state == "reuse_id":
         previous_id, first = world.post_hook("Bash", CURL)
         try:
             await _wait_owner_card(world, previous_id)
@@ -603,10 +612,81 @@ async def test_observer_can_answer_collaborative_question(world: World, reuse_id
     eid, task = world.post_hook("AskUserQuestion", ASK_USER, elicitation_id=previous_id)
     try:
         await _wait_owner_card(world, eid)
-        answered = await world.resolve(observer, eid, "accept")
+        if state == "disconnected":
+            await _finish(task)
+            assert eid not in _harness_parked_elicitations
+        answers = {"Which option?": "a"}
+        answered = await world.resolve(observer, eid, "accept", content=answers)
         assert answered.ok, answered.text
+        if state == "disconnected":
+            _, task = world.post_hook("AskUserQuestion", ASK_USER, elicitation_id=eid)
+        response = await asyncio.wait_for(task, 20)
+        assert _behavior(response) == "allow"
+        assert (
+            response.json()["hookSpecificOutput"]["decision"]["updatedInput"]["answers"] == answers
+        )
     finally:
         await _finish(task)
+
+
+async def test_disabled_gate_keeps_permissions_owner_only(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy_settings(monkeypatch, enabled=False)
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
+    eid, task = world.post_hook("Bash", CURL)
+    try:
+        await _wait_owner_card(world, eid)
+        assert (await world.resolve(observer, eid, "accept")).code == "not_found"
+        assert eid not in _harness_pre_resolved_elicitations
+        assert (await world.resolve(None, eid, "decline")).ok
+        assert _behavior(await asyncio.wait_for(task, 20)) == "deny"
+    finally:
+        await _finish(task)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"phase": "tool_call"}, {"tool_name": "Bash"}, {"ask_user_question": {"questions": []}}],
+)
+async def test_question_requires_matching_structured_fields(overrides: dict[str, object]) -> None:
+    params = ElicitationRequestParams(
+        message="AskUserQuestion",
+        phase="pre_tool_use",
+        policy_name="claude_native_permission",
+        tool_name="AskUserQuestion",
+        ask_user_question=ASK_USER,
+    )
+    assert not approval_gate.is_collaborative_question(params.model_copy(update=overrides))
+
+
+@pytest.mark.parametrize("question", [False, True])
+async def test_observer_can_only_answer_sdk_questions(world: World, question: bool) -> None:
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
+    adapter = ExecutorAdapter(lambda: pytest.fail("unexpected executor start"))
+    params = (
+        adapter._permission_card(
+            "AskUserQuestion", ASK_USER, ask_user_question=ASK_USER, phase="pre_tool_use"
+        )
+        if question
+        else adapter._permission_card("Bash", CURL)
+    )
+    eid = f"elicit_{world.session_id}"
+    pending_elicitations.record_publish(
+        world.session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eid,
+            "params": params.model_dump(),
+        },
+    )
+    answer = await world.resolve(observer, eid, "accept")
+    if question:
+        assert answer.ok, answer.text
+    else:
+        assert answer.code == "not_found"
+        assert eid not in _harness_pre_resolved_elicitations
+        assert (await world.resolve(None, eid, "decline")).ok
 
 
 async def test_ac_aap_012_member_bot_cannot_answer_a_passthrough_card(world: World) -> None:
@@ -877,29 +957,42 @@ async def test_hook_retry_after_owner_card_allows_new_approval_member(world: Wor
         await _finish(retry)
 
 
+@pytest.mark.parametrize("answer_before_retry", [False, True])
 async def test_retry_resumes_persisted_escalation_after_notification_error(
-    world: World, monkeypatch: pytest.MonkeyPatch
+    world: World, monkeypatch: pytest.MonkeyPatch, answer_before_retry: bool
 ) -> None:
+    notifications = []
+
     async def fail_notification(*args: object) -> None:
+        notifications.append(args[-1])
         raise RuntimeError("notification failed")
 
+    def fail_manager_notification(*args: object) -> None:
+        raise RuntimeError("manager notification failed")
+
     member = world.make_bot("retry-member")
-    with monkeypatch.context() as patch:
-        patch.setattr(approval_gate, "notify_members", fail_notification)
-        eid, first = world.post_hook("Bash", CURL)
-        try:
-            await _wait_owner_card(world, eid)
-            assert approval_gate.is_policy_owner_card(world.session_id, eid)
-            assert world.escalation(eid).status == PENDING_BOT
-        finally:
-            await _finish(first)
+    observer = world.make_bot("observer", approval_member=False, mcp_preset="lead")
+    monkeypatch.setattr(approval_gate, "notify_members", fail_notification)
+    monkeypatch.setattr(approval_gate, "_raise_awaiting_decision", fail_manager_notification)
+    eid, first = world.post_hook("Bash", CURL)
+    try:
+        await poll_until_async(lambda: approval_gate.pending_approvals_for(world.session_id))
+        assert not approval_gate.is_policy_owner_card(world.session_id, eid)
+        assert world.escalation(eid).status == PENDING_BOT
+        assert (await world.resolve(observer, eid, "accept")).code == "not_found"
+        if answer_before_retry:
+            assert (await world.resolve(member, eid, "accept")).ok
+            assert _behavior(await asyncio.wait_for(first, 20)) == "allow"
+    finally:
+        await _finish(first)
 
     _, retry = world.post_hook("Bash", CURL, elicitation_id=eid)
     try:
-        await poll_until_async(lambda: approval_gate.pending_approvals_for(world.session_id))
-        answered = await world.resolve(member, eid, "accept")
-        assert answered.ok, answered.text
+        if not answer_before_retry:
+            await poll_until_async(lambda: approval_gate.pending_approvals_for(world.session_id))
+            assert (await world.resolve(member, eid, "accept")).ok
         assert _behavior(await asyncio.wait_for(retry, 20)) == "allow"
+        assert notifications == ["approval.requested", "approval.resolved"]
     finally:
         await _finish(retry)
 

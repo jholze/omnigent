@@ -3500,10 +3500,10 @@ def _agent_prompt_fingerprint(session_id: str, elicitation_id: str) -> str | Non
     parked = _harness_parked_elicitations.get(elicitation_id)
     fingerprint = _harness_elicitation_request_fingerprint(params)
     if parked is None:
-        # A remote or disconnected permission hook cannot prove this is a passthrough.
-        if (
+        # In a reconnect gap only the pending request can identify a question.
+        if elicitation_id in _harness_elicitation_registry or (
             approval_gate.is_permission_card(params)
-            or elicitation_id in _harness_elicitation_registry
+            and not approval_gate.is_collaborative_question(params)
         ):
             return None
     elif (

@@ -45,6 +45,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
 )
+from omnigent.server.ask_user_question import structured_ask_user_question
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.stores.approval_store import (
     PENDING_BOT,
@@ -60,7 +61,8 @@ _logger = logging.getLogger(__name__)
 NOT_GATED: Any = object()
 OWNER_CARD: Any = object()
 
-_PERMISSION_POLICY_SUFFIX = "_native_permission"
+_NATIVE_PERMISSION_SUFFIX = "_native_permission"
+_SDK_PERMISSION_SUFFIX = "_sdk_permission"
 _SETTINGS_TTL_SECONDS = 5.0
 _ESCALATION_POLL_SECONDS = 2.0
 _SUMMARY_KEYS = ("file_path", "path", "notebook_path", "command", "url", "pattern", "glob")
@@ -209,12 +211,16 @@ def store_for(conversation_store: Any | None) -> ApprovalStore | None:
 
 
 def is_permission_card(params: ElicitationRequestParams) -> bool:
-    """Whether the card is a harness tool-permission prompt the gate decides."""
-    policy_name = getattr(params, "policy_name", None)
+    """Recognize permission envelopes even when the SDK omits the tool name."""
+    return (params.policy_name or "").endswith((_NATIVE_PERMISSION_SUFFIX, _SDK_PERMISSION_SUFFIX))
+
+
+def is_collaborative_question(params: ElicitationRequestParams) -> bool:
+    """Both Claude bridges attach structured questions, never inferred from preview text."""
     return (
-        getattr(params, "phase", None) == "pre_tool_use"
-        and isinstance(policy_name, str)
-        and policy_name.endswith(_PERMISSION_POLICY_SUFFIX)
+        params.phase == "pre_tool_use"
+        and getattr(params, "tool_name", None) == "AskUserQuestion"
+        and structured_ask_user_question(getattr(params, "ask_user_question", None)) is not None
     )
 
 
@@ -730,6 +736,16 @@ async def notify_members(
     )
 
 
+async def _notify_persisted_escalation(
+    store: ApprovalStore, escalation: Escalation, event_type: str
+) -> None:
+    """A failed push must leave the committed request or verdict available via pull."""
+    try:
+        await notify_members(store, escalation, event_type)
+    except Exception:
+        _logger.exception("Failed to enqueue %s for %s", event_type, escalation.id)
+
+
 def _raise_awaiting_decision(
     session_id: str, elicitation_id: str, params: ElicitationRequestParams, tool_name: str
 ) -> None:
@@ -800,7 +816,7 @@ async def finalize(
         decided_by=decided_by,
     )
     resolved = await asyncio.to_thread(store.get_escalation, escalation.id)
-    await notify_members(store, resolved or escalation, "approval.resolved")
+    await _notify_persisted_escalation(store, resolved or escalation, "approval.resolved")
     from omnigent.server.routes._sessions.orchestration import _publish_elicitation_resolved
 
     _publish_elicitation_resolved(escalation.session_id, escalation.id, action=action)
@@ -908,10 +924,16 @@ async def _gate(
     conversation_store: Any | None,
     timeout_s: float,
 ) -> Any:
-    if not is_permission_card(params) or not tool_name:
+    if not is_permission_card(params):
         return NOT_GATED
-    if not approval_settings().enabled:
-        return NOT_GATED
+    # Only native hooks supply the call context needed for policy evaluation.
+    if (
+        not tool_name
+        or params.phase != "pre_tool_use"
+        or not (params.policy_name or "").endswith(_NATIVE_PERMISSION_SUFFIX)
+        or not approval_settings().enabled
+    ):
+        return NOT_GATED if is_collaborative_question(params) else OWNER_CARD
     store = store_for(conversation_store)
     fingerprint = call_fingerprint(tool_name, tool_input, params)
     owner_session = _normal_id(session_id)
@@ -1036,8 +1058,11 @@ async def _gate(
             outcome="escalated",
             decided_by=decided_by,
         )
-        await notify_members(store, escalation, "approval.requested")
-        _raise_awaiting_decision(session_id, elicitation_id, params, tool_name)
+        await _notify_persisted_escalation(store, escalation, "approval.requested")
+        try:
+            _raise_awaiting_decision(session_id, elicitation_id, params, tool_name)
+        except Exception:
+            _logger.exception("Failed to enqueue session.awaiting_decision for %s", elicitation_id)
     return await _wait_for_bots(request, store, escalation, timeout_s)
 
 
