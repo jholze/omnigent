@@ -54,7 +54,10 @@ _OPAQUE_MIXED = re.compile(
 )
 # The lookbehind allows one start per run, which keeps a long run without "@" linear.
 _EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+")
-_URL = re.compile(r"(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}://[^\s\"'<>`]*")
+# Older signals may contain a split URL followed by its intact query string.
+_URL = re.compile(
+    r"(?:(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}://|<url><token>)(?:<token>|[^\s\"'<>`])*"
+)
 _UUID = re.compile(
     r"\b[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}\b"
 )
@@ -145,6 +148,8 @@ def _redact_normalized(text: str) -> str:
 def redact_feedback_text(text: str) -> str:
     """Preserve header line boundaries on the first pass, then check normalized labels."""
     text = text[:SCRUB_INPUT_MAX_CHARS].translate(_FORMATTING)
+    # Token placeholders inside a URL would otherwise expose the rest of the link.
+    text = _URL.sub("<url>", text)
     text = _redact_labels(_redact_credential_blocks(text))
     return _redact_normalized(text)
 

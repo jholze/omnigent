@@ -947,8 +947,10 @@ def test_history_never_mines_download_content_as_error() -> None:
     assert not digest["groups"]
 
 
-def test_digest_redacts_preexisting_samples_at_both_boundaries() -> None:
-    legacy = "API\u00a0key: SyntheticCanary"
+@pytest.mark.parametrize(
+    "legacy", ["API\u00a0key: SyntheticCanary", "check <url><token>?code=SyntheticCanary"]
+)
+def test_digest_redacts_preexisting_samples_at_both_boundaries(legacy: str) -> None:
     row = replace(
         _SIGNAL,
         intent=legacy,

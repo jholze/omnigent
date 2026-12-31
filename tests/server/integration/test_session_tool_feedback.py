@@ -434,3 +434,42 @@ async def test_credentials_across_feedback_routes(
     digest = build_digest(rows, now=rows[0].created_at, days=7)
     for rendered in (str(rows), json.dumps(digest), digest_html(digest)):
         assert "SyntheticCanary" not in rendered
+
+
+@pytest.mark.parametrize("session", ["team_chat,mcp_feedback"], indirect=True)
+@pytest.mark.parametrize("path_id", ["short", "12345678-1234-1234-1234-123456789012"])
+async def test_invite_url_across_feedback_routes(
+    session: _Session, db_uri: str, path_id: str
+) -> None:
+    from omnigent.server.mcp_feedback_digest import build_digest, digest_html
+    from tests.server.chat_testkit import ensure_live_user, tool_result, tools_call
+
+    ensure_live_user(db_uri, JENS)
+    text = f"check https://example.com/invite/{path_id}?code=SyntheticCanary"
+    args = {"title": "Diagnostics", "intent": text}
+    session.answer = {"error": {"code": -32000, "message": text}}
+    await session.call("sys_session_rename", args)
+    failed = await tools_call(
+        session.client,
+        "manage_session_write",
+        {**args, "action": "update", "session_id": "conv_missing", "confirm": True},
+        user=JENS,
+    )
+    assert tool_result(failed)["isError"] is True
+    report = {**_REPORT, "tried": text}
+    assert _output(await session.call("sys_send_feedback", report))["recorded"]
+    await tools_call(
+        session.client, "send_feedback", {**report, "tool": "create_session"}, user=JENS
+    )
+
+    rows = session.rows()
+    assert len(rows) == 4
+    for source in ("sys_tool", "mcp_http"):
+        assert {(row.intent, row.tried) for row in rows if row.source == source} == {
+            ("check <url>", None),
+            (None, "check <url>"),
+        }
+    digest = build_digest(rows, now=rows[0].created_at, days=7)
+    assert digest["total_signals"] == 4
+    for rendered in (str(rows), json.dumps(digest), digest_html(digest)):
+        assert "SyntheticCanary" not in rendered
