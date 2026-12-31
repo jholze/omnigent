@@ -12710,9 +12710,9 @@ async def _host_row_offline(
     )
 
 
-# Host heartbeats don't expose the remote tunnel's connection time. Allow one
-# full reconnect window from the first observation of a missing runner.
-_remote_reconnect_deadlines: WorkspaceScopedCache[tuple[str, str, str], float] = (
+# Neither a cleared runner stamp nor a remote host heartbeat dates the outage.
+# Give each binding one window from the first observation of a missing runner.
+_remote_reconnect_deadlines: WorkspaceScopedCache[tuple[str, str, str | None], float] = (
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=16384))
 )
 
@@ -12743,7 +12743,7 @@ async def _settle_orphaned_running_rows(
     host_registry: HostRegistry | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     request: Request | None = None,
-) -> dict[str, tuple[str, str]]:
+) -> dict[str, tuple[str, str | None]]:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
 
@@ -12778,8 +12778,7 @@ async def _settle_orphaned_running_rows(
             or _session_status_cache.get(conv.id) is not None
             or runner_seen_is_fresh(conv.runner_last_seen)
         ):
-            if conv.host_id is not None:
-                _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, conv.host_id), None)
+            _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, conv.host_id), None)
             continue
         if may_settle(conv):
             suspects.append(conv)
@@ -12796,7 +12795,7 @@ async def _settle_orphaned_running_rows(
         suspects = changeable
     if not suspects:
         return {}
-    held: dict[str, tuple[str, str]] = {}
+    held: dict[str, tuple[str, str | None]] = {}
     liveness = await asyncio.to_thread(liveness_lookup, [conv.id for conv in suspects])
     offline_hosts: dict[str, bool | None] = {}
     remote_hosts: set[str] = set()
@@ -12807,13 +12806,10 @@ async def _settle_orphaned_running_rows(
         if is_enabled is not None and not is_enabled():
             break
         result = liveness.get(conv.id)
-        # False means no replica has a tunnel and the heartbeat expired, so
-        # reconnecting runners within grace survive.
         if result is None or conv.runner_id is None:
             continue
         if result.runner_online:
-            if conv.host_id is not None:
-                _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, conv.host_id), None)
+            _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, conv.host_id), None)
             continue
         # A hostless sub-agent shares its parent's runner, so the hold is the tunnel host's.
         host_id = conv.host_id or await asyncio.to_thread(
@@ -12825,8 +12821,10 @@ async def _settle_orphaned_running_rows(
             if report_loss and host_registry is not None and host_id
             else None
         )
+        key = (conv.id, conv.runner_id, host_id)
+        # Disconnect clears the stamp immediately, before the tunnel replica's grace ends.
+        needs_grace = host_id is None and conv.runner_last_seen is None
         if host_id is not None:
-            key = (conv.id, conv.runner_id, host_id)
             if connection is not None:
                 _remote_reconnect_deadlines.pop(key, None)
                 if now - connection.connected_at < RUNNER_DISCONNECT_GRACE_S:
@@ -12841,19 +12839,20 @@ async def _settle_orphaned_running_rows(
                         remote_hosts=remote_hosts,
                     )
                 if result.host_online is True or host_id in remote_hosts:
-                    if report_loss and host_registry is not None:
-                        observed = time.monotonic()
-                        deadline = _remote_reconnect_deadlines.setdefault(
-                            key, observed + RUNNER_DISCONNECT_GRACE_S
-                        )
-                        if observed < deadline:
-                            held[conv.id] = (conv.runner_id, host_id)
-                            continue
+                    needs_grace = host_registry is not None
                 else:
                     _remote_reconnect_deadlines.pop(key, None)
                     if offline_hosts[host_id] is not False:
                         held[conv.id] = (conv.runner_id, host_id)
                         continue
+        if report_loss and needs_grace:
+            observed = time.monotonic()
+            deadline = _remote_reconnect_deadlines.setdefault(
+                key, observed + RUNNER_DISCONNECT_GRACE_S
+            )
+            if observed < deadline:
+                held[conv.id] = (conv.runner_id, host_id)
+                continue
         # Durable recovery can belong to a different replica with the host tunnel.
         if report_loss and conv.host_id:
             try:
@@ -12877,8 +12876,7 @@ async def _settle_orphaned_running_rows(
             host_session_recoverer=host_session_recoverer,
         )
         if settled:
-            if host_id is not None:
-                _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, host_id), None)
+            _remote_reconnect_deadlines.pop(key, None)
             if report_loss and reporting_enabled():
                 await _report_orphaned_turn(conv, conversation_store, reporting_enabled)
     return held

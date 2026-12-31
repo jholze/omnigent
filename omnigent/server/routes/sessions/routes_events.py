@@ -4729,17 +4729,22 @@ def register_events_routes(
             if runner_client is not None:
                 # The source's runner has never initialized this side chat.
                 _runner_needs_session_init = True
-        # New work after a Stop is no longer covered by it.
-        if (
-            stopped_runner := conv.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY)
-        ) and request.app.state.feature_flags.enabled(Feature.ORPHANED_TURN_SWEEP):
-            await asyncio.to_thread(
-                conversation_store.replace_label_if,
-                session_id,
-                UNDELIVERED_STOP_RUNNER_LABEL_KEY,
-                expected=stopped_runner,
-                value=None,
-            )
+
+        stopped_runner = conv.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY)
+
+        async def clear_stop_after_acceptance() -> None:
+            # Queued startup inputs come back through dispatch when delivered.
+            if stopped_runner and request.app.state.feature_flags.enabled(
+                Feature.ORPHANED_TURN_SWEEP
+            ):
+                await asyncio.to_thread(
+                    conversation_store.replace_label_if,
+                    session_id,
+                    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
+                    expected=stopped_runner,
+                    value=None,
+                )
+
         from omnigent.server.stall_watchdog import annotate_message_ack
 
         # Raw relay status, read before a relaunch. The list status
@@ -5478,6 +5483,7 @@ def register_events_routes(
                 legacy_skill_names=_legacy_skill_names,
                 startup_input=request if isinstance(request, StartupInputContext) else None,
             )
+            await clear_stop_after_acceptance()
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             activity.attributes["outcome"] = "accepted"
@@ -5558,6 +5564,8 @@ def register_events_routes(
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
             sender_context=bool(factory_live),
         )
+        if dispatch.accepted and dispatch.rejected is None:
+            await clear_stop_after_acceptance()
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True}

@@ -3,8 +3,7 @@
 A running server watches each runner tunnel and fails the turns a lost runner
 interrupted. A server that starts after the runner died never saw that tunnel, so
 the stored ``running`` would stay until somebody opened the session. This sweep runs
-once per enablement. It repeats only for sessions whose host is offline or just returned,
-and reads the database again only once such a host is connected.
+once per enablement. It revisits sessions held for host or runner reconnects.
 """
 
 from __future__ import annotations
@@ -102,7 +101,7 @@ async def sweep_orphaned_turns(
     stale_before = int(time.time()) - RUNNER_LIVENESS_TTL_S
     after_id = None
     page_size = 1000
-    held: dict[str, tuple[str, str]] = {}
+    held: dict[str, tuple[str, str | None]] = {}
     retry_ids: list[str] | None = None
     while active():
         final_pass = time.monotonic() >= deadline
@@ -152,10 +151,10 @@ async def sweep_orphaned_turns(
                 return
             await _wait_for_stop(stop, HOST_OFFLINE_RECHECK_S)
             continue
-        held_hosts = {host_id for _, host_id in held.values()}
-        if not held_hosts or final_pass or not active():
+        if not held or final_pass or not active():
             return
-        _logger.info("Orphaned turns wait for %d host(s)", len(held_hosts))
+        held_hosts = {host_id for _, host_id in held.values() if host_id is not None}
+        _logger.info("Waiting for reconnects for %d orphaned turn(s)", len(held))
         # A remote tunnel never appears in our local registry.
         wake_at = min(
             _remote_reconnect_deadlines.get((session_id, runner_id, host_id), deadline)

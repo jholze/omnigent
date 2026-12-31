@@ -71,8 +71,7 @@ def _seed_running_session(db_uri: str, *, runner_fresh: bool) -> str:
     :param db_uri: SQLite database URI shared with the test app.
     :param runner_fresh: When ``True``, stamp ``runner_last_seen`` now so
         the runner reads reachable (alive on another replica within the
-        grace window); when ``False``, leave it unset so the runner reads
-        confirmed-gone.
+        grace window); when ``False``, stamp an expired heartbeat.
     :returns: The seeded session/conversation id.
     """
     agent_store = SqlAlchemyAgentStore(db_uri)
@@ -87,8 +86,8 @@ def _seed_running_session(db_uri: str, *, runner_fresh: bool) -> str:
     runner_id = f"runner_{conv.id}"
     assert conv_store.set_runner_id(conv.id, runner_id)
     conv_store.set_session_live_status(conv.id, "running")
-    if runner_fresh:
-        conv_store.touch_runner_liveness([runner_id], int(time.time()))
+    age = 0 if runner_fresh else RUNNER_LIVENESS_TTL_S + 1
+    conv_store.touch_runner_liveness([runner_id], now_epoch() - age)
     # Ensure no stale relay-cache entry: the reconciliation's suspect gate
     # is a cache MISS (the "running" came from the DB mirror, not a runner
     # this replica is actively relaying).
@@ -299,6 +298,40 @@ async def test_list_leaves_running_session_with_fresh_runner(
     assert resp.status_code == 200
     item = next(s for s in resp.json()["data"] if s["id"] == session_id)
     assert item["status"] == "running"
+
+
+async def test_hostless_disconnect_grace_resets_on_reconnect_and_expires_once(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
+    failures = _record_failures(monkeypatch)
+    notify = Mock()
+    monkeypatch.setattr(orchestration.session_triggers, "notify", notify)
+    session_id = _seed_running_session(db_uri, runner_fresh=True)
+    runner_id = f"runner_{session_id}"
+    owner = SqlAlchemyConversationStore(db_uri)
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(orchestration, "time", clock)
+    start = time.monotonic()
+
+    # The tunnel replica clears the stamp immediately. Another replica serves the list.
+    for elapsed in (0, 88, 89, 90, 179, 180, 181):
+        clock.monotonic.return_value = start + elapsed
+        if elapsed in (0, 90):
+            owner.clear_runner_liveness(runner_id)
+        if elapsed == 89:
+            owner.touch_runner_liveness([runner_id], now_epoch())
+        assert (await client.get("/v1/sessions")).is_success
+        await _drain_outbox_writes()
+        row = owner.get_conversation(session_id)
+        expired = elapsed >= 180
+        assert row and row.live_status == ("idle" if expired else "running")
+        assert bool(row.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)) is expired
+        assert failures == ([(session_id, "runner_disconnected")] if expired else [])
+        if expired:
+            notify.assert_called_once_with("turn.failed", session_id)
+        else:
+            notify.assert_not_called()
 
 
 @pytest.mark.parametrize("fail_once", [False, True])
@@ -616,6 +649,8 @@ async def test_startup_sweep_reports_a_lost_turn_without_any_read(
     monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
     failures = _record_failures(monkeypatch)
     lost_id = _seed_running_session(db_uri, runner_fresh=False)
+    SqlAlchemyConversationStore(db_uri).clear_runner_liveness(f"runner_{lost_id}")
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.05)
     live_id, child_id = _seed_running_child(db_uri, runner_fresh=False)
 
     await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
@@ -936,40 +971,84 @@ async def test_send_clears_stop_marker_only_while_sweep_enabled(
         app.state.feature_flags = resolve_feature_flags(
             {"OMNIGENT_FEATURES": "orphaned_turn_sweep"}
         )
+        dispatch.return_value = helpers._SessionEventDispatchResult(None, None, accepted=False)
+        response = await client.post(f"/v1/sessions/{session_id}/events", json=message)
+        assert response.is_success, response.text
+        replacements.assert_not_called()
+
+        dispatch.return_value = helpers._SessionEventDispatchResult(None, None)
         response = await client.post(f"/v1/sessions/{session_id}/events", json=message)
         assert response.is_success and response.json()["queued"] is True, response.text
         replacements.assert_called_once()
         assert not store.get_labels(session_id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,))
-    assert dispatch.await_count == 2
+    assert dispatch.await_count == 3
 
 
-@pytest.mark.parametrize("control", ["stop_session", "interrupt"])
+@pytest.mark.parametrize(
+    ("control", "refused_send"),
+    [("stop_session", False), ("interrupt", False), ("interrupt", True)],
+)
 async def test_turn_the_user_stopped_during_the_lease_is_not_reported(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     control: str,
+    refused_send: bool,
 ) -> None:
-    """The control reaches no runner, whose stamp only expires afterwards."""
+    """An undelivered stop survives a refused retry until settlement."""
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "orphaned_turn_sweep"})
     failures = _record_failures(monkeypatch)
-    session_id = _seed_running_session(db_uri, runner_fresh=True)
+    store = SqlAlchemyConversationStore(db_uri)
+    if refused_send:
+        session = await create_test_session(
+            client, executor={"type": "omnigent", "config": {"harness": "codex-native"}}
+        )
+        session_id = session["id"]
+        assert store.set_runner_id(session_id, f"runner_{session_id}")
+        store.set_session_live_status(session_id, "running")
+        store.set_host_id(session_id, _HOST_ID, workspace="/work/repo")
+        app.state.host_registry = _registry({})
+        app.state.host_store = HostStore(db_uri)
+        app.state.host_store.upsert_on_connect(_HOST_ID, "laptop", "alice@example.com")
+        app.state.host_store.set_offline(_HOST_ID)
+        monkeypatch.setattr(sessions, "_HOST_RECONNECT_GRACE_S", 0.0)
+        monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=None))
+    else:
+        session_id = _seed_running_session(db_uri, runner_fresh=True)
+    notify = Mock()
+    monkeypatch.setattr(orchestration.session_triggers, "notify", notify)
     resp = await client.post(
         f"/v1/sessions/{session_id}/events", json={"type": control, "data": {}}
     )
-    assert 200 <= resp.status_code < 300
-    store = SqlAlchemyConversationStore(db_uri)
+    assert 200 <= resp.status_code < 300, resp.text
     stopped = store.get_conversation(session_id)
     assert stopped is not None and stopped.live_status == "running"
     assert stopped.labels[UNDELIVERED_STOP_RUNNER_LABEL_KEY] == stopped.runner_id
     store.clear_runner_liveness(f"runner_{session_id}")
 
+    if refused_send:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            headers={"x-omnigent-hold-when-host-offline": "on"},
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+            },
+        )
+        assert (
+            response.status_code == 503 and response.json()["error"]["code"] == "host_offline"
+        ), response.text
+        assert store.get_labels(session_id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,)) == {
+            UNDELIVERED_STOP_RUNNER_LABEL_KEY: stopped.runner_id
+        }
+    monkeypatch.setattr(orchestration, "RUNNER_DISCONNECT_GRACE_S", 0.01)
     monkeypatch.setattr(orphaned_turn_sweep, "SWEEP_GRACE_S", 0.0)
-    await asyncio.wait_for(_sweep(db_uri, _registry({})), 10)
+    await asyncio.wait_for(_sweep(db_uri, _registry({_HOST_ID: time.time() - 120})), 10)
 
     await _drain_outbox_writes()
     assert failures == []
+    notify.assert_not_called()
     settled = store.get_conversation(session_id)
     assert settled is not None and settled.live_status == "idle"
     assert not settled.labels.get(RUN_INTERRUPTED_AT_LABEL_KEY)
