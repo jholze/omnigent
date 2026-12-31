@@ -33,7 +33,7 @@ from omnigent.server.mcp_feedback import (
     flush_dry_runs,
     sys_tool_name,
 )
-from omnigent.server.mcp_feedback_scrub import scrub_text
+from omnigent.server.mcp_feedback_scrub import redact_feedback_text, scrub_text
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
     KIND_DIGEST_DELIVERED,
@@ -183,9 +183,19 @@ def fix_hint(signal: McpSignal) -> tuple[str, str]:
     for rule in _RULES:
         if rule.matches(signal):
             return rule.rule_id, rule.hint.format(
-                tool=signal.tool, template=signal.error_template or "no message"
+                tool=signal.tool,
+                template=redact_feedback_text(signal.error_template or "no message"),
             )
     return "unclassified", UNCLASSIFIED
+
+
+def _safe_sample(fields: dict[str, Any]) -> dict[str, Any]:
+    """Also protect stored signals and digests produced by older servers."""
+    return {
+        key: redact_feedback_text(value) if isinstance(value, str) else value
+        for key, value in fields.items()
+        if value is not None
+    }
 
 
 def _sample(signal: McpSignal) -> dict[str, Any]:
@@ -200,7 +210,7 @@ def _sample(signal: McpSignal) -> dict[str, Any]:
         "happened": signal.happened,
         "suggestion": signal.suggestion,
     }
-    return {key: value for key, value in fields.items() if value is not None}
+    return _safe_sample(fields)
 
 
 def build_digest(
@@ -479,7 +489,7 @@ def digest_html(digest: dict[str, Any]) -> str:
     rows = []
     for group in digest["groups"]:
         samples = "".join(
-            f"<li><code>{escape(json.dumps(sample, ensure_ascii=False))}</code></li>"
+            f"<li><code>{escape(json.dumps(_safe_sample(sample), ensure_ascii=False))}</code></li>"
             for sample in group["samples"]
         )
         rows.append(
@@ -487,7 +497,7 @@ def digest_html(digest: dict[str, Any]) -> str:
             f"<h2>{escape(group['tool'])} <small>{escape(group['kind'])}{_origin(group)}"
             f"{' · ' + escape(group['error_code']) if group.get('error_code') else ''}"
             f" · {group['count']}× · weight {group['weight']}</small></h2>"
-            f"<p><strong>Fix:</strong> {escape(group['fix_hint'])}</p>"
+            f"<p><strong>Fix:</strong> {escape(redact_feedback_text(group['fix_hint']))}</p>"
             f"<p>Agents: {escape(', '.join(group['agents']))} · first "
             f"{_when(group['first_seen'])} · last {_when(group['last_seen'])}</p>"
             f"<ul>{samples}</ul></section>"

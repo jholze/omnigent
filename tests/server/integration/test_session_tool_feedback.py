@@ -383,3 +383,48 @@ async def test_download_without_runner_status_is_opaque(session: _Session, size:
     )
     assert response["result"]["content"][0]["text"] == content
     assert session.rows() == []
+
+
+@pytest.mark.parametrize("session", ["team_chat,mcp_feedback"], indirect=True)
+@pytest.mark.parametrize("title", ["Diagnostics", "pass", "password", "API"])
+@pytest.mark.parametrize(
+    "fragment",
+    [
+        "API\u00a0key: SyntheticCanary",
+        "API\nkey: SyntheticCanary",
+        "password\nSyntheticCanary",
+        "password=`correct SyntheticCanary horse`",
+        "password=SyntheticCanary",
+        '"Api_Key": "correct SyntheticCanary horse"',
+        "API-Key = 'correct SyntheticCanary horse'",
+        "aPi - KeY\t: `correct SyntheticCanary horse`",
+        "PaSsWoRd: “correct SyntheticCanary horse”",
+        'client_secret = "correct\nSyntheticCanary horse"',
+        "access-token: SyntheticCanary",
+        'Authorization: Digest username="example",\n  response="SyntheticCanary"',
+        "SyntheticCanaryUnlabelledOpaqueStringWithoutDigits",
+    ],
+)
+async def test_credentials_across_feedback_routes(
+    session: _Session, db_uri: str, title: str, fragment: str
+) -> None:
+    from omnigent.server.mcp_feedback_digest import build_digest, digest_html
+    from tests.server.chat_testkit import ensure_live_user, tool_result, tools_call
+
+    ensure_live_user(db_uri, JENS)
+    args = {"title": title, "intent": f"check {fragment}"}
+    session.answer = {"error": {"code": -32000, "message": f"failed {fragment}"}}
+    await session.call("sys_session_rename", args)
+    result = await tools_call(
+        session.client,
+        "manage_session_write",
+        {**args, "action": "update", "session_id": "conv_missing", "confirm": True},
+        user=JENS,
+    )
+    assert tool_result(result)["isError"] is True
+    rows = session.rows()
+    assert {row.source for row in rows} == {"sys_tool", "mcp_http"}
+    assert all(row.intent and row.intent.startswith("check ") for row in rows)
+    digest = build_digest(rows, now=rows[0].created_at, days=7)
+    for rendered in (str(rows), json.dumps(digest), digest_html(digest)):
+        assert "SyntheticCanary" not in rendered

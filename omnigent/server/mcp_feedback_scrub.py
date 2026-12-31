@@ -62,6 +62,16 @@ _HEX_ID = re.compile(r"\b[0-9a-fA-F]{16,}\b")
 _PREFIXED_ID = re.compile(r"\b(?:conv|sess|call|resp|msg|item|run|task)_[A-Za-z0-9]{6,}\b")
 _LONG_NUMBER = re.compile(r"\b\d{5,}\b")
 _WHITESPACE = re.compile(r"(\s+)")
+_FORMATTING = str.maketrans("“”‘’：＝‐‑–—", "\"\"'':=----", "\u200b\u200c\u200d\ufeff")
+# Consume a whole quoted value before a single-word rule can remove its opening mark.
+_CREDENTIAL_LABEL = re.compile(
+    r"""(?<![\w.-])[\w.-]*?(?:api[\s_-]*key|pass[\s_-]*(?:word|wd|phrase)"""
+    r"""|(?:access|refresh|auth)[\s_-]*token|client[\s_-]*secret|token|secret|credential"""
+    r"""|pass(?=[\s:=]))\b["'`]?(?:\s*[:=]\s*|\s+)(?:bearer\s+)?""",
+    re.IGNORECASE,
+)
+_CREDENTIAL_VALUE = re.compile(r"""(?P<quote>```|["'`])|\S+""")
+_LONG_TOKEN = re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]{32,}={0,2}")
 _WORD = re.compile(r"\w+")
 # Only for error messages: they may quote an argument value back.
 _QUOTED = re.compile(r"'[^'\n]{1,200}'|\"[^\"\n]{1,200}\"|`[^`\n]{1,200}`")
@@ -92,6 +102,42 @@ def redact_credentials(text: str) -> str:
     return _TOKEN.sub("<token>", text)
 
 
+def _redact_labeled_values(text: str) -> str:
+    parts: list[str] = []
+    cursor = 0
+    # Match labels independently so a preceding label cannot hide the next assignment.
+    for label in _CREDENTIAL_LABEL.finditer(text):
+        if label.end() < cursor:
+            continue
+        value = _CREDENTIAL_VALUE.match(text, label.end())
+        if value is None:
+            continue
+        end = value.end()
+        if delimiter := value["quote"]:
+            while end < len(text):
+                if text.startswith(delimiter, end):
+                    end += len(delimiter)
+                    break
+                end += 2 if text[end] == "\\" else 1
+        parts.extend((text[cursor : value.start()], "[REDACTED]"))
+        cursor = end
+    return "".join(parts) + text[cursor:]
+
+
+def _redact_normalized(text: str) -> str:
+    text = _WHITESPACE.sub(" ", text.translate(_FORMATTING)).strip()
+    text = _redact_labeled_values(text)
+    text = redact_log_text(text, include_whitespace_credentials=True)
+    return _LONG_TOKEN.sub("<token>", _TOKEN.sub("<token>", text))
+
+
+def redact_feedback_text(text: str) -> str:
+    """Preserve header line boundaries on the first pass, then check normalized labels."""
+    text = text[:SCRUB_INPUT_MAX_CHARS].translate(_FORMATTING)
+    text = redact_credentials(_redact_labeled_values(text))
+    return _redact_normalized(text)
+
+
 def scrub_text(
     value: Any,
     max_chars: int,
@@ -115,13 +161,13 @@ def scrub_text(
         return None
     text = _storable(value[:SCRUB_INPUT_MAX_CHARS])
     # Argument masking can destroy the key that identifies a credential.
-    text = redact_credentials(text)
+    text = redact_feedback_text(text)
     was_cut = len(value) > SCRUB_INPUT_MAX_CHARS
     if argument_values is not None:
         echoed = _argument_strings(argument_values)
         if echoed is None:
             return None
-        text = _mask_arguments(_WHITESPACE.sub(" ", text), echoed, known_names)
+        text = _mask_arguments(text, echoed, known_names)
     if was_cut:
         text = _drop_split_tail(text)
     if argument_values is not None:
@@ -136,7 +182,7 @@ def scrub_text(
     text = _QUOTED_PHRASE.sub(_scrub_quoted_path, text)
     text = _scrub_paths(text, was_cut=was_cut)
     text = _LONG_NUMBER.sub("<n>", text)
-    text = _WHITESPACE.sub(" ", text).strip()
+    text = _redact_normalized(text)
     if not text:
         return None
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
@@ -227,10 +273,12 @@ def _argument_strings(values: Iterable[Any]) -> set[str] | None:
                 # As is, percent-encoded in a route path, and escaped by JSON or repr().
                 found |= {
                     _WHITESPACE.sub(" ", text),
+                    redact_feedback_text(text),
                     quote(text, safe=""),
                     json.dumps(text)[1:-1],
                     repr(text)[1:-1],
                 }
+    found.discard("")
     return found
 
 

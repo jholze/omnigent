@@ -945,3 +945,24 @@ def test_history_never_mines_download_content_as_error() -> None:
     digest = build_digest(mine_sys_tool_errors(history, _OWNER, 0), now=1002, days=7)
     assert "SyntheticPayload" not in json.dumps(digest) + digest_html(digest)
     assert not digest["groups"]
+
+
+def test_digest_redacts_preexisting_samples_at_both_boundaries() -> None:
+    legacy = "API\u00a0key: SyntheticCanary"
+    row = replace(
+        _SIGNAL,
+        intent=legacy,
+        error_template=legacy,
+        tried=legacy,
+        happened=legacy,
+        suggestion=legacy,
+    )
+    digest = build_digest([row], now=1001, days=7)
+    safe = json.dumps(digest)
+    digest["groups"][0]["samples"][0]["intent"] = legacy
+    assert "SyntheticCanary" not in safe + digest_html(digest)
+
+
+def test_credential_redaction_cannot_split_a_private_argument() -> None:
+    title = "Reset password for ExampleProject"
+    assert scrub_text(f"Rename to {title}", 200, argument_values=[title]) == "Rename to <value>"
