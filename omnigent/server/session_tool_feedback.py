@@ -27,6 +27,7 @@ from omnigent.server.mcp_feedback import (
     feedback_enabled,
     send_feedback,
     sys_tool_name,
+    valid_intent,
     without_mcp_prefix,
     write_throttle,
 )
@@ -70,7 +71,7 @@ def take_intent(params: dict[str, Any]) -> tuple[dict[str, Any], Any]:
 
 def intent_problem(intent: Any) -> str | None:
     """Why *intent* is refused, or ``None`` when it is absent or valid."""
-    if intent is None or (isinstance(intent, str) and len(intent) <= INTENT_MAX_CHARS):
+    if valid_intent(intent):
         return None
     return f"{INTENT_ARG} must be a string of at most {INTENT_MAX_CHARS} characters"
 

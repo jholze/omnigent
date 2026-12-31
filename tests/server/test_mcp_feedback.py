@@ -19,6 +19,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.server import mcp_endpoint, mcp_feedback
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.server.mcp_feedback_digest import build_digest, digest_html
 from omnigent.server.mcp_output_schemas import OUTPUT_SCHEMAS
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
@@ -422,6 +423,7 @@ async def test_ac6_a_bot_digest_shows_only_that_bot(
         ("ogc_abcdefABCDEF0123456789", "general"),
         ("made_up_tool", "general"),
         ("ExampleProject", "general"),
+        ("mcp__omnigent__general", "general"),
         ("create_session", "create_session"),
         ("sys_session_send", "sys_session_send"),
         ("mcp__omnigent__sys_session_send", "sys_session_send"),
@@ -439,7 +441,6 @@ async def test_ac7_send_feedback_stores_only_known_tool_names(
         {"tool": tool, "tried": "read", "happened": "failed", "intent": f"Report {tool}"},
         user=JENS,
     )
-    from omnigent.server.mcp_feedback_digest import build_digest, digest_html
 
     (row,) = McpSignalStore(db_uri).list_since(JENS, 0)
     assert row.tool == stored
@@ -452,7 +453,28 @@ async def test_ac7_send_feedback_stores_only_known_tool_names(
         assert row.intent == f"Report {tool}"
 
 
-@pytest.mark.parametrize("intent", [7, "x" * 201])
+async def test_general_feedback_preserves_quoted_diagnostics(
+    feedback_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    ensure_live_user(db_uri, JENS)
+    diagnosis = 'The tool returned "permission denied" instead of "not found"'
+    await tools_call(
+        feedback_client,
+        "send_feedback",
+        {"tool": "general", "tried": "read", "happened": diagnosis},
+        user=JENS,
+    )
+    (row,) = McpSignalStore(db_uri).list_since(JENS, 0)
+    assert (row.tool, row.happened) == ("general", diagnosis)
+    digest = build_digest([row], now=row.created_at, days=7)
+    assert digest["groups"][0]["samples"][0]["happened"] == diagnosis
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [7, "x" * 201, "Notes for Example project. " * 9],
+    ids=["number", "over-limit", "prose"],
+)
 async def test_ac2_intent_must_be_a_short_string(
     feedback_client: httpx.AsyncClient, db_uri: str, intent: object
 ) -> None:
@@ -461,6 +483,13 @@ async def test_ac2_intent_must_be_a_short_string(
     result = tool_result(called)
     assert result.get("isError") is True
     assert "intent must be a string" in json.dumps(result)
+    (row,) = McpSignalStore(db_uri).list_since(JENS, 0)
+    assert (row.kind, row.error_code, row.intent) == (KIND_CALL_ERROR, "invalid_arguments", None)
+    digest = build_digest([row], now=row.created_at, days=7)
+    (sample,) = digest["groups"][0]["samples"]
+    assert "intent" not in sample
+    assert "Example project" not in json.dumps(sample)
+    assert "Example project" not in digest_html(digest)
 
 
 async def test_ac2_a_huge_refused_intent_does_not_block_the_server(

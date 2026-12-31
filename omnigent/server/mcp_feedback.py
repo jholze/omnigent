@@ -130,6 +130,11 @@ def fingerprint(*parts: str | None) -> str:
     return hashlib.sha1(joined.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
+def valid_intent(intent: Any) -> bool:
+    """Whether the optional intent meets the tool schema's type and length limits."""
+    return intent is None or (isinstance(intent, str) and len(intent) <= INTENT_MAX_CHARS)
+
+
 def with_intent(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Copies of *tools* whose input schemas also declare the optional ``intent``."""
     result = []
@@ -357,7 +362,9 @@ async def observe_call(
         if declared_args is None:
             chosen_names.append(tool)
         tool = safe_tool_name(tool, declared_args)
-        # Early refusals still carry the intent in the original arguments.
+        # Early refusals may still carry an unvalidated intent in the original arguments.
+        if not valid_intent(intent):
+            intent = None
         values = [value for key, value in args.items() if key != INTENT_ARG]
         values.extend(chosen_names)
         base = McpSignal(
@@ -459,9 +466,12 @@ async def send_feedback(
     """
     from omnigent.server.mcp_endpoint import ToolFailure
 
-    raw_tool = without_mcp_prefix(_required_text(args, "tool").strip())
+    requested_tool = _required_text(args, "tool").strip()
+    raw_tool = without_mcp_prefix(requested_tool)
     tool = (
-        raw_tool if raw_tool in known_tools else await asyncio.to_thread(sys_tool_name, raw_tool)
+        raw_tool
+        if requested_tool == "general" or raw_tool in known_tools
+        else await asyncio.to_thread(sys_tool_name, raw_tool)
     )
     unknown = (args["tool"], raw_tool) if tool is None else None
     tool = tool or "general"
