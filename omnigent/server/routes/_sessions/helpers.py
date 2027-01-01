@@ -431,6 +431,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
     UNSENT_SEED_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -6458,11 +6459,24 @@ def _publish_status(
     session_stream.publish(session_id, payload)
 
 
+def _retry_orphan_check(session_id: str, check: Callable[[], bool], *, on_error: bool) -> bool:
+    """Retry idempotent work after winning settlement. Never replay notifications."""
+    for attempt in range(2):
+        try:
+            return check()
+        except Exception:  # noqa: BLE001 — store failures must not abort the session list
+            _logger.exception("Orphan check failed for %s (attempt %d)", session_id, attempt + 1)
+    return on_error
+
+
 def reconcile_orphaned_running_status(
     session_id: str,
     conversation_store: ConversationStore,
     stale_before: int,
     *,
+    expected_runner_id: str | None = None,
+    honor_stop_marker: bool = False,
+    disconnected_before: int | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
 ) -> bool:
     """
@@ -6487,6 +6501,9 @@ def reconcile_orphaned_running_status(
     :param session_id: Session/conversation identifier to settle.
     :param conversation_store: Store performing the conditional transition.
     :param stale_before: Runner stamps at or after this epoch are fresh.
+    :param expected_runner_id: The binding checked by the liveness probe.
+    :param disconnected_before: Only settle disconnects at or before this epoch second.
+    :param honor_stop_marker: Suppress recovery for recorded stops while reporting is enabled.
     :returns: Whether this call performed the transition.
     """
     interrupted = (
@@ -6494,19 +6511,36 @@ def reconcile_orphaned_running_status(
         if host_session_recoverer is not None
         else None
     )
-    if not conversation_store.settle_orphaned_live_status(session_id, stale_before):
+    if not conversation_store.settle_orphaned_live_status(
+        session_id,
+        stale_before,
+        expected_runner_id=expected_runner_id,
+        disconnected_before=disconnected_before,
+    ):
         return False
-    if interrupted is not None and host_session_recoverer is not None:
-        host_session_recoverer.record_interruption(interrupted)
-        if host_session_recoverer.enabled(interrupted.host_id):
+    if (
+        interrupted is not None
+        and host_session_recoverer is not None
+        and (
+            not honor_stop_marker
+            or interrupted.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) != interrupted.runner_id
+        )
+    ):
+
+        def recovery_owns_interruption() -> bool:
+            host_session_recoverer.record_interruption(interrupted)
+            if not host_session_recoverer.enabled(interrupted.host_id):
+                return False
             recovery = conversation_store.get_session_recovery(session_id)
-            if (
+            return (
                 recovery is not None
                 and recovery.host_id == interrupted.host_id
                 and recovery.runner_id == interrupted.runner_id
                 and recovery.phase in {"pending", "launching", "dispatching", "submitted"}
-            ):
-                return True
+            )
+
+        if _retry_orphan_check(session_id, recovery_owns_interruption, on_error=True):
+            return True
     _publish_status(
         session_id,
         "idle",
@@ -12818,7 +12852,11 @@ def _reject_server_reserved_label_seed(
 
     for key in list(labels):
         normalized_key = key.casefold()
-        if normalized_key == STARTUP_LABEL or normalized_key.startswith(f"{STARTUP_LABEL}."):
+        if normalized_key == UNDELIVERED_STOP_RUNNER_LABEL_KEY:
+            if not at_creation:
+                raise OmnigentError("Stop intent is server-owned", code=ErrorCode.INVALID_INPUT)
+            del labels[key]
+        elif normalized_key == STARTUP_LABEL or normalized_key.startswith(f"{STARTUP_LABEL}."):
             if not at_creation:
                 raise OmnigentError("Startup state is server-owned", code=ErrorCode.INVALID_INPUT)
             # Native /clear copies its predecessor's snapshot labels.

@@ -18,6 +18,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
+from omnigent.server.routes._sessions.helpers import _SessionEventDispatchResult
 from omnigent.server.routes.sessions import routes_events
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -353,9 +354,7 @@ async def test_project_members_reach_the_lead_with_sharing_on(
     app.state.factory_sharing_mode = MODES["on"]
     store = SqlAlchemyConversationStore(db_uri)
     # The runner is the outside boundary; the route's own authorization runs for real.
-    dispatch = AsyncMock(
-        return_value=SimpleNamespace(item_id=None, pending_id=None, rejected=None)
-    )
+    dispatch = AsyncMock(return_value=_SessionEventDispatchResult(item_id=None, pending_id=None))
     monkeypatch.setattr(routes_events, "session_inputs", lambda app: None)
     monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock(return_value=object()))
     monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", AsyncMock())

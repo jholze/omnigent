@@ -433,6 +433,19 @@ session is already failed (the runner-offline sweep does this) does not
 emit a second event. After the session is `running` again, the next
 `failed` is a new episode and is delivered.
 
+A turn can also lose its runner while the server is down, for example when the
+machine restarts. By default, the next session read settles the turn silently. With
+`OMNIGENT_FEATURES=orphaned_turn_sweep`, both reads and the automatic check
+about 95 seconds after startup or enablement can report `runner_disconnected`.
+If the session's host is still offline, the report waits up to 72 hours for the
+host, then gives the runner 90 seconds to reconnect. Each observed runner
+disconnect starts a fresh 90-second window across server replicas, even if the
+host stayed online. For a hostless runner with no recorded timestamp, the first
+check starts the window.
+A recorded stop or an ongoing host recovery suppresses the report. A refused
+send preserves the stop until the runner accepts new input.
+The session itself then reads `idle`, and the Inbox offers to resume it.
+
 ```json
 {
   "event_id": "dddddddddddddddddddddddddddddddd",

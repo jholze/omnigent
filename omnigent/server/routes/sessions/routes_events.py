@@ -402,6 +402,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
@@ -1309,6 +1310,21 @@ def register_events_routes(
     """
 
     event_router = APIRouter(route_class=_SessionEventBodyLimitRoute)
+
+    async def _record_undelivered_stop(
+        request: Request | _RunnerEventContext | StartupInputContext | OwnerWakeContext,
+        session_id: str,
+        runner_id: str | None,
+    ) -> None:
+        if runner_id is not None and request.app.state.feature_flags.enabled(
+            Feature.ORPHANED_TURN_SWEEP
+        ):
+            await asyncio.to_thread(
+                conversation_store.set_labels,
+                session_id,
+                {UNDELIVERED_STOP_RUNNER_LABEL_KEY: runner_id},
+                require_conversation=True,
+            )
 
     def _has_bound_runner_authority(
         request: Request | _RunnerEventContext | StartupInputContext | OwnerWakeContext, conv: Any
@@ -3214,6 +3230,7 @@ def register_events_routes(
                 # newer turn is active, since the session-wide event would
                 # finalize that turn's display.
                 if not superseded:
+                    await _record_undelivered_stop(request, session_id, conv.runner_id)
                     _publish_interrupted(session_id, response_id=stopped_turn_id)
             elif not codex_child and not superseded:
                 # Fence left as is: it was set for this Stop and nothing has lifted it.
@@ -3404,6 +3421,7 @@ def register_events_routes(
                         "Please try again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
+                await _record_undelivered_stop(request, session_id, conv.runner_id)
                 if (
                     stop_conn is not None
                     and stop_conn.runner_id is not None
@@ -3419,6 +3437,10 @@ def register_events_routes(
                         session_id,
                         conversation_store,
                         int(time.time()) - RUNNER_LIVENESS_TTL_S,
+                        expected_runner_id=stop_conn.runner_id,
+                        honor_stop_marker=request.app.state.feature_flags.enabled(
+                            Feature.ORPHANED_TURN_SWEEP
+                        ),
                         host_session_recoverer=getattr(
                             request.app.state, "host_session_recoverer", None
                         ),
@@ -3431,7 +3453,7 @@ def register_events_routes(
                 await asyncio.to_thread(
                     conversation_store.set_labels, session_id, {RUN_INTERRUPTED_AT_LABEL_KEY: ""}
                 )
-            # Stop is non-sticky: no persistent marker is written. The
+            # The reporting marker never blocks a subsequent launch. The
             # runner tunnel dropping above flips ``runner_online`` to false
             # honestly, and the next message auto-relaunches the session on
             # its (still-online) host via the normal message-dispatch
@@ -4707,6 +4729,22 @@ def register_events_routes(
             if runner_client is not None:
                 # The source's runner has never initialized this side chat.
                 _runner_needs_session_init = True
+
+        stopped_runner = conv.labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY)
+
+        async def clear_stop_after_acceptance() -> None:
+            # Queued startup inputs come back through dispatch when delivered.
+            if stopped_runner and request.app.state.feature_flags.enabled(
+                Feature.ORPHANED_TURN_SWEEP
+            ):
+                await asyncio.to_thread(
+                    conversation_store.replace_label_if,
+                    session_id,
+                    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
+                    expected=stopped_runner,
+                    value=None,
+                )
+
         from omnigent.server.stall_watchdog import annotate_message_ack
 
         # Raw relay status, read before a relaunch. The list status
@@ -5445,6 +5483,7 @@ def register_events_routes(
                 legacy_skill_names=_legacy_skill_names,
                 startup_input=request if isinstance(request, StartupInputContext) else None,
             )
+            await clear_stop_after_acceptance()
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             activity.attributes["outcome"] = "accepted"
@@ -5525,6 +5564,8 @@ def register_events_routes(
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
             sender_context=bool(factory_live),
         )
+        if dispatch.accepted and dispatch.rejected is None:
+            await clear_stop_after_acceptance()
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True}

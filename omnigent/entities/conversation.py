@@ -348,6 +348,8 @@ class Conversation:
     # Transient: populated only by list_conversations on a content search;
     # never read from or written to the DB.
     search_snippet: str | None = None
+    # A dated disconnect clears the heartbeat but preserves its own reconnect window.
+    runner_disconnected_at: int | None = None
 
 
 # ── Conversation item data types ───────────────────────

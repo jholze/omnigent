@@ -313,9 +313,11 @@ async def tick(now: float | None = None) -> None:
             _logger.exception("stall watchdog failed for %s", session_id)
 
 
-async def _loop(stop: asyncio.Event) -> None:
+async def _loop(stop: asyncio.Event, on_tick: Callable[[], None] | None) -> None:
     while not stop.is_set():
         try:
+            if on_tick is not None:
+                on_tick()
             await tick()
         except Exception:
             _logger.exception("stall watchdog tick failed")
@@ -330,7 +332,7 @@ def _drop_loop_task(loop_id: int, task: asyncio.Task[None]) -> None:
             _by_loop.pop(loop_id, None)
 
 
-def start_stall_watchdog() -> asyncio.Task[None]:
+def start_stall_watchdog(*, on_tick: Callable[[], None] | None = None) -> asyncio.Task[None]:
     """Start the background tick on this event loop.
 
     A second call on the same loop returns the running task. A call on
@@ -343,7 +345,7 @@ def start_stall_watchdog() -> asyncio.Task[None]:
         if current is not None and current[0] is loop and not current[2].done():
             return current[2]
         stop = asyncio.Event()
-        task = asyncio.create_task(_loop(stop), name="stall-watchdog")
+        task = asyncio.create_task(_loop(stop, on_tick), name="stall-watchdog")
         _by_loop[loop_id] = (loop, stop, task)
     task.add_done_callback(lambda finished, loop_id=loop_id: _drop_loop_task(loop_id, finished))
     return task

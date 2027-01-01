@@ -32,6 +32,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
+import cachetools
 import httpx
 from fastapi import (
     HTTPException,
@@ -461,6 +462,7 @@ from omnigent.server.routes._sessions.helpers import (
     _query_host_runner_status,
     _read_state_entry,
     _record_daily_cost,
+    _record_manager_webhook_status,
     _refuse_foreign_harness_elicitation,
     _reject_reserved_cost_control_label_seed,
     _reject_server_reserved_label_seed,
@@ -474,6 +476,7 @@ from omnigent.server.routes._sessions.helpers import (
     _resolve_llm_model,
     _resolve_subagent_spec,
     _resource_event_item_from_sse,
+    _retry_orphan_check,
     _rollback_fresh_managed_host,
     _routing_decision_item_from_sse,
     _runner_supports_side_chat_settings,
@@ -584,10 +587,12 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
     UNSENT_SEED_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -12671,7 +12676,11 @@ def set_relay_input_terminal_hook(hook: Callable[..., Awaitable[None]] | None) -
 
 
 async def _host_row_offline(
-    host_store: HostStore | None, host_id: str, *, updated_since: float | None = None
+    host_store: HostStore | None,
+    host_id: str,
+    *,
+    updated_since: float | None = None,
+    remote_hosts: set[str] | None = None,
 ) -> bool | None:
     """
     Report whether a user-run host's row shows it offline on every replica.
@@ -12679,6 +12688,7 @@ async def _host_row_offline(
     :param host_store: Persistent host registrations, or ``None`` without hosts.
     :param host_id: The host to check.
     :param updated_since: Optional oldest host observation eligible for recovery.
+    :param remote_hosts: Collect live hosts found by the routing-host fallback.
     :returns: ``True`` for a stale non-sandbox host within the optional window;
         ``False`` when live, managed, missing or too old; ``None`` when unreadable.
     """
@@ -12689,12 +12699,37 @@ async def _host_row_offline(
     except Exception:  # noqa: BLE001 — an unreadable row proves nothing
         _logger.warning("Host lookup failed for host=%s", host_id, exc_info=True)
         return None
+    if remote_hosts is not None and host is not None and host_is_live(host):
+        remote_hosts.add(host_id)
+        return False
     return (
         host is not None
         and host.sandbox_provider is None
         and not host_is_live(host)
         and (updated_since is None or host.updated_at >= updated_since)
     )
+
+
+# First-observation fallback for undated disconnects and remote host returns.
+# For dated runner drops this cache only schedules the sweep retry.
+_remote_reconnect_deadlines: WorkspaceScopedCache[tuple[str, str, str | None], float] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=16384))
+)
+
+
+# Open leases for runners to reconnect to a server that just started.
+_startup_reconnect_leases = 0
+
+
+@contextlib.contextmanager
+def hold_orphan_settlement() -> Iterator[None]:
+    """Keep reads from settling a turn whose runner may still reconnect after a start."""
+    global _startup_reconnect_leases
+    _startup_reconnect_leases += 1
+    try:
+        yield
+    finally:
+        _startup_reconnect_leases -= 1
 
 
 async def _settle_orphaned_running_rows(
@@ -12704,9 +12739,11 @@ async def _settle_orphaned_running_rows(
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
     host_store: HostStore | None,
     may_settle: Callable[[Conversation], bool],
+    is_enabled: Callable[[], bool] | None = None,
+    host_registry: HostRegistry | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     request: Request | None = None,
-) -> None:
+) -> dict[str, tuple[str, str | None]]:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
 
@@ -12720,19 +12757,31 @@ async def _settle_orphaned_running_rows(
     :param liveness_lookup: Bulk runner/host liveness lookup; ``None`` skips.
     :param host_store: Host registrations, for the sleeping-host hold.
     :param may_settle: Whether the caller may settle a row, e.g. owners only.
+    :param host_registry: Hosts connected here; one that just returned gives its
+        runner the usual lease to reconnect before the turn counts as lost.
+    :returns: Held session IDs mapped to their original runner and routing host.
     """
-    if liveness_lookup is None:
-        return
-    suspects = [
-        conv
-        for conv in convs
-        if conv.agent_id is not None
-        and conv.runner_id is not None
-        and conv.live_status in ("running", "waiting")
-        and _session_status_cache.get(conv.id) is None
-        and not runner_seen_is_fresh(conv.runner_last_seen)
-        and may_settle(conv)
-    ]
+
+    def reporting_enabled() -> bool:
+        if request is not None:
+            return bool(request.app.state.feature_flags.enabled(Feature.ORPHANED_TURN_SWEEP))
+        return is_enabled is not None and is_enabled()
+
+    if liveness_lookup is None or (_startup_reconnect_leases and reporting_enabled()):
+        return {}
+    suspects = []
+    for conv in convs:
+        if conv.agent_id is None or conv.runner_id is None:
+            continue
+        if (
+            conv.live_status not in ("running", "waiting")
+            or _session_status_cache.get(conv.id) is not None
+            or runner_seen_is_fresh(conv.runner_last_seen)
+        ):
+            _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, conv.host_id), None)
+            continue
+        if may_settle(conv):
+            suspects.append(conv)
     if request is not None:
         changeable = []
         for conv in suspects:
@@ -12745,38 +12794,162 @@ async def _settle_orphaned_running_rows(
                 changeable.append(conv)
         suspects = changeable
     if not suspects:
-        return
+        return {}
+    held: dict[str, tuple[str, str | None]] = {}
     liveness = await asyncio.to_thread(liveness_lookup, [conv.id for conv in suspects])
     offline_hosts: dict[str, bool | None] = {}
+    remote_hosts: set[str] = set()
     now = int(time.time())
     # Heartbeat expiry and reconnect grace can precede the hold.
     hold_stale_before = now - HOST_OFFLINE_HOLD_S - 2 * RUNNER_LIVENESS_TTL_S
     for conv in suspects:
+        if is_enabled is not None and not is_enabled():
+            break
         result = liveness.get(conv.id)
-        # False means no replica has a tunnel and the heartbeat expired, so
-        # reconnecting runners within grace survive.
-        if result is None or result.runner_online:
+        if result is None or conv.runner_id is None:
+            continue
+        if result.runner_online:
+            _remote_reconnect_deadlines.pop((conv.id, conv.runner_id, conv.host_id), None)
             continue
         # A hostless sub-agent shares its parent's runner, so the hold is the tunnel host's.
         host_id = conv.host_id or await asyncio.to_thread(
             routing_host_id, conv, conversation_store
         )
-        if host_id is not None and result.host_online is not True:
-            # A sleeping host can resume its runner; a read must not end that
-            # bounded wait on another replica.
-            if host_id not in offline_hosts:
-                offline_hosts[host_id] = await _host_row_offline(
-                    host_store, host_id, updated_since=hold_stale_before
-                )
-            if offline_hosts[host_id] is not False:
+        report_loss = reporting_enabled()
+        connection = (
+            host_registry.get(host_id)
+            if report_loss and host_registry is not None and host_id
+            else None
+        )
+        key = (conv.id, conv.runner_id, host_id)
+        needs_grace = (
+            host_id is None
+            and conv.runner_last_seen is None
+            and conv.runner_disconnected_at is None
+        )
+        if host_id is not None:
+            if connection is not None:
+                _remote_reconnect_deadlines.pop(key, None)
+                if now - connection.connected_at < RUNNER_DISCONNECT_GRACE_S:
+                    held[conv.id] = (conv.runner_id, host_id)
+                    continue
+            else:
+                if result.host_online is not True and host_id not in offline_hosts:
+                    offline_hosts[host_id] = await _host_row_offline(
+                        host_store,
+                        host_id,
+                        updated_since=hold_stale_before,
+                        remote_hosts=remote_hosts,
+                    )
+                if result.host_online is True or host_id in remote_hosts:
+                    needs_grace = host_registry is not None
+                else:
+                    _remote_reconnect_deadlines.pop(key, None)
+                    if offline_hosts[host_id] is not False:
+                        held[conv.id] = (conv.runner_id, host_id)
+                        continue
+        if report_loss and needs_grace:
+            observed = time.monotonic()
+            deadline = _remote_reconnect_deadlines.setdefault(
+                key, observed + RUNNER_DISCONNECT_GRACE_S
+            )
+            if observed < deadline:
+                held[conv.id] = (conv.runner_id, host_id)
                 continue
-        await asyncio.to_thread(
+        # A long-lived host or an expired local deadline says nothing about a
+        # second drop after a reconnect seen only by the tunnel replica.
+        if report_loss and conv.runner_disconnected_at is not None:
+            remaining = conv.runner_disconnected_at + RUNNER_DISCONNECT_GRACE_S - time.time()
+            if remaining > 0:
+                _remote_reconnect_deadlines[key] = time.monotonic() + remaining
+                held[conv.id] = (conv.runner_id, host_id)
+                continue
+        # Durable recovery can belong to a different replica with the host tunnel.
+        if report_loss and conv.host_id:
+            try:
+                recovery = await asyncio.to_thread(
+                    conversation_store.get_session_recovery, conv.id
+                )
+            except Exception:
+                if request is None:
+                    raise  # The sweep retries the page. A read can retry on the next list.
+                _logger.exception("Could not check recovery for %s", conv.id)
+                continue
+            if _host_recovery_owns_turn(recovery, conv):
+                continue
+        settled = await asyncio.to_thread(
             reconcile_orphaned_running_status,
             conv.id,
             conversation_store,
             now - RUNNER_LIVENESS_TTL_S,
+            expected_runner_id=conv.runner_id,
+            honor_stop_marker=reporting_enabled(),
+            disconnected_before=math.floor(time.time() - RUNNER_DISCONNECT_GRACE_S)
+            if report_loss
+            else None,
             host_session_recoverer=host_session_recoverer,
         )
+        if settled:
+            _remote_reconnect_deadlines.pop(key, None)
+            if report_loss and reporting_enabled():
+                await _report_orphaned_turn(conv, conversation_store, reporting_enabled)
+    return held
+
+
+async def _report_orphaned_turn(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    reporting_enabled: Callable[[], bool],
+) -> None:
+    """
+    Report a turn that ended with its runner while no server was watching.
+
+    Settling only moves the row to ``idle``, which reads like a finished turn. The
+    caller won the store's conditional transition, so each lost turn is reported once.
+    A turn that host recovery resumes, or that a native parent drives, isn't lost.
+
+    :param conv: The session as it read before it was settled.
+    """
+    if _owned_by_parent_runtime(conv):
+        return
+
+    def should_report() -> bool:
+        # A stop or recovery can land on another replica after the candidate read.
+        labels = conversation_store.get_labels(conv.id, (UNDELIVERED_STOP_RUNNER_LABEL_KEY,))
+        if labels.get(UNDELIVERED_STOP_RUNNER_LABEL_KEY) == conv.runner_id:
+            return False
+        if conv.host_id:
+            current = conversation_store.get_conversation(conv.id)
+            recovery = conversation_store.get_session_recovery(conv.id)
+            if current is None or _host_recovery_owns_turn(recovery, current):
+                return False
+        return reporting_enabled()
+
+    if not await asyncio.to_thread(_retry_orphan_check, conv.id, should_report, on_error=False):
+        return
+    _logger.warning(
+        "Session %s lost its turn with runner %s while no server was watching",
+        conv.id,
+        conv.runner_id,
+        extra=debug_event("orphaned_turn_lost", session_id=conv.id, runner_id=conv.runner_id),
+    )
+    _record_manager_webhook_status(
+        conv.id,
+        "failed",
+        response_id=None,
+        error=_RUNNER_DISCONNECT_ERROR,
+        background_task_count=None,
+        previous_status=conv.live_status,
+    )
+    session_triggers.notify("turn.failed", conv.id)
+
+    interrupted_at = str(int(time.time()))
+
+    def mark_interrupted() -> bool:
+        conversation_store.set_labels(conv.id, {RUN_INTERRUPTED_AT_LABEL_KEY: interrupted_at})
+        return True
+
+    await asyncio.to_thread(_retry_orphan_check, conv.id, mark_interrupted, on_error=False)
 
 
 class _RelayTransportLost(Exception):
