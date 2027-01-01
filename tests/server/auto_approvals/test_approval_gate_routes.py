@@ -640,6 +640,17 @@ async def _wait_owner_card(
     raise AssertionError(f"{elicitation_id} never became an owner card")
 
 
+async def _wait_parked_tool(elicitation_id: str, tool_name: str) -> None:
+    """Wait until *tool_name* holds the id, since a reused id still lists its previous card."""
+    deadline = asyncio.get_running_loop().time() + 15
+    while asyncio.get_running_loop().time() < deadline:
+        parked = _harness_parked_elicitations.get(elicitation_id)
+        if parked is not None and parked.tool_name == tool_name:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"{elicitation_id} was never parked for {tool_name}")
+
+
 @pytest.mark.parametrize("state", ["parked", "reuse_id", "disconnected", "disabled"])
 async def test_observer_can_answer_collaborative_question(
     world: World, state: str, monkeypatch: pytest.MonkeyPatch
@@ -656,6 +667,7 @@ async def test_observer_can_answer_collaborative_question(
             await _finish(first)
     eid, task = world.post_hook("AskUserQuestion", ASK_USER, elicitation_id=previous_id)
     try:
+        await _wait_parked_tool(eid, "AskUserQuestion")
         await _wait_owner_card(world, eid)
         if state == "disconnected":
             await _finish(task)
