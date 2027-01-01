@@ -54,6 +54,7 @@ from omnigent.server.routes._sessions.helpers import (
     _apply_pending_policy_ask_writes,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _agent_prompt_fingerprint,
     _resolve_elicitation,
 )
 from omnigent.server.schemas import (
@@ -129,6 +130,11 @@ def register_elicitations_routes(
             # Overdue with nobody waiting (e.g. after a restart): now a timeout.
             escalation = await asyncio.to_thread(store.get_escalation, elicitation_id)
         account_id = approval_gate.caller_account_id(request)
+        # Owner fallbacks have no escalation row. Session edit rights cannot authorize a bot.
+        if account_id is not None and approval_gate.is_policy_owner_card(
+            session_id, elicitation_id
+        ):
+            raise OmnigentError("Elicitation not found", code=ErrorCode.NOT_FOUND)
         member = None
         if account_id is not None and store is not None:
             project_id = (
@@ -320,12 +326,18 @@ def register_elicitations_routes(
                 raise approval_gate.already_resolved()
         elif answer.restricted and body.action == "accept":
             await _reject_r3_answer(session_id, elicitation_id, fail_closed=answer.fail_closed)
+        agent_prompt_fingerprint = None
+        if answer.escalation is None and approval_gate.caller_account_id(request) is not None:
+            agent_prompt_fingerprint = _agent_prompt_fingerprint(session_id, elicitation_id)
+            if agent_prompt_fingerprint is None:
+                raise OmnigentError("Elicitation not found", code=ErrorCode.NOT_FOUND)
         resolution = await _resolve_elicitation(
             session_id,
             _resolve_data,
             runner_router,
             conversation_store,
             decided_by=answer.decider,
+            agent_prompt_fingerprint=agent_prompt_fingerprint,
             resolved_by=_attribution_user(user_id),
         )
         if resolution == "stale":
@@ -469,6 +481,11 @@ def register_elicitations_routes(
             resolution = pending_elicitations.native_resolution_for(session_id, elicitation_id)
             return {"status": "resolved", **({"resolution": resolution} if resolution else {})}
 
+        if (
+            approval_gate.caller_account_id(request) is not None
+            and _agent_prompt_fingerprint(session_id, elicitation_id) is None
+        ):
+            raise OmnigentError("Elicitation not found", code=ErrorCode.NOT_FOUND)
         _conv_id, event = found
         params_value = event.get("params")
         params = params_value if isinstance(params_value, dict) else {}

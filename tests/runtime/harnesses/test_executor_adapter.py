@@ -4664,6 +4664,9 @@ async def test_elicitation_choice_handler_declines_without_a_turn() -> None:
         "_elicitation_choice_handler",
         "_form_elicitation_handler",
         "_ask_question_handler",
+        "_plan_review_handler",
+        "_question_handler",
+        "_question_choice_handler",
         "_tool_retry_notifier",
     ],
 )

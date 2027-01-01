@@ -15,7 +15,7 @@ from collections.abc import Callable
 from typing import Literal
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, StrictBool, model_validator
 
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.errors import ErrorCode, OmnigentError
@@ -56,6 +56,7 @@ class AgentAccountBody(BaseModel):
     project_ids: list[str] | None = None
     # MCP role preset. Omitted or null keeps the full tool catalog.
     mcp_preset: McpPreset | None = None
+    approval_member: StrictBool = True
 
 
 class AgentAccountScopeBody(BaseModel):
@@ -68,11 +69,12 @@ class AgentAccountScopeBody(BaseModel):
 
     project_ids: list[str] | None = None
     mcp_preset: McpPreset | None = None
+    approval_member: StrictBool = True
 
     @model_validator(mode="after")
     def _require_a_field(self) -> AgentAccountScopeBody:
         if not self.model_fields_set:
-            raise ValueError("pass project_ids or mcp_preset")
+            raise ValueError("pass project_ids, mcp_preset or approval_member")
         return self
 
 
@@ -90,6 +92,7 @@ class AgentAccountResponse(BaseModel):
     project_ids: list[str] | None = None
     # MCP role preset, or null when the account sees the full tool catalog.
     mcp_preset: str | None = None
+    approval_member: bool
 
 
 class AgentAccountCreatedResponse(BaseModel):
@@ -170,6 +173,7 @@ def _agent_account_response(account: ChatAgentAccount) -> AgentAccountResponse:
         secret_version=account.secret_version,
         project_ids=list(account.project_ids) if account.project_ids is not None else None,
         mcp_preset=account.mcp_preset,
+        approval_member=account.approval_member,
     )
 
 
@@ -287,9 +291,12 @@ def register_agent_account_routes(
             webhook_url=webhook,
             project_ids=project_ids,
             mcp_preset=body.mcp_preset,
+            approval_member=body.approval_member,
         )
         if result.status is AccountStatus.HANDLE_TAKEN:
             raise OmnigentError("handle already exists", code=ErrorCode.CONFLICT)
+        if result.status is AccountStatus.MEMBERSHIP_DISABLED:
+            raise OmnigentError("Approval membership is disabled", code=ErrorCode.CONFLICT)
         if result.status is AccountStatus.PROJECT_NOT_FOUND:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if result.status is AccountStatus.LIMIT:
@@ -354,9 +361,10 @@ def register_agent_account_routes(
     async def update_agent_account_scope(
         request: Request, account_id: str, body: AgentAccountScopeBody
     ) -> AgentAccountResponse:
-        """Replace the project allow-list (FR-111), the MCP role preset, or both.
+        """Update project scope, MCP role preset or approval membership.
 
-        Every refusal leaves the account unchanged. An omitted field keeps its value.
+        Omitted fields keep their values. Setting ``approval_member`` to false
+        excludes the account from approvals without changing push subscriptions.
 
         ``[]`` is 400. A project the caller does not own is 404. ``null``
         returns the account to unscoped owner rights. A callback that a delegated
@@ -368,6 +376,8 @@ def register_agent_account_routes(
         limits: AgentAccountLimits = {}
         if "project_ids" in body.model_fields_set:
             limits["project_ids"] = _validate_project_ids(body.project_ids)
+        if "approval_member" in body.model_fields_set:
+            limits["approval_member"] = body.approval_member
         if "mcp_preset" in body.model_fields_set:
             limits["mcp_preset"] = body.mcp_preset
         if not _PROJECT_ID_RE.fullmatch(account_id):
@@ -379,6 +389,8 @@ def register_agent_account_routes(
             raise OmnigentError("agent account not found", code=ErrorCode.NOT_FOUND)
         if result.status is AccountStatus.REVOKED_ACCOUNT:
             raise OmnigentError("agent account is revoked", code=ErrorCode.CONFLICT)
+        if result.status is AccountStatus.MEMBERSHIP_DISABLED:
+            raise OmnigentError("Approval membership is disabled", code=ErrorCode.CONFLICT)
         if result.status is AccountStatus.PROJECT_NOT_FOUND:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         if result.account is None:
@@ -387,6 +399,9 @@ def register_agent_account_routes(
         if "project_ids" in limits:
             action = "chat.agent_account.scope"
             outcome = "scoped" if limits["project_ids"] is not None else "unscoped"
+        elif "approval_member" in limits:
+            action = "chat.agent_account.approval_member"
+            outcome = "enabled" if limits["approval_member"] else "disabled"
         else:
             action, outcome = "chat.agent_account.mcp_preset", "updated"
         _audit_account(
@@ -395,6 +410,9 @@ def register_agent_account_routes(
             owner_id=caller,
             outcome=outcome,
             mcp_preset=preset,
+            approval_member=str(limits["approval_member"])
+            if "approval_member" in limits
+            else None,
         )
         if "project_ids" in limits:
             from omnigent.server.delegated_callbacks import drop_unreachable_callbacks

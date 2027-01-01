@@ -99,6 +99,7 @@ class _ParkedHarnessElicitation:
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     verdict: ElicitationResult | None = None
     effects: _HarnessElicitationEffects | None = None
+    owner_only: bool = False
 
 
 @dataclass(frozen=True)

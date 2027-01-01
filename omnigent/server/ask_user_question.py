@@ -14,6 +14,13 @@ from __future__ import annotations
 
 from typing import Any
 
+# Qwen Code's built-in question tools, by the Claude tool whose card they match.
+# Qwen prefixes MCP tools with ``mcp__``, so an MCP server cannot claim these names.
+QWEN_QUESTION_TOOLS = {
+    "exit_plan_mode": "ExitPlanMode",
+    "ask_user_question": "AskUserQuestion",
+}
+
 
 def structured_ask_user_question(tool_input: Any) -> dict[str, Any] | None:
     """Build a structured AskUserQuestion payload for elicitation extras.

@@ -2,11 +2,10 @@
 
 Backs ADR-0012. ``claim`` is an atomic compare-and-set on
 ``status = 'pending_bot'`` so the first answer wins across processes.
-Membership follows the onboarding gate: an agent account is a member of
-project P when it is not revoked, P is in its ``project_ids``, and its
-onboarding row for P is ``active`` or absent. Bot push may also include a
-non-revoked unscoped account (``project_ids`` NULL) with a usable callback
-when its owner owns P. The approval gate does not.
+Approval members must be enabled, non-revoked and scoped to the project.
+Bot push ignores approval membership and also includes unscoped accounts
+with usable callbacks for projects their owner owns. Both paths exclude
+accounts whose onboarding for the project is inactive.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from sqlalchemy import select, update
+from sqlalchemy import Select, false, select, update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
@@ -34,6 +33,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
 )
+from omnigent.server.feature_flags import agent_approval_membership_state
 from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids, owner_has_projects
 
 if TYPE_CHECKING:
@@ -347,16 +347,14 @@ class ApprovalStore:
     ) -> list[ProjectMember]:
         """Return every member bot of *project_id*, oldest account first.
 
-        With *include_unscoped*, also return non-revoked accounts whose
+        For bot push, *include_unscoped* ignores the approval flag and
+        also returns non-revoked accounts whose
         ``project_ids`` is NULL when they have a usable callback and their
         owner owns *project_id*: an unscoped account has its owner's rights,
         not server-wide ones. The default leaves those accounts out.
         """
         with self._session("list_project_member_bots") as session:
-            statement = select(SqlChatAgentAccount).where(
-                SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                SqlChatAgentAccount.revoked_at.is_(None),
-            )
+            statement = _active_accounts(require_approval=not include_unscoped)
             if not include_unscoped:
                 statement = statement.where(SqlChatAgentAccount.project_ids.is_not(None))
             accounts = session.execute(
@@ -377,11 +375,7 @@ class ApprovalStore:
         """Return the account when it is a member of *project_id*, else ``None``."""
         with self._session("get_project_member_bot") as session:
             row = session.execute(
-                select(SqlChatAgentAccount).where(
-                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                    SqlChatAgentAccount.id == account_id,
-                    SqlChatAgentAccount.revoked_at.is_(None),
-                )
+                _active_accounts(require_approval=True).where(SqlChatAgentAccount.id == account_id)
             ).scalar_one_or_none()
             if row is None or project_id not in (decode_project_ids(row.project_ids) or ()):
                 return None
@@ -390,13 +384,19 @@ class ApprovalStore:
             return _to_member(row)
 
     def member_project_ids(self, account_id: str) -> list[str]:
-        """Return the projects where *account_id* is currently a member."""
-        with self._session("list_member_projects") as session:
+        """Return projects where the account can act on approvals."""
+        return self._active_project_ids(account_id, require_approval=True)
+
+    def scoped_project_ids(self, account_id: str) -> list[str]:
+        """Return active scoped projects regardless of approval rights."""
+        return self._active_project_ids(account_id, require_approval=False)
+
+    def _active_project_ids(self, account_id: str, *, require_approval: bool) -> list[str]:
+        operation = "list_member_projects" if require_approval else "list_scoped_projects"
+        with self._session(operation) as session:
             row = session.execute(
-                select(SqlChatAgentAccount).where(
-                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                    SqlChatAgentAccount.id == account_id,
-                    SqlChatAgentAccount.revoked_at.is_(None),
+                _active_accounts(require_approval=require_approval).where(
+                    SqlChatAgentAccount.id == account_id
                 )
             ).scalar_one_or_none()
             if row is None:
@@ -413,6 +413,22 @@ class ApprovalStore:
                 ).scalars()
             }
             return [project for project in projects if project not in inactive]
+
+
+def _active_accounts(*, require_approval: bool) -> Select[tuple[SqlChatAgentAccount]]:
+    statement = select(SqlChatAgentAccount).where(
+        SqlChatAgentAccount.workspace_id == current_workspace_id(),
+        SqlChatAgentAccount.revoked_at.is_(None),
+    )
+    if not require_approval:
+        return statement
+    membership = agent_approval_membership_state()
+    if membership is None:
+        # Deny even pending approvals without assuming the column exists.
+        return statement.where(false())
+    if membership:
+        statement = statement.where(SqlChatAgentAccount.approval_member.is_(True))
+    return statement
 
 
 def has_usable_callback(row: SqlChatAgentAccount | PushAccount) -> bool:
