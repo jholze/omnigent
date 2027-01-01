@@ -1887,6 +1887,13 @@ class AcpExecutor(Executor):
             return None
         return labeled
 
+    def _choice_handler_for(
+        self,
+        params: _AcpJsonObject,  # noqa: ARG002 — read by the Kimi override
+    ) -> _ElicitationChoiceHandler | None:
+        """The choice bridge for a request. ACP titles are free text, so none is a question."""
+        return self._elicitation_choice_handler
+
     async def _ask_user(
         self, tool_name: str, tool_input: _AcpJsonObject, params: _AcpJsonObject
     ) -> tuple[bool, str | None]:
@@ -1897,7 +1904,7 @@ class AcpExecutor(Executor):
         then honors itself, so the same command class stops re-prompting. Falls
         back to the yes/no bridge, whose grant stays once-scoped.
         """
-        choice_handler = self._elicitation_choice_handler
+        choice_handler = self._choice_handler_for(params)
         labeled = self._scoped_options(params) if choice_handler is not None else None
         if choice_handler is not None and labeled is not None:
             chosen = await choice_handler(tool_name, tool_input, [name for name, _ in labeled])

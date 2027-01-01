@@ -365,6 +365,14 @@ class ExecutorAdapter(HarnessApp):
             hasattr(executor, "_plan_review_handler") and executor._plan_review_handler is None  # type: ignore[attr-defined]
         ):
             executor._plan_review_handler = self._stable_plan_review_handler  # type: ignore[attr-defined]
+        # Kimi and Qwen vouch for their own question tools the same way.
+        if hasattr(executor, "_question_handler") and executor._question_handler is None:  # type: ignore[attr-defined]
+            executor._question_handler = self._stable_question_handler  # type: ignore[attr-defined]
+        if (
+            hasattr(executor, "_question_choice_handler")
+            and executor._question_choice_handler is None  # type: ignore[attr-defined]
+        ):
+            executor._question_choice_handler = self._stable_question_choice_handler  # type: ignore[attr-defined]
         if getattr(executor, "_policy_evaluator", None) is None:
             executor._policy_evaluator = self._stable_policy_evaluator  # type: ignore[attr-defined]
         # The claude-sdk executor reports retries it waits out inside the harness.
@@ -1068,14 +1076,29 @@ class ExecutorAdapter(HarnessApp):
 
         Same card as :meth:`_stable_elicitation_handler`, marked as a plan review.
         """
-        return await self._stable_elicitation_handler("ExitPlanMode", tool_input, plan_review=True)
+        return await self._stable_question_handler("ExitPlanMode", tool_input)
+
+    async def _stable_question_handler(self, tool_name: str, tool_input: dict[str, Any]) -> bool:
+        """Stable bridge for a question tool the harness itself identified.
+
+        :param tool_name: ``"ExitPlanMode"`` or ``"AskUserQuestion"``.
+        """
+        return await self._stable_elicitation_handler(tool_name, tool_input, is_question=True)
+
+    async def _stable_question_choice_handler(
+        self, tool_name: str, tool_input: dict[str, Any], options: Sequence[str]
+    ) -> str | None:
+        """Like :meth:`_stable_question_handler`, offering the harness's own answers."""
+        return await self._stable_elicitation_choice_handler(
+            tool_name, tool_input, options, is_question=True
+        )
 
     async def _stable_elicitation_handler(
         self,
         tool_name: str,
         tool_input: dict[str, Any],
         *,
-        plan_review: bool = False,
+        is_question: bool = False,
     ) -> bool:
         """Stable bridge for tool-permission elicitation (``can_use_tool``).
 
@@ -1092,7 +1115,7 @@ class ExecutorAdapter(HarnessApp):
             return False
 
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
-        params = self._permission_card(tool_name, tool_input, plan_review=plan_review)
+        params = self._permission_card(tool_name, tool_input, is_question=is_question)
         result = await ctx.elicit(elicitation_id, params)
         if result.action == "decline":
             # Signal via ctx.cancelled (the SDK swallows exceptions from control-request tasks).
@@ -1106,15 +1129,15 @@ class ExecutorAdapter(HarnessApp):
         *,
         requested_schema: dict[str, Any] | None = None,
         ask_user_question: dict[str, Any] | None = None,
-        plan_review: bool = False,
+        is_question: bool = False,
         phase: str = "tool_call",
     ) -> ElicitationRequestParams:
         """Build the approval-card params for a tool-permission elicitation.
 
         With *requested_schema* the card renders one button per choice instead of
         Approve/Reject; with *ask_user_question* it renders that question form;
-        without either, the usual binary card. *plan_review* stamps ``tool_name``,
-        which the server trusts to tell a plan review from a tool permission.
+        without either, the usual binary card. *is_question* stamps ``tool_name``,
+        which the server trusts to tell a question or plan review from a tool permission.
         """
         # Build a concise preview: truncate long args so the UI widget
         # stays readable. 300 chars matches AP's policy-engine preview.
@@ -1130,7 +1153,7 @@ class ExecutorAdapter(HarnessApp):
             {"ask_user_question": ask_user_question, "tool_name": tool_name}
             if ask_user_question
             else {"tool_name": tool_name}
-            if plan_review
+            if is_question
             else {}
         )
         return ElicitationRequestParams(
@@ -1149,6 +1172,8 @@ class ExecutorAdapter(HarnessApp):
         tool_name: str,
         tool_input: dict[str, Any],
         options: Sequence[str],
+        *,
+        is_question: bool = False,
     ) -> str | None:
         """Stable bridge for a multiple-choice tool-permission elicitation.
 
@@ -1181,6 +1206,7 @@ class ExecutorAdapter(HarnessApp):
                 "properties": {"answer": {"type": "string", "enum": list(options)}},
                 "required": ["answer"],
             },
+            is_question=is_question,
         )
         result = await ctx.elicit(elicitation_id, params)
         if result.action != "accept":

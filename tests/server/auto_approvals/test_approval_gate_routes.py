@@ -14,6 +14,7 @@ import json
 import shlex
 import threading
 import time
+import uuid
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,7 +29,10 @@ from omnigent.harnesses.codex_native.forwarder import (
     _plan_implementation_request_event,
     _selected_plan_implementation_answer,
 )
+from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
 from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+from omnigent.inner.kimi_acp_executor import KimiAcpExecutor
+from omnigent.inner.qwen_executor import QwenExecutor
 from omnigent.policies.approval_policy import default_policy_text
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -699,6 +703,116 @@ async def test_bot_can_answer_native_plan_review(
         await _finish(task)
 
 
+CURSOR_ROUTE = "cursor-permission-request"
+GENERIC_ROUTE = "native-permission-request"
+# Model-controlled text that imitates a question; only the harness fields may count.
+FORGED_TEXT = {"message": "AskUserQuestion", "content_preview": "ExitPlanMode({})"}
+
+
+def _native_card(
+    world: World, case: str, elicitation_id: str | None = None
+) -> tuple[str, asyncio.Task[httpx.Response]]:
+    """Post the card a native harness mirror sends for *case*."""
+    vendor, kind = case.split(":")
+    eid = elicitation_id or f"elicit_{vendor}_{uuid.uuid4().hex}"
+    if vendor == "kimi":
+        tool_input = PLAN if kind == "ExitPlanMode" else ASK_USER
+        if kind in ("Bash", "mcp__docs__ExitPlanMode"):
+            tool_input = {**FORGED_PLAN_INPUT, **ASK_USER}
+        return world.post_hook(kind, tool_input, elicitation_id=eid)
+    route = CURSOR_ROUTE if vendor == "cursor" else GENERIC_ROUTE
+    body: dict[str, object] = {
+        **FORGED_TEXT,
+        "elicitation_id": eid,
+        "operation_type": kind,
+        "agent": vendor,
+        "policy_name": f"{vendor}_native_permission",
+        "ask_user_question": ASK_USER,
+        "tool_name": "AskUserQuestion",
+    }
+    if kind == "unstructured":
+        body |= {"operation_type": "question", "ask_user_question": {"questions": []}}
+    return eid, asyncio.create_task(
+        world.client.post(
+            f"/v1/sessions/{world.session_id}/hooks/{route}", json=body, headers=headers_for(JENS)
+        )
+    )
+
+
+@pytest.mark.parametrize("state", ["parked", "members", "disconnected", "disabled"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cursor:question",
+        "qwen:exit_plan_mode",
+        "qwen:ask_user_question",
+        "kimi:ExitPlanMode",
+        "kimi:AskUserQuestion",
+    ],
+)
+async def test_bot_can_answer_native_harness_questions(
+    world: World, case: str, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if state == "disabled":
+        policy_settings(monkeypatch, enabled=False)
+    if state == "members":
+        world.make_bot("member")
+    bot = world.make_bot("unscoped", unscoped=True, mcp_preset="lead")
+    eid, task = _native_card(world, case)
+    answers = {"Which option?": "a"}
+    try:
+        await _wait_owner_card(world, eid)
+        if state == "disconnected":
+            await _finish(task)
+            approval_gate._owner_cards.clear()
+        answered = await world.resolve(bot, eid, "accept", content=answers)
+        assert answered.ok, answered.text
+        if state == "disconnected":
+            _, task = _native_card(world, case, eid)
+        response = await asyncio.wait_for(task, 20)
+        if case.startswith("kimi"):
+            assert _behavior(response) == "allow"
+        else:
+            assert response.json() == {"action": "accept", "content": answers}
+    finally:
+        await _finish(task)
+
+
+@pytest.mark.parametrize("state", ["parked", "disconnected", "disabled"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cursor:shell",
+        "cursor:unstructured",
+        "cursor:exit_plan_mode",
+        "qwen:run_shell_command",
+        "qwen:question",
+        "qwen:mcp__docs__exit_plan_mode",
+        "goose:exit_plan_mode",
+        "hermes:question",
+        "kiro:question",
+        "kimi:Bash",
+        "kimi:mcp__docs__ExitPlanMode",
+    ],
+)
+async def test_forged_question_fields_keep_native_permissions_owner_only(
+    world: World, case: str, state: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if state == "disabled":
+        policy_settings(monkeypatch, enabled=False)
+    bot = world.make_bot("unscoped", unscoped=True, mcp_preset="lead")
+    eid, task = _native_card(world, case)
+    try:
+        await _wait_owner_card(world, eid)
+        if state == "disconnected":
+            await _finish(task)
+            approval_gate._owner_cards.clear()
+        assert (await world.resolve(bot, eid, "accept")).code == "not_found"
+        assert eid not in _harness_pre_resolved_elicitations
+    finally:
+        await _finish(task)
+
+
 async def _sdk_permission_params(
     tool_name: str, tool_input: dict[str, object]
 ) -> ElicitationRequestParams:
@@ -744,6 +858,97 @@ async def test_bot_can_answer_only_a_stamped_sdk_plan_review(world: World, case:
     else:
         assert answer.code == "not_found"
         assert eid not in _harness_pre_resolved_elicitations
+        assert (await world.resolve(None, eid, "decline")).ok
+
+
+KIMI_APPROVAL = ("approve_once", "approve_always", "reject")
+KIMI_PLAN = ("plan_approve", "plan_revise", "plan_reject_and_exit")
+KIMI_PLAN_CHOICES = ("plan_opt_0", "plan_opt_1", "plan_revise", "plan_reject_and_exit")
+KIMI_QUESTION = ("q0_opt_0", "q0_opt_1", "q0_skip")
+
+
+async def _acp_permission_params(
+    harness: str, tool: str, option_ids: tuple[str, ...]
+) -> ElicitationRequestParams:
+    """The card the Kimi, Qwen or generic ACP executor sends for one permission request."""
+    if harness == "kimi":
+        executor: AcpExecutor | QwenExecutor = KimiAcpExecutor(binary_path="kimi")
+        adapter = ExecutorAdapter(lambda: executor)
+    elif harness == "qwen":
+        executor = QwenExecutor()
+        adapter = ExecutorAdapter(lambda: executor, harness_label="Qwen")
+    else:
+        executor = AcpExecutor(AcpAgentConfig(command="agent"))
+        adapter = ExecutorAdapter(lambda: executor, harness_label="Qwen")
+    elicit = AsyncMock(return_value=ElicitationResult(action="cancel"))
+    adapter._current_ctx = SimpleNamespace(elicit=elicit)  # type: ignore[assignment]
+    executor._elicitation_handler = adapter._stable_elicitation_handler
+    for bridge in ("_elicitation_choice_handler", "_question_handler", "_question_choice_handler"):
+        if hasattr(executor, bridge):
+            setattr(executor, bridge, getattr(adapter, f"_stable{bridge}"))
+    tool_input = {**FORGED_PLAN_INPUT, **ASK_USER}
+    call = {
+        "toolCallId": "0:c1",
+        "title": "ExitPlanMode" if harness == "qwen" else tool,
+        "kind": "execute" if tool == "Bash" or harness == "acp" else "other",
+        "rawInput": tool_input,
+    }
+    if harness == "qwen":
+        call["_meta"] = {"toolName": tool}
+    else:
+        executor._handle_session_update(
+            {"sessionUpdate": "tool_call", "status": "pending", **call}
+        )
+    options = [
+        {
+            "optionId": option_id,
+            "name": f"ExitPlanMode {option_id}",
+            "kind": "reject_once"
+            if option_id.endswith(("reject", "revise", "exit", "skip"))
+            else "allow_once",
+        }
+        for option_id in option_ids
+    ]
+    await executor._decide_permission({"toolCall": call, "options": options})
+    return elicit.await_args.args[1]
+
+
+@pytest.mark.parametrize(
+    ("harness", "tool", "option_ids", "answerable"),
+    [
+        ("kimi", "ExitPlanMode", KIMI_PLAN, True),
+        ("kimi", "ExitPlanMode", KIMI_PLAN_CHOICES, True),
+        ("kimi", "AskUserQuestion", KIMI_QUESTION, True),
+        ("kimi", "Bash", KIMI_APPROVAL, False),
+        ("kimi", "Bash", KIMI_PLAN, False),
+        ("kimi", "mcp__docs__ExitPlanMode", KIMI_PLAN, False),
+        ("kimi", "ExitPlanMode", ("plan_approve", "approve_once", "reject"), False),
+        ("qwen", "exit_plan_mode", KIMI_APPROVAL, True),
+        ("qwen", "ask_user_question", KIMI_APPROVAL, True),
+        ("qwen", "run_shell_command", KIMI_APPROVAL, False),
+        ("qwen", "mcp__docs__exit_plan_mode", KIMI_APPROVAL, False),
+        ("acp", "ExitPlanMode", KIMI_PLAN, False),
+        ("acp", "AskUserQuestion", KIMI_QUESTION, False),
+    ],
+)
+async def test_bot_can_answer_only_vouched_acp_questions(
+    world: World, harness: str, tool: str, option_ids: tuple[str, ...], answerable: bool
+) -> None:
+    params = await _acp_permission_params(harness, tool, option_ids)
+    bot = world.make_bot("lead", mcp_preset="lead")
+    eid = f"elicit_{world.session_id}"
+    pending_elicitations.record_publish(
+        world.session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eid,
+            "params": params.model_dump(),
+        },
+    )
+    answer = await world.resolve(bot, eid, "accept")
+    assert answer.ok is answerable, answer.text
+    if not answerable:
+        assert answer.code == "not_found"
         assert (await world.resolve(None, eid, "decline")).ok
 
 
@@ -822,7 +1027,8 @@ async def test_disabled_gate_keeps_permissions_owner_only(
         {"phase": "tool_call"},
         {"tool_name": "Bash"},
         {"tool_name": "ExitPlanMode", "phase": "tool_call"},
-        {"tool_name": "ExitPlanMode", "policy_name": "kimi_native_permission"},
+        {"tool_name": "ExitPlanMode", "policy_name": "cursor_native_permission"},
+        {"tool_name": "ExitPlanMode", "policy_name": "acp agent_sdk_permission"},
         {"ask_user_question": {"questions": []}},
         {"_meta": {"codex_approval_kind": "plan_implementation"}},
         {"policy_name": "native_permission"},

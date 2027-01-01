@@ -67,6 +67,7 @@ from omnigent.inner.acp_executor import (
     AcpAgentConfig,
     AcpExecutor,
     _canonicalize_tool_args,
+    _ElicitationChoiceHandler,
     _resolve_policy_cwd,
 )
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
@@ -158,6 +159,13 @@ _KIMI_SILENT_IDENTITIES = (_KIMI_DEFAULT_APPROVED_TOOLS - set(_KIMI_CANONICAL_TO
 _GLOB_ESCAPES = ("{", "..", "~")
 # Kimi's options for a tool approval. Questions and plan reviews offer others.
 _KIMI_APPROVAL_OPTION_IDS = frozenset({"approve_once", "approve_always", "reject"})
+# Kimi numbers these ids itself, and offers them only for its own plan review and question.
+_KIMI_QUESTION_OPTION_IDS = {
+    "ExitPlanMode": re.compile(
+        r"(plan_approve |(plan_opt_\d+ )+)plan_revise plan_reject_and_exit"
+    ),
+    "AskUserQuestion": re.compile(r"(q0_opt_\d+ )+q0_skip"),
+}
 _CONFIG_KEYS_KEPT = (
     "providers",
     "models",
@@ -179,6 +187,7 @@ GOVERNED_BRIDGE_ATTRS = (
     "_policy_evaluator",
     "_elicitation_handler",
     "_elicitation_choice_handler",
+    "_question_choice_handler",
 )
 
 
@@ -417,6 +426,8 @@ class KimiAcpExecutor(AcpExecutor):
         self._kimi_home: Path | None = None
         self._kimi_auth_dirs: list[Path] = []
         self._auto_allow_request = False
+        # Used instead of the choice bridge for Kimi's own questions and plan reviews.
+        self._question_choice_handler: _ElicitationChoiceHandler | None = None
         self._kimi_mode = "plan" if plan else "default"
         self._kimi_skills_dirs = tuple(skills_dirs)
         self._had_session = False
@@ -884,6 +895,15 @@ class KimiAcpExecutor(AcpExecutor):
                 normalized[key] = relative(normalized[key])
         normalized["paths"] = [relative(path) for path in normalized["paths"]]
         return name, normalized
+
+    def _choice_handler_for(self, params: dict[str, Any]) -> _ElicitationChoiceHandler | None:
+        # Called only for a request bound to its announced call, so the title is the tool name.
+        title = (params.get("toolCall") or {}).get("title")
+        pattern = _KIMI_QUESTION_OPTION_IDS.get(str(title))
+        option_ids = " ".join(str(o.get("optionId")) for o in self._permission_options(params))
+        if pattern is not None and pattern.fullmatch(option_ids):
+            return self._question_choice_handler or self._elicitation_choice_handler
+        return super()._choice_handler_for(params)
 
     def _scoped_options(self, params: dict[str, Any]) -> list[tuple[str, dict[str, Any]]] | None:
         # "Approve for this session" makes Kimi approve later requests for the

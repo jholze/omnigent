@@ -55,6 +55,7 @@ from omnigent.inner.executor import (
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.native.native_policy_hook import decode_json_object_arguments
+from omnigent.server.ask_user_question import QWEN_QUESTION_TOOLS
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -374,6 +375,8 @@ class QwenExecutor(Executor):
         # to allow. See _decide_permission.
         self._policy_evaluator: _PolicyEvaluator | None = None
         self._elicitation_handler: _ElicitationHandler | None = None
+        # Used instead for qwen's own question and plan-review tools.
+        self._question_handler: _ElicitationHandler | None = None
         # Adapter-injected tool bridge + the Omnigent-tool MCP relay it backs.
         # Exposes Omnigent builtin tools to qwen via session/new.mcpServers (the
         # shared serve-mcp relay); qwen keeps its own built-in tool registry.
@@ -1117,6 +1120,9 @@ class QwenExecutor(Executor):
         """
         tool_name, tool_input = self._extract_tool_call(params)
         handler = getattr(self, "_elicitation_handler", None)
+        card_name = tool_name
+        if tool_name in QWEN_QUESTION_TOOLS and self._question_handler is not None:
+            handler, card_name = self._question_handler, QWEN_QUESTION_TOOLS[tool_name]
         policy_eval = getattr(self, "_policy_evaluator", None)
 
         if policy_eval is not None:
@@ -1140,7 +1146,7 @@ class QwenExecutor(Executor):
                         tool_name,
                     )
                     return False
-                allowed = bool(await handler(tool_name, tool_input))
+                allowed = bool(await handler(card_name, tool_input))
                 logger.info(
                     "qwen permission %s by user (policy ASK): tool=%s",
                     "allowed" if allowed else "denied",
@@ -1150,7 +1156,7 @@ class QwenExecutor(Executor):
             # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
 
         if handler is not None:
-            allowed = bool(await handler(tool_name, tool_input))
+            allowed = bool(await handler(card_name, tool_input))
             logger.info(
                 "qwen permission %s by user: tool=%s",
                 "allowed" if allowed else "denied",

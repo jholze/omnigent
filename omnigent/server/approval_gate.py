@@ -73,10 +73,19 @@ _OWNER_PERMISSION_POLICIES = frozenset(
         "codex_native_apply_patch_approval",
     }
 )
-# ``(policy_name, phase)`` of the Claude cards whose ``tool_name`` the harness or hook stamps.
+# ``(policy_name, phase)`` of the cards whose ``tool_name`` the harness or hook route vouches for.
+# The Kimi SDK harness shares the Claude SDK policy name.
 _PLAN_REVIEW_CARDS = frozenset(
-    {("claude_native_permission", "pre_tool_use"), ("claude_sdk_permission", "tool_call")}
+    {
+        ("claude_native_permission", "pre_tool_use"),
+        ("kimi_native_permission", "pre_tool_use"),
+        ("qwen_native_permission", "pre_tool_use"),
+        ("claude_sdk_permission", "tool_call"),
+        ("qwen_sdk_permission", "tool_call"),
+    }
 )
+# Of those, the cards that ask a question without the ``ask_user_question`` form.
+_PLAIN_QUESTION_CARDS = _PLAN_REVIEW_CARDS - {("claude_native_permission", "pre_tool_use")}
 _SETTINGS_TTL_SECONDS = 5.0
 _ESCALATION_POLL_SECONDS = 2.0
 _SUMMARY_KEYS = ("file_path", "path", "notebook_path", "command", "url", "pattern", "glob")
@@ -245,19 +254,23 @@ def is_permission_card(params: ElicitationRequestParams) -> bool:
 
 
 def is_collaborative_question(params: ElicitationRequestParams) -> bool:
-    """Only structured questions and Claude plan reviews can pass through a permission envelope.
+    """Only vouched questions and plan reviews can pass through a permission envelope.
 
     Reads stamped fields only: the preview and tool input are model-controlled.
     """
     if _is_owner_permission(params):
         return False
     tool_name = getattr(params, "tool_name", None)
+    card = (params.policy_name, params.phase)
     if tool_name == "ExitPlanMode":
-        return (params.policy_name, params.phase) in _PLAN_REVIEW_CARDS
-    return (
-        params.phase == "pre_tool_use"
-        and tool_name == "AskUserQuestion"
-        and structured_ask_user_question(getattr(params, "ask_user_question", None)) is not None
+        return card in _PLAN_REVIEW_CARDS
+    return tool_name == "AskUserQuestion" and (
+        card in _PLAIN_QUESTION_CARDS
+        or (
+            params.phase == "pre_tool_use"
+            and structured_ask_user_question(getattr(params, "ask_user_question", None))
+            is not None
+        )
     )
 
 

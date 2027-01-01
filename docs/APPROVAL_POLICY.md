@@ -17,7 +17,8 @@ they always classify R2. Codex and Antigravity elicitation hooks pass no tool
 name and are not gated; their cards reach the human. It decides only cards with
 `phase: pre_tool_use` and a `*_native_permission` policy name. `AskUserQuestion` and `ExitPlanMode` are
 real questions and always reach the human. The Codex question "Implement this
-plan?" is a plan review like `ExitPlanMode`.
+plan?" and Qwen's `exit_plan_mode` are plan reviews like `ExitPlanMode`. Cursor's
+`AskQuestion` and Qwen's `ask_user_question` are questions like `AskUserQuestion`.
 
 Inputs are only the tool name, the structured tool arguments, the session's
 workspace roots, and the project id. Model text and tool descriptions are never
@@ -204,6 +205,25 @@ Membership answers escalations only: other cards of the session, such as
 sets, never by the preview or tool input. A Claude SDK runner that predates the
 plan-review field sends `ExitPlanMode` as an ordinary permission card, so only
 the human can answer it until the runner is updated.
+
+| Card | Field that marks the question |
+| --- | --- |
+| Claude, Kimi native | `tool_name` from the CLI's permission hook |
+| Cursor native `AskQuestion` | `operation_type: question` with structured questions |
+| Qwen native and SDK | the CLI's own tool name (MCP tools carry an `mcp__` prefix) |
+| Claude SDK | the executor's callback for the built-in tool |
+| Kimi SDK | Kimi's plan and question option ids, for the matching built-in tool |
+| Codex | the request method, and the request id of "Implement this plan?" |
+
+Only the human answers a question that has no such field:
+
+- Generic ACP agents (`acp` harness): the card carries only a title that the
+  agent writes freely.
+- Kiro, Goose and Hermes native: the mirror sends only the prompt text.
+- Cursor, Goose and Copilot SDK, and Devin permission prompts: every card asks
+  to run a tool. Devin's own questions use a separate question card.
+- Kimi SDK cards with missing or repeated option labels, and Kimi or Qwen SDK
+  runners that predate the marker.
 
 The `command` in the bot-facing `args_summary` is redacted: values of
 `--token`/`--password`/`--api-key`-style options, `KEY=value` assignments,
