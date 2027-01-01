@@ -506,19 +506,21 @@ async def test_session_github_state(
     session_id = await _session(mcp_client, "github-ext")
     seen = _record_calls(monkeypatch)
     root = f"/v1/sessions/{session_id}/resources/github"
-    for action, arguments, path in (
-        ("info", {}, root),
-        ("ci", {}, f"{root}/ci"),
-        ("changes", {}, f"{root}/changes"),
-        ("diff", {}, f"{root}/diff"),
-        ("diff", {"path": "src/app.py"}, f"{root}/diff/src/app.py"),
-    ):
-        response = await _call(
-            mcp_client,
-            "session_github",
-            {"session_id": session_id, "action": action, **arguments},
-        )
-        _assert_upstream(response, "GET", path, None, seen)
+    for tool in ("session_github", "session_github_read"):
+        for action, arguments, path in (
+            ("info", {}, root),
+            ("ci", {}, f"{root}/ci"),
+            ("changes", {}, f"{root}/changes"),
+            ("diff", {}, f"{root}/diff"),
+            ("diff", {"path": "src/app.py"}, f"{root}/diff/src/app.py"),
+        ):
+            seen.clear()
+            response = await _call(
+                mcp_client,
+                tool,
+                {"session_id": session_id, "action": action, **arguments},
+            )
+            _assert_upstream(response, "GET", path, None, seen)
 
     dry = _tool_text(
         await _call(
