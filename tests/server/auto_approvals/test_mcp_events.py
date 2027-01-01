@@ -55,13 +55,59 @@ async def test_off_results_and_storage_are_unchanged(world: World) -> None:
         assert session.scalar(select(func.count()).select_from(SqlMcpEventSubscription)) == 0
 
 
+@pytest.mark.parametrize(
+    "version", ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+)
+async def test_off_no_protocol_version_offers_events(world: World, version: str) -> None:
+    meta = {**EVENTS_META, "io.modelcontextprotocol/protocolVersion": version}
+    events = Events(world, meta=meta)
+    headers: dict[str, str | None] = {"MCP-Protocol-Version": version}
+    started = await events.post(
+        "initialize",
+        {
+            "protocolVersion": version,
+            "capabilities": {"extensions": {mcp_events.EXTENSION: {}}},
+        },
+        headers=headers,
+    )
+    result = started.json()["result"]
+    assert result["protocolVersion"] == version
+    assert "extensions" not in result["capabilities"]
+    for method in (
+        "server/discover",
+        "events/list",
+        "events/poll",
+        "events/subscribe",
+        "events/unsubscribe",
+        "events/stream",
+    ):
+        response = await events.post(method, {"name": "session.completed"}, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["error"]["code"] == -32601
+    listed = await events.post("tools/list", headers=headers)
+    assert set(listed.json()["result"]) == {"tools"}
+
+
 # ── AC-EV-02: catalog and capability ─────────────────────────────────
 
 
 async def test_list_describes_every_catalog_event(world: World, events_on: None) -> None:
     result = await Events(world).result("events/list")
     assert result["resultType"] == "complete"
-    assert [event["name"] for event in result["events"]] == [d.name for d in EVENT_DEFINITIONS]
+    assert [event["name"] for event in result["events"]] == [
+        "approval.requested",
+        "approval.resolved",
+        "session.awaiting_decision",
+        "session.completed",
+        "session.failed",
+        "session.result_ready",
+        "ci.run_finished",
+        "provider.failover",
+        "chat.mention",
+        "ci.pr_checks_settled",
+        "onboarding.approved",
+        "onboarding.rework",
+    ]
     for event in result["events"]:
         assert event["delivery"] == ["poll", "webhook"]
         assert event["inputSchema"]["type"] == event["payloadSchema"]["type"] == "object"
@@ -397,7 +443,12 @@ async def test_payloads_hold_declared_fields_without_secrets(
     secret = "sk-ant-api03-" + "a" * 40
     events = Events(world)
     cursor = (await events.poll(name=definition.name))["cursor"]
-    data: dict[str, Any] = dict.fromkeys(definition.fields, f"token {secret}")
+    data: dict[str, Any] = {
+        key: {**dict.fromkeys(schema["properties"], f"token {secret}"), "message": "model text"}
+        if "properties" in schema
+        else f"token {secret}"
+        for key, schema in definition.fields.items()
+    }
     data |= {"text": "model text", "args_summary": {"command": secret}, "prompt": secret}
     data |= {"account_id": None} if "account_id" in definition.fields else {}
     mcp_events.record(

@@ -139,6 +139,16 @@ async def test_a_retry_keeps_its_ids(world: World) -> None:
     first, second = sent(world)
     for name in ("webhook-id", "x-omnigent-event-id"):
         assert first.headers[name] == second.headers[name]
+    for request in (first, second):
+        headers = request.headers
+        assert headers["x-omnigent-event-id"] == json.loads(request.content)["eventId"]
+        assert headers["webhook-signature"] == standard_signatures(request, b"k" * 32)
+        assert bot_push.verify_signature(
+            secrets=[SECRET],
+            timestamp=headers["x-omnigent-timestamp"],
+            signature_header=headers["x-omnigent-signature"],
+            body=request.content,
+        )
     assert second.headers["x-omnigent-delivery-attempt"] == "2"
     completed(world, "turn-1")  # recorded again: no second occurrence
     assert await deliver_events(world) == 0
