@@ -215,6 +215,8 @@ the human can answer it until the runner is updated.
 | Kimi SDK | Kimi's plan and question option ids, for the matching built-in tool |
 | Codex | the request method, and the request id of "Implement this plan?" |
 
+Qwen question cards only pass on approve or reject, not a selected answer.
+
 Only the human answers a question that has no such field:
 
 - Generic ACP agents (`acp` harness): the card carries only a title that the

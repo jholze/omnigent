@@ -952,6 +952,20 @@ async def test_bot_can_answer_only_vouched_acp_questions(
         assert (await world.resolve(None, eid, "decline")).ok
 
 
+@pytest.mark.parametrize(
+    ("tool", "stamped"),
+    [("ask_user_question", "AskUserQuestion"), ("exit_plan_mode", "ExitPlanMode")],
+)
+async def test_qwen_sdk_question_card_shows_qwens_own_tool_name(tool: str, stamped: str) -> None:
+    """Qwen takes only yes or no, so the preview must not look like the web question form."""
+    params = await _acp_permission_params("qwen", tool, KIMI_APPROVAL)
+    assert params.message == f"Qwen wants to use **{tool}**"
+    assert params.content_preview is not None
+    assert params.content_preview.startswith(f"{tool}(")
+    assert getattr(params, "ask_user_question", None) is None
+    assert params.tool_name == stamped
+
+
 @pytest.mark.parametrize("state", ["disconnected", "disabled"])
 async def test_forged_plan_fields_keep_native_bash_owner_only(
     world: World, state: str, monkeypatch: pytest.MonkeyPatch

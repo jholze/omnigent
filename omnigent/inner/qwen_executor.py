@@ -1120,9 +1120,8 @@ class QwenExecutor(Executor):
         """
         tool_name, tool_input = self._extract_tool_call(params)
         handler = getattr(self, "_elicitation_handler", None)
-        card_name = tool_name
         if tool_name in QWEN_QUESTION_TOOLS and self._question_handler is not None:
-            handler, card_name = self._question_handler, QWEN_QUESTION_TOOLS[tool_name]
+            handler = self._question_handler
         policy_eval = getattr(self, "_policy_evaluator", None)
 
         if policy_eval is not None:
@@ -1146,7 +1145,7 @@ class QwenExecutor(Executor):
                         tool_name,
                     )
                     return False
-                allowed = bool(await handler(card_name, tool_input))
+                allowed = bool(await handler(tool_name, tool_input))
                 logger.info(
                     "qwen permission %s by user (policy ASK): tool=%s",
                     "allowed" if allowed else "denied",
@@ -1156,7 +1155,7 @@ class QwenExecutor(Executor):
             # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
 
         if handler is not None:
-            allowed = bool(await handler(card_name, tool_input))
+            allowed = bool(await handler(tool_name, tool_input))
             logger.info(
                 "qwen permission %s by user: tool=%s",
                 "allowed" if allowed else "denied",

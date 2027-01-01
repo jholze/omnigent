@@ -67,7 +67,7 @@ from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.harnesses._scaffold import HarnessApp, PolicyVerdictPayload, TurnContext
 from omnigent.runtime.prompt import dedupe_tool_output_images
 from omnigent.runtime.tool_output import cap_tool_output
-from omnigent.server.ask_user_question import structured_ask_user_question
+from omnigent.server.ask_user_question import QWEN_QUESTION_TOOLS, structured_ask_user_question
 from omnigent.server.schemas import (
     CreateResponseRequest,
     ElicitationRequestParams,
@@ -1081,7 +1081,7 @@ class ExecutorAdapter(HarnessApp):
     async def _stable_question_handler(self, tool_name: str, tool_input: dict[str, Any]) -> bool:
         """Stable bridge for a question tool the harness itself identified.
 
-        :param tool_name: ``"ExitPlanMode"`` or ``"AskUserQuestion"``.
+        :param tool_name: The harness's own name, such as ``"ask_user_question"``.
         """
         return await self._stable_elicitation_handler(tool_name, tool_input, is_question=True)
 
@@ -1138,6 +1138,8 @@ class ExecutorAdapter(HarnessApp):
         Approve/Reject; with *ask_user_question* it renders that question form;
         without either, the usual binary card. *is_question* stamps ``tool_name``,
         which the server trusts to tell a question or plan review from a tool permission.
+        The text and preview keep the harness's name: the web UI renders an
+        ``AskUserQuestion(...)`` preview as a form, whose answers Qwen cannot receive.
         """
         # Build a concise preview: truncate long args so the UI widget
         # stays readable. 300 chars matches AP's policy-engine preview.
@@ -1152,7 +1154,7 @@ class ExecutorAdapter(HarnessApp):
         extras: dict[str, Any] = (
             {"ask_user_question": ask_user_question, "tool_name": tool_name}
             if ask_user_question
-            else {"tool_name": tool_name}
+            else {"tool_name": QWEN_QUESTION_TOOLS.get(tool_name, tool_name)}
             if is_question
             else {}
         )
