@@ -267,10 +267,17 @@ def record_feedback_answer(server_client: httpx.AsyncClient | None, answer: obje
         _feedback_answers[server_client] = answer is True
 
 
+def feedback_turn_answer(
+    server_client: httpx.AsyncClient | None, *, default: bool | None = None
+) -> bool | None:
+    """Latest message stamp, or the caller's default until a message arrives."""
+    return _feedback_answers.get(server_client, default) if server_client is not None else default
+
+
 async def server_agent_feedback_enabled(server_client: httpx.AsyncClient | None) -> bool:
     """Use the latest turn stamp, falling back to server info for older servers."""
-    if server_client is not None and server_client in _feedback_answers:
-        return _feedback_answers[server_client]
+    if (answer := feedback_turn_answer(server_client)) is not None:
+        return answer
     return await server_features_all_on(
         server_client,
         ("mcp_feedback",),

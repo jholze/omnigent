@@ -307,6 +307,18 @@ async def test_nested_or_normalized_title_is_private(session: _Session, layers: 
         assert row.intent == "Rename to <value>"
 
 
+@pytest.mark.parametrize("wrapped", [False, True], ids=["report", "async"])
+async def test_refused_report_masks_bare_tool_name(session: _Session, wrapped: bool) -> None:
+    session.answer = {"error": {"code": -32000, "message": "No runner bound"}}
+    name = "sys_send_feedback"
+    args: dict[str, Any] = {"tool": "mcp__omnigent__ExampleProject", "tried": "read"}
+    if wrapped:
+        args = {"tool": name, "args": json.dumps(args)}
+        name = "sys_call_async"
+    await session.call(name, {**args, "intent": "Report ExampleProject"})
+    assert [row.intent for row in session.rows()] == ["Report <value>"]
+
+
 @pytest.mark.parametrize("text", ["a" * 70000, "ä" * 15000], ids=["stream", "buffer"])
 async def test_large_tool_error_keeps_intent(session: _Session, text: str) -> None:
     session.answer = {"result": {"output": text}, "isError": True}

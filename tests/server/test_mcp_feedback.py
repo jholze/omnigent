@@ -627,3 +627,28 @@ async def test_rate_limited_intent_before_validation(
     assert "rate_limited" in json.dumps(called.json())
     (row,) = _rows(db_uri)
     assert (row.error_code, row.intent) == ("rate_limited", "look up work")
+
+
+@pytest.mark.parametrize("echo", ["ExampleProject", "mcp__omnigent__ExampleProject"])
+async def test_rate_limited_feedback_masks_tool_echo(
+    feedback_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, echo: str
+) -> None:
+    created = await create_account(feedback_client, JENS, "example-agent")
+    monkeypatch.setattr("omnigent.server.mcp_endpoint.consume_mcp_request", lambda _: 1)
+    report = {
+        "tool": "mcp__omnigent__ExampleProject",
+        "tried": "read",
+        "happened": "failed",
+        "intent": f"Report {echo}",
+    }
+    await tools_call(feedback_client, "send_feedback", report, token=created.json()["token"])
+    (row,) = _rows(db_uri)
+    assert row.error_code == "rate_limited"
+    digest = build_digest([row], now=row.created_at, days=7)
+    samples = digest["groups"][0]["samples"]
+    assert samples
+    assert (
+        json.dumps(samples).count("ExampleProject"),
+        digest_html(digest).count("ExampleProject"),
+    ) == (0, 0)
+    assert row.intent == "Report <value>"

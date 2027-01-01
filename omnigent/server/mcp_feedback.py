@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
-from omnigent.server.mcp_feedback_scrub import scrub_text
+from omnigent.server.mcp_feedback_scrub import scrub_text, without_mcp_prefix
 from omnigent.server.mcp_tool_meta import annotate_tools
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
@@ -58,8 +58,6 @@ FEEDBACK_DIGEST = "feedback_digest"
 _SESSION_ID = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$")
 UNKNOWN_TOOL = "<unknown_tool>"
 UNKNOWN_ARG = "<unknown>"
-# How harnesses store the name of an Omnigent MCP tool: Claude, Hermes, OpenCode.
-_MCP_TOOL_PREFIXES = ("mcp__omnigent__", "mcp_omnigent_", "omnigent_")
 _EXPIRED_KEY = ("", "", "")
 
 
@@ -105,9 +103,8 @@ def safe_tool_name(name: str, declared: frozenset[str] | None) -> str:
 def sys_tool_name(name: Any) -> str | None:
     """The bare name when *name* is an in-session ``sys_*`` tool Omnigent ships, else ``None``.
 
-    Sessions store the bare name (claude-sdk) or one with a prefix of
-    :data:`_MCP_TOOL_PREFIXES`. The first call imports the runner's tool list, so call it
-    off the loop.
+    Sessions store the bare name (claude-sdk) or one with a harness's MCP prefix. The
+    first call imports the runner's tool list, so call it off the loop.
     """
     from omnigent.runner.tool_dispatch import builtin_sys_tool_names
 
@@ -115,13 +112,6 @@ def sys_tool_name(name: Any) -> str | None:
         return None
     bare = without_mcp_prefix(name)
     return bare if bare in builtin_sys_tool_names() else None
-
-
-def without_mcp_prefix(name: str) -> str:
-    for prefix in _MCP_TOOL_PREFIXES:
-        if name.startswith(prefix):
-            return name.removeprefix(prefix)
-    return name
 
 
 def fingerprint(*parts: str | None) -> str:

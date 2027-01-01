@@ -145,6 +145,7 @@ from omnigent.runner.identity import RUNNER_SLICE_KEY_ENV_VAR
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
+    feedback_turn_answer,
     invalidate_server_features,
     record_feedback_answer,
     server_agent_feedback_enabled,
@@ -7509,7 +7510,12 @@ def create_runner_app(
             feedback_side_chat = None
             if (
                 route_as_child
-                or (agent_feedback and "intent" in arguments and name.startswith("sys_"))
+                or (
+                    "intent" in arguments
+                    and name.startswith("sys_")
+                    # Side-chat turns update the stamp without rebuilding the relay.
+                    and feedback_turn_answer(server_client, default=agent_feedback)
+                )
             ) and (thread_id := relay_caller_thread_id()):
                 from omnigent.harnesses.codex_native.side_chat import side_chat_session_for_thread
 

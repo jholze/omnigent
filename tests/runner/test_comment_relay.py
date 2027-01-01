@@ -332,7 +332,12 @@ def _skip_tools_changed_notification(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def app(tmp_path: Path, request: pytest.FixtureRequest) -> FastAPI:
+def relay_server() -> NullServerClient:
+    return NullServerClient()
+
+
+@pytest.fixture
+def app(tmp_path: Path, request: pytest.FixtureRequest, relay_server: NullServerClient) -> FastAPI:
     """
     Build a runner app with a non-spawning resource registry stub.
 
@@ -341,7 +346,7 @@ def app(tmp_path: Path, request: pytest.FixtureRequest) -> FastAPI:
     """
     return create_runner_app(
         resource_registry=_StubResourceRegistry(tmp_path),
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=relay_server,  # type: ignore[arg-type]
         runner_workspace=tmp_path if getattr(request, "param", False) else None,
     )
 
@@ -1318,6 +1323,54 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         ("list_comments", parent_mcp),
         *[("sys_session_rename", parent_mcp)] * 4,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [False, True])
+async def test_existing_relay_follows_side_chat_feedback_stamp(
+    relay_env: _RelayEnv,
+    relay_server: NullServerClient,
+    monkeypatch: pytest.MonkeyPatch,
+    initial: bool,
+) -> None:
+    from omnigent.harnesses.codex_native import side_chat
+    from omnigent.runner.identity import MCP_FEEDBACK_SIDE_CHAT_HEADER
+    from omnigent.runner.journal_tools import record_feedback_answer
+
+    parent = relay_env.session_id
+    record_feedback_answer(relay_server, initial)  # type: ignore[arg-type]
+    launched = await _launch_terminal(relay_env.client, parent, bridge_inject_dir=True)
+    assert launched.status_code == 200
+    lookup = AsyncMock(return_value="conv_side")
+    monkeypatch.setattr(side_chat, "side_chat_session_for_thread", lookup)
+    response = httpx.Response(
+        200, json={"result": {"content": []}}, request=httpx.Request("POST", "http://server")
+    )
+    post = AsyncMock(return_value=response)
+    monkeypatch.setattr(relay_server, "post", post)
+    params = {
+        "name": "sys_session_rename",
+        "arguments": {"title": "x", "intent": "rename work"},
+        "_meta": {"threadId": "thread_side"},
+    }
+    get = AsyncMock(wraps=relay_server.get)
+    monkeypatch.setattr(relay_server, "get", get)
+    for enabled in (initial, not initial, initial):
+        record_feedback_answer(relay_server, enabled)  # type: ignore[arg-type]
+        lookup.reset_mock()
+        post.reset_mock()
+        await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
+        get.assert_not_awaited()
+        post.assert_awaited_once()
+        assert post.await_args is not None
+        assert post.await_args.args[0] == f"/v1/sessions/{parent}/mcp"
+        headers = post.await_args.kwargs.get("headers") or {}
+        if enabled:
+            lookup.assert_awaited_once_with(parent, "thread_side")
+            assert headers[MCP_FEEDBACK_SIDE_CHAT_HEADER] == "conv_side"
+        else:
+            lookup.assert_not_awaited()
+            assert MCP_FEEDBACK_SIDE_CHAT_HEADER not in headers
 
 
 @pytest.mark.asyncio
