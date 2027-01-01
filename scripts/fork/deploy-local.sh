@@ -130,22 +130,55 @@ loaded_job() {
   printf '%s\n' "${target}"
 }
 
-# Check the exact arguments after the loaded service module, not the plist on disk.
+# The loaded GUI host can use a wrapper with multi-word arguments before its entry point.
 host_mode_matches() {
   launchctl print "$1" 2>/dev/null | awk -v mode="$2" -v url="${URL}" '
-    $1 == "arguments" && $2 == "=" && $3 == "{" { args = 1; blocks++; next }
-    args && $1 == "}" { args = 0; next }
-    args && $1 == "omnigent.host.service_entry" { modules++; next }
-    args && modules {
+    $1 == "arguments" && $2 == "=" && $3 == "{" {
+      if (NF != 3) invalid = 1
+      args = 1
+      blocks++
+      next
+    }
+    args && $1 == "}" { if (NF != 1) invalid = 1; args = 0; next }
+    args && ($1 == "omnigent.host.service_entry" || $1 == "host-service-entry") {
+      if (NF != 1 || ($1 == "host-service-entry" && (mode != "local" || !prefix))) invalid = 1
+      entries++
+      next
+    }
+    args && !entries {
+      if ($1 ~ /^--(local|server)(=|$)/) invalid = 1
+      if (NF) prefix = 1
+      next
+    }
+    args && entries {
       if (NF != 1) invalid = 1
       values[++count] = $1
     }
     END {
-      if (args || invalid || blocks != 1 || modules != 1) exit 1
+      if (args || invalid || blocks != 1 || entries != 1) exit 1
       if (mode == "local") exit !(count == 1 && values[1] == "--local")
       exit !((count == 1 && values[1] == "--server=" url) ||
              (count == 2 && values[1] == "--server" && values[2] == url))
     }'
+}
+
+# Check the configured policy before relying on launchd to recover a system job.
+check_keepalive() {
+  local target="$1" plist="$2"
+  if ! python3 -I -c '
+import plistlib, sys
+
+with open(sys.argv[2], "rb") as source:
+    policy = plistlib.load(source)["KeepAlive"]
+if sys.argv[1] == "system/ai.omnigent.server":
+    valid = policy is True
+else:
+    valid = isinstance(policy, dict) and policy.get("SuccessfulExit") is False
+sys.exit(0 if valid else 1)
+' "${target}" "${plist}" 2>/dev/null; then
+    echo "${target}: cannot verify required KeepAlive policy" >&2
+    return 1
+  fi
 }
 
 # An empty result is valid only for a job explicitly waiting without a PID.
@@ -530,10 +563,12 @@ main() {
     fi
     if [[ "${server_job}" == system/* ]]; then
       SERVER_PLIST="${LAUNCH_DAEMONS}/ai.omnigent.server.plist"
+      check_keepalive "${server_job}" "${SERVER_PLIST}"
       daemon_pid "${server_job}" server_pids "${rollback}" >/dev/null
     fi
     if [[ "${host_job}" == system/* ]]; then
       HOST_PLIST="${LAUNCH_DAEMONS}/ai.omnigent.host.plist"
+      check_keepalive "${host_job}" "${HOST_PLIST}"
       daemon_pid "${host_job}" host_server_pids "${rollback}" >/dev/null
     fi
   else
