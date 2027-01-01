@@ -279,7 +279,7 @@ class Access:
         if event.project_id is None:
             return False
         if viewer.project_ids is not None:
-            return event.project_id in self._member_projects()
+            return event.project_id in self._active_scoped_projects()
         return self.reads_project(event.project_id)
 
     def reads_session(self, session_id: str) -> bool:
@@ -308,7 +308,7 @@ class Access:
         conversations = get_conversation_store()
         if viewer.project_ids is not None:
             # An account whose onboarding is not active reaches no session.
-            scope = ProjectScope(viewer.account_id or "", self._member_projects())
+            scope = ProjectScope(viewer.account_id or "", self._active_scoped_projects())
             if not session_in_scope(scope, session_id, conversations):
                 return False
         if viewer.user_id is None or permissions is None:
@@ -335,13 +335,13 @@ class Access:
             viewer.user_id, project_id
         )
 
-    def _member_projects(self) -> frozenset[str]:
+    def _active_scoped_projects(self) -> frozenset[str]:
         from omnigent.stores.approval_store import ApprovalStore
 
         if self._active is None:
             location_uri, account_id = _event_storage_location(), self._viewer.account_id
             self._active = (
-                frozenset(ApprovalStore(location_uri).member_project_ids(account_id))
+                frozenset(ApprovalStore(location_uri).scoped_project_ids(account_id))
                 if location_uri is not None and account_id is not None
                 else frozenset()
             )

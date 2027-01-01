@@ -123,11 +123,12 @@ def _record_interruption(
         return
     if previous.phase == "active":
         if interrupted_at is None:
-            interrupted_at = (
-                conv.runner_last_seen
-                if conv.live_status != "failed"
-                else store.get_session_interruption_time(conv.id)
-            )
+            if conv.live_status == "failed":
+                interrupted_at = store.get_session_interruption_time(conv.id)
+            elif conv.runner_disconnected_at is not None:
+                interrupted_at = conv.runner_disconnected_at
+            else:
+                interrupted_at = conv.runner_last_seen
         # Disconnect cleanup can clear liveness; witnessed turn start bounds its age.
         if interrupted_at is None:
             interrupted_at = previous.interrupted_at

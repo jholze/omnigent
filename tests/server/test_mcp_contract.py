@@ -430,6 +430,7 @@ async def test_oversized_results_become_a_valid_truncation_envelope(
 # ---------------------------------------------------------------------------
 
 from omnigent.server.mcp_tool_meta import (  # noqa: E402
+    SPLIT_TOOL_ACTIONS,
     alias_canonical,
 )
 
@@ -626,6 +627,26 @@ async def test_split_tool_rejects_wrong_actions(
                 f"{tool}+{bad_action}: expected invalid_arguments, got {_error_code(result)!r}"
             )
     assert backend_guard == [], f"backend was reached for wrong action: {backend_guard}"
+
+
+def test_split_tools_accept_every_action_they_advertise() -> None:
+    """The action enum in a split tool's schema and its argument validation agree."""
+    split_names = {name for pair in _SPLIT_PAIRS for name in pair}
+    advertised = {
+        tool["name"]: tool["inputSchema"]["properties"]["action"]["enum"]
+        for tool in mcp_endpoint.tool_definitions()
+        if tool["name"] in split_names and "action" in tool["inputSchema"]["properties"]
+    }
+    assert set(advertised) == set(SPLIT_TOOL_ACTIONS)
+
+    rejected = []
+    for name, actions in advertised.items():
+        for action in actions:
+            try:
+                mcp_endpoint.validate_tool_arguments(name, {"action": action})
+            except mcp_endpoint.ToolFailure as failure:
+                rejected.append(f"{name}/{action}: {failure}")
+    assert rejected == []
 
 
 async def test_split_tool_rejects_wrong_actions_in_read_only_mode(

@@ -5,11 +5,17 @@ from __future__ import annotations
 import uuid
 from pathlib import Path
 
+import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.script import ScriptDirectory
 
+from omnigent.db import utils
+from omnigent.db.db_models import SqlChatAgentAccount
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
+from omnigent.server import feature_flags
+from omnigent.stores.approval_store import ApprovalStore
+from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore, encode_project_ids
 
 _REVISION = "ps1a2b3c4d5e"
 _PARENT = "dx1a2b3c4d5e"
@@ -80,12 +86,23 @@ def test_ac_035a_up_down_up_keeps_existing_accounts_unscoped(tmp_path: Path) -> 
     clear_engine_cache()
 
 
-def test_mcp_preset_up_down_up_keeps_existing_accounts_on_the_full_catalog(
+@pytest.mark.parametrize(
+    "parent,revision,column,expected",
+    [
+        ("us5e6f7a8b9c", "mp1a2b3c4d5e", "mcp_preset", None),
+        ("us9a0b1c2d3e", "am1a2b3c4d5e", "approval_member", True),
+    ],
+)
+def test_account_defaults_up_down_up(
     tmp_path: Path,
+    parent: str,
+    revision: str,
+    column: str,
+    expected: object,
 ) -> None:
     uri = f"sqlite:///{tmp_path / 'agent_mcp_preset.db'}"
     engine = sa.create_engine(uri)
-    _migrate(uri, engine, command.upgrade, "us5e6f7a8b9c")
+    _migrate(uri, engine, command.upgrade, parent)
     with engine.begin() as conn:
         conn.execute(
             sa.text(
@@ -97,15 +114,71 @@ def test_mcp_preset_up_down_up_keeps_existing_accounts_on_the_full_catalog(
         )
     before = _schema(engine)
 
-    _migrate(uri, engine, command.upgrade, "mp1a2b3c4d5e")
+    _migrate(uri, engine, command.upgrade, revision)
     with engine.connect() as conn:
-        assert conn.execute(sa.text(f"SELECT mcp_preset FROM {_TABLE}")).scalars().all() == [None]
+        assert conn.execute(sa.text(f"SELECT {column} FROM {_TABLE}")).scalars().all() == [
+            expected
+        ]
 
-    _migrate(uri, engine, command.downgrade, "us5e6f7a8b9c")
+    _migrate(uri, engine, command.downgrade, parent)
     assert _schema(engine) == before
-    _migrate(uri, engine, command.upgrade, "mp1a2b3c4d5e")
+    _migrate(uri, engine, command.upgrade, revision)
     with engine.connect() as conn:
         assert conn.execute(sa.text(f"SELECT handle FROM {_TABLE}")).scalars().all() == ["bot"]
 
     engine.dispose()
     clear_engine_cache()
+
+
+def test_approval_membership_rollout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    uri = f"sqlite:///{tmp_path / 'membership.db'}"
+    engine = sa.create_engine(uri)
+    _migrate(uri, engine, command.upgrade, "us9a0b1c2d3e")
+    # Use the actual parent schema without the store constructor upgrading it.
+    monkeypatch.setitem(utils._engine_cache, uri, engine)
+    flags = feature_flags.resolve_feature_flags({})
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+    project = uuid.uuid4().hex
+    account_id = uuid.uuid4().hex
+    with sa.orm.Session(engine) as session:
+        session.add(
+            SqlChatAgentAccount(
+                id=account_id,
+                principal_id="agent:one",
+                owner_id="owner",
+                display_name="Bot",
+                handle="bot",
+                token_hash="hash",
+                token_prefix="prefix",
+                webhook_url="",
+                created_at=1,
+                project_ids=encode_project_ids([project]),
+            )
+        )
+        session.commit()
+    chat = SqlAlchemyChatStore(uri)
+    approvals = ApprovalStore(uri)
+    assert chat.account_for_token_hash("hash").approval_member is True
+    assert approvals.member_for_account(account_id, project) is not None
+    assert approvals.member_project_ids(account_id) == [project]
+    assert [member.account_id for member in approvals.project_members(project)] == [account_id]
+
+    def unavailable() -> feature_flags.FeatureFlags:
+        raise RuntimeError("flag provider unavailable")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(feature_flags, "_serving_feature_flags", unavailable)
+        assert approvals.project_members(project) == []
+        assert approvals.member_for_account(account_id, project) is None
+        assert approvals.member_project_ids(account_id) == []
+        assert approvals.scoped_project_ids(account_id) == [project]
+        recipients = approvals.project_members(project, include_unscoped=True)
+        assert [member.account_id for member in recipients] == [account_id]
+    assert "approval_member" not in _schema(engine)[0][_TABLE]
+    _migrate(uri, engine, command.upgrade, "am1a2b3c4d5e")
+    flags = feature_flags.resolve_feature_flags(
+        {feature_flags.FEATURES_ENV_VAR: "agent_approval_membership"}
+    )
+    assert chat.list_active_agent_accounts()[0].approval_member is True
+    assert [member.account_id for member in approvals.project_members(project)] == [account_id]
+    engine.dispose()

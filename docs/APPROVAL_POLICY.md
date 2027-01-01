@@ -16,7 +16,9 @@ and the generic agent hook. Cursor and generic hooks send no `tool_input`, so
 they always classify R2. Codex and Antigravity elicitation hooks pass no tool
 name and are not gated; their cards reach the human. It decides only cards with
 `phase: pre_tool_use` and a `*_native_permission` policy name. `AskUserQuestion` and `ExitPlanMode` are
-real questions and always reach the human.
+real questions and always reach the human. The Codex question "Implement this
+plan?" and Qwen's `exit_plan_mode` are plan reviews like `ExitPlanMode`. Cursor's
+`AskQuestion` and Qwen's `ask_user_question` are questions like `AskUserQuestion`.
 
 Inputs are only the tool name, the structured tool arguments, the session's
 workspace roots, and the project id. Model text and tool descriptions are never
@@ -123,13 +125,17 @@ can replace it in the server config:
 
 ```yaml
 approval_policy:
-  enabled: true                    # false: every card goes to the session owner
+  enabled: true                    # false: only the human answers permission cards
   escalation_timeout_seconds: 900  # overrides the policy file
   policy_file: /srv/omnigent/approval-policy.yaml  # only this file may change R3
 ```
 
 Setting `settings.enabled` to `false` in the global policy file also routes every
 card to the session owner. Project overrides cannot disable the gate.
+
+With the gate off, only the human answers permission cards: native tool
+permissions, Codex command approvals and `Bash`. A bot gets `404`. Questions and
+plan reviews stay answerable with the caller's own session access.
 
 A project may override `classes` (R0–R2), `rules`, and
 `settings.escalation_timeout_seconds`. The first file that exists wins:
@@ -165,6 +171,14 @@ Members of project P are agent accounts that are not revoked, have P in
 `project_ids`, and whose onboarding row for P is `active` (or that have no
 onboarding row). Bots of different owners are included.
 
+With the feature flag `agent_approval_membership` on (default off), a member also
+needs `approval_member: true`, the default for every account. The account's human
+owner sets it on create or with `PATCH /v1/agent-accounts/{id}`. With `false` the
+bot keeps its pushes but cannot list or answer escalations. While the flag is
+off, creating an account with `false` and any `PATCH` of the field get `409`. Turn
+it on only after the database migration and once every server runs this version;
+older servers cannot enforce the opt-out.
+
 An unscoped account (`project_ids` is null) is not a member: it does not make
 the gate escalate and cannot answer an escalation. It still receives
 [bot pushes](#bot-push) for the projects its owner owns, once its callback is
@@ -187,7 +201,31 @@ answer wins. A later answer gets `409 already_resolved`. A bot outside the
 project gets `404`. No bot can approve an R3 call (`409 policy_denied`).
 Membership answers escalations only: other cards of the session, such as
 `AskUserQuestion` or `ExitPlanMode`, need the caller's own session access
-(otherwise `404`).
+(otherwise `404`). The server recognizes them by fields the harness or hook route
+sets, never by the preview or tool input. A Claude SDK runner that predates the
+plan-review field sends `ExitPlanMode` as an ordinary permission card, so only
+the human can answer it until the runner is updated.
+
+| Card | Field that marks the question |
+| --- | --- |
+| Claude, Kimi native | `tool_name` from the CLI's permission hook |
+| Cursor native `AskQuestion` | `operation_type: question` with structured questions |
+| Qwen native and SDK | the CLI's own tool name (MCP tools carry an `mcp__` prefix) |
+| Claude SDK | the executor's callback for the built-in tool |
+| Kimi SDK | Kimi's plan and question option ids, for the matching built-in tool |
+| Codex | the request method, and the request id of "Implement this plan?" |
+
+Qwen question cards only pass on approve or reject, not a selected answer.
+
+Only the human answers a question that has no such field:
+
+- Generic ACP agents (`acp` harness): the card carries only a title that the
+  agent writes freely.
+- Kiro, Goose and Hermes native: the mirror sends only the prompt text.
+- Cursor, Goose and Copilot SDK, and Devin permission prompts: every card asks
+  to run a tool. Devin's own questions use a separate question card.
+- Kimi SDK cards with missing or repeated option labels, and Kimi or Qwen SDK
+  runners that predate the marker.
 
 The `command` in the bot-facing `args_summary` is redacted: values of
 `--token`/`--password`/`--api-key`-style options, `KEY=value` assignments,

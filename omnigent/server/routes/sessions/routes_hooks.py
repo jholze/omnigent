@@ -65,6 +65,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.ask_user_question import QWEN_QUESTION_TOOLS
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -2109,6 +2110,13 @@ def register_hooks_routes(
             ask_user_question.get("questions"), list
         ):
             extras["ask_user_question"] = ask_user_question
+        gated_tool = f"Cursor({operation_type})"
+        # The mirror sets "question" only for Cursor's own AskQuestion tool.
+        if (
+            operation_type == "question"
+            and _structured_ask_user_question(extras.get("ask_user_question")) is not None
+        ):
+            gated_tool = extras["tool_name"] = "AskUserQuestion"
         params = ElicitationRequestParams(
             mode="form",
             message=message,
@@ -2128,7 +2136,7 @@ def register_hooks_routes(
             timeout_s=_sf._CURSOR_NATIVE_PERMISSION_HOOK_TIMEOUT_S,
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
-            tool_name=f"Cursor({operation_type})",
+            tool_name=gated_tool,
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
@@ -2243,6 +2251,10 @@ def register_hooks_routes(
             ask_user_question.get("questions"), list
         ):
             extras["ask_user_question"] = ask_user_question
+        gated_tool = f"{agent}({operation_type})"
+        # The qwen mirror sends the CLI's own tool name as the operation type.
+        if policy_name == "qwen_native_permission" and operation_type in QWEN_QUESTION_TOOLS:
+            gated_tool = extras["tool_name"] = QWEN_QUESTION_TOOLS[operation_type]
         params = ElicitationRequestParams(
             mode="form",
             message=message,
@@ -2262,7 +2274,7 @@ def register_hooks_routes(
             timeout_s=_sf._NATIVE_PERMISSION_HOOK_TIMEOUT_S,
             conversation_store=conversation_store,
             elicitation_id=elicitation_id,
-            tool_name=f"{agent}({operation_type})",
+            tool_name=gated_tool,
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)

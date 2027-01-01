@@ -38,6 +38,7 @@ class Feature(StrEnum):
     SANDBOX_PROFILES = "sandbox_profiles"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
+    ORPHANED_TURN_SWEEP = "orphaned_turn_sweep"
     CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
@@ -52,6 +53,7 @@ class Feature(StrEnum):
     CANVAS = "canvas"
     IMPORT_REVIEW = "import_review"
     TEAM_CHAT = "team_chat"
+    AGENT_APPROVAL_MEMBERSHIP = "agent_approval_membership"
     AGENT_ONBOARDING = "agent_onboarding"
     SIDEBAR_GROUPING_UI = "sidebar_grouping_ui"
     CLAUDE_OSC_STATUS = "claude_osc_status"
@@ -169,6 +171,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="runner",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.ORPHANED_TURN_SWEEP,
+        description="Reconcile turns whose runners vanished during a server outage",
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -560,6 +569,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.20.0",
         frontend_visible=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.AGENT_APPROVAL_MEMBERSHIP,
+        description="Allow scoped bots to opt out of approvals after the account schema upgrade",
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.AGENT_ONBOARDING,
@@ -1173,16 +1189,21 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
-def _serving_feature_enabled(feature: Feature) -> bool:
-    """Read a live opt-in gate; off outside a server or when the provider fails."""
+def _serving_feature_state(feature: Feature) -> bool | None:
+    """Opt-in gates default off outside a server. None indicates provider failure."""
     current = _serving_feature_flags
     if current is None:
         return False
     try:
         return current().enabled(feature)
     except Exception:
-        _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
-        return False
+        _logger.warning("Couldn't read %s", feature.value, exc_info=True)
+        return None
+
+
+def _serving_feature_enabled(feature: Feature) -> bool:
+    """Read a live opt-in gate; off outside a server or when the provider fails."""
+    return _serving_feature_state(feature) is True
 
 
 def feedback_turn_flag() -> dict[str, bool]:
@@ -1197,6 +1218,16 @@ def child_questions_to_parent_stamp() -> bool | None:
     if _serving_feature_flags is None:
         return None
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
+def agent_approval_membership_state() -> bool | None:
+    """Only an explicit off state permits legacy scope-based approval rights."""
+    return _serving_feature_state(Feature.AGENT_APPROVAL_MEMBERSHIP)
+
+
+def agent_approval_membership_enabled() -> bool:
+    """Use the approval_member column only after migration and fleet upgrade."""
+    return agent_approval_membership_state() is True
 
 
 def kms_envelope_writes_enabled() -> bool:

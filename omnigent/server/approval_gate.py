@@ -45,6 +45,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
 )
+from omnigent.server.ask_user_question import structured_ask_user_question
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.stores.approval_store import (
     PENDING_BOT,
@@ -58,8 +59,33 @@ _logger = logging.getLogger(__name__)
 
 #: Returned by :func:`gate_harness_elicitation` when the normal card path applies.
 NOT_GATED: Any = object()
+OWNER_CARD: Any = object()
 
-_PERMISSION_POLICY_SUFFIX = "_native_permission"
+_NATIVE_PERMISSION_SUFFIX = "_native_permission"
+_SDK_PERMISSION_SUFFIX = "_sdk_permission"
+_OWNER_PERMISSION_POLICIES = frozenset(
+    {
+        "native_permission",
+        "codex_native_hook_review",
+        "codex_native_command_approval",
+        "codex_native_file_change_approval",
+        "codex_native_permissions_approval",
+        "codex_native_apply_patch_approval",
+    }
+)
+# ``(policy_name, phase)`` of the cards whose ``tool_name`` the harness or hook route vouches for.
+# The Kimi SDK harness shares the Claude SDK policy name.
+_PLAN_REVIEW_CARDS = frozenset(
+    {
+        ("claude_native_permission", "pre_tool_use"),
+        ("kimi_native_permission", "pre_tool_use"),
+        ("qwen_native_permission", "pre_tool_use"),
+        ("claude_sdk_permission", "tool_call"),
+        ("qwen_sdk_permission", "tool_call"),
+    }
+)
+# Of those, the cards that ask a question without the ``ask_user_question`` form.
+_PLAIN_QUESTION_CARDS = _PLAN_REVIEW_CARDS - {("claude_native_permission", "pre_tool_use")}
 _SETTINGS_TTL_SECONDS = 5.0
 _ESCALATION_POLL_SECONDS = 2.0
 _SUMMARY_KEYS = ("file_path", "path", "notebook_path", "command", "url", "pattern", "glob")
@@ -99,8 +125,9 @@ _policy_cache: dict[str | None, tuple[float, ApprovalPolicy]] = {}
 _stores: dict[str, ApprovalStore] = {}
 _store_override: ApprovalStore | None = None
 _stores_lock = threading.Lock()
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by unguessable elicitation_id
-_owner_cards: dict[str, tuple[float, _DecisionContext]] = {}
+_owner_cards: WorkspaceScopedCache[tuple[str, str], tuple[float, _DecisionContext | None]] = (
+    WorkspaceScopedCache()
+)
 # Escalations this process is waiting on, by session; read by the session snapshot.
 _waiting_by_session: WorkspaceScopedCache[str, dict[str, Escalation]] = WorkspaceScopedCache()
 
@@ -206,14 +233,44 @@ def store_for(conversation_store: Any | None) -> ApprovalStore | None:
         return found
 
 
-def is_permission_card(params: ElicitationRequestParams, tool_name: str | None) -> bool:
-    """Whether the card is a harness tool-permission prompt the gate decides."""
-    policy_name = getattr(params, "policy_name", None)
-    return (
-        bool(tool_name)
-        and getattr(params, "phase", None) == "pre_tool_use"
-        and isinstance(policy_name, str)
-        and policy_name.endswith(_PERMISSION_POLICY_SUFFIX)
+def _is_owner_permission(params: ElicitationRequestParams) -> bool:
+    # Codex also carries tool approvals in ordinary question envelopes.
+    meta = getattr(params, "_meta", None)
+    codex_kind = meta.get("codex_approval_kind") if isinstance(meta, dict) else None
+    if (
+        codex_kind == "plan_implementation"
+        and params.policy_name == "codex_native_request_user_input"
+    ):
+        # The hook route marks Codex's "Implement this plan?" question by its request id.
+        return False
+    return params.policy_name in _OWNER_PERMISSION_POLICIES or codex_kind is not None
+
+
+def is_permission_card(params: ElicitationRequestParams) -> bool:
+    """Recognize permission envelopes even when the SDK omits the tool name."""
+    return _is_owner_permission(params) or (params.policy_name or "").endswith(
+        (_NATIVE_PERMISSION_SUFFIX, _SDK_PERMISSION_SUFFIX)
+    )
+
+
+def is_collaborative_question(params: ElicitationRequestParams) -> bool:
+    """Only vouched questions and plan reviews can pass through a permission envelope.
+
+    Reads stamped fields only: the preview and tool input are model-controlled.
+    """
+    if _is_owner_permission(params):
+        return False
+    tool_name = getattr(params, "tool_name", None)
+    card = (params.policy_name, params.phase)
+    if tool_name == "ExitPlanMode":
+        return card in _PLAN_REVIEW_CARDS
+    return tool_name == "AskUserQuestion" and (
+        card in _PLAIN_QUESTION_CARDS
+        or (
+            params.phase == "pre_tool_use"
+            and structured_ask_user_question(getattr(params, "ask_user_question", None))
+            is not None
+        )
     )
 
 
@@ -273,13 +330,12 @@ def evaluate(
     session_id: str,
     tool_name: str,
     tool_input: Mapping[str, Any] | None,
-) -> tuple[ApprovalPolicy, ApprovalDecision, str | None] | None:
+) -> tuple[ApprovalPolicy, ApprovalDecision | None, str | None] | None:
     """Decide one call for *session_id*.
 
-    :returns: ``None`` when the session is unknown, or records no workspace
-        and the call is not R3. Without a workspace there is no root to judge
-        "inside the workspace" against, so only R3 denial applies; R3 rules
-        that depend on the roots themselves are skipped.
+    :returns: ``None`` for an unknown session. A missing decision keeps the
+        policy available to distinguish questions from owner cards. Without
+        workspace roots only root-independent R3 denials apply.
     """
     context = _session_context(conversation_store, session_id)
     if context is None:
@@ -290,7 +346,7 @@ def evaluate(
         policy, _roots = _effective_policy(store, project_id, [])
         decision = decide(policy, tool_name, tool_input, [])
         if decision.outcome != "deny" or decision.rule_id in _ROOT_DEPENDENT_RULES:
-            return None
+            return policy, None, project_id
         return policy, decision, project_id
     policy, roots = _effective_policy(store, project_id, roots)
     return policy, decide(policy, tool_name, tool_input, roots), project_id
@@ -730,6 +786,16 @@ async def notify_members(
     )
 
 
+async def _notify_persisted_escalation(
+    store: ApprovalStore, escalation: Escalation, event_type: str
+) -> None:
+    """A failed push must leave the committed request or verdict available via pull."""
+    try:
+        await notify_members(store, escalation, event_type)
+    except Exception:
+        _logger.exception("Failed to enqueue %s for %s", event_type, escalation.id)
+
+
 def _raise_awaiting_decision(
     session_id: str, elicitation_id: str, params: ElicitationRequestParams, tool_name: str
 ) -> None:
@@ -800,7 +866,7 @@ async def finalize(
         decided_by=decided_by,
     )
     resolved = await asyncio.to_thread(store.get_escalation, escalation.id)
-    await notify_members(store, resolved or escalation, "approval.resolved")
+    await _notify_persisted_escalation(store, resolved or escalation, "approval.resolved")
     from omnigent.server.routes._sessions.orchestration import _publish_elicitation_resolved
 
     _publish_elicitation_resolved(escalation.session_id, escalation.id, action=action)
@@ -861,17 +927,18 @@ async def gate_harness_elicitation(
 ) -> Any:
     """Decide a harness permission card before it is published.
 
-    Fails to the normal card: an unexpected error returns :data:`NOT_GATED`,
+    An unexpected error returns :data:`OWNER_CARD`,
     never an approval. Request errors (an id owned by another session) still
     reach the hook as 400.
 
-    :returns: :data:`NOT_GATED` to publish the normal card; an
-        :class:`ElicitationResult` verdict; or ``None`` when the hook
+    :returns: :data:`NOT_GATED` for a normal card, :data:`OWNER_CARD` for a
+        permission fallback, an :class:`ElicitationResult` verdict, or
+        ``None`` when the hook
         disconnected while bots were deciding (a retry with the same id
         and the same call resumes the wait).
     """
     try:
-        return await _gate(
+        result = await _gate(
             request,
             session_id=session_id,
             params=params,
@@ -885,7 +952,15 @@ async def gate_harness_elicitation(
         raise
     except Exception:
         _logger.exception("approval gate failed for %s; showing the normal card", elicitation_id)
-        return NOT_GATED
+        result = OWNER_CARD
+    if result is OWNER_CARD or isinstance(result, _DecisionContext):
+        context = result if isinstance(result, _DecisionContext) else None
+        _remember_owner_card(session_id, elicitation_id, context)
+        return OWNER_CARD
+    if result is NOT_GATED:
+        # A new passthrough question can reuse an abandoned permission prompt's id.
+        _owner_cards.pop((_normal_id(session_id), elicitation_id), None)
+    return result
 
 
 async def _gate(
@@ -899,10 +974,16 @@ async def _gate(
     conversation_store: Any | None,
     timeout_s: float,
 ) -> Any:
-    if not is_permission_card(params, tool_name) or tool_name is None:
+    if not is_permission_card(params):
         return NOT_GATED
-    if not approval_settings().enabled:
-        return NOT_GATED
+    # Only native hooks supply the call context needed for policy evaluation.
+    if (
+        not tool_name
+        or params.phase != "pre_tool_use"
+        or not (params.policy_name or "").endswith(_NATIVE_PERMISSION_SUFFIX)
+        or not approval_settings().enabled
+    ):
+        return NOT_GATED if is_collaborative_question(params) else OWNER_CARD
     store = store_for(conversation_store)
     fingerprint = call_fingerprint(tool_name, tool_input, params)
     owner_session = _normal_id(session_id)
@@ -914,6 +995,8 @@ async def _gate(
                 raise _foreign_id()
             if existing.call_fingerprint == fingerprint:
                 # The same call again (a hook retry): resume or return its verdict.
+                if existing.status == PENDING_BOT:
+                    _owner_cards.pop((owner_session, elicitation_id), None)
                 return await _wait_for_bots(request, store, existing, timeout_s)
             if existing.status == PENDING_BOT:
                 await finalize(store, existing, status="cancel", decided_by="system:superseded")
@@ -927,10 +1010,12 @@ async def _gate(
         evaluate, conversation_store, session_id, tool_name, tool_input
     )
     if evaluated is None:
-        return NOT_GATED
+        return OWNER_CARD
     policy, decision, project_id = evaluated
-    if not policy.enabled or policy.is_passthrough(tool_name):
+    if policy.is_passthrough(tool_name):
         return NOT_GATED
+    if decision is None or not policy.enabled:
+        return OWNER_CARD
     context = _DecisionContext(
         session_id=session_id, project_id=project_id, tool_name=tool_name, decision=decision
     )
@@ -971,8 +1056,7 @@ async def _gate(
             outcome="escalated_owner",
             decided_by=decided_by,
         )
-        _remember_owner_card(elicitation_id, context)
-        return NOT_GATED
+        return context
     # Parsing a long command must not hold up the event loop.
     summary = await asyncio.to_thread(args_summary, tool_input)
     now = int(time.time())
@@ -1012,8 +1096,9 @@ async def _gate(
             outcome="escalated_owner",
             decided_by=decided_by,
         )
-        _remember_owner_card(elicitation_id, context)
-        return NOT_GATED
+        return context
+    if escalation.status == PENDING_BOT:
+        _owner_cards.pop((owner_session, elicitation_id), None)
     if created:
         await asyncio.to_thread(
             _audit,
@@ -1023,8 +1108,11 @@ async def _gate(
             outcome="escalated",
             decided_by=decided_by,
         )
-        await notify_members(store, escalation, "approval.requested")
-        _raise_awaiting_decision(session_id, elicitation_id, params, tool_name)
+        await _notify_persisted_escalation(store, escalation, "approval.requested")
+        try:
+            _raise_awaiting_decision(session_id, elicitation_id, params, tool_name)
+        except Exception:
+            _logger.exception("Failed to enqueue session.awaiting_decision for %s", elicitation_id)
     return await _wait_for_bots(request, store, escalation, timeout_s)
 
 
@@ -1122,20 +1210,31 @@ def _owner_session_id(escalation: Escalation, request: Any) -> str:
 # ── Owner cards (no member bots) ────────────────────────────────────
 
 
-def _remember_owner_card(elicitation_id: str, context: _DecisionContext) -> None:
+def _remember_owner_card(
+    session_id: str, elicitation_id: str, context: _DecisionContext | None
+) -> None:
     now = time.monotonic()
     for key, (created, _context) in list(_owner_cards.items()):
         if now - created > _OWNER_CARD_TTL_SECONDS:
             _owner_cards.pop(key, None)
-    _owner_cards[elicitation_id] = (now, context)
+    _owner_cards[_normal_id(session_id), elicitation_id] = (now, context)
+
+
+def is_policy_owner_card(session_id: str, elicitation_id: str) -> bool:
+    """Identify a policy fallback without consuming its pending audit context."""
+    return (_normal_id(session_id), elicitation_id) in _owner_cards
 
 
 def audit_owner_answer(
-    conversation_store: Any | None, elicitation_id: str, action: Any, decided_by: str | None
+    conversation_store: Any | None,
+    session_id: str,
+    elicitation_id: str,
+    action: Any,
+    decided_by: str | None,
 ) -> None:
     """Audit the human answer to an R2 owner card the gate escalated."""
-    entry = _owner_cards.pop(elicitation_id, None)
-    if entry is None:
+    entry = _owner_cards.pop((_normal_id(session_id), elicitation_id), None)
+    if entry is None or entry[1] is None:
         return
     context = entry[1]
     outcome = action if action in ("accept", "decline", "cancel") else "cancel"

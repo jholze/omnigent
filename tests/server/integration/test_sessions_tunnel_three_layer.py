@@ -1877,10 +1877,12 @@ async def test_runner_idle_shutdown_marks_relay_bound_sessions_before_the_grace(
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_isolated_session_status_cache")
 @pytest.mark.parametrize("foreign_write", [True, False])
+@pytest.mark.parametrize("sweep_enabled", [False, True])
 async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
     tunnel_three_layer_stack: _TunnelStack,
     monkeypatch: pytest.MonkeyPatch,
     foreign_write: bool,
+    sweep_enabled: bool,
 ) -> None:
     """A dropped runner that re-tunnelled to another replica is not failed.
 
@@ -1892,11 +1894,15 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
 
     from omnigent.runtime import get_conversation_store
     from omnigent.server import session_live_state
+    from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.routes import sessions as sessions_module
 
     ap_client = tunnel_three_layer_stack.ap_client
     ap_app = tunnel_three_layer_stack.ap_app
 
+    ap_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "orphaned_turn_sweep"} if sweep_enabled else {}
+    )
     grace = 0.4
     monkeypatch.setattr("omnigent.server.routes.sessions.RUNNER_DISCONNECT_GRACE_S", grace)
     _stub_connect_hook_for_pumpless_ws(ap_app, monkeypatch)
@@ -1953,10 +1959,15 @@ async def test_runner_disconnect_grace_spares_runner_live_on_another_replica(
             asyncio.wrap_future(session_live_state.submit("drain_runner_liveness", lambda: None)),
             timeout=budget(5.0),
         )
+        dropped = store.get_conversation(session_id)
+        assert dropped and dropped.runner_last_seen is None
+        assert (dropped.runner_disconnected_at is not None) is sweep_enabled
         if foreign_write:
             own = session_live_state.last_liveness_stamp(runner_id)
             assert own is not None, "the hello did not record this replica's own stamp"
             store.touch_runner_liveness([runner_id], own + 1)
+            restored = store.get_conversation(session_id)
+            assert restored and restored.runner_disconnected_at is None
         release_lookup.set()
         await asyncio.wait_for(asyncio.shield(grace_task), timeout=budget(5.0))
         cached = sessions_module._session_status_cache.get(session_id)

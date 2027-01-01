@@ -371,6 +371,8 @@ SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 # launched from it is given them. SCHEDULED_TASK_POLICIES_CLEARED once they are gone.
 SCHEDULED_TASK_POLICIES_LABEL_KEY = "omnigent.scheduled_task_policies"
 SCHEDULED_TASK_POLICIES_CLEARED = "none"
+# A Stop that could not reach this runner applies until the next input.
+UNDELIVERED_STOP_RUNNER_LABEL_KEY = "omnigent.undelivered_stop_runner"
 # Server-owned: epoch seconds when a host or runner disconnect interrupted this
 # session's turn, ``""`` once the run continues. It survives the runner's passive
 # reconnect so the Inbox can ask the user to resume a turn that never did.
@@ -587,6 +589,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
     # The fork's run was never interrupted.
     RUN_INTERRUPTED_AT_LABEL_KEY,
+    UNDELIVERED_STOP_RUNNER_LABEL_KEY,
 }
 
 
@@ -2724,7 +2727,9 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
+    def clear_runner_liveness(
+        self, runner_id: str, not_after: int | None = None, *, disconnected_at: int | None = None
+    ) -> None:
         """
         Clear ``runner_last_seen`` for every session bound to a runner.
 
@@ -2733,6 +2738,7 @@ class ConversationStore(ABC):
         :data:`RUNNER_LIVENESS_TTL_S`. Must NOT bump ``updated_at``.
 
         :param runner_id: The disconnected runner's id.
+        :param disconnected_at: Optional epoch second starting the runner's reconnect grace.
         :param not_after: When given, only clear a row whose
             ``runner_last_seen`` is ``NULL`` or ``<= not_after`` — the
             runner may have re-tunnelled to another replica, which
@@ -2769,7 +2775,14 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
+    def settle_orphaned_live_status(
+        self,
+        conversation_id: str,
+        stale_before: int,
+        *,
+        expected_runner_id: str | None = None,
+        disconnected_before: int | None = None,
+    ) -> bool:
         """Atomically settle a stale running session to idle.
 
         The update must require a bound runner, ``running``/``waiting`` live
@@ -2778,9 +2791,31 @@ class ConversationStore(ABC):
 
         :param conversation_id: Session/conversation identifier.
         :param stale_before: Runner stamps at or after this epoch are fresh.
+        :param expected_runner_id: When supplied, only settle this runner's binding.
+        :param disconnected_before: Protect disconnects newer than this epoch second.
         :returns: Whether this call performed the transition.
         """
         ...
+
+    def list_orphaned_session_ids(
+        self,
+        stale_before: int,  # noqa: ARG002
+        *,
+        limit: int = 1000,  # noqa: ARG002
+        after_id: str | None = None,  # noqa: ARG002
+    ) -> list[str]:
+        """
+        List sessions :meth:`settle_orphaned_live_status` would settle, in id order.
+
+        Sub-agents without a host of their own are left out: relaunching their parent
+        restores the ones still stored as running.
+
+        :param stale_before: Runner stamps at or after this epoch are fresh.
+        :param limit: Maximum ids to return.
+        :param after_id: Exclusive cursor from the previous page.
+        :returns: Matching ids; empty for a store without this lookup.
+        """
+        return []
 
     @abstractmethod
     def set_pending_elicitation_count(self, conversation_id: str, count: int) -> None:

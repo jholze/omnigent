@@ -337,7 +337,7 @@ SPLIT_TOOL_ACTIONS: dict[str, frozenset[str]] = {
     "session_files_read": frozenset({"list", "get", "content"}),
     "session_workspace_read": frozenset({"list", "read", "search", "changes", "diff"}),
     "session_workspace_write": frozenset({"write", "edit", "delete", "shell"}),
-    "session_github_read": frozenset({"info", "changes", "diff"}),
+    "session_github_read": frozenset({"info", "ci", "changes", "diff"}),
     "session_github_write": frozenset({"attach_pr", "preferences"}),
     "manage_session_read": frozenset({"children", "agent", "labels"}),
     "manage_session_write": frozenset({"update", "fork", "delete", "reset_model"}),

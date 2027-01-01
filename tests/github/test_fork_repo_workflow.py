@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import plistlib
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -491,22 +493,58 @@ def test_wheel_cache_uses_version_independent_lookup():
     assert 'elif ! first_omnigent_wheel "${wheels}"' in script
 
 
-def _run_deploy(home: Path, layout: str, *args: str) -> subprocess.CompletedProcess[str]:
-    # Source the script so even Bash's builtin kill can be replaced. All state is test-owned.
+def _run_deploy(
+    home: Path, layout: str, *args: str, policies: dict[str, object] | None = None
+) -> subprocess.CompletedProcess[str]:
+    daemons = home / "daemons"
+    daemons.mkdir()
+    defaults = {"server": True, "host": {"SuccessfulExit": False}}
+    for job, policy in (defaults | (policies or {})).items():
+        path = daemons / f"ai.omnigent.{job}.plist"
+        if isinstance(policy, bytes):
+            path.write_bytes(policy)
+            continue
+        config = {"Label": f"ai.omnigent.{job}", "RunAtLoad": True, "Source": "daemon-marker"}
+        if policy is not None:
+            config["KeepAlive"] = policy
+        path.write_bytes(plistlib.dumps(config))
+
+    # Missing doubles must fail closed, including Bash's builtin kill.
+    tools = home / "tools"
+    tools.mkdir()
+    for name in [
+        "awk",
+        "cat",
+        "chmod",
+        "cp",
+        "date",
+        "grep",
+        "mkdir",
+        "seq",
+        "sleep",
+        "touch",
+        "tr",
+        "wc",
+    ]:
+        executable = shutil.which(name)
+        assert executable
+        (tools / name).symlink_to(executable)
+    (tools / "python3").symlink_to(sys.executable)
     script = r"""
+enable -n kill || exit 1
 source "$1"
-layout=$2
+export PATH="$HOME/tools"
+export layout=$2
 shift 2
 LAUNCH_DAEMONS="$HOME/daemons"
 SERVER_HEALTH_WAIT=0 HOST_PROCESS_WAIT=0 VERIFY_SETTLE=0 POLL_SLEEP=0
-BOOTOUT_POLLS=1
+BOOTOUT_POLLS=1 LOCAL_RESTART_POLLS=1 LOCAL_KICKSTART_POLLS=1
 wheels="$BACKUPS/wheels-abcdef0"
 mkdir -p "$wheels" "$LAUNCH_DAEMONS" "$LAUNCH_AGENTS" "$HOME/.local/bin"
 touch "$wheels"/{omnigent-1-py3-none-any,client,ui}.whl
 for job in server host; do
-    echo daemon-marker > "$LAUNCH_DAEMONS/ai.omnigent.$job.plist"
     case "$layout:$job" in
-        system-only:*|local:server|orphan:server) continue ;;
+        system-only:*|local*:server|orphan:server) continue ;;
     esac
     echo agent-marker > "$LAUNCH_AGENTS/ai.omnigent.$job.plist"
 done
@@ -514,7 +552,7 @@ cat > "$HOME/.local/bin/omnigent" <<'EOF'
 #!/bin/sh
 if [ "$1" = server ]; then
     echo stop >> events
-    echo 102 > server
+    if [ "$layout" = local-wrapper-fallback ]; then : > server; else echo 102 > server; fi
 fi
 echo abcdef01
 EOF
@@ -558,18 +596,31 @@ launchctl() {
                 echo private-marker >&2
                 return 1 ;;
             system-only:gui/*) echo 'Could not find domain for user gui: 501' >&2; return 125 ;;
+            domain-multiline:gui/*)
+                printf 'Bad request.\nCould not find domain for user gui: 501\n' >&2
+                return 125 ;;
             domain-error:gui/*) echo private-marker >&2; return 125 ;;
             mixed-local:gui/501/ai.omnigent.host|orphan:gui/501/ai.omnigent.host) ;;
             mixed-local:system/ai.omnigent.host|orphan:*) return 113 ;;
-            gui*:gui/501/*|local:gui/501/ai.omnigent.host|both:*|query-error:gui/501/*) ;;
-            gui*:*|local:*|query-error:*|*:gui/*) return 113 ;;
+            gui*:gui/501/*|local*:gui/501/ai.omnigent.host|both:*|query-error:gui/501/*) ;;
+            gui*:*|local*:*|query-error:*|*:gui/*) return 113 ;;
         esac
         echo private-marker
         if [[ $job == host ]]; then
-            echo 'arguments = {'
-            echo omnigent.host.service_entry
+            if [[ $layout != local-no-block ]]; then echo 'arguments = {'; fi
             case "$layout" in
-                mixed-local|local) echo --local ;;
+                local-wrapper*|gui-wrapper)
+                    printf '%s\n' /wrapper 'omni cli' --flag
+                    if [[ $layout == local-wrapper-prefix ]]; then echo --local; fi
+                    echo host-service-entry ;;
+                *) echo omnigent.host.service_entry ;;
+            esac
+            case "$layout" in
+                local-wrapper-missing) ;;
+                local-wrapper-duplicate) printf '%s\n' --local --local ;;
+                local-wrapper-mixed) printf '%s\n' --local "--server=$URL" ;;
+                local-wrapper-two-entries) printf '%s\n' omnigent.host.service_entry --local ;;
+                mixed-local|local*) echo --local ;;
                 gui-empty) echo --server= ;;
                 gui-missing) echo --server ;;
                 gui-other) printf '%s\n' --server https://example.test ;;
@@ -578,7 +629,8 @@ launchctl() {
                 gui) echo "--server=$URL" ;;
                 *) printf '%s\n' --server "$URL" ;;
             esac
-            echo '}'
+            if [[ $layout != local-unterminated ]]; then echo '}'; fi
+            if [[ $layout == local-two-blocks ]]; then printf 'arguments = {\n}\n'; fi
         fi
         case "$layout:$job" in
             system-conflict:server|system-stale-recovery:server) echo 'state = not running' ;;
@@ -596,7 +648,11 @@ launchctl() {
         esac
     else
         echo "$*" >> events
-        if [[ $job == server ]]; then echo 102 > server; else echo 202 > host; fi
+        if [[ $job == server || $layout == local-wrapper-fallback ]]; then
+            echo 102 > server
+        else
+            echo 202 > host
+        fi
     fi
 }
 kill() {
@@ -615,6 +671,9 @@ curl() {
         *) return 1 ;;
     esac
 }
+for mock in launchctl kill pgrep curl git uv sqlite3 id; do
+    [[ $(type -t "$mock") == function ]] || exit 1
+done
 main "$@"
 """
     result = subprocess.run(
@@ -625,7 +684,8 @@ main "$@"
         text=True,
         timeout=10,
     )
-    assert "marker" not in result.stdout + result.stderr
+    if "marker" in result.stdout + result.stderr:
+        pytest.fail("Deployment exposed private fixture data")
     return result
 
 
@@ -651,16 +711,51 @@ main "$@"
             ],
         ),
         ("local", [], ["stop", "health"]),
+        ("local-wrapper", [], ["stop", "health"]),
+        (
+            "local-wrapper-fallback",
+            ["--rollback", "abcdef01"],
+            ["stop", "kickstart gui/501/ai.omnigent.host", "health"],
+        ),
     ],
 )
 def test_deploy_active_jobs(tmp_path, layout, args, expected):
     result = _run_deploy(tmp_path, layout, *args)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 0
     assert (tmp_path / "events").read_text().splitlines() == ["install", *expected, "health"]
     backups = list((tmp_path / "omnigent-backups").glob("plist-*/*.plist"))
-    assert len(backups) == (1 if layout == "local" else 2)
-    source = "daemon" if layout.startswith("system") else "agent"
-    assert all(path.read_text().strip() == f"{source}-marker" for path in backups)
+    jobs = ["host"] if layout.startswith("local") else ["host", "server"]
+    assert sorted(path.name for path in backups) == [f"ai.omnigent.{job}.plist" for job in jobs]
+    source = tmp_path / ("daemons" if layout.startswith("system") else "Library/LaunchAgents")
+    assert all(path.read_bytes() == (source / path.name).read_bytes() for path in backups)
+
+
+@pytest.mark.parametrize("args", [(), ("--rollback", "abcdef01")], ids=["deploy", "rollback"])
+@pytest.mark.parametrize(
+    ("job", "policy"),
+    [
+        ("server", None),
+        ("server", False),
+        ("server", 1),
+        ("server", "true"),
+        ("server", b"invalid-marker"),
+        ("host", None),
+        ("host", True),
+        ("host", {}),
+        ("host", {"SuccessfulExit": True}),
+        ("host", {"SuccessfulExit": 0}),
+        ("host", {"SuccessfulExit": "false"}),
+        ("host", b"invalid-marker"),
+    ],
+)
+def test_deploy_requires_daemon_keepalive(tmp_path, args, job, policy):
+    events = tmp_path / "events"
+    events.touch()
+    result = _run_deploy(tmp_path, "system", *args, policies={job: policy})
+    assert events.read_text().splitlines() == []
+    assert result.returncode != 0
+    assert f"ai.omnigent.{job}" in result.stderr
+    assert "KeepAlive" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -677,6 +772,16 @@ def test_deploy_active_jobs(tmp_path, layout, args, expected):
         ("query-error", [], "cannot query"),
         ("gui-error", [], "cannot query"),
         ("domain-error", [], "cannot query"),
+        ("domain-multiline", [], "cannot query"),
+        ("gui-wrapper", [], "--server"),
+        ("local-wrapper-missing", [], "--local"),
+        ("local-wrapper-duplicate", [], "--local"),
+        ("local-wrapper-mixed", [], "--local"),
+        ("local-wrapper-prefix", [], "--local"),
+        ("local-wrapper-two-entries", [], "--local"),
+        ("local-no-block", [], "--local"),
+        ("local-unterminated", [], "--local"),
+        ("local-two-blocks", [], "--local"),
         ("orphan", [], "--local"),
         ("timeout", ["install", "-TERM 101", "health"], "server: expected one new PID"),
         ("system-stopped", [], "launchd PID"),

@@ -663,6 +663,7 @@ class KimiExecutor(Executor):
         self._policy_evaluator = None
         self._elicitation_handler = None
         self._elicitation_choice_handler = None
+        self._question_choice_handler = None
         # The ``kimi acp`` executor for turns with tool-call policies; created on first use.
         self._governed: KimiAcpExecutor | None = None
         self._warned_policies_unapplied = False

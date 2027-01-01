@@ -42,7 +42,9 @@ from omnigent.server.agent_project_scope import (
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.chat_rate_limit import reset_chat_rate_limits
-from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.server.ci_status import REQUIRED_CHECKS_ENV
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
+from omnigent.server.mcp_endpoint import _compact_payload
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -62,7 +64,12 @@ from tests.server.chat_testkit import (
     headers_for,
     result_json,
     rpc,
+    tool_result,
     tools_call,
+)
+from tests.server.routes.test_ci_status_routes import host as ci_host  # noqa: F401 - fixture
+from tests.server.routes.test_session_resources import (
+    runner_globals_reset as runner_globals_reset,
 )
 from tests.server.test_chat_agent_threads import (  # noqa: F401 - autouse teardown
     MENTION,
@@ -182,10 +189,19 @@ def _account_count(db_uri: str) -> int:
 
 
 async def _create_account(
-    client: httpx.AsyncClient, db_uri: str, handle: str, project_ids: list[str] | None
+    client: httpx.AsyncClient,
+    db_uri: str,
+    handle: str,
+    project_ids: list[str] | None,
+    **extra: str,
 ) -> httpx.Response:
     ensure_live_user(db_uri, JENS)
-    body: dict = {"display_name": "PM - FT Max", "handle": handle, "webhook_url": WEBHOOK_OK}
+    body: dict = {
+        "display_name": "PM - FT Max",
+        "handle": handle,
+        "webhook_url": WEBHOOK_OK,
+        **extra,
+    }
     if project_ids is not None:
         body["project_ids"] = project_ids
     return await client.post("/v1/chat/agent-accounts", json=body, headers=headers_for(JENS))
@@ -750,6 +766,91 @@ async def test_ac_110b_send_on_an_allowed_host_bound_session_launches_on_that_ho
 
     assert _outcome(sent) != ("error", "out_of_scope"), sent.text
     assert launches == [(session_id, MAC_HOST)], sent.text
+
+
+def _set_features(client: httpx.AsyncClient, value: str) -> None:
+    app = client._transport.app  # type: ignore[attr-defined]
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: value})
+
+
+@pytest_asyncio.fixture()
+async def ci_lead_token(world, ci_host, monkeypatch) -> str:  # noqa: F811
+    """A lead bot of Fishing Tackle Max; both projects' sessions have CI on a connected host."""
+    del ci_host
+    monkeypatch.delenv(REQUIRED_CHECKS_ENV, raising=False)
+    for session_id in (world.ft_session, world.pos_session):
+        SqlAlchemyConversationStore(world.db_uri).set_host_id(
+            session_id, host_id=MAC_HOST, workspace="/workspace/project"
+        )
+    app = world.client._transport.app
+    app.state.host_registry.register(
+        MAC_HOST,
+        AsyncMock(),
+        HostHelloFrame(version="0.1.0-test", frame_protocol_version=1, name="jens-mac"),
+        owner=JENS,
+    )
+    _set_features(world.client, "team_chat,ci_status")
+    created = await _create_account(
+        world.client, world.db_uri, "ci-lead", [world.ft_max], mcp_preset="lead"
+    )
+    assert created.status_code == 201, created.text
+    return created.json()["token"]
+
+
+async def _read_ci(world, token: str, session_id: str) -> httpx.Response:
+    return await tools_call(
+        world.client,
+        "session_github_read",
+        {"session_id": session_id, "action": "ci"},
+        token=token,
+    )
+
+
+async def test_lead_bot_reads_the_same_ci_as_the_owner(world, ci_lead_token) -> None:
+    listed = await rpc(world.client, "tools/list", token=ci_lead_token, protocol="2025-11-25")
+    (tool,) = (row for row in tool_result(listed)["tools"] if row["name"] == "session_github_read")
+    assert "ci" in tool["inputSchema"]["properties"]["action"]["enum"]
+
+    answered = await _read_ci(world, ci_lead_token, world.ft_session)
+    owner = await world.client.get(
+        f"/v1/sessions/{world.ft_session}/resources/github/ci", headers=headers_for(JENS)
+    )
+
+    assert _outcome(answered) == ("ok",), answered.text
+    assert owner.status_code == 200, owner.text
+    read, expected = result_json(tool_result(answered)), _compact_payload(owner.json())
+    # The clock of each request, not part of the shared snapshot.
+    del read["server_time"], expected["server_time"]
+    assert read == expected
+    assert (read["object"], read["pr"]["number"]) == ("session.github.ci", 42)
+    commit = read["commits"][0]
+    assert (commit["state"], commit["failing"]) == ("failed", ["Tests"])
+
+
+async def test_lead_bot_ci_read_says_when_the_feature_is_off(
+    world,
+    ci_lead_token,
+    ci_host,  # noqa: F811
+) -> None:
+    _set_features(world.client, "team_chat,-ci_status")
+
+    refused = tool_result(await _read_ci(world, ci_lead_token, world.ft_session))
+
+    assert refused["isError"] is True
+    assert refused["content"][0]["text"] == "CI status is not enabled on this server"
+    assert ci_host.calls == []
+
+
+async def test_lead_bot_cannot_read_ci_of_another_project(
+    world,
+    ci_lead_token,
+    ci_host,  # noqa: F811
+) -> None:
+    refused = tool_result(await _read_ci(world, ci_lead_token, world.pos_session))
+
+    assert refused["isError"] is True
+    assert refused["structuredContent"]["code"] == "not_found"
+    assert ci_host.calls == []
 
 
 async def test_ac_110c_workspace_shell_on_an_allowed_session_is_refused(world) -> None:

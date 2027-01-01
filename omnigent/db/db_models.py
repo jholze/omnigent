@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -941,8 +941,8 @@ class SqlConversationMetadata(OmnigentBase):
     # tunnel so any replica can serve the sidebar's live fields.
     # Writes must never bump conversations.updated_at (it drives
     # sidebar ordering).
-    # Epoch seconds the bound runner's tunnel was last seen alive;
-    # runner_online is derived from freshness (like host_is_live).
+    # Positive epoch seconds are heartbeats. Negative seconds date a disconnect
+    # while reading as stale to older replicas. NULL means no timestamp.
     runner_last_seen: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Last relay-observed turn status (enum_codecs.SESSION_LIVE_STATUS);
     # NULL means no relay has ever reported on this session.
@@ -3398,6 +3398,8 @@ class SqlChatAgentAccount(OmnigentBase):
     """
 
     __tablename__ = "chat_agent_accounts"
+    # Pre-migration INSERTs must not RETURN server defaults for deferred columns.
+    __mapper_args__: Mapping[str, Any] = {"eager_defaults": False}
 
     workspace_id: Mapped[int] = mapped_column(
         BigInteger,
@@ -3420,6 +3422,9 @@ class SqlChatAgentAccount(OmnigentBase):
     revoked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # JSON list of allowed project ids. NULL is unscoped; an empty list denies all.
     project_ids: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approval_member: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=true(), deferred=True, deferred_raiseload=True
+    )
     # MCP role preset (lead, observer, admin). NULL is the full catalog.
     mcp_preset: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # Bot push (ADR-0012): target type, encrypted Bearer value, JSON event list

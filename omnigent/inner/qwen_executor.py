@@ -55,6 +55,7 @@ from omnigent.inner.executor import (
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.native.native_policy_hook import decode_json_object_arguments
+from omnigent.server.ask_user_question import QWEN_QUESTION_TOOLS
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -374,6 +375,8 @@ class QwenExecutor(Executor):
         # to allow. See _decide_permission.
         self._policy_evaluator: _PolicyEvaluator | None = None
         self._elicitation_handler: _ElicitationHandler | None = None
+        # Used instead for qwen's own question and plan-review tools.
+        self._question_handler: _ElicitationHandler | None = None
         # Adapter-injected tool bridge + the Omnigent-tool MCP relay it backs.
         # Exposes Omnigent builtin tools to qwen via session/new.mcpServers (the
         # shared serve-mcp relay); qwen keeps its own built-in tool registry.
@@ -1117,6 +1120,8 @@ class QwenExecutor(Executor):
         """
         tool_name, tool_input = self._extract_tool_call(params)
         handler = getattr(self, "_elicitation_handler", None)
+        if tool_name in QWEN_QUESTION_TOOLS and self._question_handler is not None:
+            handler = self._question_handler
         policy_eval = getattr(self, "_policy_evaluator", None)
 
         if policy_eval is not None:
