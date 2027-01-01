@@ -15,7 +15,11 @@ sessions in its project allow-list when it has one (ADR-0011).
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import dataclass
+
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.chat_mentions import MentionToken
 from omnigent.stores.chat_store import ChatChannel, ChatStore
 
 _AGENT_ACCOUNT_PREFIX = "agent:"
@@ -128,6 +132,41 @@ def require_read(store: ChatStore, channel: ChatChannel, principal_id: str) -> N
     if channel.kind == "channel":
         raise _not_a_member()
     raise _not_found()
+
+
+@dataclass(frozen=True)
+class AgentMentions:
+    """How the ``agent_account`` mentions of one message resolve.
+
+    :param principal_ids: Mentioned live accounts that can read the channel.
+    :param unresolved: Every other token as written, distinct, in body order.
+    """
+
+    principal_ids: frozenset[str] = frozenset()
+    unresolved: tuple[str, ...] = ()
+
+
+def resolve_agent_mentions(
+    store: ChatStore, channel: ChatChannel | None, tokens: Iterable[MentionToken]
+) -> AgentMentions:
+    """Resolve the ``agent_account`` tokens of one message in *channel*.
+
+    Missing, revoked and unreadable accounts are all just unresolved. One
+    query finds the live accounts, so made-up ids cost no access check.
+    """
+    agent_tokens = [token for token in tokens if token.kind == "agent_account"]
+    if not agent_tokens:
+        return AgentMentions()
+    readable: set[str] = set()
+    if channel is not None:
+        for principal_id in store.active_agent_principals({t.target_id for t in agent_tokens}):
+            try:
+                require_read(store, channel, principal_id)
+            except OmnigentError:
+                continue
+            readable.add(principal_id)
+    unresolved = dict.fromkeys(t.text for t in agent_tokens if t.target_id not in readable)
+    return AgentMentions(frozenset(readable), tuple(unresolved))
 
 
 def require_post(store: ChatStore, channel: ChatChannel, principal_id: str) -> None:

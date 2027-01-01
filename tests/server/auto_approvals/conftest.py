@@ -61,7 +61,7 @@ async def world(
 ) -> AsyncIterator[World]:
     """Owner project with workspace, one owner session, and a mock receiver."""
     del runtime_init
-    monkeypatch.setenv(FEATURES_ENV_VAR, "agent_onboarding")
+    monkeypatch.setenv(FEATURES_ENV_VAR, "agent_onboarding,team_chat")
     monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
     monkeypatch.setenv("OMNIGENT_BOT_PUSH_ALLOW_LOCALHOST", "1")
     monkeypatch.setenv("OMNIGENT_AGENT_MCP_RPM", "10000")

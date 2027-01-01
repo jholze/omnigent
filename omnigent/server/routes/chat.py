@@ -13,7 +13,7 @@ import re
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from omnigent.db.utils import now_epoch_us
 from omnigent.debug_logging import add_audit_attrs
@@ -78,6 +78,14 @@ class MessageResponse(BaseModel):
     created_at: int
     body: str
     client_id: str | None
+
+
+class PostedMessageResponse(MessageResponse):
+    """A posted message and its agent mentions that resolve to nobody here."""
+
+    warnings: list[str] = Field(
+        default_factory=list, description="Unresolved agent_account mention tokens."
+    )
 
 
 class DirectoryEntry(BaseModel):
@@ -276,6 +284,13 @@ def _message_response(message: ChatMessage) -> MessageResponse:
         created_at=message.created_at,
         body=message.body,
         client_id=message.client_id,
+    )
+
+
+def _posted_response(message: ChatMessage, unresolved: tuple[str, ...]) -> PostedMessageResponse:
+    """Map a post result onto its wire shape."""
+    return PostedMessageResponse(
+        **_message_response(message).model_dump(), warnings=list(unresolved)
     )
 
 
@@ -589,13 +604,13 @@ def create_chat_router(
             next_before=_cursor_string(page.next_before),
         )
 
-    @router.post("/chat/channels/{channel_id}/messages", response_model=MessageResponse)
+    @router.post("/chat/channels/{channel_id}/messages", response_model=PostedMessageResponse)
     async def post_message(
         request: Request,
         channel_id: str,
         body: MessagePostBody,
         response: Response,
-    ) -> MessageResponse:
+    ) -> PostedMessageResponse:
         """Store one message and announce it to members (FR-013..FR-016)."""
         caller = _resolve_caller(request, auth_provider)
         channel = await asyncio.to_thread(chat_store.get_channel, channel_id)
@@ -624,7 +639,13 @@ def create_chat_router(
         )
         if result.status is PostStatus.CREATED and result.message is not None:
             response.status_code = 201
-            await asyncio.to_thread(publish_message_created, chat_store, channel, result.message)
+            await asyncio.to_thread(
+                publish_message_created,
+                chat_store,
+                channel,
+                result.message,
+                agent_mentions=result.agent_mentions,
+            )
             from omnigent.server.chat_agent_threads import schedule_after_human_post
 
             await schedule_after_human_post(request, chat_store, channel, result.message)
@@ -637,10 +658,10 @@ def create_chat_router(
                 message_id=result.message.id,
                 channel_id=channel.id,
             )
-            return _message_response(result.message)
+            return _posted_response(result.message, result.unresolved_mentions)
         if result.status is PostStatus.REPLAYED and result.message is not None:
             response.status_code = 200
-            return _message_response(result.message)
+            return _posted_response(result.message, result.unresolved_mentions)
         if result.status is PostStatus.BODY_CONFLICT:
             raise OmnigentError(
                 "client_id already used with a different body",

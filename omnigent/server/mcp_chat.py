@@ -99,7 +99,7 @@ def chat_tool_definitions(*, include_output_schema: bool = False) -> list[dict[s
         _tool(
             "chat_post",
             "Post chat message",
-            "Post to a channel or thread. Mentions: <@user:id>, <@agent_account:id>, "
+            "Post to a channel/thread. Mentions: <@user:id>, <@agent_account:ACCOUNT_ID>, "
             "<@omnigent_agent:handle>. Dry-run unless confirm is true. " + _UNTRUSTED_SHORT,
             {
                 "channel": {"type": "string"},
@@ -381,7 +381,7 @@ async def _post(api: _Api, args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ToolFailure("post response was not an object", code="validation_error")
     presented = _present_message(payload)
-    return {
+    result: dict[str, Any] = {
         "message": {
             "channel_id": presented["channel_id"],
             "message_id": presented["message_id"],
@@ -390,6 +390,9 @@ async def _post(api: _Api, args: dict[str, Any]) -> dict[str, Any]:
         },
         "deduplicated": api.last_status == 200,
     }
+    if payload.get("warnings"):
+        result["warnings"] = payload["warnings"]
+    return result
 
 
 async def _open_dm(api: _Api, args: dict[str, Any]) -> dict[str, Any]:

@@ -259,15 +259,41 @@ def test_agent_account_mention_validates_account(
 ) -> None:
     channel = chat_store.bootstrap_channel("general", "jens@bloopark.de")
     _add_agent_account(db_uri, "agent:111", "jens@bloopark.de")
+    chat_store.add_member(channel.id, "agent:111")
 
     chat_store.post_message(
         channel.id, "jens@bloopark.de", "<@agent_account:agent:111> fass zusammen"
     )
     chat_store.post_message(channel.id, "jens@bloopark.de", "<@agent_account:agent:999> hallo")
 
-    rows = _mention_rows(db_uri)
-    assert ("agent_account", "agent:111") in rows
-    assert ("agent_account", "agent:999") not in rows
+    assert _mention_rows(db_uri) == [("agent_account", "agent:111")]
+
+
+def test_mention_of_an_agent_account_outside_the_channel_is_unresolved(
+    chat_store: SqlAlchemyChatStore, db_uri: str
+) -> None:
+    channel = chat_store.bootstrap_channel("general", "jens@bloopark.de")
+    _add_agent_account(db_uri, "agent:111", "jens@bloopark.de")
+
+    result = chat_store.post_message(channel.id, "jens@bloopark.de", "<@agent_account:111> hallo")
+
+    assert result.status is PostStatus.CREATED
+    assert result.unresolved_mentions == ("<@agent_account:111>",)
+    assert _mention_rows(db_uri) == []
+
+
+def test_unknown_agent_mentions_add_no_query_per_token(
+    chat_store: SqlAlchemyChatStore, db_uri: str
+) -> None:
+    channel = chat_store.bootstrap_channel("general", "jens@bloopark.de")
+    counts = []
+    for tokens in (1, 50):
+        body = " ".join(f"<@agent_account:missing-{index}>" for index in range(tokens))
+        with recorded_statements(db_uri) as statements:
+            result = chat_store.post_message(channel.id, "jens@bloopark.de", body)
+        assert len(result.unresolved_mentions) == tokens
+        counts.append(len(statements))
+    assert counts[0] == counts[1]
 
 
 def test_omnigent_agent_mention_validates_handle(

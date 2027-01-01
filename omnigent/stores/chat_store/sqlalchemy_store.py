@@ -6,6 +6,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Callable, Collection
+from dataclasses import replace
 from typing import Unpack
 
 from sqlalchemy import Select, and_, delete, func, or_, select, update
@@ -33,8 +34,8 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.server.agent_account_tokens import agent_account_limit, mint_agent_token
-from omnigent.server.chat_access import principal_kind
-from omnigent.server.chat_mentions import parse_mentions
+from omnigent.server.chat_access import principal_kind, resolve_agent_mentions
+from omnigent.server.chat_mentions import MentionToken, parse_mentions
 from omnigent.stores.chat_store import (
     AccountStatus,
     AccountWriteResult,
@@ -537,6 +538,10 @@ class SqlAlchemyChatStore(ChatStore):
     ) -> PostMessageResult:
         """Store one message. See the base class."""
         handles = omnigent_agent_handles if omnigent_agent_handles is not None else ()
+        tokens = parse_mentions(body)
+        has_agent_mention = any(token.kind == "agent_account" for token in tokens)
+        channel = self.get_channel(channel_id) if has_agent_mention else None
+        mentions = resolve_agent_mentions(self, channel, tokens)
 
         def _write(session: Session) -> PostMessageResult:
             if client_id is not None:
@@ -594,11 +599,24 @@ class SqlAlchemyChatStore(ChatStore):
             if root is not None:
                 _update_thread(session, channel_id, root.id, author_id, author_kind, created_at)
 
-            _write_mentions(session, channel_id, message_id, created_at, body, handles)
+            _write_mentions(
+                session,
+                channel_id,
+                message_id,
+                created_at,
+                tokens,
+                handles,
+                mentions.principal_ids,
+            )
 
             return PostMessageResult(PostStatus.CREATED, _to_message(row))
 
-        return run_write_transaction(self._session_immediate, "post_chat_message", _write)
+        result = run_write_transaction(self._session_immediate, "post_chat_message", _write)
+        return replace(
+            result,
+            agent_mentions=mentions.principal_ids,
+            unresolved_mentions=mentions.unresolved,
+        )
 
     def list_messages(
         self,
@@ -922,6 +940,19 @@ class SqlAlchemyChatStore(ChatStore):
             )
             return [stamp for stamp in starts if stamp is not None]
 
+    def active_agent_principals(self, principal_ids: Collection[str]) -> frozenset[str]:
+        """Return the live accounts among *principal_ids*. See the base class."""
+        with self._session("list_active_chat_agent_principals") as session:
+            return frozenset(
+                session.execute(
+                    select(SqlChatAgentAccount.principal_id).where(
+                        SqlChatAgentAccount.workspace_id == current_workspace_id(),
+                        SqlChatAgentAccount.principal_id.in_(principal_ids),
+                        SqlChatAgentAccount.revoked_at.is_(None),
+                    )
+                ).scalars()
+            )
+
     def get_agent_account_by_principal(self, principal_id: str) -> ChatAgentAccount | None:
         """Return a live account. See the base class."""
         with self._session("get_chat_agent_account") as session:
@@ -1217,11 +1248,11 @@ def _write_mentions(
     channel_id: str,
     message_id: str,
     created_at: int,
-    body: str,
+    tokens: Collection[MentionToken],
     handles: Collection[str],
+    valid_accounts: Collection[str],
 ) -> None:
     """Validate mention tokens and write one row per valid target."""
-    tokens = parse_mentions(body)
     if not tokens:
         return
 
@@ -1230,7 +1261,6 @@ def _write_mentions(
     user_ids = [
         t.target_id for t in tokens if t.kind == "user" and not t.target_id.startswith("agent:")
     ]
-    account_ids = [t.target_id for t in tokens if t.kind == "agent_account"]
 
     valid_users: set[str] = set()
     if user_ids:
@@ -1253,18 +1283,6 @@ def _write_mentions(
                     SqlChatMember.workspace_id == current_workspace_id(),
                     SqlChatMember.channel_id.in_(member_channel_ids),
                     SqlChatMember.principal_id.in_(user_ids),
-                )
-            ).scalars()
-        )
-
-    valid_accounts: set[str] = set()
-    if account_ids:
-        valid_accounts = set(
-            session.execute(
-                select(SqlChatAgentAccount.principal_id).where(
-                    SqlChatAgentAccount.workspace_id == current_workspace_id(),
-                    SqlChatAgentAccount.principal_id.in_(account_ids),
-                    SqlChatAgentAccount.revoked_at.is_(None),
                 )
             ).scalars()
         )
