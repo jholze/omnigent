@@ -905,7 +905,7 @@ def register_agent_routes(
 
         if method == "tools/call":
             from omnigent.runner.mcp_execution_registry import MCP_OPERATION_ID_PARAM
-            from omnigent.server.mcp_feedback import feedback_enabled
+            from omnigent.server.mcp_feedback import feedback_enabled, without_mcp_prefix
             from omnigent.server.mcp_identity import mcp_policy_actor
             from omnigent.server.session_tool_feedback import (
                 SessionFeedback,
@@ -976,6 +976,12 @@ def register_agent_routes(
                     actor=actor,
                     credential_user=user_id,
                     request=request,
+                    inspect_output=feedback.inspect_output
+                    if feedback is not None
+                    and intent is not None
+                    and isinstance(tool_name, str)
+                    and without_mcp_prefix(tool_name) != "sys_files_download"
+                    else None,
                     execute_tool=feedback.send
                     if feedback is not None and sends_feedback
                     else None,
@@ -992,7 +998,7 @@ def register_agent_routes(
                 and intent is not None
                 and (not sends_feedback or feedback.report_started)
             ):
-                await feedback.record_failure(params, intent, response)
+                await feedback.record_failure(params, intent, response, request)
             return response
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")

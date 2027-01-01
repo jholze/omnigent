@@ -67,6 +67,7 @@ from omnigent.server.mcp_feedback import (
     flush_dry_runs,
     observe_call,
     send_feedback,
+    valid_intent,
     with_intent,
 )
 from omnigent.server.mcp_feedback_digest import maybe_deliver_digests, owner_digest
@@ -1456,8 +1457,7 @@ def validate_tool_arguments(
             fix=f"Remove {', '.join(unknown)}. {name} accepts: "
             f"{', '.join(sorted(properties)) or 'no arguments'}.",
         )
-    intent = args.get(INTENT_ARG) if feedback else None
-    if intent is not None and (not isinstance(intent, str) or len(intent) > INTENT_MAX_CHARS):
+    if feedback and not valid_intent(args.get(INTENT_ARG)):
         expected = f"a string of at most {INTENT_MAX_CHARS} characters"
         raise InvalidArgument(
             f"invalid arguments for {name}: intent must be {expected}",

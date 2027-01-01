@@ -23,6 +23,8 @@ _CUT_MARGIN_CHARS = 64
 _ANCHOR_CHARS = 32
 _MAX_ARGUMENT_VALUES = 500
 _MAX_ARGUMENT_CHARS = 64_000
+# How harnesses store the name of an Omnigent MCP tool: Claude, Hermes, OpenCode.
+_MCP_TOOL_PREFIXES = ("mcp__omnigent__", "mcp_omnigent_", "omnigent_")
 
 _PRIVATE_KEY = re.compile(
     r"-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----.*?(?:-----END [A-Z ]{0,40}-----|\Z)", re.DOTALL
@@ -259,6 +261,13 @@ def _header_value(text: str, header: re.Match[str]) -> tuple[int, int]:
     return start, end if end >= 0 else line_end
 
 
+def without_mcp_prefix(name: str) -> str:
+    for prefix in _MCP_TOOL_PREFIXES:
+        if name.startswith(prefix):
+            return name.removeprefix(prefix)
+    return name
+
+
 def _argument_strings(values: Iterable[Any]) -> set[str] | None:
     """Texts under which argument values may be echoed; ``None`` when over budget.
 
@@ -286,9 +295,11 @@ def _argument_strings(values: Iterable[Any]) -> set[str] | None:
             if chars > _MAX_ARGUMENT_CHARS:
                 return None
             if text:
-                # As is, percent-encoded in a route path, and escaped by JSON or repr().
+                # As is, without a tool name's MCP prefix, percent-encoded in a route path,
+                # and escaped by JSON or repr().
                 found |= {
                     _WHITESPACE.sub(" ", text),
+                    _WHITESPACE.sub(" ", without_mcp_prefix(text)),
                     redact_feedback_text(text),
                     quote(text, safe=""),
                     json.dumps(text)[1:-1],

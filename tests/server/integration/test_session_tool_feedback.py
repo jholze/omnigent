@@ -278,29 +278,45 @@ async def test_feedback_alias_policy(session: _Session, prefix: str, action: str
     assert len(session.rows()) == 1
 
 
-@pytest.mark.parametrize("background", [True, False])
-async def test_nested_or_normalized_title_is_private(session: _Session, background: bool) -> None:
+@pytest.mark.parametrize("layers", [0, 1, 2])
+async def test_nested_or_normalized_title_is_private(session: _Session, layers: int) -> None:
     from omnigent.server.mcp_feedback_digest import build_digest, digest_html
 
     title = "Example project"
     session.answer = {"error": {"code": -32000, "message": "No runner bound"}}
     name = "sys_session_rename"
     args = {"title": title}
-    if background:
+    if layers == 2:
+        session.answer = {"result": {"output": "Error: sys_call_async cannot dispatch itself"}}
+    for _ in range(layers):
         args = {"tool": name, "args": json.dumps(args)}
         name = "sys_call_async"
     await session.call(
         name,
         {
             **args,
-            "intent": "Rename to Example project" if background else "Rename to Example  project",
+            "intent": "Rename to Example project" if layers else "Rename to Example  project",
         },
     )
     (row,) = session.rows()
     digest = build_digest([row], now=row.created_at, days=7)
-    assert row.intent == "Rename to <value>"
-    assert title not in json.dumps(digest["groups"][0]["samples"])
-    assert title not in digest_html(digest)
+    samples = digest["groups"][0]["samples"]
+    assert samples
+    assert (json.dumps(samples).count(title), digest_html(digest).count(title)) == (0, 0)
+    if layers < 2:
+        assert row.intent == "Rename to <value>"
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["report", "async"])
+async def test_refused_report_masks_bare_tool_name(session: _Session, wrapped: bool) -> None:
+    session.answer = {"error": {"code": -32000, "message": "No runner bound"}}
+    name = "sys_send_feedback"
+    args: dict[str, Any] = {"tool": "mcp__omnigent__ExampleProject", "tried": "read"}
+    if wrapped:
+        args = {"tool": name, "args": json.dumps(args)}
+        name = "sys_call_async"
+    await session.call(name, {**args, "intent": "Report ExampleProject"})
+    assert [row.intent for row in session.rows()] == ["Report <value>"]
 
 
 @pytest.mark.parametrize("text", ["a" * 70000, "ä" * 15000], ids=["stream", "buffer"])
@@ -473,3 +489,56 @@ async def test_invite_url_across_feedback_routes(
     assert digest["total_signals"] == 4
     for rendered in (str(rows), json.dumps(digest), digest_html(digest)):
         assert "SyntheticCanary" not in rendered
+
+
+@pytest.mark.parametrize("size", [10, 70_000])
+@pytest.mark.parametrize("failed", [True, False])
+@pytest.mark.parametrize("relay", [True, False])
+async def test_embedded_error_without_status(
+    session: _Session, size: int, failed: bool, relay: bool
+) -> None:
+    data = {"stdout": "x" * size}
+    if failed:
+        data["error"] = "failed"
+    session.answer = {"result": {"output": json.dumps(data)}}
+    if not relay:
+        session.answer["id"] = 1  # Extra envelope member forces the parsed path.
+    response = await session.call("sys_session_list", {"intent": "inspect work"})
+    assert _output(response) == data and "isError" not in response["result"]
+    expected = [(KIND_CALL_ERROR, "inspect work")] if failed else []
+    assert [(row.kind, row.intent) for row in session.rows()] == expected
+
+
+async def test_failure_ignores_unverified_origin(session: _Session) -> None:
+    from omnigent.runner.identity import MCP_FEEDBACK_SIDE_CHAT_HEADER
+
+    session.client.headers[MCP_FEEDBACK_SIDE_CHAT_HEADER] = "conv_side"
+    session.answer = {"result": {"output": '{"error":"failed"}'}}
+    await session.call("sys_session_rename", {"title": "x"})
+    assert not session.rows()
+    await session.call(
+        "sys_session_rename", {"title": "x", "session_id": "conv_side", "intent": "rename work"}
+    )
+    (row,) = session.rows()
+    assert row.session_id == session.snapshot["id"]
+
+
+@pytest.mark.parametrize(
+    "session,with_intent,oversized",
+    [("", True, False), ("mcp_feedback", False, False), ("mcp_feedback", True, True)],
+    indirect=["session"],
+)
+async def test_large_result_inspection_is_gated_and_bounded(
+    session: _Session, monkeypatch: pytest.MonkeyPatch, with_intent: bool, oversized: bool
+) -> None:
+    from unittest.mock import Mock
+
+    from omnigent.server import session_tool_feedback
+
+    inspect = Mock(return_value=None)
+    monkeypatch.setattr(session_tool_feedback, "tool_error_text", inspect)
+    size = session_tool_feedback._MAX_FEEDBACK_OUTPUT + 1 if oversized else 70_000
+    session.answer = {"result": {"output": json.dumps({"stdout": "x" * size})}}
+    await session.call("sys_session_list", {"intent": "inspect work"} if with_intent else {})
+    inspect.assert_not_called()
+    assert session.rows() == []

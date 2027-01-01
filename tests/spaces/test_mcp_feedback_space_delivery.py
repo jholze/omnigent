@@ -6,6 +6,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
 from omnigent.server.mcp_feedback_digest import (
     SPACE_NAME,
     DeliveryTargets,
@@ -115,3 +117,44 @@ def test_digest_skips_shared_space(spaces: Fixture, db_uri: str) -> None:
     )
     assert deliver_due_digests(store, None, targets, now=2000) == []
     assert service.get(space["id"])["published_revision"] is None
+
+
+@pytest.mark.parametrize("template", [False, True], ids=["grant", "template"])
+def test_digest_rechecks_privacy_at_publish(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch, template: bool
+) -> None:
+    from omnigent.server.mcp_feedback_digest import _deliver_space, build_digest
+    from omnigent.spaces.service import SpaceService
+    from tests.spaces.conftest import READ
+
+    owner = spaces.service(1)
+    targets = DeliveryTargets(
+        space_store=spaces.store, space_access=spaces.access, spaces_available=lambda: True
+    )
+    digest = build_digest([_SIGNAL], now=2000, days=7)
+    if template:
+        monkeypatch.setattr(owner, "_make_template", lambda _: None)
+        space = owner.create(SPACE_NAME, as_template=True)
+    else:
+        assert _deliver_space(targets, _OWNER, digest)
+        (space,) = owner.list_owned()["items"]
+    before = owner.get(space["id"])["published_revision"]
+    assert (before is None) == template
+    lifecycle = SpaceService._lifecycle
+
+    def race(service: SpaceService, record: Any) -> Any:
+        if service is not owner:
+            if template:
+                SpaceService._make_template(owner, record)
+            else:
+                with lifecycle(owner, record):
+                    spaces.access.share(space, 2, READ)
+        return lifecycle(service, record)
+
+    monkeypatch.setattr(SpaceService, "_lifecycle", race)
+    delivered = _deliver_space(targets, _OWNER, digest)
+    after = owner.get(space["id"])
+    assert after["share_mode"] == ("template" if template else "space")
+    assert spaces.access.is_private(space["id"]) == template
+    assert after["published_revision"] == before
+    assert not delivered

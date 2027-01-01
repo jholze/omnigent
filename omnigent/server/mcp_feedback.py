@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
-from omnigent.server.mcp_feedback_scrub import scrub_text
+from omnigent.server.mcp_feedback_scrub import scrub_text, without_mcp_prefix
 from omnigent.server.mcp_tool_meta import annotate_tools
 from omnigent.stores.mcp_signal_store import (
     KIND_CALL_ERROR,
@@ -58,8 +58,6 @@ FEEDBACK_DIGEST = "feedback_digest"
 _SESSION_ID = re.compile(r"^(?:[0-9a-fA-F]{32}|[0-9a-fA-F-]{36})$")
 UNKNOWN_TOOL = "<unknown_tool>"
 UNKNOWN_ARG = "<unknown>"
-# How harnesses store the name of an Omnigent MCP tool: Claude, Hermes, OpenCode.
-_MCP_TOOL_PREFIXES = ("mcp__omnigent__", "mcp_omnigent_", "omnigent_")
 _EXPIRED_KEY = ("", "", "")
 
 
@@ -105,9 +103,8 @@ def safe_tool_name(name: str, declared: frozenset[str] | None) -> str:
 def sys_tool_name(name: Any) -> str | None:
     """The bare name when *name* is an in-session ``sys_*`` tool Omnigent ships, else ``None``.
 
-    Sessions store the bare name (claude-sdk) or one with a prefix of
-    :data:`_MCP_TOOL_PREFIXES`. The first call imports the runner's tool list, so call it
-    off the loop.
+    Sessions store the bare name (claude-sdk) or one with a harness's MCP prefix. The
+    first call imports the runner's tool list, so call it off the loop.
     """
     from omnigent.runner.tool_dispatch import builtin_sys_tool_names
 
@@ -117,17 +114,15 @@ def sys_tool_name(name: Any) -> str | None:
     return bare if bare in builtin_sys_tool_names() else None
 
 
-def without_mcp_prefix(name: str) -> str:
-    for prefix in _MCP_TOOL_PREFIXES:
-        if name.startswith(prefix):
-            return name.removeprefix(prefix)
-    return name
-
-
 def fingerprint(*parts: str | None) -> str:
     """Stable group key for a digest, e.g. ``(tool, error_code, template)``."""
     joined = "\x1f".join(part or "" for part in parts)
     return hashlib.sha1(joined.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def valid_intent(intent: Any) -> bool:
+    """Whether the optional intent meets the tool schema's type and length limits."""
+    return intent is None or (isinstance(intent, str) and len(intent) <= INTENT_MAX_CHARS)
 
 
 def with_intent(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -357,7 +352,11 @@ async def observe_call(
         if declared_args is None:
             chosen_names.append(tool)
         tool = safe_tool_name(tool, declared_args)
-        values = [*args.values(), *chosen_names]
+        # Early refusals may still carry an unvalidated intent in the original arguments.
+        if not valid_intent(intent):
+            intent = None
+        values = [value for key, value in args.items() if key != INTENT_ARG]
+        values.extend(chosen_names)
         base = McpSignal(
             kind=KIND_CALL_ERROR,
             source=SOURCE_MCP_HTTP,
@@ -457,11 +456,19 @@ async def send_feedback(
     """
     from omnigent.server.mcp_endpoint import ToolFailure
 
-    raw_tool = without_mcp_prefix(_required_text(args, "tool").strip())
-    if raw_tool in known_tools:
-        tool = raw_tool
-    else:
-        tool = await asyncio.to_thread(sys_tool_name, raw_tool) or "general"
+    requested_tool = _required_text(args, "tool").strip()
+    raw_tool = without_mcp_prefix(requested_tool)
+    tool = (
+        raw_tool
+        if requested_tool == "general" or raw_tool in known_tools
+        else await asyncio.to_thread(sys_tool_name, raw_tool)
+    )
+    unknown = (args["tool"], raw_tool) if tool is None else None
+    tool = tool or "general"
+
+    def scrub_report(text: Any, limit: int = FEEDBACK_TEXT_MAX_CHARS) -> str | None:
+        return scrub_text(text, limit, argument_values=unknown)
+
     tried = _required_text(args, "tried")
     happened = _required_text(args, "happened")
     suggestion = args.get("suggestion")
@@ -493,11 +500,11 @@ async def send_feedback(
             tool, KIND_FEEDBACK, None if source == SOURCE_MCP_HTTP else source
         ),
         created_at=stamp,
-        intent=scrub_text(intent, INTENT_MAX_CHARS),
+        intent=scrub_report(intent, INTENT_MAX_CHARS),
         severity=severity,
-        tried=scrub_text(tried, FEEDBACK_TEXT_MAX_CHARS),
-        happened=scrub_text(happened, FEEDBACK_TEXT_MAX_CHARS),
-        suggestion=scrub_text(suggestion, FEEDBACK_TEXT_MAX_CHARS),
+        tried=scrub_report(tried),
+        happened=scrub_report(happened),
+        suggestion=scrub_report(suggestion),
         session_id=session_id or (_session_arg(args) if session_readable else None),
     )
     receipt = await asyncio.to_thread(store.record_feedback, signal, FEEDBACK_PER_DAY)

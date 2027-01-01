@@ -42,6 +42,7 @@ from omnigent.runner.identity import (
     GUARDED_TASK_CHANGE_HEADER,
     GUARDED_TASK_CHANGE_SDK_V1,
     GUARDED_TASK_CHANGE_V1,
+    MCP_FEEDBACK_SIDE_CHAT_HEADER,
     ORCHESTRATION_SOURCE_HEADER,
 )
 from omnigent.runner.mcp_execution_registry import (
@@ -207,6 +208,7 @@ class ProxyMcpManager:
         turn_context: McpTurnContext | None = None,
         claude_sdk_preapproved: Callable[[], bool] | None = None,
         factory_role_automation: bool = False,
+        feedback_side_chat: str | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -227,6 +229,7 @@ class ProxyMcpManager:
         :param turn_context: Immutable opening input identity, retained across retries.
         :param claude_sdk_preapproved: Check that this call's original worker still
             runs with Omnigent tools preapproved, including on an approval retry.
+        :param feedback_side_chat: Verified origin for failure signals only.
         :param factory_role_automation: Server-resolved active Factory role signal.
         """
         self._session_id = session_id
@@ -238,6 +241,7 @@ class ProxyMcpManager:
         self._turn_context = turn_context
         self._claude_sdk_preapproved = claude_sdk_preapproved
         self._factory_role_automation = factory_role_automation
+        self._feedback_side_chat = feedback_side_chat
         self._registry_services: set[str] = set()
 
     @property
@@ -447,6 +451,8 @@ class ProxyMcpManager:
         wire_name = upstream_name if managed else tool_name
         url = ask_only_mcp_path(mcp_service_path(service) if managed else self._mcp_url)
         headers = self._turn_context.headers() if self._turn_context is not None else {}
+        if self._feedback_side_chat and not managed:
+            headers[MCP_FEEDBACK_SIDE_CHAT_HEADER] = self._feedback_side_chat
         if self._factory_role_automation and tool_name in POLICY_REVIEWED_AUTOMATION_TOOLS:
             headers[ORCHESTRATION_SOURCE_HEADER] = self._session_id
         if managed:

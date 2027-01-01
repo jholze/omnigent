@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
+MCP_FEEDBACK_SIDE_CHAT_HEADER = "X-Omnigent-Mcp-Feedback-Side-Chat"
 ORCHESTRATION_SOURCE_HEADER = "X-Omnigent-Orchestration-Source"
 PROJECT_MOVE_TARGET_HEADER = "X-Omnigent-Project-Move-Target"
 # Names the conversation whose turn runs sys_agent_download, so the server can judge its actor.

@@ -2554,14 +2554,20 @@ class SpaceService:
         *,
         outcome: WriteOutcome | None = None,
         from_agent: bool = False,
+        require_private: bool = False,
     ) -> dict:
         """Publish a revision. With *outcome*, its ``created`` says whether this call published
         it; a replay of an earlier identical publish does not. With *from_agent*, an agent's
-        call: a template is published only by its owner, so that is refused for one."""
+        call: a template is published only by its owner, so that is refused for one.
+        With *require_private*, refuse templates and spaces with any grants."""
         space, permissions = self._resolve(app_id)
         self._require(permissions, "publish")
         with self._lifecycle(space):
             # Under the lock, so a template's mode saved meanwhile is the one checked.
+            if require_private and (
+                self._settings(space)["mode"] != "space" or not self.access.is_private(space.id)
+            ):
+                raise SpaceError("NOT_PRIVATE", "Publication requires a private space", 403)
             if from_agent and self._settings(space)["mode"] == "template":
                 raise SpaceError(
                     "PERMISSION_DENIED",

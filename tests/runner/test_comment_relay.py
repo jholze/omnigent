@@ -62,6 +62,8 @@ from omnigent.terminals.pane_reaper import PaneRef
 from tests.debug_log_helpers import capture_debug_rows
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import NullServerClient, make_test_terminal_instance
+from tests.server.conftest import mock_llm as mock_llm
+from tests.server.conftest import runtime_init as runtime_init
 
 # Matches ``_TOOL_RELAY_FILE`` in ``omnigent.harnesses.claude_native.bridge``.
 _TOOL_RELAY_FILE = "tool_relay.json"
@@ -330,7 +332,12 @@ def _skip_tools_changed_notification(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def app(tmp_path: Path, request: pytest.FixtureRequest) -> FastAPI:
+def relay_server() -> NullServerClient:
+    return NullServerClient()
+
+
+@pytest.fixture
+def app(tmp_path: Path, request: pytest.FixtureRequest, relay_server: NullServerClient) -> FastAPI:
     """
     Build a runner app with a non-spawning resource registry stub.
 
@@ -339,7 +346,7 @@ def app(tmp_path: Path, request: pytest.FixtureRequest) -> FastAPI:
     """
     return create_runner_app(
         resource_registry=_StubResourceRegistry(tmp_path),
-        server_client=NullServerClient(),  # type: ignore[arg-type]
+        server_client=relay_server,  # type: ignore[arg-type]
         runner_workspace=tmp_path if getattr(request, "param", False) else None,
     )
 
@@ -358,7 +365,9 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
 
 
 @pytest.fixture
-async def relay_env(tmp_path: Path, client: httpx.AsyncClient) -> AsyncIterator[_RelayEnv]:
+async def relay_env(
+    tmp_path: Path, client: httpx.AsyncClient, request: pytest.FixtureRequest
+) -> AsyncIterator[_RelayEnv]:
     """
     Prepare a bridge directory for a unique session and clean it up.
 
@@ -372,7 +381,11 @@ async def relay_env(tmp_path: Path, client: httpx.AsyncClient) -> AsyncIterator[
     :param client: HTTP client bound to the runner app.
     :yields: A :class:`_RelayEnv` for the test.
     """
-    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    session_id = (
+        uuid.uuid4().hex
+        if getattr(request, "param", None) == "sql"
+        else f"conv_{uuid.uuid4().hex[:12]}"
+    )
     bridge_dir = bridge_dir_for_bridge_id(session_id)
     prepare_bridge_dir(session_id, workspace=tmp_path)
     try:
@@ -1135,16 +1148,25 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("runtime_init")
+@pytest.mark.parametrize("relay_env", ["sql"], indirect=True)
 async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
-    relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch, db_uri: str
+    relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch, db_uri: str, tmp_path: Path
 ) -> None:
-    """A Codex side chat on its parent's relay sends ``sys_session_message`` as itself."""
+    """A verified side chat owns its messages, reports and ordinary tool failures."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.codex_native import forwarder, side_chat
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.feature_flags import FEATURES_ENV_VAR
     from omnigent.server.mcp_feedback import SignalCaller, send_feedback
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from omnigent.stores.mcp_signal_store import SOURCE_SYS_TOOL, McpSignalStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from tests.server.chat_testkit import JENS, build_chat_app, headers_for
+    from tests.server.helpers import create_test_session, install_recording_runner
 
     monkeypatch.setattr(
         "omnigent.runner.app.server_agent_feedback_enabled", AsyncMock(return_value=True)
@@ -1158,6 +1180,8 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         if not url.endswith("/mcp"):
             return await null_post(client, url, **kwargs)
         mcp_calls.append((kwargs["json"]["params"]["name"], url))
+        if kwargs["json"]["params"]["name"] == "sys_session_rename":
+            return await proxy.post(url, **kwargs)
         if kwargs["json"]["params"]["name"] == "sys_send_feedback":
             await send_feedback(
                 SimpleNamespace(mcp_signal_store=store),
@@ -1193,10 +1217,15 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         params: dict[str, Any] = {"name": name, "arguments": {"session_id": parent}}
         if name == "sys_send_feedback":
             params["arguments"] = {"tool": "general", "tried": "read", "happened": "failed"}
+        if name == "sys_session_rename":
+            params["arguments"] = {"title": "x", "intent": "rename work"}
         if thread_id is not None:
             params["_meta"] = {"threadId": thread_id}
         result = await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
-        assert "isError" not in result, result
+        if name == "sys_session_rename":
+            assert json.loads(result["content"][0]["text"]) == {"error": "failed"}
+        else:
+            assert "isError" not in result, result
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=side_chat_row)),
@@ -1217,6 +1246,70 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
                 ("thread_side", "list_comments"),
             ):
                 await call_from(thread_id, name)
+
+            async def fail_rename(request: httpx.Request) -> httpx.Response:
+                assert request.url.path == f"/v1/sessions/{parent}/mcp/execute"
+                assert json.loads(request.content)["params"]["arguments"] == {"title": "x"}
+                return httpx.Response(200, json={"result": {"output": '{"error":"failed"}'}})
+
+            monkeypatch.setenv(FEATURES_ENV_VAR, "mcp_feedback")
+            now = 2_000_000_000
+            monkeypatch.setattr(
+                "omnigent.server.session_tool_feedback.time", SimpleNamespace(time=lambda: now)
+            )
+            runner = install_recording_runner(monkeypatch, fail_rename)
+            binding = "synthetic-binding"
+            async with (
+                runner.client,
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=build_chat_app(db_uri, tmp_path)),
+                    base_url="http://server",
+                    headers={**headers_for(JENS), RUNNER_TUNNEL_TOKEN_HEADER: binding},
+                ) as proxy,
+            ):
+                session = await create_test_session(proxy)
+                conversations = SqlAlchemyConversationStore(db_uri)
+                conversations.create_conversation(
+                    conversation_id=parent,
+                    agent_id=session["agent_id"],
+                    runner_id=token_bound_runner_id(binding),
+                )
+                SqlAlchemyPermissionStore(db_uri).grant(JENS, parent, LEVEL_OWNER)
+                child = conversations.create_conversation(
+                    kind="sub_agent", parent_conversation_id=parent, labels=side_chat_row["labels"]
+                )
+                child.id = "conv_side"  # The relay uses a symbolic id; SQL requires UUIDs.
+                lookup = SqlAlchemyConversationStore.get_conversation
+
+                def resolve(store: Any, conversation_id: str, **kwargs: Any) -> Any:
+                    if conversation_id == child.id:
+                        return child
+                    return lookup(store, conversation_id, **kwargs)
+
+                monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", resolve)
+                await call_from("thread_side", "sys_session_rename")
+                first = store.list_since(JENS, 0)
+                now += 1
+                await call_from(None, "sys_session_rename")
+                rows = store.list_since(JENS, 0)
+                assert [row.session_id for row in first] == ["conv_side"]
+                assert len(rows) == 2
+                assert {(row.session_id, row.created_at) for row in rows} == {
+                    ("conv_side", now - 1),
+                    (parent, now),
+                }
+                assert len({row.fingerprint for row in rows}) == 1
+                assert all(
+                    row.kind == "call_error" and row.intent == "rename work" for row in rows
+                )
+                now += 59
+                await call_from("thread_unmapped", "sys_session_rename")
+                assert len(store.list_since(JENS, 0)) == 2
+                now += 1
+                await call_from("thread_unmapped", "sys_session_rename")
+                assert sorted(
+                    row.created_at for row in store.list_since(JENS, 0) if row.session_id == parent
+                ) == [now - 60, now]
         finally:
             side_chat.unregister_side_chat_forwarder(relay_env.bridge_dir, codex_client)
 
@@ -1228,7 +1321,56 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
         ("sys_session_message", parent_mcp),
         ("sys_session_message", parent_mcp),
         ("list_comments", parent_mcp),
+        *[("sys_session_rename", parent_mcp)] * 4,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [False, True])
+async def test_existing_relay_follows_side_chat_feedback_stamp(
+    relay_env: _RelayEnv,
+    relay_server: NullServerClient,
+    monkeypatch: pytest.MonkeyPatch,
+    initial: bool,
+) -> None:
+    from omnigent.harnesses.codex_native import side_chat
+    from omnigent.runner.identity import MCP_FEEDBACK_SIDE_CHAT_HEADER
+    from omnigent.runner.journal_tools import record_feedback_answer
+
+    parent = relay_env.session_id
+    record_feedback_answer(relay_server, initial)  # type: ignore[arg-type]
+    launched = await _launch_terminal(relay_env.client, parent, bridge_inject_dir=True)
+    assert launched.status_code == 200
+    lookup = AsyncMock(return_value="conv_side")
+    monkeypatch.setattr(side_chat, "side_chat_session_for_thread", lookup)
+    response = httpx.Response(
+        200, json={"result": {"content": []}}, request=httpx.Request("POST", "http://server")
+    )
+    post = AsyncMock(return_value=response)
+    monkeypatch.setattr(relay_server, "post", post)
+    params = {
+        "name": "sys_session_rename",
+        "arguments": {"title": "x", "intent": "rename work"},
+        "_meta": {"threadId": "thread_side"},
+    }
+    get = AsyncMock(wraps=relay_server.get)
+    monkeypatch.setattr(relay_server, "get", get)
+    for enabled in (initial, not initial, initial):
+        record_feedback_answer(relay_server, enabled)  # type: ignore[arg-type]
+        lookup.reset_mock()
+        post.reset_mock()
+        await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
+        get.assert_not_awaited()
+        post.assert_awaited_once()
+        assert post.await_args is not None
+        assert post.await_args.args[0] == f"/v1/sessions/{parent}/mcp"
+        headers = post.await_args.kwargs.get("headers") or {}
+        if enabled:
+            lookup.assert_awaited_once_with(parent, "thread_side")
+            assert headers[MCP_FEEDBACK_SIDE_CHAT_HEADER] == "conv_side"
+        else:
+            lookup.assert_not_awaited()
+            assert MCP_FEEDBACK_SIDE_CHAT_HEADER not in headers
 
 
 @pytest.mark.asyncio

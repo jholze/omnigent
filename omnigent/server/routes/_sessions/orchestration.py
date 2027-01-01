@@ -20014,6 +20014,7 @@ async def _handle_mcp_tools_call(
     ancestry: dict[str, Conversation | None] | None = None,
     authorized_caller: str | None = None,
     required_policies: tuple[str, ...] = (),
+    inspect_output: Callable[[Response, str | memoryview], None] | None = None,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -20056,6 +20057,7 @@ async def _handle_mcp_tools_call(
         independent of the initiating policy actor.
     :param ancestry: Conversation rows already loaded by this request's access checks.
     :param authorized_caller: Caller whose Edit access was checked for this request.
+    :param inspect_output: Inspect visible tool text for feedback before streaming.
     :param required_policies: Policies the evaluating engine must hold, as on the Pi
         ``ask`` path; without one the call is refused before it runs.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
@@ -20508,6 +20510,8 @@ async def _handle_mcp_tools_call(
                 actor=actor,
             )
             if isinstance(forwarded, Response):
+                if inspect_output is not None:
+                    inspect_output(forwarded, output_json)
                 return forwarded
             if forwarded is not None:
                 # A TOOL_RESULT policy appeared during the call: the fresh engine
@@ -20666,16 +20670,20 @@ async def _handle_mcp_tools_call(
         )
 
     if len(output) > 4 * _MCP_TEXT_JSON_CHUNK_CHARS:
-        return _mcp_ok_text_json_response(
+        response = _mcp_ok_text_json_response(
             rpc_id,
             _mcp_text_json_chunks(output),
             is_error=exec_data.get("isError"),
             raised=namespaced_name != "sys_files_download" and output.startswith("Error: "),
         )
-    result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
-    if "isError" in exec_data:
-        result["isError"] = exec_data["isError"]
-    return _mcp_ok_response(rpc_id, result)
+    else:
+        result: dict[str, Any] = {"content": [{"type": "text", "text": output}]}
+        if "isError" in exec_data:
+            result["isError"] = exec_data["isError"]
+        response = _mcp_ok_response(rpc_id, result)
+    if inspect_output is not None:
+        inspect_output(response, output)
+    return response
 
 
 async def _fetch_model_options(

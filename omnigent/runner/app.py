@@ -145,6 +145,7 @@ from omnigent.runner.identity import RUNNER_SLICE_KEY_ENV_VAR
 from omnigent.runner.journal_tools import (
     answer_arrives_as_message,
     cancel_session_questions,
+    feedback_turn_answer,
     invalidate_server_features,
     record_feedback_answer,
     server_agent_feedback_enabled,
@@ -7503,20 +7504,26 @@ def create_runner_app(
             arguments: _JsonObject,
         ) -> _JsonObject:
             caller_session_id = _captured_session_id
-            # A Codex side chat shares its parent's relay; it messages as its own session.
-            # The lookup reads the forwarder's verified registration state only,
-            # so unmapped threads and ordinary sub-agents keep the parent here.
-            if name in {"sys_session_message", "sys_send_feedback"} and (
-                thread_id := relay_caller_thread_id()
-            ):
-                from omnigent.harnesses.codex_native.side_chat import (
-                    side_chat_session_for_thread,
+            # Only messages and reports execute as the side chat. A failure's
+            # origin is separate from the session authorizing and running the tool.
+            route_as_child = name in {"sys_session_message", "sys_send_feedback"}
+            feedback_side_chat = None
+            if (
+                route_as_child
+                or (
+                    "intent" in arguments
+                    and name.startswith("sys_")
+                    # Side-chat turns update the stamp without rebuilding the relay.
+                    and feedback_turn_answer(server_client, default=agent_feedback)
                 )
+            ) and (thread_id := relay_caller_thread_id()):
+                from omnigent.harnesses.codex_native.side_chat import side_chat_session_for_thread
 
-                caller_session_id = (
-                    await side_chat_session_for_thread(_captured_session_id, thread_id)
-                    or caller_session_id
-                )
+                child = await side_chat_session_for_thread(_captured_session_id, thread_id)
+                if route_as_child:
+                    caller_session_id = child or caller_session_id
+                else:
+                    feedback_side_chat = child
             result_str = await ProxyMcpManager(
                 caller_session_id,
                 server_client,
@@ -7526,6 +7533,7 @@ def create_runner_app(
                 compaction_admission_guard=_compaction_origin_guard(caller_session_id),
                 turn_context=_live_mcp_turns.get(caller_session_id),
                 factory_role_automation=_factory_role_automation(_captured_session_id),
+                feedback_side_chat=feedback_side_chat,
             ).call_tool(relay_spec, name, arguments)
             try:
                 return cast(_JsonObject, _json.loads(result_str))
