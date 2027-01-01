@@ -284,6 +284,9 @@ AskQuestionHandler: TypeAlias = Callable[
     Awaitable[dict[str, Any] | str],
 ]
 
+# Adapter bridge: shows an ExitPlanMode plan review; returns whether it was approved.
+PlanReviewHandler: TypeAlias = Callable[[ToolArgs], Awaitable[bool]]
+
 # Adapter bridge: reports a scheduled tool retry as
 # ``(tool_name, attempt, max_attempts, delay_seconds, error_code, message)``.
 ToolRetryNotifier: TypeAlias = Callable[[str, int, int, float, str, str], None]
@@ -2964,6 +2967,8 @@ class ClaudeSDKExecutor(Executor):
         self._form_elicitation_handler: FormElicitationHandler | None = None
         # AskUserQuestion bridge installed by ExecutorAdapter; None until wired.
         self._ask_question_handler: AskQuestionHandler | None = None
+        # ExitPlanMode bridge installed by ExecutorAdapter; None until wired.
+        self._plan_review_handler: PlanReviewHandler | None = None
         # Retry-status bridge installed by ExecutorAdapter; None until wired.
         self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
@@ -4497,7 +4502,10 @@ class ClaudeSDKExecutor(Executor):
         )
         if self._permission_mode == "bypassPermissions" or self._elicitation_handler is None:
             return PermissionResultAllow()
-        allowed = await self._elicitation_handler(tool_name, tool_input)
+        if tool_name == "ExitPlanMode" and self._plan_review_handler is not None:
+            allowed = await self._plan_review_handler(tool_input)
+        else:
+            allowed = await self._elicitation_handler(tool_name, tool_input)
         if allowed:
             return PermissionResultAllow()
         return PermissionResultDeny(message="Denied via Omnigent elicitation")

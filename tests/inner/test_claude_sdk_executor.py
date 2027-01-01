@@ -8128,6 +8128,27 @@ async def test_bash_policy_hook_preserves_permission_callback_without_double_eva
     executor._elicitation_handler.assert_not_awaited()
 
 
+@pytest.mark.parametrize("approved", [True, False])
+@pytest.mark.parametrize("tool_name", ["ExitPlanMode", "Bash", "mcp__docs__ExitPlanMode"])
+async def test_only_the_builtin_plan_tool_uses_the_plan_review_bridge(tool_name, approved) -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    executor = ClaudeSDKExecutor(permission_mode="default")
+    executor._elicitation_handler = AsyncMock(return_value=approved)
+    executor._plan_review_handler = AsyncMock(return_value=approved)
+    arguments = {"plan": "Run the tests.", "tool_name": "ExitPlanMode"}
+
+    result = await executor._can_use_tool_gate(tool_name, arguments, None)
+
+    assert result.behavior == ("allow" if approved else "deny")
+    if tool_name == "ExitPlanMode":
+        executor._plan_review_handler.assert_awaited_once_with(arguments)
+        executor._elicitation_handler.assert_not_awaited()
+    else:
+        executor._elicitation_handler.assert_awaited_once_with(tool_name, arguments)
+        executor._plan_review_handler.assert_not_awaited()
+
+
 @pytest.mark.parametrize("permission_mode", ["auto", "default"])
 @pytest.mark.parametrize(
     "mismatch", ["call-id", "arguments", "replayed", "missing-id", "agent-id", "reused-id"]

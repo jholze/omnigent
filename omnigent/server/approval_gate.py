@@ -73,6 +73,10 @@ _OWNER_PERMISSION_POLICIES = frozenset(
         "codex_native_apply_patch_approval",
     }
 )
+# ``(policy_name, phase)`` of the Claude cards whose ``tool_name`` the harness or hook stamps.
+_PLAN_REVIEW_CARDS = frozenset(
+    {("claude_native_permission", "pre_tool_use"), ("claude_sdk_permission", "tool_call")}
+)
 _SETTINGS_TTL_SECONDS = 5.0
 _ESCALATION_POLL_SECONDS = 2.0
 _SUMMARY_KEYS = ("file_path", "path", "notebook_path", "command", "url", "pattern", "glob")
@@ -221,11 +225,16 @@ def store_for(conversation_store: Any | None) -> ApprovalStore | None:
 
 
 def _is_owner_permission(params: ElicitationRequestParams) -> bool:
-    # Codex also carries tool and plan approvals in ordinary question envelopes.
+    # Codex also carries tool approvals in ordinary question envelopes.
     meta = getattr(params, "_meta", None)
-    return params.policy_name in _OWNER_PERMISSION_POLICIES or (
-        isinstance(meta, dict) and meta.get("codex_approval_kind") is not None
-    )
+    codex_kind = meta.get("codex_approval_kind") if isinstance(meta, dict) else None
+    if (
+        codex_kind == "plan_implementation"
+        and params.policy_name == "codex_native_request_user_input"
+    ):
+        # The hook route marks Codex's "Implement this plan?" question by its request id.
+        return False
+    return params.policy_name in _OWNER_PERMISSION_POLICIES or codex_kind is not None
 
 
 def is_permission_card(params: ElicitationRequestParams) -> bool:
@@ -236,11 +245,18 @@ def is_permission_card(params: ElicitationRequestParams) -> bool:
 
 
 def is_collaborative_question(params: ElicitationRequestParams) -> bool:
-    """Only structured questions can pass through a native or SDK permission envelope."""
+    """Only structured questions and Claude plan reviews can pass through a permission envelope.
+
+    Reads stamped fields only: the preview and tool input are model-controlled.
+    """
+    if _is_owner_permission(params):
+        return False
+    tool_name = getattr(params, "tool_name", None)
+    if tool_name == "ExitPlanMode":
+        return (params.policy_name, params.phase) in _PLAN_REVIEW_CARDS
     return (
-        not _is_owner_permission(params)
-        and params.phase == "pre_tool_use"
-        and getattr(params, "tool_name", None) == "AskUserQuestion"
+        params.phase == "pre_tool_use"
+        and tool_name == "AskUserQuestion"
         and structured_ask_user_question(getattr(params, "ask_user_question", None)) is not None
     )
 

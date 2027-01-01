@@ -1190,3 +1190,29 @@ async def test_scoped_non_approver_receives_only_its_project_events(world: World
     bodies = world.receivers.json_bodies(observer.port)
     assert {body["project_id"] for body in bodies} == {world.project_id}
     assert {body["event_type"] for body in bodies} == set(events)
+
+
+@pytest.mark.parametrize("approval_member", [True, False])
+async def test_unscoped_account_receives_owner_projects_without_approval_membership(
+    world: World, approval_member: bool
+) -> None:
+    bot = world.make_bot("unscoped", unscoped=True, approval_member=approval_member)
+    other, foreign = uuid.uuid4().hex, uuid.uuid4().hex
+    projects = SqlAlchemyProjectStore(world.db_uri)
+    projects.create(other, "second-project", JENS)
+    projects.create(foreign, "foreign-project", ANNA)
+    owned = {world.project_id, other}
+
+    for project_id in owned:
+        assert len(_publish(world, "session.completed", project_id, project_id=project_id)) == 1
+    assert _publish(world, "session.completed", foreign, project_id=foreign) == []
+    await world.deliver()
+
+    bodies = world.receivers.json_bodies(bot.port)
+    assert len(bodies) == 2
+    assert {body["project_id"] for body in bodies} == owned
+    store = ApprovalStore(world.db_uri)
+    assert store.member_project_ids(bot.account_id) == []
+    for project_id in (*owned, foreign):
+        assert store.project_members(project_id) == []
+        assert store.member_for_account(bot.account_id, project_id) is None
