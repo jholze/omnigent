@@ -11,6 +11,7 @@ accounts whose onboarding for the project is inactive.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -38,6 +39,8 @@ from omnigent.stores.chat_store.sqlalchemy_store import decode_project_ids, owne
 
 if TYPE_CHECKING:
     from omnigent.stores.bot_push_store import PushAccount
+
+_logger = logging.getLogger(__name__)
 
 PENDING_BOT = "pending_bot"
 TIMEOUT = "timeout"
@@ -369,7 +372,11 @@ class ApprovalStore:
             if not candidates:
                 return []
             blocked = _blocked_accounts(session, project_id, [row.id for row in candidates])
-            return [_to_member(row) for row in candidates if row.id not in blocked]
+            members = [row for row in candidates if row.id not in blocked]
+            if include_unscoped:
+                for row in members:
+                    push_callback_usable(row.id, row)
+            return [_to_member(row) for row in members]
 
     def member_for_account(self, account_id: str, project_id: str) -> ProjectMember | None:
         """Return the account when it is a member of *project_id*, else ``None``."""
@@ -431,21 +438,48 @@ def _active_accounts(*, require_approval: bool) -> Select[tuple[SqlChatAgentAcco
     return statement
 
 
+def _callback_gap(row: SqlChatAgentAccount | PushAccount) -> str | None:
+    """What the callback lacks (URL or stored credentials), without decrypting them."""
+    if not row.webhook_url:
+        return "no_callback"
+    if row.callback_type == "grokbot_routine":
+        return None if row.callback_auth else "callback_auth_missing"
+    # Delivery treats a NULL type as ``omnigent_signed``.
+    return None if row.push_secret_version is not None else "no_signing_secret"
+
+
 def has_usable_callback(row: SqlChatAgentAccount | PushAccount) -> bool:
     """Check for a callback URL and stored credentials without decrypting them."""
-    if not row.webhook_url:
-        return False
-    if row.callback_type == "grokbot_routine":
-        return bool(row.callback_auth)
-    # Delivery treats a NULL type as ``omnigent_signed``.
-    return row.push_secret_version is not None
+    return _callback_gap(row) is None
+
+
+# custom-lint: disable-next=workspace-scoped-cache -- key includes workspace id
+_logged_callback_gaps: dict[tuple[str, str], str] = {}
+
+
+def push_callback_usable(account_id: str, row: SqlChatAgentAccount | PushAccount) -> bool:
+    """:func:`has_usable_callback` for bot push; logs a skipped account once per reason.
+
+    A callback that works again is logged anew the next time it breaks.
+    """
+    key = (str(current_workspace_id()), account_id)
+    gap = _callback_gap(row)
+    if gap is None:
+        _logged_callback_gaps.pop(key, None)
+        return True
+    if _logged_callback_gaps.get(key) != gap:
+        _logged_callback_gaps[key] = gap
+        # An account without a URL may only pull; missing credentials are a setup error.
+        level = logging.INFO if gap == "no_callback" else logging.WARNING
+        _logger.log(level, "bot_push skips account=%s reason=%s", account_id, gap)
+    return False
 
 
 def _is_unscoped_recipient(session: Session, row: SqlChatAgentAccount, project_id: str) -> bool:
     """True for an unscoped account with a usable callback whose owner owns *project_id*."""
     return (
         row.project_ids is None
-        and has_usable_callback(row)
+        and push_callback_usable(row.id, row)
         and owner_has_projects(session, row.owner_id, (project_id,))
     )
 

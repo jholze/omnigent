@@ -261,10 +261,27 @@ never hold tokens, secrets, model text, or file contents.
 
 The server pushes session events to every member bot with a callback. Rows go to
 the `chat_agent_outbox` table, one per event and bot, and survive a restart. A
-dispatcher task delivers them, retries with exponential backoff and jitter (10
-attempts, 1 h cap), then sets `dead_letter`. Like escalation rows, the dispatcher
+dispatcher task delivers them. Like escalation rows, the dispatcher
 serves only the default workspace. Each POST times out below half the claim lease,
 and a claim takes only as many rows as fit in that lease.
+
+What happens after a failed attempt depends on the failure:
+
+| Failure | Result |
+| --- | --- |
+| Timeout, connection or DNS error, or any HTTP answer that is neither 2xx nor in the next row (for example 400, 408, 409, 422, 423, 425, 429, 5xx) | Retried with exponential backoff and jitter (10 attempts, 1 h cap), then `dead_letter` |
+| HTTP 401, 403, 404, or 410 | `dead_letter` after one attempt |
+| The account or target cannot receive the event: `no_signing_secret`, `callback_auth_missing`, `account_revoked`, `no_callback`, `out_of_scope`, `callback_rejected`, `bad_payload`, `target_unconfigured` | `dead_letter` after one attempt |
+| The server has no `OMNIGENT_CHAT_AGENT_SECRET` | Rows for agent accounts stay `pending` and use no attempt. They are delivered once the secret is set again. Server-level targets do not need the secret and are still served. The server logs one warning at start if an account has a callback. |
+
+`bot_push.test` is sent once and never retried. `bot_push_retry` moves a
+`dead_letter` row back to `pending`.
+
+An account without a usable callback is skipped: no row is written, so nothing
+appears in its delivery log. The server log has one line per account and reason,
+`bot_push skips account=<id> reason=<reason>`, and not one per event. It repeats after
+a server restart, or when the callback worked in between. The reason is
+`no_callback` (no URL, pull only), `no_signing_secret`, or `callback_auth_missing`.
 
 | Event | When |
 | --- | --- |
@@ -298,8 +315,8 @@ For `grokbot_routine`, a human account owner or admin sets the Bearer token
 with `PATCH /v1/agent-accounts/{id}/callback-auth`. Send a JSON object with
 one string field, `callback_auth`. Set it before approving onboarding so the
 `bot_push.test` delivery can authenticate. The server encrypts the token and
-returns only the account ID and storage status. Delivery attempts report
-`callback_auth_missing` until it is set. MCP rejects `callback_auth` on
+returns only the account ID and storage status. Until it is set, session events
+skip the account and the `bot_push.test` delivery reports `callback_auth_missing`. MCP rejects `callback_auth` on
 `onboarding_submit_answers` with `invalid_arguments`.
 
 The first `omnigent_signed` callback returns `bot_push.signing_secret` once.
