@@ -92,10 +92,20 @@ def test_scrub_text_removes_secrets_ids_and_personal_data(raw: str, planted: str
         "mail." + "a1" * 20 + ".example.com",
         "0123456789abcdef" * 3 + ".example.com",
         "a-b_" * 12 + "x.example.com",
+        "MailServerDepartmentGermanyBerlin01.example.com",
+        "sk-marketing-department-germany-berlin.example.com",
+        "2024-marketing-department-germany-berlin.example.com",
+        "eu." + "a" * 40 + "." + "b" * 40 + ".example.com",
     ],
 )
 def test_scrub_text_removes_an_email_with_a_long_domain_label(domain: str, at: str) -> None:
     scrubbed = scrub_text(f"Mail an max.muster{at}{domain} bitte", 300)
+    assert scrubbed == "Mail an <email> bitte"
+
+
+@pytest.mark.parametrize("at", ["@", "%40"])
+def test_scrub_text_removes_an_email_with_a_long_local_part_and_domain(at: str) -> None:
+    scrubbed = scrub_text(f"Mail an petra.{'m' * 40}{at}{'a' * 40}.example.com bitte", 300)
     assert scrubbed == "Mail an <email> bitte"
 
 

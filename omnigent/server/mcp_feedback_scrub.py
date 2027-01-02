@@ -56,10 +56,11 @@ _OPAQUE_MIXED = re.compile(
 )
 # The lookbehind allows one start per run, which keeps a long run without "@" linear.
 _EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+")
-# An email whose domain, with the "40" of "%40", another rule replaced.
+# An email of which another rule replaced a part, also the "40" of "%40".
+_PLACEHOLDER = r"(?:<[a-z]+>|\[REDACTED\])"
 _EMAIL_REST = re.compile(
-    r"(?<![\w.+%-])[\w.+%-]+(?:(?:@|%40)[\w.-]*|%)<(?:token|value)>"
-    r"(?:[\w.+-]|<(?:token|value)>)*"
+    rf"(?<![\w.+%-])[\w.+%-]+(?:{_PLACEHOLDER}[\w.+%-]*)?"
+    rf"(?:(?:@|%40)[\w.-]*|%){_PLACEHOLDER}(?:[\w.+-]|{_PLACEHOLDER})*"
 )
 # Older signals may contain a split URL followed by its intact query string.
 _URL = re.compile(

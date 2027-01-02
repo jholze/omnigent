@@ -202,7 +202,7 @@ def test_a_value_cut_inside_its_email_is_replaced(local: str, domain: str) -> No
     [
         (
             f"to=max%40{'a' * 40}.example.com%2Cpetra.falke%40example.com",
-            "to=<email><email>",
+            "to=<email>",
         ),
         (
             f"open /Users/sam/Angebot Petra Meyer petra@{'a' * 40}.example.com.pdf failed",
@@ -213,6 +213,11 @@ def test_a_value_cut_inside_its_email_is_replaced(local: str, domain: str) -> No
 )
 def test_a_long_domain_does_not_weaken_other_rules(text: str, scrubbed: str) -> None:
     assert scrub_text(text, 300) == scrubbed
+
+
+def test_a_domain_given_as_an_argument_does_not_keep_the_local_part() -> None:
+    scrubbed = scrub_text("no user max@example.com", 300, argument_values=["example.com"])
+    assert scrubbed == "no user <email>"
 
 
 def test_a_value_cut_short_by_the_message_is_replaced() -> None:
