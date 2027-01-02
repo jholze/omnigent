@@ -212,10 +212,12 @@ async def test_ac_aap_021_failed_delivery_backs_off_then_dead_letters_then_retry
     world.receivers.status[bot.port] = 503
     _publish(world, "approval.requested", "dl-1")
 
+    before_delivery = now_epoch_us()
     await world.deliver()
     (row,) = world.deliveries(bot)
     assert (row.status, row.attempts, row.last_http_code) == ("pending", 1, 503)
-    assert row.next_attempt_at > now_epoch_us() + 2_000_000
+    # Jitter keeps at least half of the 5 s base delay.
+    assert row.next_attempt_at >= before_delivery + 2_500_000
 
     await world.deliver(now_us=now_epoch_us() + ONE_DAY_US)
     (row,) = world.deliveries(bot)
