@@ -432,13 +432,8 @@ def register_mcp_routes(
                             }
                         },
                     )
-            if tool_name == DownloadFileTool.name():
-                return JSONResponse(
-                    content={
-                        "result": {"output": output},
-                        "isError": not isinstance(output, DownloadedText),
-                    }
-                )
+            if tool_name == DownloadFileTool.name() and not isinstance(output, DownloadedText):
+                return JSONResponse(content={"result": {"output": output}, "isError": True})
             return JSONResponse(content={"result": {"output": output}})
 
         return JSONResponse(

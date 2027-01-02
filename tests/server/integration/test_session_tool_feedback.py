@@ -387,7 +387,7 @@ async def test_download_status_controls_feedback(
     else:
         assert "download returned 404" in text
         assert digest["groups"][0]["samples"][0]["intent"] == "read logs"
-    assert response["result"]["isError"] is (status != 200)
+    assert response["result"].get("isError") is (None if status == 200 else True)
 
 
 @pytest.mark.parametrize("size", [10, 70_000])
