@@ -627,10 +627,12 @@ class SessionStatusPoller:
         return self._holding_background_agents and not self._exhausted
 
     @property
-    def reports_shell(self) -> bool:
-        """Whether the latest file observation explicitly reports only a shell."""
+    def reports_background_shells(self) -> bool:
+        """Whether the last read said the turn ended with a background shell running."""
+        if self._exhausted:
+            return False
         status = self._last_status
-        return not self._exhausted and status is not None and status.raw_status == "shell"
+        return status is not None and status.raw_status == "shell"
 
     @property
     def reports_idle(self) -> bool:

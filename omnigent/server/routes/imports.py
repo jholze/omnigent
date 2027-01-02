@@ -45,6 +45,7 @@ from omnigent.server.feature_flags import (
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.known_errors import known_exception_error
+from omnigent.server.project_session_cleanup import project_fence_options
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
 from omnigent.server.routes._host_launch import (
@@ -52,6 +53,7 @@ from omnigent.server.routes._host_launch import (
     host_liveness_ttl_s,
     resolve_host_owner,
 )
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.routes.host_tunnel import LazyImportSessionPayload, host_ping_interval_s
 from omnigent.server.schemas import SessionCreateRequest
@@ -75,7 +77,11 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import ConversationAlreadyExistsError
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import (
+    ProjectAdmissionError,
+    ProjectStore,
+    require_project_admission,
+)
 from omnigent.tools.browser_agent_tools import browser_agent_tools_creation_labels
 
 _logger = logging.getLogger(__name__)
@@ -1154,6 +1160,7 @@ def create_imports_router(
         archived: bool = False,
         replace_conversation_id: str | None = None,
         request_headers: Mapping[str, str] | None = None,
+        request: Request | None = None,
     ) -> tuple[str, str | None]:
         """Create the conversation, append items, stamp import labels, grant owner.
 
@@ -1236,19 +1243,52 @@ def create_imports_router(
             # keeping its host binding; any other prior row is dropped once this
             # import has landed (below).
             if replace_conversation_id == conversation_id:
+                precheck = project_fence_options(
+                    getattr(request.app.state, "factory", None) if request is not None else None,
+                    user_id,
+                )
+                project = resolved_create.project
+                fence = precheck.get("fence_project")
+                if (
+                    project is not None
+                    and fence
+                    and (not callable(fence) or fence(project.user_id))
+                ):
+                    require_project_admission(project.config)
                 await conversation_store.delete_conversation(
                     conversation_id, preserve_host_binding=resolved_host_id
                 )
             try:
-                conversation = await asyncio.to_thread(
-                    conversation_store.create_conversation,
-                    title=title,
-                    agent_id=agent_id,
-                    host_id=resolved_host_id,
-                    workspace=workspace,
-                    conversation_id=conversation_id,
-                    project_id=resolved_create.project_id,
-                )
+                try:
+                    conversation = await asyncio.to_thread(
+                        conversation_store.create_conversation,
+                        title=title,
+                        agent_id=agent_id,
+                        host_id=resolved_host_id,
+                        workspace=workspace,
+                        conversation_id=conversation_id,
+                        project_id=resolved_create.project_id,
+                        **project_fence_options(
+                            getattr(request.app.state, "factory", None)
+                            if request is not None
+                            else None,
+                            user_id,
+                        ),
+                    )
+                except ProjectAdmissionError:
+                    if replace_conversation_id != conversation_id:
+                        raise
+                    # A fence refusal after replacement deletion must not lose the import.
+                    _logger.debug("Import replacement destination refused; saving unfiled")
+                    conversation = await asyncio.to_thread(
+                        conversation_store.create_conversation,
+                        title=title,
+                        agent_id=agent_id,
+                        host_id=resolved_host_id,
+                        workspace=workspace,
+                        conversation_id=conversation_id,
+                        project_id=None,
+                    )
             except ConversationAlreadyExistsError as exc:
                 # Taken by a finished import, or by one that never got its external id.
                 existing = await asyncio.to_thread(
@@ -1333,16 +1373,19 @@ def create_imports_router(
         response: Response,
     ) -> ImportSessionResponse:
         """Import one normalized transcript, optionally replacing its prior import."""
+        user_id = require_user(request, auth_provider)
+        if body.host_id is not None:
+            await check_request_host(request, user_id, body.host_id)
         # The dedupe lookup and owner check read storage before the save does.
         with _store_failures_classified(conversation_store, request.url.path):
-            return await _import_session(body, request, response)
+            return await _import_session(body, request, response, user_id)
 
     async def _import_session(
         body: ImportSessionRequest,
         request: Request,
         response: Response,
+        user_id: str | None,
     ) -> ImportSessionResponse:
-        user_id = require_user(request, auth_provider)
         items = [item.to_item() for item in body.items]
         existing = await asyncio.to_thread(
             _find_existing_session, body.source, body.external_session_id
@@ -1390,6 +1433,7 @@ def create_imports_router(
             archived=body.archived,
             replace_conversation_id=existing.id if existing is not None else None,
             request_headers=request.headers,
+            request=request,
         )
         response.status_code = 201
         return ImportSessionResponse(
@@ -1399,7 +1443,7 @@ def create_imports_router(
         )
 
     def _resolve_import_target(
-        request: Request, body: LocalImportRequest
+        body: LocalImportRequest, user_id: str | None
     ) -> tuple[str | None, HostConnection, Host]:
         """Validate a host-mediated import and return ``(user_id, host_conn, host)``.
 
@@ -1413,7 +1457,6 @@ def create_imports_router(
                 "host-mediated import is not available on this server",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        user_id = require_user(request, auth_provider)
         # name the target host on the
         # audit row so a pre-stream rejection says which machine it was.
         add_audit_attrs(host_id=body.host_id)
@@ -1471,6 +1514,7 @@ def create_imports_router(
         host: object | None = None,
         ping_interval_s: float | None = None,
         concurrency: int = 1,
+        request: Request | None = None,
     ) -> AsyncIterator[ImportedSessionRef | ImportProgress]:
         """Import the host's requested sessions, up to ``concurrency`` saves at once.
 
@@ -1645,6 +1689,7 @@ def create_imports_router(
                         host_id=body.host_id,
                         archived=session.get("archived") is True,
                         request_headers=request_headers,
+                        request=request,
                     )
                 except OmnigentError as exc:
                     # A create that lost the dedup race collides on the deterministic
@@ -1932,6 +1977,8 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
+        user_id = require_user(request, auth_provider)
+        await check_request_host(request, user_id, body.host_id)
         # The project and host-owner reads come before the import's own boundary.
         with _store_failures_classified(conversation_store, request.url.path):
             project_id = None
@@ -1943,7 +1990,7 @@ def create_imports_router(
                     None,
                     False,
                 )
-            user_id, host_conn, host = _resolve_import_target(request, body)
+            user_id, host_conn, host = _resolve_import_target(body, user_id)
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
@@ -1979,6 +2026,7 @@ def create_imports_router(
                 project_id,
                 host=host,
                 ping_interval_s=_ping_interval_s(request),
+                request=request,
             ):
                 # Progress is for the stream only; this response carries the final tally.
                 if isinstance(ref, ImportedSessionRef):
@@ -2038,6 +2086,8 @@ def create_imports_router(
         Request validation still fails ahead of the stream with the usual HTTP
         error.
         """
+        user_id = require_user(request, auth_provider)
+        await check_request_host(request, user_id, body.host_id)
         # The project and host-owner reads come before the import's own boundary.
         with _store_failures_classified(conversation_store, request.url.path):
             project_id = None
@@ -2049,7 +2099,7 @@ def create_imports_router(
                     None,
                     False,
                 )
-            user_id, host_conn, host = _resolve_import_target(request, body)
+            user_id, host_conn, host = _resolve_import_target(body, user_id)
         ping_interval_s = _ping_interval_s(request)
         concurrency = _local_import_concurrency(request)
 
@@ -2073,6 +2123,7 @@ def create_imports_router(
                     host=host,
                     ping_interval_s=ping_interval_s,
                     concurrency=concurrency,
+                    request=request,
                 ):
                     if isinstance(event, ImportProgress):
                         # Heartbeats and per-session updates often repeat a count. The gate is

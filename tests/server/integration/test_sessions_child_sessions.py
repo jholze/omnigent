@@ -38,7 +38,9 @@ from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import session_stream
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
 from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
@@ -60,6 +62,11 @@ from tests.server.integration.test_session_worktree_create import (
 from tests.server.integration.test_session_worktree_create import (
     register_worktree_host as register_worktree_host,
 )
+from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.routes.test_agent_session_scope import _project_id, _session
+from tests.server.routes.test_projects_crud import ALICE, _as_user
+from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
+from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 
 pytestmark = pytest.mark.asyncio
 
@@ -238,6 +245,108 @@ async def test_agent_costs_paginate_and_bound_the_tree_read(
     assert (capped["data"], capped["has_more"]) == ([], False)
     grown = await client.get(url, params={"after": pages[0]["last_id"]})
     assert (grown.status_code, grown.json()["error"]["code"]) == (400, "stale_cursor")
+
+
+async def test_agent_costs_pages_a_2001_session_tree_within_d1_bind_limit(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1 is simulated on SQLite with the D1 dialect name across three tree pages."""
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.db.enum_codecs import encode_conversation_kind
+
+    store = SqlAlchemyConversationStore(db_uri)
+    if store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("D1 dialect simulation requires SQLite")
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    project_id = await _project_id(client, "Costs")
+    parent_id = _session(db_uri, agent_id, project_id=project_id)
+    headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, parent_id),
+        ORCHESTRATION_SOURCE_HEADER: parent_id,
+    }
+    store.set_session_usage(parent_id, {"total_cost_usd": 1.0})
+    child_ids = [f"{index + 1:032x}" for index in range(2000)]
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversation),
+            [
+                {
+                    "workspace_id": 0,
+                    "id": child_id,
+                    "root_conversation_id": parent_id,
+                    "parent_conversation_id": parent_id,
+                    "created_at": 1000 + index,
+                    "updated_at": 1000 + index,
+                    "title": f"worker:{index}",
+                    "next_position": 0,
+                    "archived": False,
+                }
+                for index, child_id in enumerate(child_ids)
+            ],
+        )
+    with store._engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversationMetadata),
+            [
+                {
+                    "workspace_id": 0,
+                    "id": child_id,
+                    "kind": encode_conversation_kind("sub_agent"),
+                    "session_usage": json.dumps({"total_cost_usd": 1.0}),
+                }
+                for child_id in child_ids
+            ],
+        )
+    multi_user_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,bounded_store_reads"}
+    )
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    pages: list[dict[str, Any]] = []
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        statements.append((statement, parameters))
+
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with monkeypatch.context() as d1:
+            for engine in engines:
+                d1.setattr(engine.dialect, "name", "cloudflare_d1")
+            while not pages or pages[-1]["has_more"]:
+                response = await client.get(
+                    f"/v1/sessions/{parent_id}/agent_costs",
+                    headers=headers,
+                    params={
+                        "limit": 1000,
+                        **({"after": pages[-1]["last_id"]} if pages else {}),
+                    },
+                )
+                assert response.status_code == 200, response.text
+                pages.append(response.json())
+                assert len(pages) <= 3
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+    rows = [row for page in pages for row in page["data"]]
+    assert [len(page["data"]) for page in pages] == [1000, 1000, 1]
+    assert len(rows) == 2001
+    assert {row["id"]: row["cost_usd"] for row in rows} == {
+        parent_id: 2001.0,
+        **dict.fromkeys(child_ids, 1.0),
+    }
+    assert statements and all(len(parameters) <= 100 for _, parameters in statements), [
+        (statement, len(parameters))
+        for statement, parameters in statements
+        if len(parameters) > 100
+    ]
 
 
 # ── Empty ────────────────────────────────────────────────
@@ -2829,6 +2938,74 @@ async def test_subagent_message_is_rejected_when_heal_finds_no_live_ancestor(
     assert [i["code"] for i in items if i["type"] == "error"] == ["runner_failed_to_start"], items
     # Nothing was dispatched elsewhere: the child stays bound to its own runner.
     assert store.get_conversation(child["id"]).runner_id == runner_before
+
+
+@pytest.mark.parametrize("event_type", ["message", "retry_session"])
+async def test_subagent_wakes_root_runner_when_no_ancestor_runner_is_live(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    event_type: str,
+) -> None:
+    """A message or Retry on a sub-agent relaunches its root's runner, then rebinds to it."""
+    child = await _create_native_child(client, name=f"wake-root-{event_type.replace('_', '-')}")
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(204)),
+        base_url="http://runner",
+    )
+    relaunched = False
+
+    async def _ensure(*, session_id: str, conv: Conversation, **_kwargs: object):
+        nonlocal relaunched
+        if session_id == child["id"]:
+            return None, conv
+        relaunched = True
+        return fake_runner, conv
+
+    async def _live_after_relaunch(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient | None:
+        return fake_runner if relaunched else None
+
+    child_reads_after_relaunch: list[tuple[str, ...] | None] = []
+    read_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def _recording_read(
+        store: SqlAlchemyConversationStore,
+        conversation_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
+        if relaunched and conversation_id == child["id"]:
+            child_reads_after_relaunch.append(label_keys)
+        return read_conversation(store, conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", _recording_read)
+    ensure = AsyncMock(side_effect=_ensure)
+    monkeypatch.setattr(routes_events_module, "ensure_runner_connected", ensure)
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", _live_after_relaunch)
+    monkeypatch.setattr(
+        routes_events_module, "_heal_subagent_runner_binding_via_parent", _live_after_relaunch
+    )
+    monkeypatch.setattr(
+        routes_events_module, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(routes_events_module, "_ensure_runner_relay_ready", AsyncMock())
+
+    resp = await client.post(
+        f"/v1/sessions/{child['id']}/events",
+        json={
+            "type": event_type,
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            if event_type == "message"
+            else {},
+        },
+    )
+
+    assert resp.status_code in {200, 202}, resp.text
+    woken = [call.kwargs["session_id"] for call in ensure.await_args_list]
+    root_id = child["parent_session_id"]
+    assert woken == ([root_id] if event_type == "message" else [child["id"], root_id])
+    if event_type == "retry_session":
+        # Retry refreshes only the rebound runner and keeps the labels it already read.
+        assert child_reads_after_relaunch[:1] == [()]
 
 
 @pytest.mark.parametrize("event_type", ["message", "retry_session"])

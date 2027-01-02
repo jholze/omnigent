@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -39,6 +40,13 @@ from tests.server.routes.test_session_updates_ws import fast_rescan as fast_resc
 from tests.server.test_factory_access import AS_ALICE, _app, _shares
 
 PLANE_TOKEN = "test-plane-token"
+
+
+@pytest.fixture(autouse=True)
+def _clear_live_state_store() -> Iterator[None]:
+    """Forget the project plane's read-only store, which building its app sets process-wide."""
+    yield
+    session_live_state.configure(None)
 
 
 @pytest.fixture(autouse=True)

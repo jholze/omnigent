@@ -20,6 +20,8 @@ from sqlalchemy.exc import IntegrityError
 import omnigent.factory.ticket_store as ticket_store_module
 import omnigent.stores.project_store.sqlalchemy_store as project_store_module
 from omnigent.db.db_models import (
+    ConversationBase,
+    OmnigentBase,
     SqlProject,
     SqlProjectShare,
     SqlProjectTicketCounter,
@@ -35,7 +37,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     _ticket_counter_storage_exists,
     _ticket_number_schema_ready,
 )
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_lifecycle import _AGENT_SCOPE_SELECT
 
 
@@ -67,6 +69,91 @@ def _factory_project(store: SqlAlchemyProjectStore, seed: str = "factory-delete"
             .values(config='{"factory":{}}')
         )
     return project_id
+
+
+def test_session_filing_serializes_with_project_deletion(store: SqlAlchemyProjectStore) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    project_id = _factory_project(store)
+    conversations = SqlAlchemyConversationStore(store.storage_location)
+    member = conversations.create_conversation()
+    missing_project = _uid("missing-project")
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert conversations.set_conversation_project(member.id, missing_project)
+    filed = conversations.get_conversation(member.id)
+    assert filed is not None and filed.project_id == missing_project
+    assert not any("FROM projects" in sql for sql in statements), statements
+    checked_owners: list[str | None] = []
+    enabled_owners = {"owner@example.test"}
+
+    def owner_enabled(owner_id: str | None) -> bool:
+        checked_owners.append(owner_id)
+        return owner_id in enabled_owners
+
+    with pytest.raises(OmnigentError, match="Project not found"):
+        conversations.set_conversation_project(
+            member.id, _uid("gone"), fence_project=owner_enabled
+        )
+    assert conversations.set_conversation_project(
+        member.id, project_id, fence_project=owner_enabled
+    )
+    assert checked_owners == ["owner@example.test"]
+    assert conversations.set_conversation_project(member.id, None)
+    FactoryFileLifecycle(
+        SqlAlchemyFileStore(store.storage_location), store.storage_location
+    ).mark_project_deleting(project_id)
+    enabled_owners.clear()
+    assert conversations.set_conversation_project(
+        member.id, project_id, fence_project=owner_enabled
+    )
+    assert conversations.set_conversation_project(member.id, None)
+    enabled_owners.add("owner@example.test")
+    with pytest.raises(OmnigentError, match="deletion is in progress"):
+        conversations.set_conversation_project(member.id, project_id, fence_project=owner_enabled)
+    assert checked_owners == ["owner@example.test"] * 3
+    probed, release, admitted, finished = (Event() for _ in range(4))
+
+    def hold_after_lock(_conn, _cursor, statement, _params, _ctx, _many):
+        if (current_query_name() or "").endswith(
+            "delete_project"
+        ) and "FROM projects" in statement:
+            probed.set()
+            assert release.wait(10)
+
+    def file_member() -> bool:
+        admitted.set()
+        try:
+            return conversations.set_conversation_project(
+                member.id, project_id, fence_project=owner_enabled
+            )
+        finally:
+            finished.set()
+
+    sa.event.listen(store._engine, "after_cursor_execute", hold_after_lock)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            deleting = pool.submit(store.delete, project_id, user_id="owner@example.test")
+            try:
+                assert probed.wait(10)
+                filing = pool.submit(file_member)
+                assert admitted.wait(10)
+                assert not finished.wait(0.1)
+            finally:
+                release.set()
+            assert deleting.result(timeout=10)
+            with pytest.raises(OmnigentError, match="Project not found"):
+                filing.result(timeout=10)
+    finally:
+        release.set()
+        sa.event.remove(store._engine, "after_cursor_execute", hold_after_lock)
+    current = conversations.get_conversation(member.id)
+    assert current is not None and not current.archived and current.project_id is None
+    assert store.get(project_id, user_id="owner@example.test") is None
 
 
 def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore) -> None:
@@ -766,6 +853,49 @@ def test_get_many_stays_in_the_active_workspace(store: SqlAlchemyProjectStore) -
         assert store.get_many([here.id], user_id="alice") == [here]
 
 
+@pytest.mark.parametrize("dialect_name", [None, "cloudflare_d1"], ids=["native", "cloudflare_d1"])
+@pytest.mark.parametrize("project_count", [99, 100, 200])
+def test_get_for_access_respects_statement_bind_limits(
+    store: SqlAlchemyProjectStore,
+    monkeypatch: pytest.MonkeyPatch,
+    dialect_name: str | None,
+    project_count: int,
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    if dialect_name == "cloudflare_d1" and store._engine.dialect.name != "sqlite":
+        pytest.skip("D1 bind-limit simulation requires a SQLite backend.")
+
+    projects = [
+        store.create(_uid(f"access-{index}"), f"Project {index}", str(index % 2))
+        for index in range(project_count - 1)
+    ]
+    missing_id = _uid("access-missing")
+    with workspace_scope(1):
+        store.create(missing_id, "Other workspace", None)
+    requested = [project.id for project in projects] + [missing_id]
+    # Exercise D1's query budget on SQLite, where its statements are executed.
+    with monkeypatch.context() as dialect:
+        if dialect_name is not None:
+            dialect.setattr(store._engine.dialect, "name", dialect_name)
+        with _project_reads(store) as reads:
+            found = store.get_for_access(requested)
+    assert found == {project.id: project for project in projects}
+    bind_counts = [len(parameters) for _, parameters in reads]
+    assert bind_counts == (
+        [min(99, project_count - start) + 1 for start in range(0, project_count, 99)]
+        if dialect_name == "cloudflare_d1"
+        else [project_count + 1]
+    )
+    if dialect_name == "cloudflare_d1":
+        assert all(count <= 100 for count in bind_counts)
+    with _project_reads(store) as reads:
+        assert store.get_for_access([]) == {}
+        with pytest.raises(ValueError, match="at most 200"):
+            store.get_for_access(requested + [_uid(f"extra-{i}") for i in range(201)])
+    assert not reads
+
+
 # ── single-user (None owner) vs multi-user isolation ────────────────────────
 
 
@@ -939,6 +1069,46 @@ def test_update_rejects_a_stale_config_snapshot(
         )
 
     assert conflict.value.code == ErrorCode.CONFLICT
+
+
+def test_project_resend_conditional_write_keeps_owner_edit(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    project_id = _uid("placement-resend")
+    owner = "owner@example.test"
+    checked = {"host_id": _uid("original-host"), "workspace": "/work"}
+    project = store.create(project_id, "P", owner, checked)
+    owners = {**checked, "host_id": _uid("another-host")}
+    store.update(project_id, user_id=owner, config=owners)
+    tables = {
+        table.name: table
+        for base in (OmnigentBase, ConversationBase)
+        for table in base.metadata.sorted_tables
+    }
+
+    def snapshot() -> dict[str, list[Any]]:
+        with store._engine.connect() as connection:
+            return {
+                name: sorted(connection.execute(sa.select(table)).fetchall(), key=repr)
+                for name, table in tables.items()
+                if name not in {"hosts", "users"}
+            }
+
+    before = snapshot()
+    with recorded_statements(engines=[store._engine]) as statements:
+        with pytest.raises(OmnigentError) as error:
+            store.update(
+                project_id,
+                user_id=owner,
+                name="Stale rename",
+                config=checked,
+                expected_runtime_config=checked,
+            )
+    assert error.value.code == ErrorCode.CONFLICT
+    assert snapshot() == before
+    assert not [sql for sql in statements if is_write_statement(sql)]
+    saved = store.get(project_id, user_id=owner)
+    assert saved is not None and saved.config == owners and saved.name == project.name
 
 
 def test_update_runtime_guard_ignores_unrelated_factory_metadata(
