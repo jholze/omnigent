@@ -8248,6 +8248,78 @@
         "title": "PolicySummary",
         "type": "object"
       },
+      "PostedMessageResponse": {
+        "description": "A posted message and its agent mentions that resolve to nobody here.",
+        "properties": {
+          "author_id": {
+            "title": "Author Id",
+            "type": "string"
+          },
+          "author_kind": {
+            "title": "Author Kind",
+            "type": "string"
+          },
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "channel_id": {
+            "title": "Channel Id",
+            "type": "string"
+          },
+          "client_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Id"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "thread_root_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Root Id"
+          },
+          "warnings": {
+            "description": "Unresolved agent_account mention tokens.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Warnings",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "channel_id",
+          "thread_root_id",
+          "author_id",
+          "author_kind",
+          "created_at",
+          "body",
+          "client_id"
+        ],
+        "title": "PostedMessageResponse",
+        "type": "object"
+      },
       "PresenceViewer": {
         "description": "One user currently viewing a session (holding its SSE stream open).",
         "properties": {
@@ -23250,7 +23322,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/MessageResponse"
+                  "$ref": "#/components/schemas/PostedMessageResponse"
                 }
               }
             },

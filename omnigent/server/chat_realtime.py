@@ -11,7 +11,7 @@ frame.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 
 from omnigent.errors import OmnigentError
 from omnigent.runtime import user_session_stream
@@ -66,11 +66,20 @@ def publish_read_updated(
     )
 
 
-def publish_message_created(store: ChatStore, channel: ChatChannel, message: ChatMessage) -> None:
+def publish_message_created(
+    store: ChatStore,
+    channel: ChatChannel,
+    message: ChatMessage,
+    *,
+    agent_mentions: Collection[str] | None = None,
+) -> None:
     """Announce a stored message to every member of its channel.
 
     The frame carries ``channel_id``, ``message_id``, ``thread_root_id``,
     ``created_at`` and ``author_id`` and no body (FR-014).
+
+    :param agent_mentions: The mentioned agent principals when the store already
+        resolved them; ``None`` resolves them from the body.
     """
     members = [member.principal_id for member in store.list_members(channel.id)]
     publish_chat(
@@ -84,25 +93,30 @@ def publish_message_created(store: ChatStore, channel: ChatChannel, message: Cha
             "author_id": message.author_id,
         },
     )
-    _publish_mentions(store, channel, message)
+    _publish_mentions(store, channel, message, agent_mentions)
 
 
-def _publish_mentions(store: ChatStore, channel: ChatChannel, message: ChatMessage) -> None:
+def _publish_mentions(
+    store: ChatStore,
+    channel: ChatChannel,
+    message: ChatMessage,
+    agent_mentions: Collection[str] | None,
+) -> None:
     """Offer each mentioned person or bot that can read the channel a ``chat.mention``."""
     from omnigent.server import bot_push, mcp_events
-    from omnigent.server.chat_access import require_read
+    from omnigent.server.chat_access import require_read, resolve_agent_mentions
     from omnigent.server.chat_mentions import parse_mentions
 
     if not mcp_events.enabled():
         return
-    mentioned = {
-        token.target_id
-        for token in parse_mentions(message.body)
-        if token.kind != "omnigent_agent" and token.target_id != message.author_id
-    }
-    for principal_id in sorted(mentioned):
+    tokens = parse_mentions(message.body)
+    if agent_mentions is None:
+        agent_mentions = resolve_agent_mentions(store, channel, tokens).principal_ids
+    users = {token.target_id for token in tokens if token.kind == "user"}
+    for principal_id in sorted({*users, *agent_mentions} - {message.author_id}):
         try:
-            require_read(store, channel, principal_id)
+            if principal_id not in agent_mentions:
+                require_read(store, channel, principal_id)
             bot_push.publish(
                 event_type=bot_push.CHAT_MENTION,
                 project_id=None,

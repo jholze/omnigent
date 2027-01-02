@@ -139,6 +139,11 @@ _SUCCESS: dict[str, dict[str, Any]] = {
                 },
             },
             "deduplicated": {"type": "boolean"},
+            "warnings": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Agent mention tokens that did not resolve.",
+            },
         },
         ["message"],
     ),

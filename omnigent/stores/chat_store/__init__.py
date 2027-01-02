@@ -139,11 +139,15 @@ class PostMessageResult:
 
     :param status: The outcome.
     :param message: The stored (or replayed) message, or ``None`` on error.
+    :param agent_mentions: Mentioned agent principals that can read the channel.
+    :param unresolved_mentions: Other ``agent_account`` tokens, as written.
     """
 
     status: PostStatus
     message: ChatMessage | None = None
     notice: ChatMessage | None = None
+    agent_mentions: frozenset[str] = frozenset()
+    unresolved_mentions: tuple[str, ...] = ()
 
 
 class DmStatus(StrEnum):
@@ -507,6 +511,11 @@ class ChatStore(ABC):
     @abstractmethod
     def oldest_session_starts_by(self, account_id: str, since_us: int, limit: int) -> list[int]:
         """Start times of the *limit* oldest sessions :meth:`count_sessions_started_by` counts."""
+        ...
+
+    @abstractmethod
+    def active_agent_principals(self, principal_ids: Collection[str]) -> frozenset[str]:
+        """Return those of *principal_ids* that name a live agent account."""
         ...
 
     @abstractmethod
