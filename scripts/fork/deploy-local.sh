@@ -106,8 +106,9 @@ first_omnigent_wheel() {
 
 # launchctl print can include credentials. Only expose the target or its PID.
 loaded_job() {
-  local label="$1" uid candidate diagnostic status target=""
+  local label="$1" uid candidate diagnostic status no_domain target=""
   uid="$(id -u)" || return 1
+  no_domain="Could not find domain for user gui: ${uid}"
   for candidate in "system/${label}" "gui/${uid}/${label}"; do
     diagnostic="$(launchctl print "${candidate}" 2>&1 >/dev/null)" || {
       status=$?
@@ -115,8 +116,14 @@ loaded_job() {
       if [ "${status}" = 113 ]; then
         continue
       fi
-      if [[ "${candidate}" == gui/* && "${diagnostic}" == "Could not find domain for user gui: ${uid}" ]]; then
-        continue
+      if [[ "${candidate}" == gui/* ]]; then
+        if [ "${diagnostic}" = "${no_domain}" ]; then
+          continue
+        fi
+        # Without a GUI login, macOS exits 112 and prints an extra first line.
+        if [ "${status}" = 112 ] && [ "${diagnostic}" = $'Bad request.\n'"${no_domain}" ]; then
+          continue
+        fi
       fi
       echo "cannot query ${candidate} (launchctl exit ${status})" >&2
       return 1
@@ -273,6 +280,15 @@ job_ready() {
   fi
 }
 
+# launchd does not restart a system host that exited with status 0.
+hint_stopped_host() {
+  local target="$1" current="$2" pid
+  if [ "${target}" = system/ai.omnigent.host ] && [ -z "${current}" ] && \
+    pid="$(job_pid "${target}")" && [ -z "${pid}" ]; then
+    echo "The system host is stopped. Start it with: sudo launchctl kickstart ${target}" >&2
+  fi
+}
+
 restart_job() {
   local target="$1" list_pids="$2" previous="$3" timeout="$4" deadline current signaled=""
   if [[ "${target}" == system/* ]]; then
@@ -297,6 +313,7 @@ restart_job() {
     fi
     if [ "${SECONDS}" -ge "${deadline}" ]; then
       echo "${target}: expected one new PID and healthy server within ${timeout}s (old: ${previous:-none}, current: ${current:-none})" >&2
+      hint_stopped_host "${target}" "${current}"
       return 1
     fi
     sleep "${POLL_SLEEP}"
