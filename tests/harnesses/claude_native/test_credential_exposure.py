@@ -353,6 +353,69 @@ def test_short_api_placeholder_does_not_block_executable_path() -> None:
     assert take_claude_token(path, [], {"ANTHROPIC_API_KEY": "local"}).command == path
 
 
+@pytest.mark.parametrize(
+    ("name", "value", "argument"),
+    [
+        ("ANTHROPIC_API_KEY", "local", "/Users/example/.local/share/omnigent/mcp.json"),
+        ("ANTHROPIC_API_KEY", "local", "--setting-sources=user,project,local"),
+        ("ANTHROPIC_API_KEY", "local", '{"scope": "local"}'),
+        ("ANTHROPIC_AUTH_TOKEN", "ollama", "Compare the ollama models with the local ones."),
+        ("ANTHROPIC_AUTH_TOKEN", "ollama", "MODEL_DIR=/opt/ollama/models"),
+        ("ANTHROPIC_AUTH_TOKEN", "ollama", "TOKEN=ollama-example"),
+    ],
+)
+def test_short_api_placeholder_may_be_part_of_an_argument(
+    name: str, value: str, argument: str
+) -> None:
+    from omnigent.inner.claude_token_launch import take_claude_token
+
+    args = ["--append-system-prompt", argument]
+    assert take_claude_token("claude", args, {name: value}).args == args
+
+
+@pytest.mark.parametrize("value", ["local", "a.b+c", _DUMMY_TOKEN])
+@pytest.mark.parametrize(
+    "form",
+    [
+        "{}",
+        "ANTHROPIC_API_KEY={}",
+        "GATEWAY='{}'",
+        "run with GATEWAY={} now",
+        "--api-key={}",
+        '{{"env": {{"ANTHROPIC_API_KEY": "{}"}}}}',
+        r'{{"command": "echo \"token\": \"{}\""}}',
+        "x-api-key: {}",
+        "Authorization: Bearer {}",
+    ],
+)
+def test_api_credential_in_an_argument_is_refused_at_any_length(form: str, value: str) -> None:
+    from omnigent.inner.claude_token_launch import take_claude_token
+
+    with pytest.raises(RuntimeError) as refusal:
+        take_claude_token("claude", [form.format(value)], {"ANTHROPIC_API_KEY": value})
+    assert value not in str(refusal.value)
+
+
+@pytest.mark.parametrize("length", [15, 16])
+def test_api_credential_of_ordinary_length_is_refused_inside_a_word(length: int) -> None:
+    from omnigent.inner.claude_token_launch import take_claude_token
+
+    value = "k" * length
+    args = [f"/tmp/x{value}x/file"]
+    if length < 16:
+        assert take_claude_token("claude", args, {"ANTHROPIC_API_KEY": value}).args == args
+    else:
+        with pytest.raises(RuntimeError, match="expose a credential"):
+            take_claude_token("claude", args, {"ANTHROPIC_API_KEY": value})
+
+
+def test_short_login_token_is_still_refused_inside_a_word() -> None:
+    from omnigent.inner.claude_token_launch import take_claude_token
+
+    with pytest.raises(RuntimeError, match="expose a credential"):
+        take_claude_token("claude", ["/Users/example/.local/share"], {_TOKEN: "local"})
+
+
 async def test_custom_launcher_forwards_login_descriptor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
