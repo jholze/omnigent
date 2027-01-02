@@ -45,10 +45,12 @@ from omnigent.spec.types import (
     GuardrailsSpec,
     Phase,
     PhaseSelector,
+    ToolGroupsConfig,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
 from tests._helpers.statements import recorded_statements
+from tests.runner.test_mcp_routes import EXECUTE, SESSION, Harness
 
 _TOOL = "big__emit"
 _ARGUMENTS = {"n": 32, "kind": "text"}
@@ -124,7 +126,7 @@ class _Call:
         monkeypatch.setattr(httpx.Response, "json", counting_parse)
         self.monkeypatch = monkeypatch
 
-    async def run(self, runner_body: bytes) -> tuple[bytes, dict[str, Any]]:
+    async def run(self, runner_body: bytes, *, tool: str = _TOOL) -> tuple[bytes, dict[str, Any]]:
         def runner(request: httpx.Request) -> httpx.Response:
             assert request.url.path == f"/v1/sessions/{self.session_id}/mcp/execute"
             self.during_runner_call()
@@ -143,7 +145,7 @@ class _Call:
             response = await _handle_mcp_tools_call(
                 rpc_id=7,
                 session_id=self.session_id,
-                params={"name": _TOOL, "arguments": dict(_ARGUMENTS)},
+                params={"name": tool, "arguments": dict(_ARGUMENTS)},
                 conversation_store=self.store,
                 agent_store=object(),  # type: ignore[arg-type]
                 runner_router=None,
@@ -201,6 +203,42 @@ async def test_relays_the_runner_string_when_no_tool_result_policy_can_see_it(
     serialized = reply[len(b'{"result":{"output":') : -2]
     assert serialized in body, "the response doesn't carry the runner's string as sent"
     assert call.tool_results == [(_UnreadToolResult, {"result": None})]
+
+
+@pytest.mark.parametrize("status", [200, 404])
+async def test_only_a_failed_download_carries_a_status_and_is_parsed(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, status: int
+) -> None:
+    """A large downloaded file is relayed unparsed, even one that reads like an error."""
+    content = "Error: " + "x" * 200_000
+    async with httpx.AsyncClient(
+        base_url="http://server.test",
+        transport=httpx.MockTransport(lambda request: httpx.Response(status, text=content)),
+    ) as files:
+        runner = Harness(server_client=files)
+        runner.spec_cache[SESSION] = AgentSpec(
+            spec_version=1, name="download", tool_groups=ToolGroupsConfig(files=True)
+        )
+        async with runner.client() as client:
+            reply = await client.post(
+                EXECUTE,
+                json={
+                    "method": "tools/call",
+                    "params": {"name": "sys_files_download", "arguments": {"file_id": "example"}},
+                },
+            )
+    call = _Call(monkeypatch, db_uri, _spec())
+
+    _body, payload = await call.run(reply.content, tool="sys_files_download")
+
+    if status == 200:
+        assert reply.content == _runner_reply(content)
+        assert payload["result"] == {"content": [{"type": "text", "text": content}]}
+        assert call.parses == 0, "the runner's reply was parsed"
+    else:
+        assert json.loads(reply.content)["isError"] is True
+        assert payload["result"]["isError"] is True
+        assert call.parses == 1
 
 
 @pytest.mark.parametrize(
