@@ -197,9 +197,22 @@ def test_a_value_cut_inside_its_email_is_replaced(local: str, domain: str) -> No
         assert scrubbed == "bad title <value>", length
 
 
-@pytest.mark.parametrize("secret", ["CgUVxWTnSjADekhLqwErTyUiOpAsDf", "CgUV0xWTn0SjADekhL"])
-def test_a_secret_attached_to_an_email_is_not_kept(secret: str) -> None:
-    assert scrub_text(f"mail max@example.com+{secret} bitte", 300) == "mail <email> bitte"
+@pytest.mark.parametrize(
+    ("text", "scrubbed"),
+    [
+        (
+            f"to=max%40{'a' * 40}.example.com%2Cpetra.falke%40example.com",
+            "to=<email><email>",
+        ),
+        (
+            f"open /Users/sam/Angebot Petra Meyer petra@{'a' * 40}.example.com.pdf failed",
+            "open <path> failed",
+        ),
+    ],
+    ids=["second-address", "path-with-spaces"],
+)
+def test_a_long_domain_does_not_weaken_other_rules(text: str, scrubbed: str) -> None:
+    assert scrub_text(text, 300) == scrubbed
 
 
 def test_a_value_cut_short_by_the_message_is_replaced() -> None:

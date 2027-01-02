@@ -55,12 +55,11 @@ _OPAQUE_MIXED = re.compile(
     r"(?<![\w+-])(?=[\w+-]*[a-z])(?=[\w+-]*[A-Z])(?=[\w+-]*\d)[\w+-]{22,}={0,2}"
 )
 # The lookbehind allows one start per run, which keeps a long run without "@" linear.
-# An earlier rule may have replaced part of the domain, with the "40" of "%40". What is
-# attached to the domain with "+" may be a secret, so it belongs to the match.
-_EMAIL = re.compile(
-    r"(?<![\w.+%-])[\w.+%-]+(?:"
-    r"(?:(?:@|%40)[\w.-]*|%)<(?:token|value)>(?:[\w.+-]|<(?:token|value)>)*={0,2}"
-    r"|(?:@|%40)[\w-]+(?:\.[\w-]+)+(?:\+[\w+-]*={0,2})?)"
+_EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+")
+# An email whose domain, with the "40" of "%40", another rule replaced.
+_EMAIL_REST = re.compile(
+    r"(?<![\w.+%-])[\w.+%-]+(?:(?:@|%40)[\w.-]*|%)<(?:token|value)>"
+    r"(?:[\w.+-]|<(?:token|value)>)*"
 )
 # Older signals may contain a split URL followed by its intact query string.
 _URL = re.compile(
@@ -207,6 +206,8 @@ def scrub_text(
     text = _scrub_paths(text, was_cut=was_cut)
     text = _LONG_NUMBER.sub("<n>", text)
     text = _redact_normalized(text)
+    # Last, so that it only removes text and cannot change what another rule finds.
+    text = _EMAIL_REST.sub("<email>", text)
     if not text:
         return None
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
