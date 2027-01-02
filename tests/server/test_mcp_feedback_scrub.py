@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import time
+from collections.abc import Callable
+from urllib.parse import quote
 
 import pytest
 
@@ -158,6 +161,30 @@ def test_argument_values_are_replaced_in_every_form() -> None:
         "<value>, <value>, <value> of 1420, <value>, <value> in max, <value>, <value>, "
         "<value>, True"
     )
+
+
+@pytest.mark.parametrize("domain", ["example.com", "a" * 40 + ".example.com"])
+@pytest.mark.parametrize(
+    "encode",
+    [
+        lambda text: text,
+        lambda text: quote(text, safe=""),
+        lambda text: json.dumps(text)[1:-1],
+        lambda text: repr(text)[1:-1],
+    ],
+    ids=["raw", "url", "json", "repr"],
+)
+def test_an_argument_value_with_an_email_is_replaced_as_a_whole(
+    encode: Callable[[str], str], domain: str
+) -> None:
+    value = f'Notiz für max.muster@{domain}\nPetra "Falke"\' Abfindung'
+    message = f"bad title {encode(value)}"
+    assert scrub_text(message, 300, argument_values=[value]) == "bad title <value>"
+
+
+@pytest.mark.parametrize("secret", ["CgUVxWTnSjADekhLqwErTyUiOpAsDf", "CgUV0xWTn0SjADekhL"])
+def test_a_secret_attached_to_an_email_is_not_kept(secret: str) -> None:
+    assert scrub_text(f"mail max@example.com+{secret} bitte", 300) == "mail <email> bitte"
 
 
 def test_a_value_cut_short_by_the_message_is_replaced() -> None:

@@ -55,7 +55,8 @@ _OPAQUE_MIXED = re.compile(
     r"(?<![\w+-])(?=[\w+-]*[a-z])(?=[\w+-]*[A-Z])(?=[\w+-]*\d)[\w+-]{22,}={0,2}"
 )
 # The lookbehind allows one start per run, which keeps a long run without "@" linear.
-_EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+")
+# A part attached to the domain with "+" may be a secret, so it belongs to the match.
+_EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+(?:\+[\w+-]*={0,2})?")
 # Older signals may contain a split URL followed by its intact query string.
 _URL = re.compile(
     r"(?:(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}://|<url><token>)(?:<token>|[^\s\"'<>`])*"
@@ -77,6 +78,7 @@ _CREDENTIAL_LABEL = re.compile(
 )
 _CREDENTIAL_VALUE = re.compile(r"""(?P<quote>```|["'`])|\S+""")
 _LONG_TOKEN = re.compile(r"(?<![A-Za-z0-9_+-])[A-Za-z0-9_+-]{32,}={0,2}")
+_EMAIL_OR_LONG_TOKEN = re.compile(f"(?P<email>{_EMAIL.pattern})|{_LONG_TOKEN.pattern}")
 _WORD = re.compile(r"\w+")
 # Only for error messages: they may quote an argument value back.
 _QUOTED = re.compile(r"'[^'\n]{1,200}'|\"[^\"\n]{1,200}\"|`[^`\n]{1,200}`")
@@ -144,12 +146,22 @@ def _redact_labels(text: str) -> str:
 
 def _redact_normalized(text: str) -> str:
     text = _WHITESPACE.sub(" ", text.translate(_FORMATTING)).strip()
-    # A long domain label looks like a token, which would leave the local part readable.
-    return _LONG_TOKEN.sub("<token>", _EMAIL.sub("<email>", _redact_labels(text)))
+    # Emails are left to the email rule: without its domain, a local part would stay.
+    return _EMAIL_OR_LONG_TOKEN.sub(
+        lambda match: match["email"] or "<token>", _redact_labels(text)
+    )
 
 
 def redact_feedback_text(text: str) -> str:
-    """Preserve header line boundaries on the first pass, then check normalized labels."""
+    """*text* without credentials, links and email addresses."""
+    return _EMAIL.sub("<email>", _redact_secrets(text))
+
+
+def _redact_secrets(text: str) -> str:
+    """Preserve header line boundaries on the first pass, then check normalized labels.
+
+    Emails stay: masking them first would hide argument values that contain one.
+    """
     text = text[:SCRUB_INPUT_MAX_CHARS].translate(_FORMATTING)
     # Token placeholders inside a URL would otherwise expose the rest of the link.
     text = _URL.sub("<url>", text)
@@ -180,7 +192,7 @@ def scrub_text(
         return None
     text = _storable(value[:SCRUB_INPUT_MAX_CHARS])
     # Argument masking can destroy the key that identifies a credential.
-    text = redact_feedback_text(text)
+    text = _redact_secrets(text)
     was_cut = len(value) > SCRUB_INPUT_MAX_CHARS
     if argument_values is not None:
         echoed = _argument_strings(argument_values)
@@ -301,7 +313,7 @@ def _argument_strings(values: Iterable[Any]) -> set[str] | None:
                 found |= {
                     _WHITESPACE.sub(" ", text),
                     _WHITESPACE.sub(" ", without_mcp_prefix(text)),
-                    redact_feedback_text(text),
+                    _redact_secrets(text),
                     quote(text, safe=""),
                     json.dumps(text)[1:-1],
                     repr(text)[1:-1],
