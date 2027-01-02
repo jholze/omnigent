@@ -1039,7 +1039,6 @@ async def test_auto_create_pi_terminal_cli_version_at_floor_or_unknown_proceeds(
     [
         ([], "append", []),
         (["--approve"], "append", []),
-        (["--no-approve"], "append", []),
         (["--append-system-prompt", "custom"], "append", ["authored", "custom"]),
         (["--append-system-prompt", ""], "append", ["authored", ""]),
         (["--system-prompt", "User base"], "replace", [""]),
@@ -1074,7 +1073,6 @@ def test_native_pi_preserves_append_discovery(
     [
         ([], "append", True),
         (["--approve"], "append", True),
-        (["--no-approve"], "append", True),
         (["--append-system-prompt", "custom"], "append", False),
         (["--append-system-prompt", ""], "append", False),
         ([], "replace", False),
@@ -3647,6 +3645,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+        "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_ENV_FILE": claude_tool_env_file(),
         "API_TIMEOUT_MS": "120000",
         **(

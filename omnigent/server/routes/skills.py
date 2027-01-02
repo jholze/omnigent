@@ -6,7 +6,7 @@ import asyncio
 import secrets
 from dataclasses import replace
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from omnigent.harness_aliases import canonicalize_harness
@@ -26,6 +26,7 @@ from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
+from omnigent.server.routes._host_access import HostAccessCheck
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import validate_session_agent
 from omnigent.server.schemas import SkillSummary
@@ -58,7 +59,9 @@ def create_skills_router(
     permission_store: PermissionStore | None = None,
 ) -> APIRouter:
     """Build the discovery route, mounted under ``/v1``."""
-    router = APIRouter()
+    router = APIRouter(
+        dependencies=[Depends(HostAccessCheck(auth_provider, check_query_host_id=True))]
+    )
 
     @router.get("/skills")
     async def get_skills(

@@ -748,11 +748,12 @@ def _request_as_owner(request: Any) -> Any:
     """
     from starlette.requests import Request
 
-    from omnigent.server.auth import _CONNECTION_IDENTITY_KEY
+    from omnigent.server.auth import CONNECTION_IDENTITY_KEY, HTTP_REQUEST_IDENTITY_KEY
 
     scope = dict(request.scope)
     scope["mcp_inprocess"] = True
-    scope.pop(_CONNECTION_IDENTITY_KEY, None)
+    scope.pop(CONNECTION_IDENTITY_KEY, None)
+    scope.pop(HTTP_REQUEST_IDENTITY_KEY, None)
     return Request(scope)
 
 
