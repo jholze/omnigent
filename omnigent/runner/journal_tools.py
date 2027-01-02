@@ -256,31 +256,38 @@ async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> b
     return await server_feature_enabled(server_client, "workflows")
 
 
-# Turn answers take precedence over concurrent /v1/info reads and unrelated Chrome updates.
-_feedback_answers: WeakKeyDictionary[httpx.AsyncClient, bool] = WeakKeyDictionary()
+# The latest turn answer and when it came. It takes precedence over concurrent /v1/info
+# reads and unrelated Chrome updates.
+_feedback_answers: WeakKeyDictionary[httpx.AsyncClient, tuple[bool, float]] = WeakKeyDictionary()
 _AGENT_FEEDBACK_RECHECK_S = 60.0
 
 
 def record_feedback_answer(server_client: httpx.AsyncClient | None, answer: object) -> None:
     if server_client is not None:
         # A message from an older server must revoke a previous positive stamp.
-        _feedback_answers[server_client] = answer is True
-
-
-def feedback_turn_answer(
-    server_client: httpx.AsyncClient | None, *, default: bool | None = None
-) -> bool | None:
-    """Latest message stamp, or the caller's default until a message arrives."""
-    return _feedback_answers.get(server_client, default) if server_client is not None else default
+        _feedback_answers[server_client] = (answer is True, time.monotonic())
 
 
 async def server_agent_feedback_enabled(server_client: httpx.AsyncClient | None) -> bool:
-    """Use the latest turn stamp, falling back to server info for older servers."""
-    if (answer := feedback_turn_answer(server_client)) is not None:
-        return answer
+    """
+    Use the latest turn stamp, falling back to server info for older servers.
+
+    An "on" answer holds for :data:`_AGENT_FEEDBACK_RECHECK_S`. Then one read of
+    ``/v1/info`` has to confirm it, and a failed read counts as off.
+    """
+    if server_client is not None and (stamp := _feedback_answers.get(server_client)):
+        answer, answered_at = stamp
+        if not answer or time.monotonic() - answered_at < _AGENT_FEEDBACK_RECHECK_S:
+            return answer
+        del _feedback_answers[server_client]
+        if cached := _server_features.get(server_client):
+            # Keep the stamp's answer and age, so the check below reads again.
+            cached.features = {**cached.features, "mcp_feedback": True}
+            cached.fetched_at = answered_at
     return await server_features_all_on(
         server_client,
         ("mcp_feedback",),
+        keep_last_on_failure=False,
         retry_failed_after_s=_AGENT_FEEDBACK_RECHECK_S,
         recheck_on_after_s=_AGENT_FEEDBACK_RECHECK_S,
     )

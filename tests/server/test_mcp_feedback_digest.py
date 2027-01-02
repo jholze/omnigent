@@ -84,6 +84,21 @@ def test_scrub_text_removes_secrets_ids_and_personal_data(raw: str, planted: str
     assert planted not in scrubbed
 
 
+@pytest.mark.parametrize("at", ["@", "%40"])
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "a" * 40 + ".example.com",
+        "mail." + "a1" * 20 + ".example.com",
+        "0123456789abcdef" * 3 + ".example.com",
+        "a-b_" * 12 + "x.example.com",
+    ],
+)
+def test_scrub_text_removes_an_email_with_a_long_domain_label(domain: str, at: str) -> None:
+    scrubbed = scrub_text(f"Mail an max.muster{at}{domain} bitte", 300)
+    assert scrubbed == "Mail an <email> bitte"
+
+
 def test_scrub_text_caps_length_and_drops_non_strings() -> None:
     assert scrub_text(None, 10) is None
     assert scrub_text(42, 10) is None
@@ -465,6 +480,57 @@ def test_a_failure_recorded_with_its_intent_is_counted_once(
         )
     assert "call_error · in session" in digest_markdown(digest)
     assert "call_error · in session" in digest_html(digest)
+
+
+@pytest.mark.parametrize(
+    ("calls", "stamps", "mined"),
+    [
+        pytest.param([(0, 1)], [3], 0, id="stored-two-seconds-late"),
+        pytest.param([(0, 1)], [31], 0, id="stored-at-the-limit"),
+        pytest.param([(0, 1)], [32], 1, id="stored-after-the-limit"),
+        pytest.param([(0, 1), (10, 11)], [3], 1, id="second-failure-not-stored"),
+        pytest.param([(0, 1), (10, 11)], [3, 13], 0, id="both-stored-late"),
+        pytest.param([(0, 1), (2, 3)], [4], 1, id="one-record-replaces-one-failure"),
+        pytest.param([(0, 100), (50, 51)], [1, 52], 0, id="late-history-of-the-first-call"),
+        pytest.param([(0, 100), (50, 51)], [52, 101], 0, id="first-call-ends-last"),
+    ],
+)
+def test_each_stored_failure_replaces_one_mined_failure(
+    calls: list[tuple[int, int]], stamps: list[int], mined: int
+) -> None:
+    """*calls* are (start, output) times; *stamps* are when the proxy stored a failure."""
+    base = 10_000
+    error = "title x is taken"
+    arguments = json.dumps({"title": "x", "intent": "rename"})
+    numbered = list(enumerate(calls))[::-1]  # the store lists the newest first
+    history = _FakeConversations(
+        conversations=[SimpleNamespace(id="s-1", updated_at=base + 200, agent_id="a-1")],
+        items={
+            ("s-1", "function_call"): [
+                _item(
+                    base + start, call_id=f"c{i}", name="sys_session_rename", arguments=arguments
+                )
+                for i, (start, _end) in numbered
+            ],
+            ("s-1", "function_call_output"): [
+                _item(base + end, call_id=f"c{i}", output=json.dumps({"error": error}))
+                for i, (_start, end) in numbered
+            ],
+        },
+    )
+    stored = [
+        sys_error_signal(
+            tool="sys_session_rename",
+            error=error,
+            argument_values=["x"],
+            owner_key=_OWNER,
+            session_id="s-1",
+            agent_id="a-1",
+            created_at=base + stamp,
+        )
+        for stamp in stamps
+    ]
+    assert len(mine_sys_tool_errors(history, _OWNER, since=0, stored=stored)) == mined
 
 
 _BUFFERED = {"error": "session is busy, message buffered"}

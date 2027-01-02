@@ -56,6 +56,8 @@ DELIVERY_CHECK_INTERVAL_S = 3600
 SPACE_NAME = "MCP Feedback"
 SESSIONS_MINED = 100
 ITEMS_PER_SESSION = 200
+#: How long after a tool's output its failure may still be stored.
+STORE_DELAY_MAX_S = 30
 UNCLASSIFIED = "Unclassified: inspect the samples."
 
 _SEVERITY_WEIGHT = {"low": 1, "medium": 3, "high": 6, "blocker": 10}
@@ -412,6 +414,8 @@ def mine_sys_tool_errors(
         limit=SESSIONS_MINED, kind=None, owned_by=owner_key, sort_by="updated_at"
     )
     signals: list[McpSignal] = []
+    # Failures the proxy may have stored too, as (start, signal).
+    with_intent: dict[tuple[str | None, str], list[tuple[int, McpSignal]]] = {}
     for conversation in page.data:
         if (getattr(conversation, "updated_at", 0) or 0) < since:
             break
@@ -445,17 +449,34 @@ def mine_sys_tool_errors(
                 agent_id=getattr(conversation, "agent_id", None),
                 created_at=item.created_at,
             )
-            # The proxy records between invocation and output. History may arrive much later.
-            times = recorded.get((signal.session_id, signal.fingerprint)) if has_intent else None
-            if times:
-                match = next(
-                    (stamp for stamp in times if started - 1 <= stamp <= item.created_at + 1), None
-                )
-                if match is not None:
-                    times.remove(match)
-                    continue
             signals.append(signal)
-    return signals
+            if has_intent:
+                key = (signal.session_id, signal.fingerprint)
+                with_intent.setdefault(key, []).append((started, signal))
+    already_stored: set[int] = set()
+    for key, mined in with_intent.items():
+        already_stored |= _stored_twins(mined, recorded.get(key, ()))
+    return [signal for signal in signals if id(signal) not in already_stored]
+
+
+def _stored_twins(mined: list[tuple[int, McpSignal]], stored_at: Iterable[int]) -> set[int]:
+    """The ``id()`` of each mined failure that one of the *stored_at* records describes.
+
+    The proxy stores a failure after the call starts and shortly after its output at the
+    latest; history may be written much later. Each record stands for one failure: the
+    one whose time runs out first.
+    """
+    twins: set[int] = set()
+    for stamp in sorted(stored_at):
+        fitting = [
+            signal
+            for started, signal in mined
+            if id(signal) not in twins
+            and started - 1 <= stamp <= signal.created_at + STORE_DELAY_MAX_S
+        ]
+        if fitting:
+            twins.add(id(min(fitting, key=lambda signal: signal.created_at)))
+    return twins
 
 
 def owner_digest(

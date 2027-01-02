@@ -144,7 +144,8 @@ def _redact_labels(text: str) -> str:
 
 def _redact_normalized(text: str) -> str:
     text = _WHITESPACE.sub(" ", text.translate(_FORMATTING)).strip()
-    return _LONG_TOKEN.sub("<token>", _redact_labels(text))
+    # A long domain label looks like a token, which would leave the local part readable.
+    return _LONG_TOKEN.sub("<token>", _EMAIL.sub("<email>", _redact_labels(text)))
 
 
 def redact_feedback_text(text: str) -> str:
