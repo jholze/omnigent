@@ -21340,7 +21340,10 @@ def test_sandboxed_bridge_reads_through_a_symlinked_config_folder(
     policy = resolve_sandbox(
         OSEnvSpec(
             type="caller_process",
-            sandbox=OSEnvSandboxSpec(type="linux_bwrap", cwd_allow_hidden=hidden_exceptions),
+            sandbox=OSEnvSandboxSpec(
+                type="darwin_seatbelt" if sys.platform == "darwin" else "linux_bwrap",
+                cwd_allow_hidden=hidden_exceptions,
+            ),
         ),
         tmp_path,
     )
