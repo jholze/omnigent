@@ -19777,7 +19777,8 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
 ) -> None:
     """The real HTTP relay stays pending until its own approval is answered.
 
-    Both budgets run on a clock the test advances, so a slow machine cannot expire them.
+    The execution budget runs on a clock the test advances. The socket timeout is real, and
+    heartbeats keep the connection open past it.
     """
     from omnigent.runner import pending_approvals
     from omnigent.runtime import tool_call_deadline
@@ -19786,6 +19787,8 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
     clock.now = time.monotonic()
     monkeypatch.setattr(claude_native_bridge, "time", clock)
     monkeypatch.setattr(tool_call_deadline, "monotonic", clock.monotonic)
+    socket_timeout_s = 3.0
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", socket_timeout_s)
     loop = asyncio.get_running_loop()
     heartbeats: asyncio.Queue[bytes] = asyncio.Queue()
     socket_timeouts: list[float] = []
@@ -19843,13 +19846,16 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
     try:
         await asyncio.wait_for(waiting.wait(), 10)
         await asyncio.wait_for(heartbeats.get(), 10)
-        assert socket_timeouts == [claude_native_bridge._TOOL_RELAY_POST_TIMEOUT_S]
-        # A heartbeat within every half socket budget keeps the connection from idling out.
-        idle_step = socket_timeouts[0] / 2
-        for _ in range(4):
-            clock.sleep(idle_step)
+        assert socket_timeouts == [socket_timeout_s]
+        # Each clock step makes one heartbeat due, and the relay sends it within about 0.1 s.
+        execution_budget_s = claude_native_bridge._TOOL_CALL_TIMEOUT_S
+        connected_at, active_from = time.monotonic(), clock.now
+        while (
+            time.monotonic() - connected_at < socket_timeout_s * 1.2
+            or clock.now - active_from <= execution_budget_s
+        ):
+            clock.sleep(execution_budget_s / 4)
             await asyncio.wait_for(heartbeats.get(), 10)
-        assert 3 * idle_step > claude_native_bridge._TOOL_CALL_TIMEOUT_S
         assert not call.done()
         assert effects == []
         assert pending_approvals.has_pending("conv_approval_timeout")
