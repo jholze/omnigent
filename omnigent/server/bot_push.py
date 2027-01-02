@@ -3,9 +3,9 @@
 :func:`publish` writes one ``chat_agent_outbox`` row per event x project member
 bot with a callback, per unscoped bot of the project owner with a usable
 callback, and per matching server-level target. The dispatcher
-task leases due rows and POSTs them; failures back off exponentially with
-jitter and dead-letter after the last attempt. Pull (``approvals_pending``,
-``pending_elicitations``) stays the fallback.
+task leases due rows and POSTs them; temporary failures back off exponentially
+with jitter and dead-letter after the last attempt, permanent ones at once.
+Pull (``approvals_pending``, ``pending_elicitations``) stays the fallback.
 
 Target types:
 
@@ -432,7 +432,7 @@ def publish(
     :returns: The inserted event ids.
     """
     from omnigent.server import mcp_events
-    from omnigent.stores.approval_store import ApprovalStore, has_usable_callback
+    from omnigent.stores.approval_store import ApprovalStore, push_callback_usable
 
     mcp_events.record(
         event_type=event_type,
@@ -456,7 +456,11 @@ def publish(
     if principal_id is not None:
         if principal_id.startswith("agent:"):
             account = store.get_account(principal_id.removeprefix("agent:"))
-            if account is not None and not account.revoked and has_usable_callback(account):
+            if (
+                account is not None
+                and not account.revoked
+                and push_callback_usable(account.account_id, account)
+            ):
                 members = [account]
     elif project_id:
         location_uri = store.storage_location
@@ -720,7 +724,7 @@ def _build_request(
     store: BotPushStore, row: OutboxRow, active: BotPushSettings
 ) -> CallbackRequest | str:
     """Build the HTTP request for *row*, or return an error code."""
-    from omnigent.server.agent_account_tokens import decrypt_callback_auth
+    from omnigent.server.agent_account_tokens import agent_account_secret, decrypt_callback_auth
 
     try:
         envelope = json.loads(row.payload)
@@ -749,6 +753,8 @@ def _build_request(
             account.account_id, account.callback_auth, callback_url=account.webhook_url
         )
         if not bearer:
+            if account.callback_auth and agent_account_secret() is None:
+                return "missing_signing_key"
             return "callback_auth_missing"
         return _routine_request(row, envelope, account.webhook_url, bearer)
     try:
@@ -762,11 +768,12 @@ def _build_request(
     return _signed_request(row, envelope, account.webhook_url, secrets_list)
 
 
+#: Retrying cannot fix these. ``missing_signing_key`` is not one of them: it is the
+#: server that lacks ``OMNIGENT_CHAT_AGENT_SECRET``, not the account.
 _PERMANENT_ERRORS = frozenset(
     {
         "no_signing_secret",
         "callback_auth_missing",
-        "missing_signing_key",
         "account_revoked",
         "no_callback",
         "out_of_scope",
@@ -775,6 +782,8 @@ _PERMANENT_ERRORS = frozenset(
         "target_unconfigured",
     }
 )
+#: The receiver rejects the credentials or is gone. Other 4xx answers can be temporary.
+_PERMANENT_HTTP_CODES = frozenset({401, 403, 404, 410})
 
 
 async def deliver_row(
@@ -826,7 +835,7 @@ async def deliver_row(
     dead = (
         row.attempts >= limit
         or error_code in _PERMANENT_ERRORS
-        or (http_code is not None and 400 <= http_code < 500 and http_code not in (408, 429))
+        or http_code in _PERMANENT_HTTP_CODES
     )
     next_at = row.next_attempt_at
     if not dead:
@@ -960,14 +969,27 @@ def batch_size(timeout_seconds: float) -> int:
 
 
 async def run_once(client: httpx.AsyncClient, store: BotPushStore) -> int:
-    """Lease and deliver one batch. Returns the number of rows claimed."""
-    if not settings().enabled:
+    """Lease and deliver one batch. Returns the number of rows claimed.
+
+    Without the server secret no account row can be signed or decrypted. Those rows
+    stay unclaimed, so they keep their attempts; server targets do not need it.
+    """
+    from omnigent.server.agent_account_tokens import agent_account_secret
+
+    active = settings()
+    if not active.enabled:
         return 0
+    only_accounts: list[str] | None = None
+    if agent_account_secret() is None:
+        only_accounts = [target.account_id for target in active.targets]
+        if not only_accounts:
+            return 0
     claimed = await asyncio.to_thread(
         store.claim_batch,
-        limit=batch_size(settings().timeout_seconds),
+        limit=batch_size(active.timeout_seconds),
         now_us=now_epoch_us(),
         lease_us=_LEASE_US,
+        account_ids=only_accounts,
     )
     for row in claimed:
         await deliver_row(client, store, row)
@@ -1029,18 +1051,23 @@ def _cached_has_callback_account(store: BotPushStore) -> bool:
     return True
 
 
-def prime_callback_account_cache(store: BotPushStore) -> None:
-    """Load the callback-account flag before request handling starts."""
-    _cached_has_callback_account(store)
+def prime_callback_account_cache(store: BotPushStore) -> bool:
+    """Load the callback-account flag before request handling starts, and return it."""
+    return _cached_has_callback_account(store)
 
 
 def start_dispatcher(location: str) -> asyncio.Task[None] | None:
     """Configure *location* and start the process-local dispatcher task."""
+    from omnigent.server.agent_account_tokens import agent_account_secret
+
     configure(location)
     store = store_for(location)
     if store is None:
         return None
-    prime_callback_account_cache(store)
+    if prime_callback_account_cache(store) and agent_account_secret() is None:
+        _logger.warning(
+            "bot_push holds deliveries to agent accounts until OMNIGENT_CHAT_AGENT_SECRET is set"
+        )
     return asyncio.create_task(run_dispatcher(store), name="bot-push-dispatcher")
 
 

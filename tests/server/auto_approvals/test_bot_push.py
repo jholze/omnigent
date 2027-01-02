@@ -34,7 +34,14 @@ from tests.server.auto_approvals.testkit import (
     Bot,
     World,
 )
-from tests.server.chat_testkit import ANNA, JENS, headers_for, tool_payload, tools_call
+from tests.server.chat_testkit import (
+    AGENT_SECRET,
+    ANNA,
+    JENS,
+    headers_for,
+    tool_payload,
+    tools_call,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -145,19 +152,16 @@ async def test_publish_skips_scoped_callbacks_without_credentials(
     [
         "no_signing_secret",
         "callback_auth_missing",
-        "missing_signing_key",
         "account_revoked",
         "no_callback",
         "out_of_scope",
         "callback_rejected",
         "bad_payload",
         "target_unconfigured",
-        400,
         401,
         403,
         404,
         410,
-        422,
     ],
 )
 async def test_permanent_failure_dead_letters_once(
@@ -201,6 +205,173 @@ async def test_transient_failure_retries_until_limit(
     await world.deliver(now_us=row.next_attempt_at)
     (row,) = world.deliveries(bot)
     assert (row.status, row.attempts) == ("dead_letter", 2)
+
+
+@pytest.mark.parametrize("status", [400, 409, 422, 423, 425])
+async def test_temporary_client_error_is_retried_and_delivered(world: World, status: int) -> None:
+    bot = world.make_bot("temporary")
+    (event_id,) = _publish(world, "session.completed", "temporary")
+    world.receivers.status[bot.port] = status
+    await world.deliver()
+    (row,) = world.deliveries(bot)
+    assert (row.status, row.attempts, row.last_http_code) == ("pending", 1, status)
+
+    world.receivers.status[bot.port] = 200
+    await world.deliver(now_us=row.next_attempt_at)
+
+    (row,) = world.deliveries(bot)
+    assert (row.event_id, row.status, row.attempts) == (event_id, "delivered", 2)
+
+
+def _routine_bot(world: World, handle: str, *, port: int) -> Bot:
+    """A scoped ``grokbot_routine`` account with a stored Bearer value."""
+    bot = world.make_bot(handle, callback=False)
+    bot.port = port
+    url = f"https://127.0.0.1:{port}/hook"
+    assert world.push_store.set_callback(
+        bot.account_id,
+        webhook_url=url,
+        callback_type=bot_push.GROKBOT_ROUTINE,
+        callback_auth=encrypt_callback_auth(bot.account_id, "routine-token", callback_url=url),
+        push_events=None,
+    )
+    return bot
+
+
+async def test_missing_server_secret_holds_account_rows_until_it_is_back(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Held rows use no attempt; a server target needs no secret and still gets its event."""
+    target = bot_push.ServerTarget(name="ops", url_env="AAP_TEST_URL", key_env="AAP_TEST_KEY")
+    _use_settings(monkeypatch, max_attempts=1, targets=(target,))
+    monkeypatch.setenv("AAP_TEST_URL", "https://127.0.0.1:9201/hook")
+    monkeypatch.setenv("AAP_TEST_KEY", "server-key")
+    bots = [world.make_bot("signed"), _routine_bot(world, "routine", port=9420)]
+    assert len(_publish(world, "session.completed", "no-secret")) == 3
+
+    monkeypatch.delenv("OMNIGENT_CHAT_AGENT_SECRET")
+    for _ in range(3):
+        await world.deliver()
+    assert [
+        (row.status, row.attempts, row.last_error_code)
+        for bot in bots
+        for row in world.deliveries(bot)
+    ] == [("pending", 0, None)] * 2
+    assert len(world.receivers.requests[9201]) == 1
+
+    monkeypatch.setenv("OMNIGENT_CHAT_AGENT_SECRET", AGENT_SECRET)
+    await world.deliver()
+    assert [(r.status, r.attempts) for bot in bots for r in world.deliveries(bot)] == [
+        ("delivered", 1)
+    ] * 2
+
+
+@pytest.mark.parametrize("routine", [False, True])
+async def test_attempt_without_server_secret_is_not_an_account_error(
+    world: World, monkeypatch: pytest.MonkeyPatch, routine: bool
+) -> None:
+    bot = _routine_bot(world, "leased", port=9421) if routine else world.make_bot("leased")
+    _publish(world, "session.completed", "leased")
+    monkeypatch.delenv("OMNIGENT_CHAT_AGENT_SECRET")
+
+    # Claims directly, so the row is already leased when the secret is missing.
+    await world.deliver(now_us=now_epoch_us())
+
+    (row,) = world.deliveries(bot)
+    assert (row.status, row.attempts) == ("pending", 1)
+    assert row.last_error_code == "missing_signing_key"
+
+
+@pytest.mark.parametrize(
+    ("routine", "columns", "error"),
+    [
+        (False, {"push_secret_version": None}, "no_signing_secret"),
+        (True, {"callback_auth": None}, "callback_auth_missing"),
+        (True, {"callback_auth": "v2:unreadable"}, "callback_auth_missing"),
+    ],
+)
+async def test_account_without_its_own_credential_dead_letters_once(
+    world: World, routine: bool, columns: dict[str, Any], error: str
+) -> None:
+    bot = _routine_bot(world, "lost-key", port=9422) if routine else world.make_bot("lost-key")
+    _publish(world, "session.completed", "lost-key")
+    _set_account_columns(world, bot, **columns)
+
+    await world.deliver()
+
+    (row,) = world.deliveries(bot)
+    assert (row.status, row.attempts, row.last_error_code) == ("dead_letter", 1, error)
+
+
+async def test_start_without_server_secret_warns_once_when_an_account_has_a_callback(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    async def start() -> int:
+        caplog.clear()
+        task = bot_push.start_dispatcher(world.db_uri)
+        assert task is not None
+        await bot_push.cancel_dispatcher(task)
+        return sum("OMNIGENT_CHAT_AGENT_SECRET" in r.getMessage() for r in caplog.records)
+
+    world.make_bot("pull-only", callback=False)
+    with monkeypatch.context() as without_secret:
+        without_secret.delenv("OMNIGENT_CHAT_AGENT_SECRET")
+        assert await start() == 0
+    world.make_bot("waiting")
+    assert await start() == 0
+    monkeypatch.delenv("OMNIGENT_CHAT_AGENT_SECRET")
+    assert await start() == 1
+
+
+@pytest.mark.parametrize("unscoped", [False, True])
+@pytest.mark.parametrize(
+    ("columns", "reason"),
+    [
+        ({"webhook_url": ""}, "no_callback"),
+        ({"push_secret_version": None}, "no_signing_secret"),
+        ({"callback_type": "grokbot_routine", "callback_auth": None}, "callback_auth_missing"),
+    ],
+)
+async def test_skipped_account_is_logged_once_until_its_callback_works_again(
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+    unscoped: bool,
+    columns: dict[str, Any],
+    reason: str,
+) -> None:
+    bot = world.make_bot("skipped", unscoped=unscoped)
+    caplog.set_level(logging.INFO, logger="omnigent.stores.approval_store")
+
+    def skips() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "bot_push skips" in r.getMessage()]
+
+    _set_account_columns(world, bot, **columns)
+    for key in ("first", "second"):
+        assert _publish(world, "session.completed", key) == []
+    principal = f"agent:{bot.account_id}"
+    assert _publish(world, "session.completed", "direct", principal_id=principal) == []
+    (line,) = skips()
+    assert bot.account_id in line
+    assert reason in line
+    assert bot.url not in line
+
+    _set_account_columns(
+        world, bot, webhook_url=bot.url, callback_type="omnigent_signed", push_secret_version=1
+    )
+    assert len(_publish(world, "session.completed", "works")) == 1
+    _set_account_columns(world, bot, **columns)
+    assert _publish(world, "session.completed", "broken-again") == []
+    assert len(skips()) == 2
+
+
+async def test_disabled_push_logs_no_skipped_account(
+    world: World, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _use_settings(monkeypatch, enabled=False)
+    world.make_bot("off", callback=False)
+    caplog.set_level(logging.INFO, logger="omnigent.stores.approval_store")
+    assert _publish(world, "session.completed", "off") == []
+    assert "bot_push skips" not in caplog.text
 
 
 async def test_ac_aap_021_failed_delivery_backs_off_then_dead_letters_then_retry_requeues(

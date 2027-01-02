@@ -108,9 +108,19 @@ or dispatches it; account `webhook_url` is stored but unused.
 
 Decision: one durable, server-side delivery path for every project member bot.
 - Outbox: reuse/complete `chat_agent_outbox` (one row per event × account): pending →
-  delivered | dead_letter; lease-based claim; retries with exponential backoff + jitter
-  (default 10 attempts, cap 1 h), dead-letter after the last attempt; `retry` via CLI/MCP.
+  delivered | dead_letter; lease-based claim; `retry` via CLI/MCP.
   Like escalation rows, the dispatcher serves only the default workspace.
+- Failures [CHANGED v0.50 2027-01-02: temporary and permanent failures differ]: temporary ones are retried with
+  exponential backoff + jitter (default 10 attempts, cap 1 h), then dead-letter. These are
+  timeouts, connection and DNS errors, and every non-2xx answer except 401, 403, 404 and 410.
+  Those four, and an account or target that cannot receive the event (for example no signing
+  secret or callback token of its own), dead-letter after one attempt. While the server lacks
+  `OMNIGENT_CHAT_AGENT_SECRET`, rows for agent accounts stay pending and use no attempt;
+  server-level targets are still served.
+  ~~Retries with exponential backoff + jitter (default 10 attempts, cap 1 h), dead-letter after the last attempt.~~
+- Skipped accounts [CHANGED v0.50 2027-01-02: callback must be usable]: an account without a usable callback
+  (URL plus signing secret or `callback_auth`) gets no row. The server logs account id and
+  reason once per process and reason, not per event.
 - Events: `approval.requested`, `approval.resolved` (= decision_resolved), `session.awaiting_decision`,
   `session.completed`, `session.failed`, `session.result_ready` (final assistant message of a
   top-level/orchestrator session contains a `RESULT` block). Recipients: all member bots of the
@@ -163,8 +173,10 @@ Decision: one durable, server-side delivery path for every project member bot.
 - AC-AAP-018 Playwright: in a test instance, a native-claude Read in the workspace produces no card (desktop 1280x800 + phone 390x844).
 - AC-AAP-019 Onboarding: optional `callback_url` answer sets the account `webhook_url` (validated like FR-065).
 
-- AC-AAP-020 Each listed session event creates one outbox row per member bot with a callback; none for bots outside the project.
-- AC-AAP-021 Failed delivery retries with exponential backoff; after max attempts the row is dead_letter; retry moves it back to pending.
+- AC-AAP-020 [CHANGED v0.50 2027-01-02: callback must be usable] Each listed session event creates one outbox row per member bot with a usable callback; none for bots outside the project. A bot skipped because its callback is not usable is logged once per reason, without secrets.
+  ~~Each listed session event creates one outbox row per member bot with a callback; none for bots outside the project.~~
+- AC-AAP-021 [CHANGED v0.50 2027-01-02: temporary and permanent failures differ] A temporary failure retries with exponential backoff; after max attempts the row is dead_letter. HTTP 401, 403, 404, 410 and a permanent account or target error are dead_letter after one attempt. Without the server secret, account rows stay pending and use no attempt. Retry moves a dead_letter row back to pending.
+  ~~Failed delivery retries with exponential backoff; after max attempts the row is dead_letter; retry moves it back to pending.~~
 - AC-AAP-022 `omnigent_signed` deliveries carry a valid HMAC-SHA256 v1 signature over timestamp + body; a mock receiver verifies it.
 - AC-AAP-023 A replayed delivery outside the ±300 s window is rejected by the reference verifier; docs show receiver code.
 - AC-AAP-024 Redelivery of the same event × account keeps the same `X-Omnigent-Event-Id`; the mock receiver dedupes.
@@ -249,3 +261,4 @@ Decision: one durable, server-side delivery path for every project member bot.
 | 0.46 | 2026-12-08 | 001, 002, 005 | The default protected globs name `/var/db/**` and `/var/root/**` instead of `/var/**`; writes under the macOS temp dir (`/private/var/folders/…`) keep their 0.42 classes (R1 inside roots, R2 outside) | `/var/**` from 0.45 made every write in a `$TMPDIR` workspace R3 deny (found by Spec in the tester gate) | Spec |
 | 0.47 | 2026-12-18 | 026, 032 | Move `callback_auth` from MCP onboarding to a human-only REST route | Reduce exposure of the callback Bearer token | PR #248 |
 | 0.48 | 2026-12-28 | 026, 032 | A host-local file is a second way to set `callback_auth` for accounts created by `project_provision` (off by default). MCP still rejects the field, and a human still sets the value and its URL | Issue #260 lets a delegated orchestrator register routine callbacks | Issue #260; Spec review pending |
+| 0.50 | 2027-01-02 | 020, 021 | Only HTTP 401, 403, 404, 410 and permanent account or target errors dead-letter after one attempt; other failures are retried. Without `OMNIGENT_CHAT_AGENT_SECRET`, account rows wait and use no attempt. An account without a usable callback is skipped and logged once per reason | Temporary 4xx answers and a missing server secret dropped events; the text described ten tries for every failure | Issue #379; Spec review pending |

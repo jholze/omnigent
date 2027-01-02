@@ -338,8 +338,21 @@ class BotPushStore:
             # A concurrent insert of the same event id; that row is delivered once.
             return []
 
-    def claim_batch(self, *, limit: int, now_us: int, lease_us: int) -> list[OutboxRow]:
-        """Lease due rows: pending and due, or leased with an expired lease."""
+    def claim_batch(
+        self,
+        *,
+        limit: int,
+        now_us: int,
+        lease_us: int,
+        account_ids: Iterable[str] | None = None,
+    ) -> list[OutboxRow]:
+        """Lease due rows: pending and due, or leased with an expired lease.
+
+        :param account_ids: Claim only rows of these accounts; ``None`` is any.
+        """
+        only_accounts = (
+            () if account_ids is None else (SqlChatAgentOutbox.account_id.in_(list(account_ids)),)
+        )
 
         def _write(session: Session) -> list[OutboxRow]:
             rows = (
@@ -347,6 +360,7 @@ class BotPushStore:
                     select(SqlChatAgentOutbox)
                     .where(
                         SqlChatAgentOutbox.workspace_id == current_workspace_id(),
+                        *only_accounts,
                         or_(
                             (SqlChatAgentOutbox.status == self.pending_status)
                             & (SqlChatAgentOutbox.next_attempt_at <= now_us),
