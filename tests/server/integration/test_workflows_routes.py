@@ -454,7 +454,7 @@ async def test_telemetry_separates_drafts_saves_and_rejected_writes(
         )
         assert metadata.status_code == 200, metadata.text
         assert [
-            row["event_name"] for row in rows if row["event_name"].startswith("workflow_")
+            row["event_name"] for row in rows if (row["event_name"] or "").startswith("workflow_")
         ] == ["workflow_created"]
         for _ in range(2):
             saved = await client.patch(path, json={"steps": STEPS}, headers=_headers(ALICE))
@@ -478,7 +478,8 @@ async def test_telemetry_separates_drafts_saves_and_rejected_writes(
         )
         assert ready.status_code == 200, ready.text
 
-    events = [row for row in rows if row["event_name"].startswith("workflow_")]
+    # Background log lines in this process, such as the stall watchdog's, carry no event name.
+    events = [row for row in rows if (row["event_name"] or "").startswith("workflow_")]
     created = [row for row in events if row["event_name"] == "workflow_created"]
     saves = [row for row in events if row["event_name"] == "workflow_saved"]
     assert len(created) == 2 and len(saves) == 3

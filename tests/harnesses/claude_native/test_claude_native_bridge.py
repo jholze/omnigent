@@ -19775,12 +19775,41 @@ async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path):
 async def test_relay_approval_outlives_execution_and_http_timeouts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, approved: bool
 ) -> None:
-    """The real HTTP relay stays pending until its own approval is answered."""
-    from omnigent.runner import pending_approvals
+    """The real HTTP relay stays pending until its own approval is answered.
 
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.15)
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 0.25)
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_HEARTBEAT_S", 0.02, raising=False)
+    The execution budget runs on a clock the test advances. The socket timeout is real, and
+    heartbeats keep the connection open past it.
+    """
+    from omnigent.runner import pending_approvals
+    from omnigent.runtime import tool_call_deadline
+
+    clock = _VirtualClock()
+    clock.now = time.monotonic()
+    monkeypatch.setattr(claude_native_bridge, "time", clock)
+    monkeypatch.setattr(tool_call_deadline, "monotonic", clock.monotonic)
+    socket_timeout_s = 3.0
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", socket_timeout_s)
+    loop = asyncio.get_running_loop()
+    heartbeats: asyncio.Queue[bytes] = asyncio.Queue()
+    socket_timeouts: list[float] = []
+    real_urlopen = claude_native_bridge.request.urlopen
+
+    def urlopen(req: object, *, timeout: float) -> Any:
+        """Open the real connection and report each heartbeat the client reads."""
+        socket_timeouts.append(timeout)
+        response = real_urlopen(req, timeout=timeout)
+        real_readline = response.readline
+
+        def readline() -> bytes:
+            line = real_readline()
+            if line == b"\n":
+                loop.call_soon_threadsafe(heartbeats.put_nowait, line)
+            return line
+
+        response.readline = readline
+        return response
+
+    monkeypatch.setattr(claude_native_bridge.request, "urlopen", urlopen)
     bridge_dir = prepare_bridge_dir("conv_approval_timeout", workspace=tmp_path)
     waiting, finished = asyncio.Event(), asyncio.Event()
     effects: list[str] = []
@@ -19792,7 +19821,7 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
                 elicitation_id="elicit_relay_timeout",
                 conversation_id="conv_approval_timeout",
                 publish_event=lambda *_: None,
-                timeout_seconds=5,
+                timeout_seconds=86400,
             )
             if allowed:
                 effects.append(name)
@@ -19804,7 +19833,7 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
         bridge_dir=bridge_dir,
         tools=[{"name": "sys_scheduled_task_create"}],
         tool_executor=executor,
-        loop=asyncio.get_running_loop(),
+        loop=loop,
     )
     call = asyncio.create_task(
         asyncio.to_thread(
@@ -19815,21 +19844,31 @@ async def test_relay_approval_outlives_execution_and_http_timeouts(
         )
     )
     try:
-        await asyncio.wait_for(waiting.wait(), 2)
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(call), 0.4)
+        await asyncio.wait_for(waiting.wait(), 10)
+        await asyncio.wait_for(heartbeats.get(), 10)
+        assert socket_timeouts == [socket_timeout_s]
+        # Each clock step makes one heartbeat due, and the relay sends it within about 0.1 s.
+        execution_budget_s = claude_native_bridge._TOOL_CALL_TIMEOUT_S
+        connected_at, active_from = time.monotonic(), clock.now
+        while (
+            time.monotonic() - connected_at < socket_timeout_s * 1.2
+            or clock.now - active_from <= execution_budget_s
+        ):
+            clock.sleep(execution_budget_s / 4)
+            await asyncio.wait_for(heartbeats.get(), 10)
+        assert not call.done()
         assert effects == []
         assert pending_approvals.has_pending("conv_approval_timeout")
         assert pending_approvals.resolve("elicit_relay_timeout", approved)
-        result = await asyncio.wait_for(call, 2)
+        result = await asyncio.wait_for(call, 10)
         assert not result.get("isError")
         assert json.loads(result["content"][0]["text"]) == {"approved": approved}
         assert effects == (["sys_scheduled_task_create"] if approved else [])
         assert not pending_approvals.has_pending("conv_approval_timeout")
     finally:
         pending_approvals.resolve("elicit_relay_timeout", False)
-        await asyncio.wait_for(finished.wait(), 2)
-        await asyncio.wait_for(call, 2)
+        await asyncio.wait_for(finished.wait(), 10)
+        await asyncio.wait_for(call, 10)
         relay.close()
 
 
