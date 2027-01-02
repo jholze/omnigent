@@ -349,7 +349,7 @@ class OnboardingService:
         push = self._apply_callback(
             account,
             _merge_callback(callback, answers),
-            keep_events=self._provisioned(record),
+            keep_events=self._has_card_events(record),
         )
         if idempotent:
             view = self._view(caller, account, record, guide)
@@ -595,6 +595,17 @@ class OnboardingService:
     def _provisioned(self, record: OnboardingRecord) -> bool:
         """Whether ``project_provision`` created this account."""
         return self._store.latest_audit(record.id, {PROVISIONED}) is not None
+
+    def _has_card_events(self, record: OnboardingRecord) -> bool:
+        """Whether the account was provisioned, for this project or another one.
+
+        The event list belongs to the account, so its card counts in every project.
+        """
+        return self._provisioned(record) or any(
+            self._provisioned(other)
+            for other in self._store.list_for_account(record.account_id)
+            if other.id != record.id
+        )
 
     def _audit_push_test(
         self,

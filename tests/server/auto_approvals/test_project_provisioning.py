@@ -25,7 +25,9 @@ from omnigent.server import bot_push, delegated_callbacks, project_provisioning
 from omnigent.server.agent_account_tokens import decrypt_callback_auth
 from omnigent.server.delegated_callbacks import delegated_callback
 from omnigent.server.feature_flags import FEATURES_ENV_VAR
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.chat_store.sqlalchemy_store import SqlAlchemyChatStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.onboarding_store import OnboardingStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.auto_approvals.testkit import MockReceivers, Outcome
@@ -168,6 +170,16 @@ def _project_names(stage: Stage, user: str = JENS) -> list[str]:
     return [project.name for project in SqlAlchemyProjectStore(stage.db_uri).list(user_id=user)]
 
 
+def _assert_audited_for(stage: Stage, handle: str, project_id: str, action: str) -> None:
+    entry = next(e for e in stage.audits(handle, project_id) if e.action == action)
+    account = stage.store.account_by_ref(handle)
+    assert account is not None
+    assert (entry.detail["principal_id"], entry.detail["owner_id"]) == (
+        account.principal_id,
+        account.owner_id,
+    )
+
+
 # ── AC-PV-01 ─────────────────────────────────────────────────────────
 
 
@@ -239,11 +251,36 @@ async def test_prefilled_answers_and_events_survive_the_bots_own_submission(stag
     )
 
 
+@pytest.mark.parametrize("scope", ["widened", "moved"])
+async def test_the_cards_events_survive_a_submission_in_a_later_project(
+    stage: Stage, scope: str
+) -> None:
+    card = {"bots": [bot("coder", events=["ci.run_finished"])]}
+    first = (await stage.provision(**card)).payload["project"]["id"]
+    second = uuid.uuid4().hex
+    SqlAlchemyProjectStore(stage.db_uri).create(second, "Second", JENS)
+    patched = await stage.client.patch(
+        f"/v1/agent-accounts/{stage.push_account('coder').account_id}",
+        json={"project_ids": [second] if scope == "moved" else [first, second]},
+        headers=headers_for(JENS),
+    )
+    assert patched.status_code == 200, patched.text
+    started = {"account": "coder", "project_id": second, "confirm": True}
+    assert (await stage.call("onboarding_start", started)).ok
+
+    submitted = await stage.submit("coder", second, callback_url=HOOK.format(port=9403))
+
+    assert submitted.ok, submitted
+    assert submitted.payload["bot_push"]["events"] == ["ci.run_finished"]
+    assert stage.push_account("coder").push_events == ("ci.run_finished",)
+
+
 @pytest.mark.parametrize(
     ("card", "code"),
     [
         ({"project_id": "a" * 32}, "invalid_card"),
         ({"bots": []}, "invalid_card"),
+        ({"bots": [bot(f"bot-{number}") for number in range(21)]}, "invalid_card"),
         ({"bots": [bot("same"), bot("same")]}, "invalid_card"),
         ({"bots": [bot("../escape")]}, "invalid_card"),
         ({"bots": [bot("ok", token="x")]}, "invalid_card"),
@@ -292,6 +329,29 @@ async def test_ac_pv_02_each_token_reaches_only_its_own_project(stage: Stage) ->
         assert not create.ok
 
 
+async def test_ac_pv_02_an_active_bot_starts_no_session_in_another_project(stage: Stage) -> None:
+    """Past the onboarding gate, and with an agent that exists, only the scope refuses."""
+    project_id = (await stage.provision()).payload["project"]["id"]
+    foreign = uuid.uuid4().hex
+    SqlAlchemyProjectStore(stage.db_uri).create(foreign, "Other", JENS)
+    agents = SqlAlchemyAgentStore(stage.db_uri)
+    agents.create(uuid.uuid4().hex, "helper", "builtin/helper")
+    assert (await stage.register("coder", project_id, 9404, token=None)).ok
+    assert (await stage.submit("coder", project_id)).ok
+    assert (await stage.review_and_approve("coder", project_id)).payload["status"] == "active"
+
+    async def create(project: str) -> Outcome:
+        args = {"agent_name": "helper", "project_id": project, "confirm": True}
+        return await stage.call("create_session", args, token=stage.token("coder"))
+
+    refused, allowed = await create(foreign), await create(project_id)
+
+    assert (refused.ok, refused.code) == (False, "not_found"), refused
+    assert allowed.ok, allowed
+    sessions = SqlAlchemyConversationStore(stage.db_uri).list_conversations(limit=10).data
+    assert [session.project_id for session in sessions] == [project_id]
+
+
 # ── AC-PV-03 ─────────────────────────────────────────────────────────
 
 
@@ -323,6 +383,9 @@ async def test_ac_pv_03_only_a_live_delegation_registers_callbacks(stage: Stage)
     # Repeating the card does not bring back what the owner revoked.
     repeated = await stage.provision(orchestrator="lead")
     assert not any("orchestrator" in entry for entry in repeated.payload["bots"])
+    assert (await stage.call("onboarding_delegate", grant)).ok
+    assert (await stage.register("coder", project_id, 9411, token=lead)).ok
+    assert stage.push_account("coder").webhook_url == HOOK.format(port=9411)
 
 
 async def test_ac_pv_03_a_delegation_never_reaches_foreign_or_older_accounts(
@@ -647,8 +710,7 @@ async def test_ac_pv_04_approval_needs_a_delivered_ping(stage: Stage) -> None:
     assert held.payload["rework_count"] == 0
     (finding,) = held.payload["findings"]
     assert finding["code"] == "callback_test" and "no_callback" in finding["message"]
-    hold = next(e for e in stage.audits("coder", project_id) if e.action == "approve_held")
-    assert hold.detail["owner_id"] == JENS and hold.detail["principal_id"]
+    _assert_audited_for(stage, "coder", project_id, "approve_held")
 
     stage.receivers.status[9440] = 500
     failing = await stage.register("coder", project_id, 9440, token=lead)
@@ -656,6 +718,7 @@ async def test_ac_pv_04_approval_needs_a_delivered_ping(stage: Stage) -> None:
     assert failing.payload["push_test"]["http_code"] == 500
     working = await stage.register("coder", project_id, 9441, token=lead)
     assert working.payload["status"] == "awaiting_owner"
+    _assert_audited_for(stage, "coder", project_id, "callback_repaired")
 
     approve = {"account": "coder", "project_id": project_id, "confirm": True}
     stage.receivers.status[9441] = 503
@@ -784,6 +847,7 @@ async def test_ac_pv_05_a_run_that_could_not_hand_over_is_finished_by_the_next(
 
     assert [entry["result"] for entry in finished.payload["bots"]] == ["existing", "finished"]
     assert [entry["orchestrator"] for entry in finished.payload["bots"]] == ["lead", "lead"]
+    _assert_audited_for(stage, "coder", finished.payload["project"]["id"], "token_reissued")
     assert (await stage.call("list_projects", {}, token=stage.token("coder"))).ok
 
 
