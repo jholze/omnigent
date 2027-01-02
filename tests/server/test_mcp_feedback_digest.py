@@ -491,6 +491,7 @@ def test_a_failure_recorded_with_its_intent_is_counted_once(
         pytest.param([(0, 1), (10, 11)], [3], 1, id="second-failure-not-stored"),
         pytest.param([(0, 1), (10, 11)], [3, 13], 0, id="both-stored-late"),
         pytest.param([(0, 1), (2, 3)], [4], 1, id="one-record-replaces-one-failure"),
+        pytest.param([(0, 1), (2, 30)], [3, 32], 0, id="the-first-deadline-goes-first"),
         pytest.param([(0, 100), (50, 51)], [1, 52], 0, id="late-history-of-the-first-call"),
         pytest.param([(0, 100), (50, 51)], [52, 101], 0, id="first-call-ends-last"),
     ],

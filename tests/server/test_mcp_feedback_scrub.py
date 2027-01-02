@@ -163,7 +163,6 @@ def test_argument_values_are_replaced_in_every_form() -> None:
     )
 
 
-@pytest.mark.parametrize("domain", ["example.com", "a" * 40 + ".example.com"])
 @pytest.mark.parametrize(
     "encode",
     [
@@ -175,11 +174,27 @@ def test_argument_values_are_replaced_in_every_form() -> None:
     ids=["raw", "url", "json", "repr"],
 )
 def test_an_argument_value_with_an_email_is_replaced_as_a_whole(
-    encode: Callable[[str], str], domain: str
+    encode: Callable[[str], str],
 ) -> None:
-    value = f'Notiz für max.muster@{domain}\nPetra "Falke"\' Abfindung'
+    value = 'Notiz für max.muster@example.com\nPetra "Falke"\' Abfindung'
     message = f"bad title {encode(value)}"
     assert scrub_text(message, 300, argument_values=[value]) == "bad title <value>"
+
+
+@pytest.mark.parametrize(
+    ("local", "domain"),
+    [
+        ("max.muster", "example.com"),
+        ("max.muster", "a" * 40 + ".example.com"),
+        ("m" * 40, "example.com"),
+    ],
+)
+def test_a_value_cut_inside_its_email_is_replaced(local: str, domain: str) -> None:
+    value = f"Kundin Petra Falke {local}@{domain} wegen Abfindung"
+    # A start shorter than 32 characters or a cut in a long local part is not recognized.
+    for length in range(max(32, value.index("@") + 8), len(value) + 1):
+        scrubbed = scrub_text(f"bad title {value[:length]}", 300, argument_values=[value])
+        assert scrubbed == "bad title <value>", length
 
 
 @pytest.mark.parametrize("secret", ["CgUVxWTnSjADekhLqwErTyUiOpAsDf", "CgUV0xWTn0SjADekhL"])

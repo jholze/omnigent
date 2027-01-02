@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -240,6 +241,25 @@ async def test_a_failed_feedback_read_leaves_other_features_alone(
         status = 503
         assert await server_agent_feedback_enabled(client) is False
         assert await chrome_enabled() is True
+
+
+@pytest.mark.asyncio
+async def test_without_a_message_a_failed_read_counts_as_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    status = 200
+
+    def info(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"features": {"mcp_feedback": True}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(info), base_url="http://server"
+    ) as client:
+        assert await server_agent_feedback_enabled(client) is True
+        status = 503
+        later = time.monotonic() + 61
+        monkeypatch.setattr(journal_tools, "time", SimpleNamespace(monotonic=lambda: later))
+        assert await server_agent_feedback_enabled(client) is False
 
 
 @pytest.mark.asyncio
