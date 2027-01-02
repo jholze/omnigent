@@ -18,6 +18,25 @@ from omnigent.util.tmux_compat import CLAUDE_OAUTH_TOKEN_ENV
 # A name given a non-empty value, also inside an ``env -S`` string.
 _ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(?=.)", re.DOTALL)
 
+# Gateways accept placeholders such as ``local``, which are also ordinary words.
+# Provider keys and generated gateway tokens are longer than this.
+_MIN_SECRET_LENGTH = 16
+# What precedes a credential: ``NAME=``, a credential key or header, or ``Bearer``.
+_CREDENTIAL_POSITION = (
+    r"(?:(?<![\w-])[A-Za-z_]\w*=[\"'\\]*"
+    r"|(?i:key|token|secret|password|passwd|credentials?|authorization)[\"'\\]*\s*[:=]\s*[\"'\\]*"
+    r"|(?i:bearer|basic)\s+)"
+)
+
+
+def _carries_api_credential(argument: str, value: str) -> bool:
+    """Whether *argument* exposes *value*; a short one counts only where a credential stands."""
+    if len(value) >= _MIN_SECRET_LENGTH:
+        return value in argument
+    return argument == value or bool(
+        re.search(_CREDENTIAL_POSITION + re.escape(value) + r"(?![\w-]|[./]\w)", argument)
+    )
+
 
 @dataclass(frozen=True)
 class ClaudeTokenLaunch:
@@ -131,7 +150,7 @@ def take_claude_token(
     # values through wrapper expansion.
     expands = wrapper is not None and any("${" in arg for arg in original_args)
     if any(login in word for login in logins for word in (command, *args)) or any(
-        value in word for value in api_values for word in args
+        _carries_api_credential(word, value) for value in api_values for word in args
     ):
         raise RuntimeError("The Claude command would expose a credential in its arguments.")
     if any(login in value for login in logins for value in (*env, *env.values())):
