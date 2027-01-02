@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import jsonschema
 import pytest
 
-from omnigent.runner import tool_dispatch
+from omnigent.runner import journal_tools, tool_dispatch
 from omnigent.runner.journal_tools import (
     record_feedback_answer,
     record_server_features,
     server_agent_feedback_enabled,
+    server_features_all_on,
 )
 from omnigent.runner.tool_dispatch import (
     build_native_relay_tool_schemas,
@@ -160,3 +163,119 @@ async def test_the_flag_is_read_from_the_server_and_an_older_one_counts_as_off()
         record_feedback_answer(client, None)
         assert await server_agent_feedback_enabled(client) is False
     assert await server_agent_feedback_enabled(None) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier_read", [None, False, True])
+@pytest.mark.parametrize("answer", ["on", "off", "unavailable"])
+async def test_an_on_answer_is_confirmed_again_after_a_minute(
+    monkeypatch: pytest.MonkeyPatch, answer: str, earlier_read: bool | None
+) -> None:
+    """A long turn hears that the server turned feedback off, with one read a minute."""
+    clock = SimpleNamespace(now=1_000.0)
+    monkeypatch.setattr(journal_tools, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    reads: list[float] = []
+    current = {"features": {"mcp_feedback": earlier_read, "workflows": True}}
+    status = 200
+
+    def info(_request: httpx.Request) -> httpx.Response:
+        reads.append(clock.now)
+        return httpx.Response(status, json=current)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(info), base_url="http://server"
+    ) as client:
+        if earlier_read is not None:
+            assert await server_agent_feedback_enabled(client) is earlier_read
+        record_feedback_answer(client, True)
+        # A stamp for another feature must not count as an answer for this one.
+        record_server_features(client, {"chrome_browser": True})
+        reads.clear()
+        clock.now += 59
+        assert await server_agent_feedback_enabled(client) is True
+        assert reads == []
+
+        status = 503 if answer == "unavailable" else 200
+        current["features"]["mcp_feedback"] = answer == "on"
+        clock.now += 1
+        for _ in range(3):
+            assert await server_agent_feedback_enabled(client) is (answer == "on")
+            clock.now += 19
+        assert len(reads) == 1
+
+        # A minute after the last read, an answer that was not "off" is read again.
+        clock.now += 3
+        status = 200
+        current["features"]["mcp_feedback"] = True
+        assert await server_agent_feedback_enabled(client) is (answer != "off")
+        assert len(reads) == (1 if answer == "off" else 2)
+
+        reads.clear()
+        record_feedback_answer(client, True)
+        assert await server_agent_feedback_enabled(client) is True
+        assert reads == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_feedback_read_leaves_other_features_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(now=1_000.0)
+    monkeypatch.setattr(journal_tools, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    status = 200
+
+    def info(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"features": {"chrome_browser": True}})
+
+    async def chrome_enabled() -> bool:
+        return await server_features_all_on(
+            client, ("chrome_browser",), keep_last_on_failure=False, retry_failed_after_s=30
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(info), base_url="http://server"
+    ) as client:
+        assert await chrome_enabled() is True
+        record_feedback_answer(client, True)
+        clock.now += 60
+        status = 503
+        assert await server_agent_feedback_enabled(client) is False
+        assert await chrome_enabled() is True
+
+
+@pytest.mark.asyncio
+async def test_without_a_message_a_failed_read_counts_as_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    status = 200
+
+    def info(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"features": {"mcp_feedback": True}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(info), base_url="http://server"
+    ) as client:
+        assert await server_agent_feedback_enabled(client) is True
+        status = 503
+        later = time.monotonic() + 61
+        monkeypatch.setattr(journal_tools, "time", SimpleNamespace(monotonic=lambda: later))
+        assert await server_agent_feedback_enabled(client) is False
+
+
+@pytest.mark.asyncio
+async def test_a_message_during_the_read_wins_over_its_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = SimpleNamespace(now=1_000.0)
+    monkeypatch.setattr(journal_tools, "time", SimpleNamespace(monotonic=lambda: clock.now))
+
+    def info(_request: httpx.Request) -> httpx.Response:
+        record_feedback_answer(client, True)
+        return httpx.Response(200, json={"features": {"mcp_feedback": False}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(info), base_url="http://server"
+    ) as client:
+        record_feedback_answer(client, True)
+        clock.now += 60
+        assert await server_agent_feedback_enabled(client) is True

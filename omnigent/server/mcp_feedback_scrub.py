@@ -56,6 +56,11 @@ _OPAQUE_MIXED = re.compile(
 )
 # The lookbehind allows one start per run, which keeps a long run without "@" linear.
 _EMAIL = re.compile(r"(?<![\w.+%-])[\w.+%-]+(?:@|%40)[\w-]+(?:\.[\w-]+)+")
+# Text without a separator, except in a quoted local part, and in it an email of which
+# another rule replaced a part, also the "40" of "%40".
+_PLACEHOLDER = r"(?:<[a-z]+>|\[REDACTED\])"
+_EMAIL_RUN = re.compile(rf'(?:"[^"\n]{{1,64}}"(?=[@%])|[\w.+%@-]|{_PLACEHOLDER})+')
+_EMAIL_REST = re.compile(rf"(?:(?:@|%40)[\w.-]*|%){_PLACEHOLDER}|<email>")
 # Older signals may contain a split URL followed by its intact query string.
 _URL = re.compile(
     r"(?:(?<![\w+.-])[A-Za-z][A-Za-z0-9+.-]{1,20}://|<url><token>)(?:<token>|[^\s\"'<>`])*"
@@ -201,9 +206,16 @@ def scrub_text(
     text = _scrub_paths(text, was_cut=was_cut)
     text = _LONG_NUMBER.sub("<n>", text)
     text = _redact_normalized(text)
+    # Last, so that it only removes text and cannot change what another rule finds.
+    text = _EMAIL_RUN.sub(_scrub_email_rest, text)
     if not text:
         return None
     return text if len(text) <= max_chars else text[: max_chars - 1] + "…"
+
+
+def _scrub_email_rest(run: re.Match[str]) -> str:
+    """Replace the whole run, because what touches an address may be part of another one."""
+    return "<email>" if _EMAIL_REST.search(run[0]) else run[0]
 
 
 def _storable(text: str) -> str:
