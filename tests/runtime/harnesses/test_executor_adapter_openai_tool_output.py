@@ -225,11 +225,11 @@ async def test_real_sdk_dispatches_only_policy_allowed_sandboxed_file_tools(
     tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Script inference, retaining real SDK, scaffold, policy and file-tool boundaries."""
-    import agents
     import httpx
     import psutil
     from openai import AsyncOpenAI
 
+    import agents
     from omnigent.inner import os_env as os_env_module
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
     from omnigent.inner.executor import ToolCallComplete
