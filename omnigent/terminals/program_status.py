@@ -23,6 +23,12 @@ _SEGMENT = re.compile(r"[A-Za-z0-9_.+-]{1,32}")
 _REPLY = b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\"
 # A child that stops reading its input cannot queue query replies without bound.
 _UNSENT_INPUT_LIMIT = 1 << 20
+_STOP_GRACE_S = 2.0
+_KILL_WAIT_S = 2.0
+
+
+class _StopStalled(Exception):
+    """A stop signal found the relay blocked on its own terminal."""
 
 
 @dataclass(frozen=True)
@@ -253,6 +259,7 @@ def relay(path: Path, app: str, command: list[str]) -> int:
     import termios
     import tty
 
+    parent = os.getppid()
     original = termios.tcgetattr(0)
     size = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
     pid, master = pty.fork()
@@ -325,20 +332,34 @@ def relay(path: Path, app: str, command: list[str]) -> int:
         nonlocal stopping_at
         if stopping_at is None:
             stopping_at = time.monotonic()
+        # Python restarts an interrupted write, so only an exception can end it.
+        if signal.getitimer(signal.ITIMER_REAL)[0] == 0:
+            signal.setitimer(signal.ITIMER_REAL, _STOP_GRACE_S + 0.5)
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(pid, signum)
+
+    def stalled(_signum: int, _frame: object) -> None:
+        raise _StopStalled
+
+    def reap() -> int | None:
+        child, result = os.waitpid(pid, os.WNOHANG)
+        return result if child else None
 
     parser = ProgramStatusParser(on_report=record, on_query=reply, on_reset=reset)
     try:
         os.set_blocking(master, False)
         tty.setraw(0)
         signal.signal(signal.SIGWINCH, resize)
+        signal.signal(signal.SIGALRM, stalled)
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, stop)
         save()
         while True:
-            if stopping_at is not None and time.monotonic() - stopping_at > 2:
+            if stopping_at is not None and time.monotonic() - stopping_at > _STOP_GRACE_S:
                 break
+            # tmux is the parent; once it is gone nobody can use this terminal.
+            if stopping_at is None and os.getppid() != parent:
+                stop(signal.SIGHUP, None)
             # Queue input the child has not read instead of blocking on it.
             readers = [0, master] if stdin_open and not unsent_input else [master]
             readable, _, _ = select.select(readers, [master] if unsent_input else [], [], 0.2)
@@ -376,28 +397,39 @@ def relay(path: Path, app: str, command: list[str]) -> int:
                     stdin_open = False
                     unsent_input.clear()
             if exit_status is None:
-                child, result = os.waitpid(pid, os.WNOHANG)
-                if child:
-                    exit_status = result
+                exit_status = reap()
+                if exit_status is not None:
                     # Drain buffered output, bounding descendants holding the slave open.
                     stopping_at = time.monotonic()
         _write_all(1, parser.finish())
+    except _StopStalled:
+        pass
     finally:
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
         # PTY EOF can precede waitpid readiness; allow the child's real exit to arrive.
-        deadline = (stopping_at if stopping_at is not None else time.monotonic()) + 2
+        deadline = (stopping_at if stopping_at is not None else time.monotonic()) + _STOP_GRACE_S
         while exit_status is None and time.monotonic() < deadline:
-            child, result = os.waitpid(pid, os.WNOHANG)
-            if child:
-                exit_status = result
-            else:
+            # An exiting child can wait in the kernel until its output is read.
+            with contextlib.suppress(OSError):
+                os.read(master, 65536)
+            exit_status = reap()
+            if exit_status is None:
                 time.sleep(0.01)
         if exit_status is None:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(pid, signal.SIGKILL)
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
-            _, exit_status = os.waitpid(pid, 0)
+        # Closing the master drops unread output, which even SIGKILL cannot interrupt.
         os.close(master)
+        deadline = time.monotonic() + _KILL_WAIT_S
+        while exit_status is None and time.monotonic() < deadline:
+            exit_status = reap()
+            if exit_status is None:
+                time.sleep(0.01)
+        if exit_status is None:
+            # Leave the child to init rather than outlive the terminal.
+            exit_status = signal.SIGKILL
         with contextlib.suppress(OSError, termios.error):
             termios.tcsetattr(0, termios.TCSANOW, original)
         with contextlib.suppress(OSError):
