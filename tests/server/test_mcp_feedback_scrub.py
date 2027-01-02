@@ -215,6 +215,20 @@ def test_a_long_domain_does_not_weaken_other_rules(text: str, scrubbed: str) -> 
     assert scrub_text(text, 300) == scrubbed
 
 
+@pytest.mark.parametrize("separator", [",", ", ", ";", "%2C", "%20"])
+@pytest.mark.parametrize("encode", [str, quote, lambda text: quote(text, safe="")])
+@pytest.mark.parametrize("domain", ["a" * 40, "MailServerDepartmentGermanyBerlin01"])
+def test_no_address_of_a_list_is_kept(
+    encode: Callable[[str], str], separator: str, domain: str
+) -> None:
+    names = ["max.muster", "petra.falke", "jan+12345-67890", "lena.koch"]
+    addresses = separator.join(f"{name}@{domain}.example.com" for name in names)
+    scrubbed = scrub_text(f"to={encode(addresses)} failed", 300)
+    assert scrubbed is not None
+    assert scrubbed.startswith("to=<email>") and scrubbed.endswith(" failed")
+    assert not [name for name in ("max", "petra", "jan", "lena") if name in scrubbed]
+
+
 def test_a_domain_given_as_an_argument_does_not_keep_the_local_part() -> None:
     scrubbed = scrub_text("no user max@example.com", 300, argument_values=["example.com"])
     assert scrubbed == "no user <email>"

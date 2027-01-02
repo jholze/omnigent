@@ -104,8 +104,9 @@ def test_scrub_text_removes_an_email_with_a_long_domain_label(domain: str, at: s
 
 
 @pytest.mark.parametrize("at", ["@", "%40"])
-def test_scrub_text_removes_an_email_with_a_long_local_part_and_domain(at: str) -> None:
-    scrubbed = scrub_text(f"Mail an petra.{'m' * 40}{at}{'a' * 40}.example.com bitte", 300)
+@pytest.mark.parametrize("local", ["petra." + "m" * 40, '"petra falke"'])
+def test_scrub_text_removes_an_email_with_an_unusual_local_part(local: str, at: str) -> None:
+    scrubbed = scrub_text(f"Mail an {local}{at}{'a' * 40}.example.com bitte", 300)
     assert scrubbed == "Mail an <email> bitte"
 
 
