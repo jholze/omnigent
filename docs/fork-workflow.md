@@ -212,6 +212,18 @@ The same PID and health checks apply in both cases.
 Conflicting PID information blocks installation. A normal deploy requires
 running system jobs.
 
+**Stopped system host:** the host exits with status 0 after the server was
+unreachable for about five minutes. With `SuccessfulExit=false`, launchd does
+not restart it then. If the host is still stopped 60 s after a rollback
+restored the server, the script ends with `DEPLOY CHECK FAILED` and names the
+command to start it. The script never calls sudo itself. Run:
+
+```sh
+sudo launchctl kickstart system/ai.omnigent.host
+```
+
+Then repeat the rollback so that the final checks run.
+
 A migration that already ran is not undone by that; if the old code cannot
 read the new schema, stop the server and restore `db-<ts>/chat.db` first.
 

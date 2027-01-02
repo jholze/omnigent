@@ -544,7 +544,7 @@ mkdir -p "$wheels" "$LAUNCH_DAEMONS" "$LAUNCH_AGENTS" "$HOME/.local/bin"
 touch "$wheels"/{omnigent-1-py3-none-any,client,ui}.whl
 for job in server host; do
     case "$layout:$job" in
-        system-only:*|local*:server|orphan:server) continue ;;
+        system-only*:*|local*:server|orphan:server) continue ;;
     esac
     echo agent-marker > "$LAUNCH_AGENTS/ai.omnigent.$job.plist"
 done
@@ -576,7 +576,7 @@ case "$layout" in
     system-recover-server|system-stopped|system-stale-recovery|system-invalid|system-running|\
     system-pgrep-error|system-delayed|query-error)
         : > server ;;
-    system-recover-host) : > host ;;
+    system-recover-host|system-stopped-host) : > host ;;
 esac
 pgrep() {
     case "$2" in
@@ -599,6 +599,20 @@ launchctl() {
             domain-multiline:gui/*)
                 printf 'Bad request.\nCould not find domain for user gui: 501\n' >&2
                 return 125 ;;
+            system-only-two-line:gui/*)
+                printf 'Bad request.\nCould not find domain for user gui: 501\n' >&2
+                return 112 ;;
+            domain-other-uid:gui/*)
+                echo 'Could not find domain for user gui: 5010' >&2
+                return 112 ;;
+            domain-multiline-other-uid:gui/*)
+                printf 'Bad request.\nCould not find domain for user gui: 5010\n' >&2
+                return 112 ;;
+            domain-multiline-extra:gui/*)
+                printf '%s\n' 'Bad request.' 'Could not find domain for user gui: 501' \
+                    private-marker >&2
+                return 112 ;;
+            domain-unrelated:gui/*) echo private-marker >&2; return 112 ;;
             domain-error:gui/*) echo private-marker >&2; return 125 ;;
             mixed-local:gui/501/ai.omnigent.host|orphan:gui/501/ai.omnigent.host) ;;
             mixed-local:system/ai.omnigent.host|orphan:*) return 113 ;;
@@ -650,6 +664,8 @@ launchctl() {
         echo "$*" >> events
         if [[ $job == server || $layout == local-wrapper-fallback ]]; then
             echo 102 > server
+        elif [[ $layout == gui-stopped-host ]]; then
+            : > host
         else
             echo 202 > host
         fi
@@ -693,6 +709,7 @@ main "$@"
     ("layout", "args", "expected"),
     [
         ("system-only", [], ["-TERM 101", "health", "-TERM 201"]),
+        ("system-only-two-line", [], ["-TERM 101", "health", "-TERM 201"]),
         ("system", ["--rollback", "abcdef01"], ["-TERM 101", "health", "-TERM 201"]),
         (
             "system-recover-server",
@@ -721,7 +738,8 @@ main "$@"
 )
 def test_deploy_active_jobs(tmp_path, layout, args, expected):
     result = _run_deploy(tmp_path, layout, *args)
-    assert result.returncode == 0
+    assert result.returncode == 0, result.stderr
+    assert "sudo" not in result.stdout + result.stderr
     assert (tmp_path / "events").read_text().splitlines() == ["install", *expected, "health"]
     backups = list((tmp_path / "omnigent-backups").glob("plist-*/*.plist"))
     jobs = ["host"] if layout.startswith("local") else ["host", "server"]
@@ -773,6 +791,10 @@ def test_deploy_requires_daemon_keepalive(tmp_path, args, job, policy):
         ("gui-error", [], "cannot query"),
         ("domain-error", [], "cannot query"),
         ("domain-multiline", [], "cannot query"),
+        ("domain-other-uid", [], "cannot query"),
+        ("domain-multiline-other-uid", [], "cannot query"),
+        ("domain-multiline-extra", [], "cannot query"),
+        ("domain-unrelated", [], "cannot query"),
         ("gui-wrapper", [], "--server"),
         ("local-wrapper-missing", [], "--local"),
         ("local-wrapper-duplicate", [], "--local"),
@@ -793,6 +815,16 @@ def test_deploy_requires_daemon_keepalive(tmp_path, args, job, policy):
             ["install", "-TERM 101", "health", "-TERM 201"],
             "host: expected one new PID",
         ),
+        (
+            "gui-stopped-host",
+            [
+                "install",
+                "kickstart -k gui/501/ai.omnigent.server",
+                "health",
+                "kickstart -k gui/501/ai.omnigent.host",
+            ],
+            "host: expected one new PID",
+        ),
     ],
 )
 def test_deploy_daemon_failure_stops_without_retry(tmp_path, layout, expected, error):
@@ -801,7 +833,16 @@ def test_deploy_daemon_failure_stops_without_retry(tmp_path, layout, expected, e
     result = _run_deploy(tmp_path, layout)
     assert result.returncode != 0
     assert error in result.stderr
+    assert "sudo" not in result.stdout + result.stderr
     assert events.read_text().splitlines() == expected
+
+
+def test_deploy_rollback_names_command_for_stopped_system_host(tmp_path):
+    result = _run_deploy(tmp_path, "system-stopped-host", "--rollback", "abcdef01")
+    assert result.returncode != 0
+    assert "sudo launchctl kickstart system/ai.omnigent.host" in result.stderr
+    assert "DEPLOY CHECK FAILED" in result.stderr
+    assert (tmp_path / "events").read_text().splitlines() == ["install", "-TERM 101", "health"]
 
 
 @pytest.mark.parametrize(
