@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import json
 import os
 import selectors
 import signal
@@ -23,6 +24,7 @@ from omnigent.terminals.program_status import (
     ProgramStatusParser,
     parse_report,
 )
+from tests._helpers.polling import poll_until
 
 
 @pytest.mark.parametrize("ending", [b"\x07", b"\x1b\\"])
@@ -203,7 +205,11 @@ def test_relay_process_failure_cleanup(tmp_path: Path, failure: str) -> None:
 
 @contextlib.contextmanager
 def _start_relay(
-    state_file: Path, command: list[str], stdin: int
+    state_file: Path,
+    command: list[str],
+    stdin: int,
+    *,
+    stdout: int = subprocess.PIPE,
 ) -> Iterator[subprocess.Popen[bytes]]:
     with subprocess.Popen(
         [
@@ -218,7 +224,7 @@ def _start_relay(
             *command,
         ],
         stdin=stdin,
-        stdout=subprocess.PIPE,
+        stdout=stdout,
         stderr=subprocess.STDOUT,
     ) as process:
         try:
@@ -235,6 +241,19 @@ def _wait_for_file(path: Path, process: subprocess.Popen[bytes]) -> None:
         assert process.poll() is None
         time.sleep(0.01)
     assert path.exists(), "child never became ready"
+
+
+def _is_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _kill_if_alive(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
 
 
 def _write_until_stalled(master: int, data: bytes) -> int:
@@ -406,5 +425,148 @@ def test_query_replies_stop_queueing_at_the_limit_and_resume(tmp_path: Path) -> 
         assert _UNSENT_INPUT_LIMIT // len(_REPLY) <= replies < queries
         assert after.read_bytes() == _REPLY
     finally:
+        os.close(master)
+        os.close(slave)
+
+
+@pytest.mark.parametrize("child_on_hangup", ["exits", "stays"])
+def test_lost_terminal_releases_relay_whose_child_left_output_unread(
+    tmp_path: Path, child_on_hangup: str
+) -> None:
+    """Exit output nobody reads cannot keep the child, the relay and its PTY alive.
+
+    On macOS a child that also opened /dev/tty waits in exit for its output to be
+    read, and SIGKILL does not end that wait.
+    """
+    state_file = tmp_path / "status.json"
+    ready = tmp_path / "ready"
+    child_script = (
+        "import os, signal, time\n"
+        "from pathlib import Path\n"
+        "terminal = os.open('/dev/tty', os.O_RDWR)\n"
+        "def hang_up(*_):\n"
+        "    os.write(1, b'first')\n"
+        # The relay's forward of the first write fails before the second arrives.
+        "    time.sleep(0.5)\n"
+        "    os.write(1, b'x' * 300)\n"
+        + ("    os._exit(7)\n" if child_on_hangup == "exits" else "")
+        + "signal.signal(signal.SIGHUP, hang_up)\n"
+        f"ready = Path({str(ready)!r}); pending = ready.with_suffix('.tmp')\n"
+        "pending.write_text(str(os.getpid())); pending.replace(ready)\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    )
+    master, slave = os.openpty()
+    try:
+        with _start_relay(
+            state_file, [sys.executable, "-c", child_script], slave, stdout=slave
+        ) as process:
+            _wait_for_file(ready, process)
+            child = int(ready.read_text())
+            os.close(master)
+            master = -1
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pytest.fail("relay outlived its terminal")
+            poll_until(lambda: _is_gone(child), timeout_s=2, interval_s=0.01)
+            assert not state_file.exists()
+    finally:
+        if master >= 0:
+            os.close(master)
+        os.close(slave)
+
+
+def test_stop_signal_releases_relay_blocked_on_unread_output(tmp_path: Path) -> None:
+    """A terminal that stops reading cannot make the relay ignore SIGTERM."""
+    state_file = tmp_path / "status.json"
+    ready = tmp_path / "ready"
+    stalled = tmp_path / "stalled"
+    child_script = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        f"ready = Path({str(ready)!r}); pending = ready.with_suffix('.tmp')\n"
+        "pending.write_text(str(os.getpid())); pending.replace(ready)\n"
+        "os.set_blocking(1, False)\n"
+        "last_write = time.monotonic()\n"
+        "while True:\n"
+        "    try:\n"
+        "        os.write(1, b'x' * 4096)\n"
+        "        last_write = time.monotonic()\n"
+        "    except BlockingIOError:\n"
+        "        if time.monotonic() - last_write > 0.5:\n"
+        f"            Path({str(stalled)!r}).touch()\n"
+        "        time.sleep(0.01)\n"
+    )
+    master, slave = os.openpty()
+    try:
+        with _start_relay(
+            state_file, [sys.executable, "-c", child_script], slave, stdout=slave
+        ) as process:
+            _wait_for_file(ready, process)
+            child = int(ready.read_text())
+            # Nothing reads the outer terminal, so the relay blocks and stops reading.
+            _wait_for_file(stalled, process)
+            process.send_signal(signal.SIGTERM)
+            try:
+                returncode = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _kill_if_alive(child)
+                pytest.fail("relay stayed blocked after SIGTERM")
+            assert returncode == -signal.SIGTERM
+            poll_until(lambda: _is_gone(child), timeout_s=2, interval_s=0.01)
+            assert not state_file.exists()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_relay_exits_when_its_parent_dies(tmp_path: Path) -> None:
+    """Losing the parent ends the relay even while its terminal stays open."""
+    state_file = tmp_path / "status.json"
+    later = tmp_path / "later"
+    relay_command = [
+        sys.executable,
+        "-c",
+        "from omnigent.terminals.program_status import main; main()",
+        "--state-file",
+        str(state_file),
+        "--app",
+        "claude-code",
+        "--",
+        "sh",
+        "-c",
+        'sleep 0.5; touch "$1"; exec sleep 30',
+        "sh",
+        str(later),
+    ]
+    master, slave = os.openpty()
+    pids: list[int] = []
+    try:
+        with subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                f"import subprocess; subprocess.run({relay_command!r})",
+            ],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+        ) as parent:
+            _wait_for_file(state_file, parent)
+            record = json.loads(state_file.read_text())
+            pids = [record["relay_pid"], record["pid"]]
+            # A relay with a living parent keeps running across several wakeups.
+            _wait_for_file(later, parent)
+            os.kill(pids[0], 0)
+            parent.kill()
+        poll_until(lambda: _is_gone(pids[0]), timeout_s=10, interval_s=0.01)
+        poll_until(lambda: _is_gone(pids[1]), timeout_s=2, interval_s=0.01)
+        assert not state_file.exists()
+        pids = []
+    finally:
+        for pid in pids:
+            _kill_if_alive(pid)
         os.close(master)
         os.close(slave)

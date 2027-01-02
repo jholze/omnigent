@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import logging
 import os
 import shlex
 import shutil
+import signal
 import ssl
 import stat
 import subprocess
@@ -54,6 +56,7 @@ from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.resource_registry import trim_terminal_output
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
 from tests._helpers.live_server import terminate_process
+from tests._helpers.polling import wait_for_terminal_screen
 from tests._helpers.stdio_jsonrpc import read_json_line
 
 
@@ -2558,6 +2561,65 @@ async def test_server_survives_inner_process_exit_real_tmux(
         assert "terminal-exit-tail" in final_frame
     finally:
         await instance.close()
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+@pytest.mark.parametrize("child_on_hangup", ["exits", "stays"])
+@pytest.mark.asyncio
+async def test_close_leaves_no_relay_process_real_tmux(
+    tmp_path: Path, short_tmp_parent: Path, child_on_hangup: str
+) -> None:
+    """Closing a relayed terminal ends its relay and child, which frees both PTYs."""
+    script = (
+        "import os, signal, time\n"
+        "terminal = os.open('/dev/tty', os.O_RDWR)\n"
+        "def hang_up(*_):\n"
+        "    os.write(1, b'first')\n"
+        # The relay finds its terminal gone before the last output arrives.
+        "    time.sleep(0.5)\n"
+        "    os.write(1, b'x' * 300)\n"
+        + ("    os._exit(0)\n" if child_on_hangup == "exits" else "")
+        + "signal.signal(signal.SIGHUP, hang_up)\n"
+        "print('child-ready', flush=True)\n"
+        "while True:\n"
+        "    time.sleep(1)\n"
+    )
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command=sys.executable,
+        args=["-c", script],
+        keep_alive_after_exit=True,
+        program_status_app="claude-code",
+    )
+
+    def live(pids: list[int]) -> list[int]:
+        return [pid for pid in pids if terminal_mod._process_alive(pid)]
+
+    pids: list[int] = []
+    try:
+        await instance.launch(cwd=tmp_path)
+        await wait_for_terminal_screen(
+            instance, lambda screen: "child-ready" in screen, description="the child's ready line"
+        )
+        record = json.loads((tmp_path / "program-status.json").read_text())
+        pids = [record["relay_pid"], record["pid"]]
+        assert live(pids) == pids
+
+        await instance.close()
+
+        async with asyncio.timeout(10):
+            while live(pids):
+                await asyncio.sleep(0.05)
+    except TimeoutError:
+        pytest.fail(f"processes outlived the closed terminal: {live(pids)}")
+    finally:
+        await instance.close()
+        for pid in live(pids):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
